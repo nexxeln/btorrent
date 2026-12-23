@@ -55,6 +55,8 @@ pub linear struct Session {
     priv block_hashes: BlockHashes
     /// What extensions saved in an earlier session, to be saved again.
     priv extensions: Vec<(Vec<u8>, Vec<u8>)>
+    /// The way to the proxy, when the settings ask for one.
+    priv proxy: btorrent.session.ProxyWay
     priv seed_names: Vec<SeedName>
     priv ticked: u64
     /// Spreads the attempts to connect over time.
@@ -150,6 +152,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     let roots = trusted_roots()
     fabric.with({ f => f.homes.trust(roots) })
     let key: [u8; 32] = std.crypto.sha256(secret)
+    let proxy = btorrent.session.ProxyWay.new(config.settings)
     let trackers = btorrent.session.Trackers.new(key, roots.clone(), config.settings)
     trackers.set_badges(fabric.with({ f => f.homes.share_badges() }))
     let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
@@ -161,7 +164,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
         paused, config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
         inbox: Inbox.new(),
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], gates: btorrent.session.Gates.new(), turns: btorrent.nat.LsdTurns.new(), listened: 0, opening: [], closing: 0, watch: -1, trackers: move trackers, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], gates: btorrent.session.Gates.new(), turns: btorrent.nat.LsdTurns.new(), listened: 0, opening: [], closing: 0, watch: -1, trackers: move trackers, proxy: move proxy, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
         classes: btorrent.policy.PeerClasses.new(std.sys.Clock.now()), shared: 0, charged: 0, early: [], utp: false, offline: false, rerouting: false, here, counted: std.sys.Clock.now(),
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
@@ -230,10 +233,11 @@ pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.
     })
     let Session {
         dht: _, block_hashes: _, extensions: _,
-        config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, gates, turns: _, listened: _, opening: _, closing: _, watch: _, trackers, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, utp: _, offline: _, rerouting: _, here: _, counted: _,
+        config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, gates, turns: _, listened: _, opening: _, closing: _, watch: _, trackers, proxy, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, utp: _, offline: _, rerouting: _, here: _, counted: _,
     } = move s
     gates.clear(mut poller)
     trackers.close(mut poller)
+    proxy.shut(mut poller, mut [])
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
     disk.close()
     waker.release()
@@ -614,16 +618,17 @@ pub fn Session.missing_pieces(s: Session, id: TorrentId) -> MissingCounts fails 
 
 pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 
-/// Changes the settings. Fails with `NoRoute` when they ask for a proxy or I2P, which the session
+/// Changes the settings. Fails with `NoRoute` when they ask for I2P, or for a proxy on chosen interfaces, which the session
 /// cannot use yet. It takes them all the same: it closes every connection and contacts nobody until
 /// it gets settings it can follow.
 pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } fails { Error } {
     let why = settings.missing_route()
-    // Whatever left by another way ends first. `turn` goes on once it has.
-    let rerouted = settings.outgoing_interfaces != s.config.settings.outgoing_interfaces
-    let moved = settings.listen_interfaces != s.config.settings.listen_interfaces
     let others = settings.dht_bootstrap_nodes != s.config.settings.dht_bootstrap_nodes
     fit_for_dht(mut settings)
+    // Whatever left by another way ends first, or the same peer would see us both ways. `turn` goes on once it has.
+    let unknown = btorrent.session.reroutes(s.config.settings, settings)
+    let rerouted = unknown || settings.outgoing_interfaces != s.config.settings.outgoing_interfaces
+    let moved = settings.listen_interfaces != s.config.settings.listen_interfaces
     let was = s.offline
     s.rerouting = why is .None && (rerouted || s.rerouting)
     s.offline = why is .Some(_) || s.rerouting
@@ -633,14 +638,28 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     s.trackers.configure(settings)
     s.config.settings = move settings
     s.limit_session()
+    let news: Vec<btorrent.session.ProxyNews> = []
+    s.proxy.configure(if s.offline { Settings {} } else { s.config.settings.clone() }, mut s.poller, mut news)
     s.trackers.silence(s.offline, s.torrents, s.ticked, mut s.poller)
+    // The keys and ids we are known by come from this. The old ones would tie both addresses together.
+    if unknown {
+        s.secret = std.slice.to_vec(std.crypto.sha256(s.secret))
+        s.forget_dht_ids()
+    }
     s.configure_dht(others)
     if s.offline {
         s.unlisten()
         s.gates.clear(mut s.poller)
     }
     s.gates.stale = true
-    if s.offline { for i in 0..s.torrents.len() { let _ = s.detach(i, false) } }
+    s.heed_proxy(move news)
+    for i in 0..s.torrents.len() {
+        let t = s.torrents[i]
+        if s.rerouting {
+            // They go on in a moment, so nobody is told of a pause.
+            if t.attached { let _ = s.withdraw(i, Leaving { torrent: t.id, name: t.name.clone(), hash: t.hash, lanes: 0, removed: false, delete: .Nothing, quiet: true }) }
+        } else if s.offline { let _ = s.detach(i, false) }
+    }
     if !s.offline && (moved || was) { s.listen() }
     s.bar_i2p()
     s.flush()

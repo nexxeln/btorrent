@@ -115,6 +115,7 @@ fn Session.switch_dht(mut s: Session) needs { std.sys.Clock } {
 priv fn Session.begin_dht(mut s: Session) {
     s.dht.on = true
     s.dht.made += 1
+    if s.proxied(.Other) { s.dht.state.ids.clear() }
     s.dht.node = new_node(s.secret, s.dht.made, s.dht.state.clone(), s.config.settings)
     s.dht.node.set_hooks(s.dht.hooks.clone())
     if s.dht.outside { s.dht.node.set_outside() }
@@ -147,12 +148,18 @@ priv fn Session.end_dht(mut s: Session) needs { std.sys.Clock } {
     s.shape_all()
 }
 
+/// Ends the DHT, to start again under ids that nobody knows.
+fn Session.forget_dht_ids(mut s: Session) needs { std.sys.Clock } {
+    if s.dht.on { s.end_dht() }
+    s.dht.state.ids.clear()
+}
+
 /// Peers are told the port of our node.
 priv fn Session.shape_all(mut s: Session) needs { std.sys.Clock } { for i in 0..s.torrents.len() { if s.torrents[i].attached { s.shape(i) } } }
 
-/// The port other nodes reach ours at, or 0 while there is none.
+/// The port other nodes reach ours at, or 0 while there is none. Behind a proxy nobody reaches it.
 fn Session.dht_port(s: Session) -> u16 {
-    if !s.dht.node.is_running() { return 0 }
+    if !s.dht.node.is_running() || s.proxied(.Other) { return 0 }
     for l in s.listeners { if s.dht.sockets.any({ x => x.0 == l.id }) { return l.outer_port(true) } }
     0
 }
@@ -161,6 +168,7 @@ fn Session.dht_port(s: Session) -> u16 {
 fn Session.configure_dht(mut s: Session, bootstrap_changed: bool) needs { std.sys.Clock } {
     s.dht.node.set_settings(s.config.settings)
     if bootstrap_changed && s.dht.on { s.seek_routers() }
+    for i in 0..s.dht.names.len() { s.ask_node_name(i) }
     s.switch_dht()
 }
 
@@ -194,7 +202,9 @@ fn Session.seek_node(mut s: Session, host: str, port: u16, router: bool) {
 }
 
 priv fn Session.ask_node_name(mut s: Session, i: u64) {
-    if !s.dht.on || s.dht.names[i].asked { return }
+    // The proxy should look names up, so nobody here may.
+    let hidden = s.proxied(.Other) && s.config.settings.proxy_hostnames
+    if !s.dht.on || s.dht.names[i].asked || hidden { return }
     let host = s.dht.names[i].host.clone()
     let under_way = s.dht.names.any({ n => n.asked && n.host == host })
     s.dht.names[i].asked = true
@@ -273,11 +283,12 @@ fn Session.run_dht(mut s: Session, now: u64) needs { std.sys.Clock } {
 /// The category of `Alert.DhtLog` and `Alert.DhtPkt`.
 priv const DHT_LOG: i64 = 131072
 
-/// Gives the node the UDP ports that opened, and takes away those that closed.
+/// Gives the node the UDP ports that opened, and takes away those that closed. Behind a proxy a port is of use
+/// once it has a relay.
 priv fn Session.follow_sockets(mut s: Session, now: u64) {
     for i in 0..s.listeners.len() {
         let (id, address, seen) = (s.listeners[i].id, s.listeners[i].address, s.listeners[i].vote.address())
-        if s.listeners[i].udp != .Some(true) || s.listeners[i].ssl { continue }
+        if s.listeners[i].udp != .Some(true) || s.listeners[i].ssl || (s.proxied(.Other) && s.proxy.relay(address) is .None) { continue }
         // No node of the internet's DHT is behind it.
         if s.listeners[i].asked is .Some(e) && e.local { continue }
         match s.dht.sockets.find_index({ x => x.0 == id }) {
@@ -309,7 +320,7 @@ priv fn Session.follow_sockets(mut s: Session, now: u64) {
 priv fn Session.start_dht(mut s: Session, now: u64) needs { std.sys.Clock } {
     if s.dht.node.is_running() || s.dht.sockets.is_empty() { return }
     let nobody = s.dht.routers.is_empty() && s.dht.state.nodes.is_empty() && s.dht.state.known.is_empty()
-    if nobody && s.dht.names.any({ n => n.router }) { return }
+    if nobody && s.dht.names.any({ n => n.router && n.asked }) { return }
     for r in s.dht.routers { s.dht.node.add_router(r, now, mut s.dht.out) }
     s.dht.node.start(now, mut s.dht.out)
     for a in std.mem.take(mut s.dht.waiting) { s.dht.node.add_node(a, now, mut s.dht.out) }
@@ -426,7 +437,7 @@ priv fn Session.post_packets(mut s: Session, out: btorrent.dht.Output) {
     for l in s.listeners {
         let datagrams: Vec<btorrent.lane.Datagram> = []
         for i in 0..out.packets.len() { if out.packets[i].socket == l.id { datagrams.push(btorrent.lane.Datagram { peer: out.packets[i].to, bytes: out.packet(i).to_vec() }) } }
-        if !datagrams.is_empty() { s.links.outbox[0].push(.SendDatagrams { address: l.address, datagrams }) }
+        if !datagrams.is_empty() { s.links.outbox[0].push(.SendDatagrams { address: l.address, traffic: .Other, datagrams }) }
     }
 }
 
@@ -639,5 +650,9 @@ pub fn Session.serve_dht_store<S: btorrent.dht.Storage>(mut s: Session, mut stor
     if s.dht.node.is_outside() { s.dht.node.tend(mut store, s.ticked) }
 }
 
-/// What to save of the DHT.
-fn Session.dht_state(s: Session) -> btorrent.dht.State { if s.dht.node.is_running() { s.dht.node.state() } else { s.dht.state.clone() } }
+/// What to save of the DHT. An id used through a proxy must not come back without it.
+fn Session.dht_state(s: Session) -> btorrent.dht.State {
+    let state = if s.dht.node.is_running() { s.dht.node.state() } else { s.dht.state.clone() }
+    if s.proxied(.Other) { state.ids.clear() }
+    state
+}

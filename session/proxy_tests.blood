@@ -1,0 +1,755 @@
+/// Whole sessions behind a proxy. The proxy is at 127.0.0.2 and goes out from there, so whatever reaches a peer or tracker
+/// from another address went around it.
+namespace btorrent
+
+/// One client of the test proxy.
+priv struct Ride {
+    client: i32
+    far: i32 = -1
+    /// The relay, and where the client's own packets come from.
+    udp: i32 = -1
+    near: Option<std.sys.SocketAddr> = .None
+    /// 0 waits for a greeting, 1 for a login, 2 for a request, 3 carries bytes, 4 holds a relay.
+    phase: u8 = 0
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn shut_raw(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+
+/// Reads what is there. False when the other end is gone.
+priv fn pull(raw: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got = try { std.sys.Net.recv_upto(fd, mut into, 262144)? }
+    let _ = std.os.into_raw(move fd)
+    match got { .Ok(n) => n > 0, .Err(e) => e.kind is .WouldBlock }
+}
+
+/// Sends as much as fits. False when the other end is gone.
+priv fn pour(raw: i32, mut from: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while from.len() > 0 {
+        let fd = std.os.from_raw(raw)
+        let went = try { std.sys.Net.send_from(fd, from, 0)? }
+        let _ = std.os.into_raw(move fd)
+        match went { .Ok(n) => from.consume(n), .Err(e) => { return e.kind is .WouldBlock } }
+    }
+    true
+}
+
+/// Where a host is, as the proxy sees it: every name is on this machine.
+priv fn proxy_finds(host: str, port: u16, mut log: Vec<str>) -> std.sys.SocketAddr {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(a) { return a }
+    log.push("name $host")
+    std.sys.SocketAddr.localhost(port)
+}
+
+priv const PROXY_SIDE: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: 2130706434 }, port: 0 }
+
+priv fn Ride.reach(mut r: Ride, to: std.sys.SocketAddr, mut log: Vec<str>) -> bool needs { std.sys.Net } {
+    log.push("connect $to")
+    let made = try {
+        let fd = std.sys.Net.socket(if to.is_v4() { .V4 } else { .V6 }, .Stream)?
+        let raw = std.os.into_raw(move fd)
+        r.far = raw
+        let own = std.os.from_raw(raw)
+        let done: Result<(), std.sys.IoError> = try {
+            if to.is_v4() { std.sys.Net.bind(own, PROXY_SIDE)? }
+            std.sys.Net.connect_fd(own, to)?
+            std.sys.Net.set_nonblocking(own, true)?
+        }
+        let _ = std.os.into_raw(move own)
+        done?
+    }
+    r.phase = 3
+    made is .Ok(_)
+}
+
+/// Takes one step of a SOCKS or HTTP handshake. False when the client is turned away.
+priv fn Ride.greet(mut r: Ride, kind: ProxyType, nameless: bool, mut log: Vec<str>) -> bool needs { std.sys.Net } {
+    let b = r.heard.view_of().to_vec()
+    if kind is .Http | .HttpPassword {
+        let text = std.text.from_utf8_lossy(b)
+        let .Some(end) = (try std.text.find(text, "\r\n\r\n")).ok() else { return true }
+        let head = text[0..end].clone()
+        if kind is .HttpPassword && !head.contains("Proxy-Authorization: Basic bWU6cHc=") {
+            r.back.push_str("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            return false
+        }
+        let to = head.split(" ")[1].clone()
+        let tunnel = head.starts_with("CONNECT ")
+        if !tunnel { to = to.replace("http://", "").split("/")[0].clone() }
+        let parts = to.split(":")
+        let port = (std.num.parse_u64(parts[parts.len() - 1]) ?? 80).to_u16()
+        let host = parts[0].clone()
+        if tunnel { r.heard.consume(end + 4) }
+        if !r.reach(proxy_finds(host, port, mut log), mut log) { return false }
+        if tunnel { r.back.push_str("HTTP/1.1 200 OK\r\n\r\n") }
+        return true
+    }
+    if kind is .Socks4 {
+        if b.len() < 9 || b[b.len() - 1] != 0 { return true }
+        r.heard.clear()
+        let to: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_octets([b[4], b[5], b[6], b[7]]), port: std.bytes.load_u16_be(b, 2) }
+        let fine = r.reach(to, mut log)
+        r.back.push_bytes([0, if fine { 90u8 } else { 91u8 }, 0, 0, 0, 0, 0, 0])
+        return fine
+    }
+    let login = kind is .Socks5Password
+    match r.phase {
+        0 => {
+            if b.len() < 2 || b.len() < 2 + b[1].to_u64() { return true }
+            let method: u8 = if login { 2 } else { 0 }
+            r.heard.clear()
+            let known = b[0] == 5 && b[2..b.len()].any({ x => x == method })
+            r.back.push_bytes([5, if known { method } else { 255u8 }])
+            r.phase = if login { 1 } else { 2 }
+            known
+        },
+        1 => {
+            if b.len() < 7 { return true }
+            r.heard.clear()
+            let known = b == b"\x01\x02me\x02pw"
+            r.back.push_bytes([1, if known { 0u8 } else { 1u8 }])
+            r.phase = 2
+            known
+        },
+        _ => {
+            if b.len() < 10 || (b[3] == 3 && b.len() < 7 + b[4].to_u64()) || (b[3] == 4 && b.len() < 22) { return true }
+            r.heard.clear()
+            if b[1] == 3 {
+                log.push("associate")
+                // A client may say which port its packets come from. Otherwise the first packet shows it.
+                let said = std.bytes.load_u16_be(b, 8)
+                if b[3] == 1 && said != 0 { r.near = .Some(std.sys.SocketAddr.localhost(said)) }
+                let port: u16 = try {
+                    let fd = std.sys.bind_udp(PROXY_SIDE)?
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let at: u16 = (try std.sys.Net.local_port(fd)).ok() ?? 0
+                    r.udp = std.os.into_raw(move fd)
+                    at
+                } catch { _ => 0 }
+                // Some proxies leave out where the relay is, and mean themselves.
+                if nameless { r.back.push_bytes([5, 0, 0, 3, 0]) } else { r.back.push_bytes([5, 0, 0, 1, 127, 0, 0, 2]) }
+                r.back.push_bytes([(port >> 8).to_u8(), (port & 255).to_u8()])
+                r.phase = 4
+                return port != 0
+            }
+            let to = match b[3] {
+                1 => proxy_finds("${b[4]}.${b[5]}.${b[6]}.${b[7]}", std.bytes.load_u16_be(b, 8), mut log),
+                3 => {
+                    let end = 5 + b[4].to_u64()
+                    proxy_finds(std.text.from_utf8_lossy(b[5..end]), std.bytes.load_u16_be(b, end), mut log)
+                },
+                _ => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.from_octets(sixteen(b[4..20])), port: std.bytes.load_u16_be(b, 20) },
+            }
+            let fine = r.reach(to, mut log)
+            r.back.push_bytes([5, if fine { 0u8 } else { 5u8 }, 0, 1, 0, 0, 0, 0, 0, 0])
+            fine
+        },
+    }
+}
+
+/// Passes packets between the client and everyone else.
+priv fn Ride.forward(mut r: Ride, mut log: Vec<str>) needs { std.sys.Net } {
+    let fd = std.os.from_raw(r.udp)
+    let b = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_from(fd, mut b, 65535)) is .Ok(d) {
+        if r.near is .None { r.near = .Some(d.addr) }
+        out.clear()
+        if r.near == .Some(d.addr) {
+            if btorrent.carrier.unwrap_udp(b) is .Some((to, at)) {
+                let a = match to { .Address(a) => a, .Name { host, port } => proxy_finds(host, port, mut log) }
+                if !log.contains("udp $a") { log.push("udp $a") }
+                out.push_bytes(b.view_range(at, b.len()))
+                let _ = try std.sys.Net.send_to(fd, a, out)
+            }
+        } else if r.near is .Some(near) {
+            let _ = btorrent.carrier.wrap_udp(.Address(d.addr), mut out)
+            out.push_bytes(b)
+            let _ = try std.sys.Net.send_to(fd, near, out)
+        }
+        b.clear()
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn sixteen(b: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = b[i] }
+    out
+}
+
+priv fn Ride.step(mut r: Ride, kind: ProxyType, nameless: bool, mut log: Vec<str>) -> bool needs { std.sys.Net } {
+    let here = r.heard.len() > 1_000_000 || pull(r.client, mut r.heard)
+    if r.phase < 3 {
+        let was = r.phase
+        let fine = r.greet(kind, nameless, mut log)
+        let _ = pour(r.client, mut r.back)
+        if !fine || (!here && r.phase == was) { return false }
+    }
+    if r.phase == 4 {
+        r.forward(mut log)
+        return here && pour(r.client, mut r.back)
+    }
+    if r.phase != 3 { return here }
+    if !pour(r.far, mut r.heard) { return false }
+    let there = r.back.len() > 1_000_000 || pull(r.far, mut r.back)
+    pour(r.client, mut r.back) && here && there
+}
+
+priv fn Ride.end(mut r: Ride) needs { std.sys.Net } {
+    for raw in [r.client, r.far, r.udp] { shut_raw(raw) }
+    r.client = -1
+}
+
+/// Serves until `over`, and answers what it was asked for: `connect` and `udp` with an address, `name` with
+/// a host it looked up, and `associate`. With `hang_up` set it closes every connection and stops answering.
+/// `nameless` leaves the relay's address out.
+priv fn serve_proxy(door: std.os.Fd, kind: ProxyType, nameless: bool, hang_up: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let log: Vec<str> = []
+    let rides: Vec<Ride> = []
+    while !over.load(.Acquire) {
+        let down = hang_up.load(.Acquire)
+        while (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            rides.push(Ride { client: std.os.into_raw(move fd) })
+        }
+        for r in mut rides { if down || !r.step(kind, nameless, mut log) { r.end() } }
+        rides.retain(|r| r.client >= 0)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for r in mut rides { r.end() }
+    log
+}
+
+priv fn proxy_door() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(PROXY_SIDE, std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    fd
+}
+
+/// Notes who writes to a DHT node, without an answer.
+priv fn note_queries(node: std.os.Fd, over: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let log: Vec<str> = []
+    let b = std.bytes.Bytes.new()
+    while !over.load(.Acquire) {
+        while (try std.sys.Net.recv_from(node, mut b, 2048)) is .Ok(d) {
+            let from = "${d.addr.ip()}"
+            if !log.contains(from) { log.push(from) }
+            b.clear()
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    log
+}
+
+/// An HTTP and a UDP tracker that name the peer at `port`. They note where each announce came from and the
+/// port it gave.
+priv fn note_announces(web: std.os.Fd, udp: std.os.Fd, port: u16, over: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock, btorrent.device.Device } {
+    let log: Vec<str> = []
+    let peer: Vec<u8> = [127, 0, 0, 1, (port >> 8).to_u8(), (port & 255).to_u8()]
+    while !over.load(.Acquire) {
+        while (try std.sys.Net.accept_nonblocking(web)) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let from = (try btorrent.device.Device.remote(fd)).ok() ?? std.sys.SocketAddr.unspecified(0)
+            let b = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv_upto(fd, mut b, 8192)
+            log.push("http ${from.ip()} ${number_after(std.text.from_utf8_lossy(b), "port=")}")
+            let out = std.bytes.Bytes.new()
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 33\r\n\r\nd8:intervali1800e5:peers6:")
+            out.push_bytes(peer)
+            out.push_str("e")
+            let _ = try std.sys.Net.send(fd, out)
+            std.sys.Net.close_quiet(move fd)
+        }
+        let b = std.bytes.Bytes.new()
+        while (try std.sys.Net.recv_from(udp, mut b, 2048)) is .Ok(d) {
+            if b.len() >= 16 {
+                let action = std.bytes.load_u32_be(b, 8)
+                let out = std.bytes.Bytes.new()
+                out.push_u32_be(action)
+                out.push_bytes(b.view_range(12, 16))
+                if action == 0 { out.push_u64_be(5) } else {
+                    log.push("udp ${d.addr.ip()} ${std.bytes.load_u16_be(b, 96)}")
+                    for x in [1800u32, 1, 1] { out.push_u32_be(x) }
+                    out.push_bytes(peer)
+                }
+                let _ = try std.sys.Net.send_to(udp, d.addr, out)
+            }
+            b.clear()
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    log
+}
+
+/// Looks up `proxy.test` only, and notes every name it is asked for.
+priv layer OnlyProxy(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sync.Shared.with_mutex(asked, |mut a: Vec<str>| { a.push(host.clone()) })
+        if host == "proxy.test" { ["127.0.0.2"] } else { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    }
+}
+
+/// A download through a proxy.
+priv struct Journey {
+    kind: ProxyType
+    /// Peers are only reached over uTP.
+    utp: bool = false
+    /// The seed speaks no uTP, and the session finds that out.
+    falls_back: bool = false
+    /// Trackers are given by name.
+    named: bool = true
+    /// The proxy does not say where its relay is.
+    nameless: bool = false
+    /// The proxy stops for a while when the first bytes are here.
+    breaks: bool = false
+    /// How long the two stay connected afterwards, in milliseconds.
+    linger: u64 = 300
+}
+
+priv struct Arrival {
+    finished: bool = false
+    right: bool = false
+    /// The addresses the seed saw peers at.
+    seen: Vec<str> = []
+    proxy: Vec<str> = []
+    announces: Vec<str> = []
+    /// The most peers at once that the counters had as behind SOCKS, behind HTTP, over TCP and over uTP.
+    counted: [i64; 4] = [0; 4]
+    /// Who wrote to the DHT node.
+    queries: Vec<str> = []
+    names: Vec<str> = []
+    said: Vec<Alert> = []
+    port: u16 = 0
+}
+
+/// Has `s` download until it is done, and keeps the seed going.
+priv fn travel(mut s: Session, mut seed: Session, p: AddTorrent, j: Journey, hang_up: std.sync.Atomic<bool>, mut out: Arrival) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let t = s.add(p.clone())?.torrent
+    let end = std.sys.Clock.now() + 30_000_000_000
+    let broken: u64 = 0
+    // Announces that go out beside the download should be over too. The one over UDP needs a relay, which comes
+    // back later than the proxy does.
+    let answered = !(j.kind is .Socks5 | .Socks5Password)
+    while std.sys.Clock.now() < end {
+        for a in s.wait_alerts(1_000_000)? {
+            if a.alert is .TorrentFinished { .. } { out.finished = true }
+            if a.alert is .TrackerReply { url, .. } && url.starts_with("udp:") { answered = true }
+            out.said.push(a.alert.clone())
+        }
+        let c = s.counters()
+        let now: [i64; 4] = [c.get(.NumSocks5Peers), c.get(.NumHttpProxyPeers), c.get(.NumTcpPeers), c.get(.NumUtpPeers)]
+        for i in 0u64..4 { out.counted[i] = std.num.max(out.counted[i], now[i]) }
+        if out.finished && answered { end = std.num.min(end, std.sys.Clock.now() + j.linger * 1_000_000) }
+        for a in seed.wait_alerts(1_000_000)? {
+            if a.alert is .PeerConnect { peer, .. } && !out.seen.contains("${peer.ip()}") { out.seen.push("${peer.ip()}") }
+        }
+        if j.breaks && broken == 0 && s.torrents[s.index(t)?].done.count() > 0 {
+            hang_up.store(true, .Release)
+            broken = std.sys.Clock.now()
+        }
+        if broken > 0 && std.sys.Clock.now() > broken + 1_000_000_000 { hang_up.store(false, .Release) }
+    }
+    out.port = s.listen_port()
+}
+
+priv fn Journey.run(j: Journey) -> Arrival needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-proxy")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-proxy")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let gate = proxy_door()?
+    defer std.sys.Net.close_quiet(move gate)
+    let web = door()?
+    defer std.sys.Net.close_quiet(move web)
+    let udp = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let node = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move node)
+    std.sys.Net.set_nonblocking(node, true)?
+    let node_at = std.sys.Net.local_port(node)?
+    let (gate_at, web_at, udp_at) = (std.sys.Net.local_port(gate)?, std.sys.Net.local_port(web)?, std.sys.Net.local_port(udp)?)
+    let set = Settings { close_redundant_connections: j.linger <= 300 }
+    set.alert_mask = -1
+    set.listen_interfaces = "127.0.0.1:0"
+    set.enable_dht = true
+    set.dht_bootstrap_nodes = "127.0.0.1:$node_at,node.test:$node_at"
+    set.proxy_type = j.kind
+    set.proxy_hostname = "proxy.test"
+    set.proxy_port = gate_at.to_i64()
+    set.proxy_username = "me"
+    set.proxy_password = "pw"
+    set.announce_to_all_trackers = true
+    set.announce_to_all_tiers = true
+    set.enable_outgoing_tcp = !j.utp
+    set.min_reconnect_time = 1
+    let q = p.clone()
+    q.have_pieces = .None
+    q.save_path = to.path().clone()
+    let host: str = if j.named { "tracker.test" } else { "127.0.0.1" }
+    q.trackers = [Tracker { url: "http://$host:$web_at/announce" }, Tracker { url: "udp://$host:$udp_at/announce", tier: 1 }, Tracker { url: "ws://127.0.0.1:$web_at/announce", tier: 2 }]
+    set.webtorrent_stun_server = "stun.test:3478"
+    let out = Arrival {}
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let over = std.sync.Atomic.new(false)
+    let hang_up = std.sync.Atomic.new(false)
+    let home = quiet()
+    home.settings.enable_incoming_tcp = !j.utp
+    home.settings.enable_incoming_utp = !j.falls_back
+    home.settings.close_redundant_connections = j.linger <= 300
+    let (seed, lanes) = start(home)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let port = seed.listen_port()
+        let proxy = fork { serve_proxy(gate, j.kind, j.nameless, hang_up, over) }
+        let trackers = fork { note_announces(web, udp, port, over) }
+        let queries = fork { note_queries(node, over) }
+        let went: Result<(), Error> = provide { OnlyProxy(asked) } {
+            try {
+                let (s, others) = start(Config { settings: set, lanes: 2 })?
+                defer others.close()
+                scope {
+                    let more = fork { others.run() }
+                    defer more.join_ok()
+                    defer s.stop()
+                    if j.utp || j.falls_back { s.allow_utp() }
+                    travel(mut s, mut seed, q, j, hang_up, mut out)?
+                }
+            }
+        }
+        over.store(true, .Release)
+        out.proxy = proxy.join_ok()
+        out.announces = trackers.join_ok()
+        out.queries = queries.join_ok()
+        went?
+    }
+    out.names = std.sync.Shared.with_mutex(asked, |mut a: Vec<str>| -> Vec<str> { a.clone() })
+    out.right = true
+    for i in 0u64..3 {
+        let path = to.join("t/$i")?
+        if (try std.sys.Fs.read(path)).ok() != .Some(std.sys.Fs.read(from.join("t/$i")?)?) { out.right = false }
+    }
+    out
+}
+
+/// What went wrong with a download that had to go through the proxy as a whole. `udp` says that the proxy
+/// can carry packets.
+priv fn Arrival.wrong(a: Arrival, udp: bool) -> Vec<str> {
+    let wrong: Vec<str> = []
+    if !a.finished { wrong.push("not finished") }
+    if a.finished && !a.right { wrong.push("other bytes") }
+    if a.seen != ["127.0.0.2"] { wrong.push("the seed saw ${a.seen}") }
+    if !a.announces.any({ x => x == "http 127.0.0.2 1" }) { wrong.push("the HTTP tracker heard ${a.announces}") }
+    if a.announces.any({ x => x == "udp 127.0.0.2 1" || x == "udp 127.0.0.2 0" }) != udp { wrong.push("the UDP tracker heard ${a.announces}") }
+    if a.announces.any({ x => x.contains(" 127.0.0.1 ") }) { wrong.push("a tracker saw us") }
+    let asked: Vec<str> = if udp { ["127.0.0.2"] } else { [] }
+    if a.queries != asked { wrong.push("the DHT node heard ${a.queries}") }
+    if a.names.any({ x => x != "proxy.test" }) { wrong.push("looked up ${a.names}") }
+    if a.port != 0 { wrong.push("says it listens") }
+    let open: Vec<Transport> = []
+    for x in a.said { if x is .ListenSucceeded { transport, .. } { open.push(transport) } }
+    if open != [Transport.Utp] { wrong.push("listened on ${open.len()} sockets") }
+    wrong
+}
+
+test "a torrent comes through every kind of proxy, and nobody sees who asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for kind in [ProxyType.Socks5, .Socks5Password, .Http, .HttpPassword, .Socks4] {
+            // SOCKS 4 can't look names up, and we may not either.
+            let a = Journey { kind, named: kind != .Socks4 }.run()?
+            let wrong = a.wrong(kind is .Socks5 | .Socks5Password)
+            if !wrong.is_empty() { std.sys.Stdio.eprintln("$kind: $wrong proxy ${a.proxy}") }
+            assert wrong.is_empty()
+        }
+    }
+}
+
+test "a relay that names no address is at the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let a = Journey { kind: .Socks5, nameless: true, named: false, utp: true }.run()?
+        let wrong = a.wrong(true)
+        if !wrong.is_empty() { std.sys.Stdio.eprintln("$wrong proxy ${a.proxy}") }
+        assert wrong.is_empty()
+    }
+}
+
+test "a torrent comes over uTP through the relay of a SOCKS 5 proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let a = Journey { kind: .Socks5, utp: true }.run()?
+        let wrong = a.wrong(true)
+        if !wrong.is_empty() { std.sys.Stdio.eprintln("$wrong proxy ${a.proxy}") }
+        assert wrong.is_empty()
+        assert a.said.any({ x => x is .PeerConnect { transport, .. } && transport == .Utp })
+    }
+}
+
+test "peers are counted by the way to them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // Lanes report their counts every second.
+        for (kind, utp, ways) in [(ProxyType.None, false, [false, false, true, false]), (.Socks4, false, [true, false, false, false]), (.Socks5, false, [true, false, false, false]), (.Http, false, [false, true, false, false]), (.Socks5, true, [false, false, false, true])] {
+            let a = Journey { kind, utp, named: false, linger: 2500 }.run()?
+            assert a.finished
+            for i in 0u64..4 { assert (a.counted[i] > 0) == ways[i] }
+        }
+    }
+}
+
+test "a peer without uTP is reached over TCP, through the proxy too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let a = Journey { kind: .Socks5, falls_back: true }.run()?
+        let wrong = a.wrong(true)
+        if !wrong.is_empty() { std.sys.Stdio.eprintln("$wrong proxy ${a.proxy}") }
+        assert wrong.is_empty()
+    }
+}
+
+/// Whether a session comes to its proxy for a peer when that proxy was away for longer than any peer may
+/// fail.
+priv fn waits_for_proxy() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let first = door()?
+    let port: u16 = (try std.sys.Net.local_port(first)).ok() ?? 1
+    std.sys.Net.close_quiet(move first)
+    let set = behind(.Http, port)
+    set.max_failcount = 1
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let _ = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", peers: [std.sys.SocketAddr.localhost(50001)] })?
+        run_for(mut s, 5_000_000_000)?
+        let proxy = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move proxy)
+        std.sys.Net.set_nonblocking(proxy, true)?
+        run_for(mut s, 4_000_000_000)?
+        knocked(proxy)
+    }
+}
+
+test "peers are not given up while the proxy is away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert waits_for_proxy()? }
+}
+
+test "a download goes on when the proxy comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for utp in [false, true] {
+            let a = Journey { kind: .Socks5, utp, breaks: true }.run()?
+            let wrong = a.wrong(true)
+            if !wrong.is_empty() { std.sys.Stdio.eprintln("utp $utp: $wrong proxy ${a.proxy}") }
+            assert wrong.is_empty()
+            assert a.said.any({ x => x is .Socks5 { .. } })
+        }
+    }
+}
+
+/// Who hears from a session whose proxy can't be found: the peer, the HTTP tracker, the UDP tracker and the DHT node.
+priv fn without_proxy(settings: Settings) -> (bool, bool, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let peer = door()?
+    defer std.sys.Net.close_quiet(move peer)
+    let web = door()?
+    defer std.sys.Net.close_quiet(move web)
+    let udp = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let node = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move node)
+    std.sys.Net.set_nonblocking(node, true)?
+    let set = settings.clone()
+    set.enable_dht = true
+    set.dht_bootstrap_nodes = "127.0.0.1:${std.sys.Net.local_port(node)?}"
+    set.alert_mask = -1
+    set.listen_interfaces = "127.0.0.1:0"
+    set.announce_to_all_trackers = true
+    set.announce_to_all_tiers = true
+    set.stop_tracker_timeout = 1
+    set.proxy_hostname = "non-existing.com"
+    set.proxy_port = 4444
+    let (s, lanes) = start(Config { settings: set, lanes: 2 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let trackers: Vec<Tracker> = [Tracker { url: "http://127.0.0.1:${std.sys.Net.local_port(web)?}/announce" }, Tracker { url: "udp://127.0.0.1:${std.sys.Net.local_port(udp)?}/announce", tier: 1 }]
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", trackers })?.torrent
+        s.connect_peer(t, std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?))?
+        run_for(mut s, 1_500_000_000)?
+        (knocked(peer), knocked(web), heard(udp), heard(node))
+    }
+}
+
+test "without its proxy a session contacts only those that the settings let it reach directly" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        provide { OnlyProxy(asked) } {
+            assert without_proxy(Settings {})? == (true, true, true, true)
+            for kind in [ProxyType.Socks4, .Socks5, .Socks5Password, .Http, .HttpPassword] {
+                assert without_proxy(Settings { proxy_type: kind })? == (false, false, false, false)
+                assert without_proxy(Settings { proxy_type: kind, proxy_tracker_connections: false })? == (false, true, true, false)
+                assert without_proxy(Settings { proxy_type: kind, proxy_peer_connections: false })? == (true, false, false, false)
+            }
+        }
+    }
+}
+
+/// A download between two sessions, one of them behind a proxy, where the one that wants the torrent connects.
+priv struct Ferry {
+    kind: ProxyType
+    /// The seed has the proxy, and not the other one.
+    seed: bool = true
+    utp: bool = false
+    v6: bool = false
+    /// The proxy is for connections to peers too.
+    peers: bool = true
+    /// Goes to the relay's address for the seed, and not to the seed's own port.
+    relay: bool = false
+    /// Seconds.
+    patience: u64 = 20
+}
+
+/// Whether the torrent arrived, and what the proxy was asked for.
+priv fn Ferry.run(f: Ferry) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-proxy")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-proxy")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let gate = proxy_door()?
+    defer std.sys.Net.close_quiet(move gate)
+    let plain = quiet()
+    plain.settings.enable_outgoing_tcp = !f.utp
+    plain.settings.enable_incoming_tcp = !f.utp
+    if f.v6 { plain.settings.listen_interfaces = "[::1]:0" }
+    let hidden = plain.clone()
+    hidden.settings.proxy_type = f.kind
+    hidden.settings.proxy_hostname = "127.0.0.2"
+    hidden.settings.proxy_port = std.sys.Net.local_port(gate)?.to_i64()
+    hidden.settings.proxy_peer_connections = f.peers
+    // The seed has nothing to send before a peer comes, so the proxy has to hear of its port.
+    hidden.settings.socks5_udp_send_local_ep = f.relay
+    let over = std.sync.Atomic.new(false)
+    let hang_up = std.sync.Atomic.new(false)
+    let done = false
+    let log: Vec<str> = []
+    let (seed, lanes) = start(if f.seed { hidden.clone() } else { plain.clone() })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let proxy = fork { serve_proxy(gate, f.kind, false, hang_up, over) }
+        let went: Result<(), Error> = try {
+            let (leech, others) = start(if f.seed { plain.clone() } else { hidden.clone() })?
+            defer others.close()
+            scope {
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer leech.stop()
+                if f.utp { leech.allow_utp() }
+                let there = seed.add(p.clone())?.torrent
+                let q = p.clone()
+                q.have_pieces = .None
+                q.save_path = to.path().clone()
+                let t = leech.add(q)?.torrent
+                done = cross(f, mut seed, there, mut leech, t)?
+            }
+        }
+        over.store(true, .Release)
+        log = proxy.join_ok()
+        went?
+    }
+    (done, log)
+}
+
+/// Connects once the seed is ready, and waits for the torrent.
+priv fn cross(f: Ferry, mut seed: Session, there: TorrentId, mut leech: Session, t: TorrentId) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let start_by = std.sys.Clock.now() + 10_000_000_000
+    let at: Option<std.sys.SocketAddr> = .None
+    while at is .None && std.sys.Clock.now() < start_by {
+        let _ = seed.wait_alerts(1_000_000)?
+        let _ = leech.wait_alerts(1_000_000)?
+        if seed.status(there)?.state != .Seeding || !seed.listeners.any({ l => l.udp == .Some(true) }) { continue }
+        let own = seed.listeners[0].address
+        at = if f.relay { seed.proxy.relay(own) } else if f.v6 { .Some(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: own.port() }) } else { .Some(std.sys.SocketAddr.localhost(own.port())) }
+    }
+    let .Some(address) = at else { fail Error.invalid("the seed never got ready") }
+    leech.connect_peer(t, address)?
+    let end = std.sys.Clock.now() + f.patience * 1_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = seed.wait_alerts(1_000_000)?
+        let _ = leech.wait_alerts(1_000_000)?
+        if leech.status(t)?.state is .Seeding { return true }
+    }
+    false
+}
+
+test "peers reach a session behind a proxy only by the way that its settings leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // Through the relay.
+        assert Ferry { kind: .Socks5, utp: true, relay: true }.run()?.0
+        // Around the proxy, first where that is forbidden and then where it is not.
+        assert !Ferry { kind: .Socks5, utp: true, patience: 4 }.run()?.0
+        assert !Ferry { kind: .Http, patience: 4 }.run()?.0
+        assert Ferry { kind: .Http, peers: false }.run()?.0
+    }
+}
+
+test "uTP may go directly while only trackers use the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert Ferry { kind: .Socks5, utp: true, peers: false }.run()?.0 }
+}
+
+test "a proxy reaches IPv6 peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (done, log) = Ferry { kind: .Socks5, seed: false, v6: true }.run()?
+        assert done
+        assert log.any({ x => x.starts_with("connect [::1]:") })
+    }
+}
+
+/// Whether a session stands on the local network to map ports and look for peers there.
+priv fn stands_outside(mut s: Session) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 400_000_000
+    while std.sys.Clock.now() < end { let _ = s.wait_alerts(10_000_000)? }
+    s.gates.has_lsd() || s.gates.next_deadline() is .Some(_)
+}
+
+test "behind a proxy for peers no router and no neighbour hears of us" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let direct = Settings { listen_interfaces: "0.0.0.0:0", enable_dht: false, stop_tracker_timeout: 1, enable_upnp: true, enable_natpmp: true, enable_lsd: true }
+        let (s, lanes) = start(Config { settings: direct.clone(), lanes: 2 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            assert stands_outside(mut s)?
+            for kind in [ProxyType.Socks4, .Socks5, .Socks5Password, .Http, .HttpPassword] {
+                let hidden = direct.clone()
+                hidden.proxy_type = kind
+                hidden.proxy_hostname = "127.0.0.2"
+                hidden.proxy_port = 9
+                s.apply(hidden.clone())?
+                assert !stands_outside(mut s)?
+                assert s.add_port_mapping(.Tcp, 9000, 9001).is_empty()
+                s.reopen_network_sockets()
+                assert !stands_outside(mut s)?
+                // Peers may see us then, so the neighbours may too.
+                hidden.proxy_peer_connections = false
+                s.apply(move hidden)?
+                assert stands_outside(mut s)?
+            }
+        }
+    }
+}

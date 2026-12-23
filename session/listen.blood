@@ -51,7 +51,8 @@ priv fn Session.shut(mut s: Session, address: std.sys.SocketAddr, ssl: bool) {
 /// Has every lane listen where the settings say, and nowhere else. Listeners that are right already stay.
 /// `again` is set when only this machine's addresses changed, so what is wrong with the settings was said.
 fn Session.listen(mut s: Session, again: bool = false) needs { std.sys.Net, btorrent.device.Device } {
-    let wanted = s.endpoints(again)
+    let wanted: Vec<btorrent.nat.ListenEndpoint> = []
+    if s.proxied(.Peers) { wanted.push(s.behind_proxy()) } else { wanted = s.endpoints(again) }
     let open: Vec<btorrent.nat.ListenEndpoint> = []
     for l in s.listeners { if l.asked is .Some(e) { open.push(e.clone()) } }
     let stays = btorrent.nat.partition(mut wanted, open)
@@ -80,18 +81,31 @@ fn Session.open_listeners(mut s: Session) needs { std.sys.Net, btorrent.device.D
     for e in std.mem.take(mut s.opening) {
         let wanted = own_address(e)
         let post = btorrent.carrier.Post.of(e)
-        match s.free_address(wanted, post) {
+        match s.free_address(wanted, post, e.accepts) {
             .Ok(address) => {
                 s.listened += 1
                 s.listeners.push(Listener { id: s.listened, address, ssl: e.tls, asked: .Some(e.clone()), vote: btorrent.nat.AddressVote.new(s.ticked) })
-                for transport in ways_in(e.tls) { s.links.all(.Listen { address, transport, post: post.clone() }) }
+                for transport in ways_of(e) { s.links.all(.Listen { address, transport, post: post.clone() }) }
             },
             .Err(x) => {
                 let held = !e.must_bind || holds(post, wanted)
-                s.alerts.post(.ListenFailed { interface: e.device.clone(), address: wanted, transport: ways_in(e.tls)[0], operation: if held { .SockBind } else { .SockBindToDevice }, error: Fault.system(x) })
+                s.alerts.post(.ListenFailed { interface: e.device.clone(), address: wanted, transport: ways_of(e)[0], operation: if held { .SockBind } else { .SockBindToDevice }, error: Fault.system(x) })
             },
         }
     }
+}
+
+/// The kinds of connection that a listener takes.
+priv fn ways_of(e: btorrent.nat.ListenEndpoint) -> Vec<Transport> { if e.accepts { ways_in(e.tls) } else { [.Utp] } }
+
+/// The one UDP port that a relay needs, with the first port in `listen_interfaces`. No peer may connect to us
+/// directly, so nothing takes TCP connections.
+priv fn Session.behind_proxy(s: Session) -> btorrent.nat.ListenEndpoint {
+    let named = btorrent.nat.parse_listen_interfaces(s.config.settings.listen_interfaces, mut [])
+    let port: u16 = if named.is_empty() { 0 } else { named[0].port }
+    let v6 = (try std.sys.IpAddr.parse_bytes(s.config.settings.proxy_hostname)).ok() is .Some(.V6(_))
+    let own = if v6 { std.sys.SocketAddr.unspecified_v6(port) } else { std.sys.SocketAddr.unspecified(port) }
+    btorrent.nat.ListenEndpoint { address: btorrent.nat.Scoped { ip: own.ip() }, port, accepts: false, proxy: true }
 }
 
 priv fn own_address(e: btorrent.nat.ListenEndpoint) -> std.sys.SocketAddr {
@@ -140,12 +154,13 @@ priv fn Session.cannot_listen(mut s: Session, name: str, port: u16, operation: O
     s.alerts.post(.ListenFailed { interface: name.clone(), address: std.sys.SocketAddr.unspecified(port), transport: .Tcp, operation, error: Fault.system(e) })
 }
 
-/// The address with the first port that is free: the one asked for, the ones after it, or any.
-priv fn Session.free_address(s: Session, wanted: std.sys.SocketAddr, post: btorrent.carrier.Post) -> Result<std.sys.SocketAddr, std.sys.IoError> needs { std.sys.Net, btorrent.device.Device } {
+/// The address with the first port that is free: the one asked for, the ones after it, or any. With `tcp`
+/// it is free for both TCP and UDP.
+priv fn Session.free_address(s: Session, wanted: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> Result<std.sys.SocketAddr, std.sys.IoError> needs { std.sys.Net, btorrent.device.Device } {
     let tries = if wanted.port() == 0 { 0 } else { std.num.max(s.config.settings.max_retry_port_bind, 0).to_u64() }
     let address = wanted
     loop {
-        match (try probe(address, post)) {
+        match (try probe(address, post, tcp)) {
             .Ok(port) => { return .Ok(wanted.with_port(port)) },
             .Err(e) => {
                 if e != std.sys.io_of(std.os.EADDRINUSE, "") && wanted.port() != 0 && !is_refused(e) { return .Err(e) }
@@ -166,22 +181,27 @@ priv fn Session.free_address(s: Session, wanted: std.sys.SocketAddr, post: btorr
 /// Ports below 1024 are not for everyone.
 priv fn is_refused(e: std.sys.IoError) -> bool { e == std.sys.io_of(std.os.EACCES, "") }
 
-priv fn probe(address: std.sys.SocketAddr, post: btorrent.carrier.Post) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+priv fn probe(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
     // The system picks a port that is free for TCP. Somebody may have it for UDP, so draw again.
     if address.port() == 0 {
         for _ in 1..DRAWS {
-            match (try take_port(address, post)) {
+            match (try take_port(address, post, tcp)) {
                 .Ok(port) => { return port },
                 .Err(e) => if e != std.sys.io_of(std.os.EADDRINUSE, "") { fail e },
             }
         }
     }
-    take_port(address, post)?
+    take_port(address, post, tcp)?
 }
 
 priv const DRAWS: u32 = 64
 
-priv fn take_port(address: std.sys.SocketAddr, post: btorrent.carrier.Post) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+priv fn take_port(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    if !tcp {
+        let udp = post.udp(address, false)?
+        defer std.sys.Net.close_quiet(move udp)
+        return std.sys.Net.local_port(udp)?
+    }
     let fd = post.listen(address, false, 1)?
     defer std.sys.Net.close_quiet(move fd)
     let port = std.sys.Net.local_port(fd)?
@@ -220,14 +240,16 @@ fn Session.not_listening(mut s: Session, address: std.sys.SocketAddr, transport:
 }
 
 /// Tells trackers of the sockets peers can reach. One counts once it is known whether its UDP port
-/// opened, or a UDP tracker would be given up for no reason.
+/// opened, or a UDP tracker would be given up for no reason. The same goes for the relay that packets to
+/// trackers need. Behind a proxy no peer reaches us, so then there is a socket without a port.
 fn Session.show_outlets(mut s: Session) {
     s.gates.stale = true
     let out: Vec<btorrent.session.Outlet> = []
     for l in s.listeners {
-        if l.tcp != .Some(true) { continue }
+        let hidden = s.proxied(.Peers)
+        if (l.tcp != .Some(true) && !hidden) || (s.proxied(.Trackers) && s.proxy.is_opening(l.id)) { continue }
         let .Some(udp) = l.udp else { continue }
-        let socket = btorrent.tracker.Socket { id: l.id, local: l.address, port: l.outer_port(), ssl: l.ssl }
+        let socket = btorrent.tracker.Socket { id: l.id, local: l.address, port: if hidden { 0 } else { l.outer_port() }, ssl: l.ssl, proxy: hidden || s.proxied(.Trackers) }
         let device = ""
         if l.asked is .Some(e) {
             socket.local_network = e.local

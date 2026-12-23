@@ -13,6 +13,9 @@ fn Session.seen_as(mut s: Session, local: std.sys.IpAddr, address: std.sys.IpAdd
     }
 }
 
+/// Whether this kind of traffic goes through a proxy.
+fn Session.proxied(s: Session, traffic: btorrent.carrier.Traffic) -> bool { btorrent.carrier.proxied(s.config.settings, traffic) }
+
 fn which_tracker(place: Option<u32>) -> btorrent.tracker.Which { match place { .Some(n) => .Index(n), .None => .All } }
 
 /// A number that stays with the torrent, so that a tracker knows us after our address changed.
@@ -24,7 +27,7 @@ fn Session.tracker_key(s: Session, torrent: TorrentId) -> u32 {
 
 /// How long the session may wait before a tracker needs it.
 fn Session.tracker_wait(s: Session, now: u64) -> u64 {
-    let .Some(at) = s.trackers.next_deadline() else { return TICK }
+    let at = std.num.min(s.trackers.next_deadline() ?? std.u64.MAX, s.proxy.next_deadline() ?? std.u64.MAX)
     std.num.clamp(at.saturating_sub(now), 1_000_000, TICK)
 }
 
@@ -36,6 +39,7 @@ fn Session.run_trackers(mut s: Session, now: u64) needs { std.sys.Net, std.sys.P
 /// Hears and answers trackers.
 priv fn Session.converse(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
     let news: Vec<btorrent.session.TrackerNews> = []
+    let way: Vec<btorrent.session.ProxyNews> = []
     for e in std.mem.take(mut s.ready) {
         if e.token.raw == WATCH { s.addresses_moved() }
         if btorrent.session.is_gate(e.token) {
@@ -43,18 +47,35 @@ priv fn Session.converse(mut s: Session, now: u64) needs { std.sys.Net, std.sys.
             s.gates.ready(e.token, now, mut s.poller, mut said)
             s.hear_gates(move said, now)
         }
+        if btorrent.session.is_relay(e.token) { s.proxy.ready(e, now, mut s.poller, mut way) }
         if btorrent.http.is_fetch(e.token) { s.trackers.ready(e, s.torrents, now, mut s.poller, mut news) }
     }
+    // At the end the ports outlive the list, to say goodbye.
+    if !s.listeners.is_empty() {
+        let ports: Vec<(u32, std.sys.SocketAddr)> = []
+        for l in s.listeners { if l.udp == .Some(true) { ports.push((l.id, l.address)) } }
+        s.proxy.follow(ports, now, mut s.poller, mut way)
+    }
     for x in s.fabric.with({ f => f.found_names() }) {
+        s.proxy.found(x, now, mut s.poller, mut way)
         s.trackers.found(x, s.torrents, now, mut s.poller, mut news)
         s.seed_found(x, now)
         s.node_found(x)
     }
+    s.proxy.run(now, mut s.poller, mut way)
+    s.heed_proxy(move way)
     s.trackers.run(s.torrents, now, mut s.poller, mut news)
     for n in move news {
         match move n {
             .LookUp(host) => s.fabric.with({ f => f.ask_name(host) }),
-            .Send { address, to, packet } => s.links.outbox[0].push(.SendDatagrams { address, datagrams: [btorrent.lane.Datagram { peer: to, bytes: move packet }] }),
+            .Send { address, to, packet } => {
+                if s.tracker_route(address) is .Refused { s.trackers.unsent(packet, now) } else {
+                    s.links.outbox[0].push(.SendDatagrams { address, traffic: .Trackers, datagrams: [btorrent.lane.Datagram { peer: to, bytes: move packet }] })
+                }
+            },
+            .SendNamed { address, host, port, packet } => {
+                if s.tracker_route(address) is .Relayed(_) { s.links.outbox[0].push(.SendNamed { address, traffic: .Trackers, host, port, bytes: move packet }) } else { s.trackers.unsent(packet, now) }
+            },
             .Post(a) => s.alerts.post(move a),
             .Answer(a) => s.alerts.answer(move a),
             .Router { id, what } => {
@@ -80,6 +101,35 @@ priv fn Session.converse(mut s: Session, now: u64) needs { std.sys.Net, std.sys.
     }
 }
 
+/// Where a packet to a tracker may go from the UDP port at `address`.
+priv fn Session.tracker_route(s: Session, address: std.sys.SocketAddr) -> btorrent.carrier.UdpRoute { btorrent.carrier.UdpRoute.out(s.config.settings, .Trackers, s.proxy.relay(address)) }
+
+/// Hands on what is new about the way to the proxy.
+fn Session.heed_proxy(mut s: Session, move news: Vec<btorrent.session.ProxyNews>) {
+    if news.is_empty() { return }
+    for n in move news {
+        match move n {
+            .LookUp(host) => s.fabric.with({ f => f.ask_name(host) }),
+            .At(address) => s.links.all(.Proxy { address }),
+            .Relay { address, to } => s.links.all(.Relay { address, to }),
+            .Post(a) => s.alerts.post(move a),
+        }
+    }
+    s.show_outlets()
+}
+
+/// Gives datagrams that came to one of our UDP ports to the DHT and the trackers. Each takes only what came
+/// the way it sends, by the relay or directly.
+fn Session.sort_datagrams(mut s: Session, address: std.sys.SocketAddr, relayed: bool, datagrams: Vec<btorrent.lane.Datagram>, now: u64) {
+    for d in datagrams {
+        if relayed == s.proxied(.Other) && s.dht_packet(address, d.peer, d.bytes, now) { continue }
+        if relayed != s.proxied(.Trackers) { continue }
+        // A proxy that gives a name for the sender leaves its address open.
+        let from: Option<std.sys.SocketAddr> = if relayed && d.peer.with_port(0) == std.sys.SocketAddr.unspecified(0) { .None } else { .Some(d.peer) }
+        let _ = s.trackers.packet(address, from, d.bytes, now)
+    }
+}
+
 /// Resume data writes "nobody said" as -1.
 priv fn saved_count(n: Option<u32>) -> i32 { if n is .Some(x) { std.num.min(x, 2147483647).to_i32() } else { -1 } }
 
@@ -97,7 +147,7 @@ fn Session.say_goodbye(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sy
     s.follow_gates(now)
     loop {
         for batch in s.fabric.with({ f => f.reports() }) {
-            for e in batch { if e is .Datagrams { address, datagrams } { for d in datagrams { let _ = s.trackers.packet(address, d.peer, d.bytes, now) } } }
+            for e in batch { if e is .Datagrams { address, relayed, datagrams } { s.sort_datagrams(address, relayed, datagrams, now) } }
         }
         s.converse(now)
         s.flush()
