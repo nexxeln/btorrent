@@ -1,0 +1,120 @@
+/// SSL torrents: whose metadata, or whoever added them, names a certificate that must have signed every
+/// peer's. The lanes do the TLS, and this tells them for which torrents and with which certificates.
+namespace btorrent
+
+/// The largest certificate or key file that is read.
+priv const MOST_PEM: u64 = 1048576
+
+/// Has the lanes ask the torrent's peers for certificates, if it is an SSL torrent. It has to come before
+/// they get the torrent. Fails when the certificate in the torrent can't be used.
+priv fn Session.demand_certificates(mut s: Session, i: u64) fails { Fault } {
+    let cert = s.torrents[i].origin.root_certificate.clone()
+    let name = ""
+    if s.torrents[i].metainfo is .Some(m) {
+        name = m.layout.name.clone()
+        if cert.is_empty() { cert = m.ssl_cert.clone() }
+    }
+    if cert.is_empty() || (s.torrents[i].badge is .Some(b) && b == name) { return }
+    let club = btorrent.tls.Club.new(cert, name)?
+    let (id, hash) = (s.torrents[i].id, s.torrents[i].hash)
+    s.fabric.with({ f => f.homes.certify(id, hash, club) })
+    let first = s.torrents[i].badge is .None
+    s.torrents[i].badge = .Some(name)
+    if first { s.alerts.post(.TorrentNeedCert { torrent: id }) }
+}
+
+/// The same for a torrent that was just added. A bad certificate stops it at once.
+fn Session.secure_new(mut s: Session, i: u64) {
+    match (try s.demand_certificates(i)) {
+        .Ok(_) => {},
+        .Err(f) => {
+            s.torrents[i].fault = .Some(f.clone())
+            s.torrents[i].fault_file = .Some(.SslContext)
+            s.torrents[i].flags.paused = true
+            s.alerts.post(.TorrentError { torrent: s.torrents[i].id, path: .None, error: f.clone() })
+        },
+    }
+}
+
+/// The same for one that is about to start, whose metadata may be new. False when it stopped instead.
+fn Session.secure(mut s: Session, i: u64) -> bool needs { std.sys.Fs } {
+    match (try s.demand_certificates(i)) {
+        .Ok(_) => true,
+        .Err(f) => {
+            s.fail_torrent(i, f, .Some(.SslContext))
+            false
+        },
+    }
+}
+
+/// Whether the torrent's peers need a certificate.
+fn Session.is_ssl(s: Session, i: u64) -> bool { s.torrents[i].badge is .Some(_) }
+
+/// Whether this side fits what the torrent asks of its peers. The lanes look at it again.
+fn Session.fits_torrent(s: Session, i: u64, transport: Transport) -> Option<Fault> {
+    let tls = btorrent.lane.is_tls(transport)
+    if s.is_ssl(i) == tls { .None } else { .Some(Fault.of(if tls { .InvalidSslCert } else { .RequiresSslConnection })) }
+}
+
+/// The port peers of SSL torrents reach the session on, or 0 without one. `listen_interfaces` asks for one
+/// with an `s` after the port.
+pub fn Session.ssl_listen_port(s: Session) -> u16 { s.port_for(true) }
+
+/// The port peers of this torrent reach us on.
+fn Session.torrent_port(s: Session, i: u64) -> u16 { s.port_for(s.is_ssl(i)) }
+
+fn Session.port_for(s: Session, ssl: bool) -> u16 {
+    for l in s.listeners { if l.tcp && l.ssl == ssl { return l.address.port() } }
+    0
+}
+
+priv fn Session.complain(mut s: Session, torrent: TorrentId, path: str, error: Fault) {
+    s.alerts.post(.TorrentError { torrent, path: if path.is_empty() { .None } else { .Some(path.clone()) }, error: error.clone() })
+}
+
+/// Shows an SSL torrent's peers this certificate, which has to be signed by the torrent's own. Without one no
+/// peer lets us in. All three are PEM files, and `passphrase` opens the key if it is encrypted. What is wrong
+/// with a file arrives as `Alert.TorrentError` and does not stop the torrent.
+///
+/// `dh_params` is looked at and not used, because no key exchange we offer needs it.
+pub fn Session.set_ssl_certificate(mut s: Session, id: TorrentId, certificate: str, private_key: str, dh_params: str, passphrase: str) needs { std.sys.Fs } fails { Error } {
+    if !s.is_ssl(s.index(id)?) {
+        s.complain(id, "", Fault.of(.NotAnSslTorrent))
+        return
+    }
+    let paths: Vec<str> = [certificate.clone(), private_key.clone(), dh_params.clone()]
+    let files: Vec<Vec<u8>> = []
+    for path in paths {
+        match (try std.sys.Fs.read_regular_bounded(path, MOST_PEM)) {
+            .Ok(b) => files.push(b.into_vec()),
+            .Err(e) => {
+                s.complain(id, path, Fault.system(e))
+                files.push([])
+            },
+        }
+    }
+    s.take_identity(id, files, paths, passphrase)
+    let key: [u8] = files[1].view_of_mut()
+    std.mem.volatile_zero(mut key)
+}
+
+/// Does what `set_ssl_certificate` does with the contents of the files. A torrent that is no SSL torrent is left
+/// as it is, without a word, as in libtorrent.
+pub fn Session.set_ssl_certificate_buffer(mut s: Session, id: TorrentId, certificate: [u8], private_key: [u8], dh_params: [u8]) fails { Error } {
+    if !s.is_ssl(s.index(id)?) { return }
+    s.take_identity(id, [certificate.to_vec(), private_key.to_vec(), dh_params.to_vec()], ["[certificate]", "[private key]", "[dh params]"], "")
+}
+
+/// `names` are for the alerts. A file that is empty could not be read, and its alert is out already.
+priv fn Session.take_identity(mut s: Session, id: TorrentId, files: Vec<Vec<u8>>, names: Vec<str>, passphrase: str) {
+    if files[0].len() > 0 && files[1].len() > 0 {
+        match move (try btorrent.tls.Identity.from_pem(files[0], files[1], passphrase)) {
+            .Ok(own) => { let _ = s.fabric.with({ f => f.homes.identify(id, own.duplicate()) }); own.wipe() },
+            .Err(f) => s.complain(id, if btorrent.tls.is_certificate(files[0]) { names[1] } else { names[0] }, f),
+        }
+    }
+    if files[2].len() > 0 && btorrent.tls.pem_find(files[2], "DH PARAMETERS") is .None { s.complain(id, names[2], btorrent.tls.no_start_line()) }
+}
+
+/// How peers reach a listener.
+fn ways_in(ssl: bool) -> Vec<Transport> { if ssl { [.TcpSsl, .UtpSsl] } else { [.Tcp, .Utp] } }
