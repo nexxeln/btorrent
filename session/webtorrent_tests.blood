@@ -111,6 +111,27 @@ priv fn run_tracker(door: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Cl
     for c in all { if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
 }
 
+/// Notes every address that something connects or sends a datagram to.
+priv layer CallsNoted(to: std.sync.Shared<std.sync.Mutex<Vec<std.sys.SocketAddr>>>): std.sys.Net needs { std.sys.Net } {
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<std.sys.SocketAddr>, ()>(to, |mut t: Vec<std.sys.SocketAddr>| { t.push(addr) })
+        std.sys.Net.connect_fd(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<std.sys.SocketAddr>, ()>(to, |mut t: Vec<std.sys.SocketAddr>| { t.push(addr) })
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+priv layer DatagramsNoted(to: std.sync.Shared<std.sync.Mutex<Vec<std.sys.SocketAddr>>>): btorrent.device.Device needs { btorrent.device.Device } {
+    fn send_segments(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8], segment: u32) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Vec<std.sys.SocketAddr>, ()>(to, |mut t: Vec<std.sys.SocketAddr>| { t.push(addr) })
+        btorrent.device.Device.send_segments(fd, addr, bytes, segment)?
+    }
+    ..
+}
+
 /// What came of two sessions that can only meet through the tracker.
 priv struct RtcMeeting { done: bool, right: bool, rtc: u32, others: u32, said: Vec<str>, up: i64, seen: Vec<Transport>, alerts: Vec<str>, left: str = "" }
 
@@ -167,13 +188,17 @@ priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Pol
         let a = fork { seed_lanes.run() }
         defer a.join_ok()
         defer seed.stop()
-        let (leech, leech_lanes) = start(config)?
-        defer leech_lanes.close()
-        scope {
-            let b = fork { leech_lanes.run() }
-            defer b.join_ok()
-            defer leech.stop()
-            download_over_rtc(mut seed, mut leech, p, q, c, desk, info, mut m)?
+        let ways = std.sync.Shared.new_mutex<Vec<std.sys.SocketAddr>>([])
+        defer std.sync.Shared.release_mutex(move ways)
+        provide { CallsNoted(ways), DatagramsNoted(ways) } {
+            let (leech, leech_lanes) = start(config)?
+            defer leech_lanes.close()
+            scope {
+                let b = fork { leech_lanes.run() }
+                defer b.join_ok()
+                defer leech.stop()
+                download_over_rtc(mut seed, mut leech, p, q, c, desk, info, ways, mut m)?
+            }
         }
     }
     if m.done { m.right = std.sys.Fs.read(to.join("temporary")?)? == data }
@@ -181,7 +206,7 @@ priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Pol
     m
 }
 
-priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, q: AddTorrent, c: RtcCase, desk: Desk, info: [u8], mut m: RtcMeeting) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, q: AddTorrent, c: RtcCase, desk: Desk, info: [u8], ways: std.sync.Shared<std.sync.Mutex<Vec<std.sys.SocketAddr>>>, mut m: RtcMeeting) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
     let up = seed.add(p.clone())?.torrent
     let down = leech.add(q.clone())?.torrent
     if c.reroute { leech.set_limits(down, 20_000, 0)? }
@@ -192,7 +217,7 @@ priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, 
         for x in leech.peers(down)? { if !m.seen.contains(x.transport) { m.seen.push(x.transport) } }
         m.done = leech.status(down)?.state == .Seeding
         if c.reroute && !m.done && m.seen.len() > 0 {
-            m.left = reroute(mut seed, mut leech, down, desk)?
+            m.left = reroute(mut seed, mut leech, down, desk, ways)?
             return
         }
         if c.club && m.seen.len() > 0 {
@@ -210,7 +235,7 @@ priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, 
 }
 
 /// Gives a session with a WebRTC peer a proxy that nobody runs. Answers what it still does without it.
-priv fn reroute(mut seed: Session, mut leech: Session, down: TorrentId, desk: Desk) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+priv fn reroute(mut seed: Session, mut leech: Session, down: TorrentId, desk: Desk, ways: std.sync.Shared<std.sync.Mutex<Vec<std.sys.SocketAddr>>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
     let set = leech.settings()
     set.proxy_type = .Socks5
     set.proxy_hostname = "127.0.0.1"
@@ -224,18 +249,26 @@ priv fn reroute(mut seed: Session, mut leech: Session, down: TorrentId, desk: De
     if leech.peers(down)?.len() > 0 { return "it keeps its peer" }
     // The other side is not told, because that would go past the proxy. It notices by itself.
     let said = desk.said.with({ s => s.len() })
+    std.sync.Shared.with_mutex<Vec<std.sys.SocketAddr>, ()>(ways, |mut w: Vec<std.sys.SocketAddr>| { w.clear() })
     leech.reannounce(down, .None, true)?
     let (refused, met) = (false, false)
-    start = std.sys.Clock.now()
-    while std.sys.Clock.now() - start < 2_000_000_000 {
+    // Windows takes two seconds to say that nobody listens on the proxy's port, and only then is the tracker given up.
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
         let _ = seed.wait_alerts(1_000_000)?
         for x in leech.wait_alerts(1_000_000)? {
-            if x.alert is .TrackerError { .. } { refused = true }
+            if x.alert is .TrackerError { .. } && !refused {
+                refused = true
+                end = std.sys.Clock.now() + 2_000_000_000
+            }
             if x.alert is .PeerConnect { .. } { met = true }
         }
     }
     if met { return "it connects again" }
     if desk.said.with({ s => s.len() }) != said { return "it asks the tracker again" }
+    let called = std.sync.Shared.with_mutex<Vec<std.sys.SocketAddr>, Vec<std.sys.SocketAddr>>(ways, |mut w: Vec<std.sys.SocketAddr>| { w.clone() })
+    if called.is_empty() { return "it doesn't ask the proxy" }
+    for a in called { if a != std.sys.SocketAddr.localhost(1) { return "it goes past the proxy to $a" } }
     if refused { "" } else { "nobody is told that the tracker can't be asked" }
 }
 
