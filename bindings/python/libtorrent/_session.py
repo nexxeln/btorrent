@@ -43,11 +43,6 @@ from ._values import u32
 _flags = _values.flags
 
 
-def _unbuilt(what):
-    """btorrent has no such call yet. The bindings say so instead of doing nothing."""
-    raise NotImplementedError("btorrent cannot do this yet: " + what)
-
-
 def _bad_handle():
     e = RuntimeError("invalid torrent handle used [libtorrent:20]")
     e.fault = ("libtorrent", 20)
@@ -499,21 +494,17 @@ class torrent_handle:
         at = self._status().queue_position
         return -1 if at is None else at
 
-    def _move_in_queue(self):
-        self._ask("info_hash")
-        _unbuilt("move a torrent in the queue")
-
     def queue_position_up(self):
-        self._move_in_queue()
+        self._ask("queue_up")
 
     def queue_position_down(self):
-        self._move_in_queue()
+        self._ask("queue_down")
 
     def queue_position_top(self):
-        self._move_in_queue()
+        self._ask("queue_top")
 
     def queue_position_bottom(self):
-        self._move_in_queue()
+        self._ask("queue_bottom")
 
     def add_piece(self, piece, data, flags, /):
         piece, flags = index(piece), _flags(flags)
@@ -984,7 +975,6 @@ class _Core:
         self.added = {}
         # The same for those that were refused, in their order.
         self.refused = []
-        self.filter = ip_filter()
         self.limited = set()
         self.stop = threading.Event()
         self.listener = None
@@ -1069,7 +1059,6 @@ class session:
             refuse(settings, "session_params")
         paused = _flags(flags) & 4
         self._core = _Core(params._settings, _native.encode(_state_entry(params, _SAVE_DHT | _SAVE_EXTENSIONS | _SAVE_FILTER)))
-        self._core.filter = params._filter._copy()
         self._extensions = params._extensions
         self._dht = params._dht
         if paused:
@@ -1192,7 +1181,7 @@ class session:
         if x & _SAVE_DHT:
             p._dht = self._dht
         if x & _SAVE_FILTER:
-            p._filter = self._core.filter._copy()
+            p._filter = self.get_ip_filter()
         p._extensions = dict(self._extensions)
         return p
 
@@ -1254,12 +1243,14 @@ class session:
         pass
 
     def set_ip_filter(self, filter, /):
-        kept = instance(ip_filter)(filter)._copy()
-        self._ask("set_ip_filter", kept._wire())
-        self._core.filter = kept
+        self._ask("set_ip_filter", instance(ip_filter)(filter)._wire())
 
     def get_ip_filter(self):
-        return self._core.filter._copy()
+        # The session adds addresses of its own to it.
+        f = ip_filter()
+        for family in self._ask("ip_filter"):
+            f._rules += [(family[i].decode(), family[i + 1].decode(), family[i + 2]) for i in range(0, len(family), 3) if family[i + 2]]
+        return f
 
     def is_dht_running(self):
         return bool(self._ask("is_dht_running"))
