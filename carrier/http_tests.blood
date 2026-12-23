@@ -1,0 +1,188 @@
+namespace btorrent.carrier
+
+/// What a request through a proxy came to.
+priv struct Fetched { status: u32, fault: Option<btorrent.Fault>, size: u64, asked: Vec<str>, lookups: u64, targets: Vec<str> }
+
+/// Reads what we said to a proxy, answers for it, and says which target we asked for. `None` while
+/// we have not said enough.
+priv fn proxy_server(kind: btorrent.ProxyType, mut said: std.bytes.Bytes, mut stage: u64, mut target: str) -> Option<Vec<u8>> {
+    let b = said.view_range(0, said.len()).to_vec()
+    if kind is .Http | .HttpPassword {
+        let t = std.text.from_utf8_lossy(b)
+        if !t.ends_with("\r\n\r\n") { return .None }
+        said.clear()
+        target = t.split(" ")[1].clone()
+        assert t.contains("Host: $target\r\n")
+        assert t.contains("Proxy-Authorization: Basic bWU6cHc=\r\n") == (kind == .HttpPassword)
+        stage = 9
+        return .Some(std.bytes.of_str(if target.starts_with("refused") { "HTTP/1.1 403 Not supported\r\n\r\n" } else { "HTTP/1.1 200 OK\r\n\r\n" }))
+    }
+    if kind == .Socks4 {
+        if b.len() < 9 { return .None }
+        let .Some((.Address(a), _)) = read_target([1, b[4], b[5], b[6], b[7], b[2], b[3]], 0) else { return .None }
+        target = a.text()
+        said.clear()
+        stage = 9
+        return .Some(hex("005a000000000000"))
+    }
+    said.clear()
+    stage += 1
+    if stage == 1 { return .Some(if kind == .Socks5Password { hex("0502") } else { hex("0500") }) }
+    if stage == 2 && kind == .Socks5Password {
+        assert std.enc.hex_str(b) == "01026d65027077"
+        return .Some(hex("0100"))
+    }
+    let .Some((to, _)) = read_target(b, 3) else { return .None }
+    target = match to { .Address(a) => a.text(), .Name { host, port } => "$host:$port" }
+    stage = 9
+    .Some(hex("0500000100000000 0000"))
+}
+
+/// The files libtorrent's test servers have.
+priv fn web_server(request: str) -> str {
+    let body = "f".repeat(1337)
+    let known = request.contains("Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n")
+    let path = request.split(" ")[1].clone()
+    if path.starts_with("http://") {
+        if path.starts_with("http://non-existent") { return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n" }
+        let rest = path[7..].clone()
+        path = "/${rest.splitn("/", 2)[1]}"
+    }
+    match path {
+        "/test_file" | "/relative/../test_file" => "HTTP/1.1 200 OK\r\nContent-Length: 1337\r\n\r\n$body",
+        "/chunked_encoding" => "HTTP/1.1 200 OK\r\nTransfer-encoding: Chunked\r\n\r\n539\r\n$body\r\n0\r\n\r\n",
+        "/redirect" => "HTTP/1.1 301 Moved Temporarily\r\nLocation: /test_file\r\n\r\n",
+        "/relative/redirect" => "HTTP/1.1 301 Moved Temporarily\r\nLocation: ../test_file\r\n\r\n",
+        "/infinite/redirect" => "HTTP/1.1 301 Moved Temporarily\r\nLocation: /infinite/redirect\r\n\r\n",
+        "/redirect_auth" => "HTTP/1.1 301 Moved Temporarily\r\nLocation: /password_protected\r\n\r\n",
+        "/password_protected" => if known { "HTTP/1.1 200 OK\r\nContent-Length: 1337\r\n\r\n$body" } else { "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n" },
+        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+    }
+}
+
+priv fn fetch_through(url: str, p: btorrent.http.Proxy, auth: str) -> Fetched {
+    let f = Fetched { status: 0, fault: .None, size: 0, asked: [], lookups: 0, targets: [] }
+    let steps: Vec<btorrent.http.Step> = []
+    let c = btorrent.http.Client.start(btorrent.http.Request { url: url.clone(), proxy: p.clone(), auth: auth.clone() }, 1, mut steps)
+    for _ in 0..100 {
+        let batch = std.mem.replace(mut steps, [])
+        for s in batch {
+            match s {
+                .Resolve(host) => {
+                    f.lookups += 1
+                    let found: Result<Vec<std.sys.IpAddr>, btorrent.Fault> = if host.ends_with("test-hostname.com") { .Ok([(v4(10, 0, 0, 2, 0)).ip()]) } else { .Err(system(std.os.EHOSTUNREACH)) }
+                    c.resolved(found, 0, 1, mut steps)
+                },
+                .Connect(d) => {
+                    if !d.tunnel {
+                        c.connected(1, mut steps)
+                        continue
+                    }
+                    let went = try {
+                        let out = std.bytes.Bytes.new()
+                        let plain = std.bytes.Bytes.new()
+                        let stage: u64 = 0
+                        let target = ""
+                        let .Some(t) = Tunnel.start(p, Target.of(d), mut out)? else { fail system(std.os.EINVAL) }
+                        let last: Progress = .More
+                        while last != .Done {
+                            let .Some(answer) = proxy_server(p.kind, mut out, mut stage, mut target) else { fail system(std.os.EINVAL) }
+                            f.targets.push(target.clone())
+                            last = t.feed(answer, mut out, mut plain)?
+                        }
+                    }
+                    if went is .Err(e) { c.failed(e.clone(), 1, mut steps) } else { c.connected(1, mut steps) }
+                },
+                .Send(b) => {
+                    let request = std.text.from_utf8_lossy(b)
+                    f.asked.push(request.clone())
+                    c.feed(web_server(request), 1, mut steps)
+                    if steps.len() == 0 { c.closed(1, mut steps) }
+                },
+                .Close => {},
+                .Done(r) => {
+                    f.status = r.head.status
+                    f.fault = r.failure()
+                    f.size = r.body.len()
+                },
+            }
+        }
+        if steps.len() == 0 { break }
+    }
+    f
+}
+
+test "the HTTP client fetches files through each kind of proxy" {
+    for kind in [btorrent.ProxyType.Socks4, .Socks5, .Socks5Password, .Http, .HttpPassword] {
+        let forwards = kind is .Http | .HttpPassword
+        for named in [false, true] {
+            let p = proxy(kind)
+            p.hostnames = named
+            p.host = "50.50.50.50"
+            let base = "http://test-hostname.com:8080"
+            for (path, asks) in [("/test_file", 1u64), ("/chunked_encoding", 1), ("/redirect", 2), ("/relative/redirect", 2), ("/password_protected", 1), ("/redirect_auth", 2)] {
+                let f = fetch_through("$base$path", p, "testuser:testpass")
+                assert f.status == 200 && f.fault == .None && f.size == 1337
+                assert f.asked.len() == asks
+                let by_name = forwards || (named && kind != .Socks4)
+                assert (f.lookups == 0) == by_name
+                for r in f.asked { assert r.contains("Proxy-Authorization: Basic bWU6cHc=\r\n") == (kind == .HttpPassword) }
+                if forwards { assert f.targets.len() == 0 } else { assert f.targets[f.targets.len() - 1] == (if by_name { "test-hostname.com:8080" } else { "10.0.0.2:8080" }) }
+            }
+            assert fetch_through("$base/non-existing-file", p, "").status == 404
+            assert fetch_through("$base/password_protected", p, "").status == 401
+            assert fetch_through("$base/${"abcdefghij".repeat(600)}", p, "").status == 404
+            let gone = fetch_through("http://non-existent-domain.se/non-existing-file", p, "")
+            assert gone.status == (if forwards { 503u32 } else if named && kind != .Socks4 { 404 } else { 0 })
+            let endless = fetch_through("$base/infinite/redirect", p, "")
+            assert endless.status == 301 && endless.asked.len() == 6
+        }
+    }
+}
+
+/// The four combinations of `proxy_send_host_in_connect` and `proxy_hostnames`.
+test "CONNECT names the host when either setting asks for it, and only one skips the lookup" {
+    for send in [false, true] {
+        for named in [false, true] {
+            let p = proxy(.Http)
+            p.send_host = send
+            p.hostnames = named
+            let f = fetch_through("https://test-hostname.com:8080/test_file", p, "")
+            assert f.targets == [if send || named { "test-hostname.com:8080" } else { "10.0.0.2:8080" }]
+            assert (f.lookups == 0) == named
+            let g = fetch_through("https://refused.test-hostname.com:8080/", p, "")
+            if send || named { assert g.fault == .Some(system(std.os.ENOTSUP)) && g.asked.len() == 0 }
+        }
+    }
+}
+
+/// If a proxy that is not there did not matter, the other tests would prove nothing.
+test "a SOCKS proxy that is not there fails the request" {
+    for kind in [btorrent.ProxyType.Socks4, .Socks5, .Socks5Password] {
+        let steps: Vec<btorrent.http.Step> = []
+        let c = btorrent.http.Client.start(btorrent.http.Request { url: "http://10.0.0.2:8080/test_file", proxy: proxy(kind) }, 1, mut steps)
+        let refused = false
+        for _ in 0..10 {
+            for s in std.mem.replace(mut steps, []) {
+                match s {
+                    .Connect(d) => {
+                        assert d.tunnel
+                        c.failed(system(std.os.ECONNREFUSED), 1, mut steps)
+                    },
+                    .Send(_) => assert false,
+                    .Done(r) => { refused = r.failure() == .Some(system(std.os.ECONNREFUSED)) },
+                    _ => {},
+                }
+            }
+        }
+        assert refused
+    }
+}
+
+test "an address on I2P needs a bridge" {
+    let steps: Vec<btorrent.http.Step> = []
+    let _ = btorrent.http.Client.start(btorrent.http.Request { url: "http://tracker.i2p/announce" }, 1, mut steps)
+    assert steps.len() == 1
+    let fault: Option<btorrent.Fault> = match steps[0] { .Done(r) => r.failure(), _ => .None }
+    assert fault == .Some(btorrent.Fault.of(.NoI2pRouter))
+}
