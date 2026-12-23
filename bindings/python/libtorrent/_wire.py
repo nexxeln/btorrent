@@ -110,7 +110,7 @@ ALERTS = {
     65: ("TorrentNeedCert", [["torrent", "TorrentId"]]),
     57: ("Stats", [["torrent", "TorrentId"], ["interval", "u32"], ["transferred", "Vec<i64>"]]),
     66: ("IncomingConnection", [["address", "std.sys.SocketAddr"], ["transport", "Transport"]]),
-    67: ("AddTorrent", [["torrent", "TorrentId"], ["info_hash", "InfoHash"], ["error", "Option<Fault>"]]),
+    67: ("AddTorrent", [["torrent", "Option<TorrentId>"], ["info_hash", "Option<InfoHash>"], ["error", "Option<Fault>"]]),
     68: ("StateUpdate", [["status", "Vec<TorrentStatus>"]]),
     70: ("SessionStats", [["values", "Vec<i64>"]]),
     73: ("DhtError", [["operation", "Operation"], ["error", "Fault"]]),
