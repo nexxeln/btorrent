@@ -1,0 +1,439 @@
+/// What stands beside each listen address: the mapping of its ports on routers, and the search for peers on
+/// its own network. `nat` decides what to say; the sockets are here.
+namespace btorrent.session
+
+/// Marks the tokens of these sockets in the session's poller.
+priv const GATES: u64 = 1u64 << 62 | 1u64 << 40
+priv const KINDS_OF_SOCKET: u64 = 4
+/// The sockets of a gate: for NAT-PMP, for UPnP, for what UPnP routers say to everyone, and for local discovery.
+priv const PMP: u64 = 0
+priv const PNP: u64 = 1
+priv const GROUP: u64 = 2
+priv const LOCAL: u64 = 3
+/// The largest packet any of them takes.
+priv const LARGEST: u64 = 65535
+/// How long routers get to drop our mappings before we stop listening to them.
+priv const PARTING: u64 = 5_000_000_000
+
+/// The `part` of `http.FetchId` for connections to routers.
+pub const ROUTERS: u32 = 7
+
+/// A listen address that is open.
+pub struct Site {
+    /// The listener's number.
+    pub id: u32
+    pub address: std.sys.SocketAddr
+    pub post: btorrent.carrier.Post
+    /// The number of its interface.
+    pub index: u32
+}
+
+/// What a gate has to say.
+pub enum GateNews {
+    /// Give this to `Trackers.call_router`.
+    Router { id: btorrent.http.FetchId, step: btorrent.http.Step, way: btorrent.http.Way }
+    /// A router forwards a port of its own to us. `ours` says that it is the port of the listener `site`.
+    Mapped { site: u32, upnp: bool, udp: bool, ours: bool, port: u16, address: Option<std.sys.IpAddr>, local: std.sys.IpAddr }
+    Neighbour { address: std.sys.SocketAddr, info_hash: btorrent.Sha1Hash }
+    Post(btorrent.Alert)
+}
+
+/// A mapping of the listener's own port.
+priv struct Own { upnp: bool, udp: bool, index: u32 }
+
+priv struct Gate {
+    site: Site
+    /// Never used for another gate.
+    turn: u32
+    // Each has one item at most: Blood cannot change what an `Option` holds in place.
+    pmp: Vec<btorrent.nat.Natpmp> = []
+    pnp: Vec<btorrent.nat.Upnp> = []
+    lsd: Vec<btorrent.nat.Lsd> = []
+    fds: [i32; 4] = [-1; 4]
+    own: Vec<Own> = []
+    /// The listener is gone, and this gate goes at this time or once the routers have answered.
+    ends: Option<u64> = .None
+}
+
+pub struct Gates {
+    priv all: Vec<Gate> = []
+    priv turn: u32 = 0
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether to post lines for the log.
+    pub log: bool = false
+    /// Listeners or settings changed, so `follow` has something to do.
+    pub stale: bool = false
+}
+
+pub fn Gates.new() -> Gates { Gates {} }
+
+pub fn is_gate(t: std.sys.Token) -> bool { t.raw >> 40 == GATES >> 40 }
+
+/// Whether routers have been told all there is to tell.
+pub fn Gates.is_idle(g: Gates) -> bool { !g.all.any({ x => x.ends is .Some(_) }) }
+
+/// Whether anyone looks for peers on the local network.
+pub fn Gates.has_lsd(g: Gates) -> bool { g.all.any({ x => !x.lsd.is_empty() }) }
+
+pub fn Gates.next_deadline(g: Gates) -> Option<u64> {
+    let first: Option<u64> = .None
+    for x in g.all {
+        for n in x.pmp { first = sooner(first, n.next_deadline()) }
+        for u in x.pnp { first = sooner(first, u.next_deadline()) }
+        for l in x.lsd { first = sooner(first, l.next_deadline()) }
+        first = sooner(first, x.ends)
+    }
+    first
+}
+
+/// Opens a gate for each new site, closes those of sites that are gone, and follows the settings.
+/// `random` is different each time.
+pub fn Gates.follow(mut g: Gates, sites: [Site], s: btorrent.Settings, random: u64, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    for i in 0..g.all.len() {
+        let id = g.all[i].site.id
+        if g.all[i].ends is .Some(_) || sites.any({ x => x.id == id }) { continue }
+        g.close_pmp(i, now, mut poller, mut out)
+        g.close_pnp(i, now, mut out)
+        g.close_lsd(i, mut poller)
+        g.all[i].ends = .Some(now + PARTING)
+    }
+    for site in sites {
+        let at = g.all.find_index({ x => x.site.id == site.id && x.ends is .None }) ?? g.all.len()
+        if at == g.all.len() {
+            g.turn += 1
+            g.all.push(Gate { site: site.clone(), turn: g.turn })
+        }
+        let own = site.address.ip()
+        // Without a way to the internet there is no router to ask, and others can't reach a private IPv6
+        // address through one.
+        let far = !site.post.local
+        if s.enable_natpmp && far && !(own is .V6(_) && btorrent.http.is_local(own)) {
+            if g.all[at].pmp.is_empty() { g.open_pmp(at, s, random, now, mut poller, mut out) }
+        } else { g.close_pmp(at, now, mut poller, mut out) }
+        if s.enable_upnp && far && own is .V4(_) {
+            if g.all[at].pnp.is_empty() { g.open_pnp(at, s, random, now, mut poller, mut out) }
+        } else { g.close_pnp(at, now, mut out) }
+        if s.enable_lsd {
+            if g.all[at].lsd.is_empty() { g.open_lsd(at, random, mut poller, mut out) }
+        } else { g.close_lsd(at, mut poller) }
+    }
+    g.sweep(now, mut poller)
+}
+
+/// Drops gates that are done.
+priv fn Gates.sweep(mut g: Gates, now: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < g.all.len() {
+        let over = if g.all[i].ends is .Some(at) { g.all[i].pnp.is_empty() || now >= at } else { false }
+        if over {
+            for kind in 0..KINDS_OF_SOCKET { g.shut(i, kind, mut poller) }
+            let _ = try g.all.remove(i)
+        } else { i += 1 }
+    }
+}
+
+/// Closes everything at once, without a word to anyone.
+pub fn Gates.clear(mut g: Gates, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..g.all.len() { for kind in 0..KINDS_OF_SOCKET { g.shut(i, kind, mut poller) } }
+    g.all.clear()
+}
+
+priv fn Gates.shut(mut g: Gates, i: u64, kind: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let raw = g.all[i].fds[kind]
+    if raw < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut poller, raw)
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    g.all[i].fds[kind] = -1
+}
+
+/// Opens one of a gate's sockets, bound to the listener's interface. With `group` it takes a port that others
+/// use too, and hears what is sent to that group.
+priv fn Gates.open(mut g: Gates, i: u64, kind: u64, at: std.sys.SocketAddr, group: Option<(std.sys.IpAddr, u8)>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } fails { std.sys.IoError } {
+    let site = g.all[i].site.clone()
+    let raw = std.os.into_raw(std.sys.Net.socket(at.ip().family(), .Datagram)?)
+    let token = std.sys.Token { raw: GATES | (g.all[i].turn.to_u64() * KINDS_OF_SOCKET + kind) }
+    let ready = try {
+        ready_socket(raw, site, at, group)?
+        std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(.Readable))?
+    }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        fail e
+    }
+    g.all[i].fds[kind] = raw
+}
+
+priv fn ready_socket(raw: i32, site: Site, at: std.sys.SocketAddr, group: Option<(std.sys.IpAddr, u8)>) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if group.is_some() { btorrent.device.Device.reuse_address(fd, true)? }
+    if !at.is_v4() { let _ = try btorrent.device.Device.only_v6(fd, true) }
+    site.post.hold(fd)?
+    std.sys.Net.bind(fd, at)?
+    if group is .Some((ip, hops)) { btorrent.device.Device.join(fd, ip, site.address.ip(), site.index, hops)? }
+}
+
+priv fn keep(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+priv fn Gates.send(g: Gates, i: u64, kind: u64, to: std.sys.SocketAddr, bytes: std.bytes.Bytes) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    let raw = g.all[i].fds[kind]
+    if raw < 0 { return .Some(std.sys.io_of(std.os.EBADF, "")) }
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    match (try std.sys.Net.send_to(fd, to, bytes.view_of())) { .Ok(_) => .None, .Err(e) => if e.kind is .WouldBlock { .None } else { .Some(e) } }
+}
+
+// NAT-PMP and PCP
+
+priv fn Gates.open_pmp(mut g: Gates, i: u64, s: btorrent.Settings, random: u64, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let own = g.all[i].site.address.ip()
+    let router: Option<btorrent.nat.Scoped> = match (try std.sys.IpAddr.parse(s.natpmp_gateway)) {
+        .Ok(ip) => .Some(btorrent.nat.Scoped { ip }),
+        .Err(_) => btorrent.nat.gateway(g.all[i].site.post.device, own, btorrent.device.Device.routes() ?? []),
+    }
+    let .Some(router) = router else {
+        g.log_line(i, false, "failed to find default route for \"${g.all[i].site.post.device}\" ${own.text()}", mut out)
+        return
+    }
+    if (try g.open(i, PMP, g.all[i].site.address.with_port(0), .None, mut poller)) is .Err(e) {
+        g.log_line(i, false, "cannot open a socket: ${e.kind.message()}", mut out)
+        return
+    }
+    let steps: Vec<btorrent.nat.MapStep> = []
+    let n = btorrent.nat.Natpmp.new(own, router, lease(s.natpmp_lease_duration), g.log, mut steps)
+    g.all[i].pmp.push(move n)
+    let port = g.all[i].site.address.port()
+    for udp in [false, true] {
+        let nonce = nonce_of(random, g.all[i].turn, udp)
+        if g.all[i].pmp[0].add(if udp { .Udp } else { .Tcp }, port, port, nonce, now, mut steps) is .Some(index) { g.all[i].own.push(Own { upnp: false, udp, index }) }
+    }
+    g.carry(i, false, move steps, now, mut poller, mut out)
+}
+
+priv fn nonce_of(random: u64, turn: u32, udp: bool) -> [u8; 12] {
+    let hash = std.crypto.sha256(std.bytes.of_str("nonce $random $turn $udp"))
+    let out: [u8; 12] = [0; 12]
+    for i in 0u64..12 { out[i] = hash[i] }
+    out
+}
+
+priv fn lease(seconds: i64) -> u32 { std.num.clamp(seconds, 0, 2147483647).to_u32() }
+
+priv fn Gates.close_pmp(mut g: Gates, i: u64, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll } {
+    if g.all[i].pmp.is_empty() { return }
+    let steps: Vec<btorrent.nat.MapStep> = []
+    g.all[i].pmp[0].close(now, mut steps)
+    g.carry(i, false, move steps, now, mut poller, mut out)
+}
+
+// UPnP
+
+priv fn Gates.open_pnp(mut g: Gates, i: u64, s: btorrent.Settings, random: u64, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let .V4(own) = g.all[i].site.address.ip() else { return }
+    let mask = if g.all[i].site.post.netmask is .Some(.V4(m)) { m } else { std.sys.Ipv4Addr.UNSPECIFIED }
+    let opened = try {
+        g.open(i, PNP, g.all[i].site.address.with_port(0), .None, mut poller)?
+        // Routers also tell of themselves. Without this socket we still get their answers.
+        let _ = try g.open(i, GROUP, .v4(own, btorrent.nat.SSDP_PORT), .Some((.V4(btorrent.nat.SSDP_GROUP), btorrent.nat.SSDP_HOPS)), mut poller)
+    }
+    if opened is .Err(e) {
+        g.log_line(i, true, "cannot open a socket: ${e.kind.message()}", mut out)
+        return
+    }
+    let steps: Vec<btorrent.nat.MapStep> = []
+    let u = btorrent.nat.Upnp.start(own, mask, lease(s.upnp_lease_duration), s.user_agent, s.upnp_ignore_nonrouters, g.log, random ^ g.all[i].turn.to_u64(), now, mut steps)
+    g.all[i].pnp.push(move u)
+    let port = g.all[i].site.address.port()
+    for udp in [false, true] {
+        if g.all[i].pnp[0].add(if udp { .Udp } else { .Tcp }, port, port, now, mut steps) is .Some(index) { g.all[i].own.push(Own { upnp: true, udp, index }) }
+    }
+    g.carry(i, true, move steps, now, mut poller, mut out)
+}
+
+priv fn Gates.close_pnp(mut g: Gates, i: u64, now: u64, mut out: Vec<GateNews>) needs { std.sys.Net } {
+    if g.all[i].pnp.is_empty() { return }
+    let steps: Vec<btorrent.nat.MapStep> = []
+    g.all[i].pnp[0].close(now, mut steps)
+    g.map_steps(i, true, move steps, now, mut out)
+}
+
+/// Does what NAT-PMP or UPnP wants done, and closes their sockets when that was all.
+priv fn Gates.carry(mut g: Gates, i: u64, upnp: bool, move steps: Vec<btorrent.nat.MapStep>, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll } {
+    g.map_steps(i, upnp, move steps, now, mut out)
+    if !upnp && g.all[i].pmp.is_empty() { g.shut(i, PMP, mut poller) }
+    if upnp && g.all[i].pnp.is_empty() { for kind in [PNP, GROUP] { g.shut(i, kind, mut poller) } }
+}
+
+priv fn Gates.map_steps(mut g: Gates, i: u64, upnp: bool, move steps: Vec<btorrent.nat.MapStep>, now: u64, mut out: Vec<GateNews>) needs { std.sys.Net } {
+    let local = g.all[i].site.address.ip()
+    let steps = move steps
+    while !steps.is_empty() {
+        let more: Vec<btorrent.nat.MapStep> = []
+        for x in steps {
+            match x {
+                .Send { to, bytes } => { let _ = g.send(i, if upnp { PNP } else { PMP }, to, bytes) },
+                .Search { to, bytes } => {
+                    let refused = g.send(i, PNP, to, bytes)
+                    if g.send(i, GROUP, to, bytes) is .Some(_) && refused is .Some(e) && !g.all[i].pnp.is_empty() { g.all[i].pnp[0].search_failed(btorrent.Fault.system(e), mut more) }
+                },
+                .Http { router, step } => out.push(.Router { id: router_id(g.all[i].turn, router), step: step.clone(), way: way_of(g.all[i].site) }),
+                .Mapped { mapping, protocol, address, port } => {
+                    let udp = protocol is .Udp
+                    let ours = g.all[i].own.any({ o => o.upnp == upnp && o.udp == udp && o.index == mapping })
+                    out.push(.Mapped { site: g.all[i].site.id, upnp, udp, ours, port, address, local })
+                    out.push(.Post(.Portmap { mapping, upnp, local, udp, external_port: port }))
+                },
+                // libtorrent posts an error here, though nothing went wrong.
+                .Unmapped { mapping, .. } => g.log_line(i, upnp, "mapping $mapping deleted", mut out),
+                .Failed { mapping, fault, .. } => out.push(.Post(.PortmapError { mapping, upnp, local, error: fault.clone() })),
+                .Log(line) => g.log_line(i, upnp, line, mut out),
+                .Closed => {
+                    if upnp { g.all[i].pnp.clear() } else { g.all[i].pmp.clear() }
+                    g.all[i].own = g.all[i].own.filter({ o => o.upnp != upnp })
+                },
+            }
+        }
+        steps = move more
+    }
+}
+
+priv fn Gates.log_line(g: Gates, i: u64, upnp: bool, line: str, mut out: Vec<GateNews>) {
+    if g.log { out.push(.Post(.PortmapLog { upnp, local: g.all[i].site.address.ip(), message: line.clone() })) }
+}
+
+priv fn router_id(turn: u32, router: u32) -> btorrent.http.FetchId { btorrent.http.FetchId { part: ROUTERS, number: turn.to_u64() << 32 | router.to_u64() } }
+
+priv fn way_of(s: Site) -> btorrent.http.Way { btorrent.http.Way { from: .Some(s.address.ip()), interface: if s.post.must_bind { s.post.device.clone() } else { "" } } }
+
+/// Something happened to a connection to a router.
+pub fn Gates.heard(mut g: Gates, id: btorrent.http.FetchId, move what: btorrent.http.Heard, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll } {
+    let (turn, router) = ((id.number >> 32).to_u32(), (id.number & 0xffff_ffff).to_u32())
+    let i = g.all.find_index({ x => x.turn == turn }) ?? return
+    if g.all[i].pnp.is_empty() { return }
+    let steps: Vec<btorrent.nat.MapStep> = []
+    match move what {
+        .Resolved(result) => g.all[i].pnp[0].resolved(router, result, now, mut steps),
+        .Connected => g.all[i].pnp[0].connected(router, now, mut steps),
+        .Feed(bytes) => g.all[i].pnp[0].feed(router, bytes.view_of(), now, mut steps),
+        .Failed(f) => g.all[i].pnp[0].connection_failed(router, f, now, mut steps),
+        .Closed => g.all[i].pnp[0].connection_closed(router, now, mut steps),
+    }
+    g.carry(i, true, move steps, now, mut poller, mut out)
+}
+
+/// Maps another port on every router, and answers the numbers of the mappings.
+pub fn Gates.map(mut g: Gates, udp: bool, external_port: u16, local_port: u16, random: u64, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) -> Vec<u32> needs { std.sys.Net, std.sys.Poll } {
+    let numbers: Vec<u32> = []
+    let protocol: btorrent.nat.Protocol = if udp { .Udp } else { .Tcp }
+    for i in 0..g.all.len() {
+        if g.all[i].ends is .Some(_) { continue }
+        let steps: Vec<btorrent.nat.MapStep> = []
+        if !g.all[i].pnp.is_empty() && g.all[i].pnp[0].add(protocol, external_port, local_port, now, mut steps) is .Some(n) { numbers.push(n) }
+        g.carry(i, true, move steps, now, mut poller, mut out)
+        let steps: Vec<btorrent.nat.MapStep> = []
+        if !g.all[i].pmp.is_empty() && g.all[i].pmp[0].add(protocol, external_port, local_port, nonce_of(random, g.all[i].turn, udp), now, mut steps) is .Some(n) { numbers.push(n) }
+        g.carry(i, false, move steps, now, mut poller, mut out)
+    }
+    numbers
+}
+
+/// Has every router drop the mapping of this number.
+pub fn Gates.unmap(mut g: Gates, mapping: u32, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..g.all.len() {
+        let steps: Vec<btorrent.nat.MapStep> = []
+        if !g.all[i].pnp.is_empty() { g.all[i].pnp[0].delete(mapping, now, mut steps) }
+        g.carry(i, true, move steps, now, mut poller, mut out)
+        let steps: Vec<btorrent.nat.MapStep> = []
+        if !g.all[i].pmp.is_empty() { g.all[i].pmp[0].delete(mapping, now, mut steps) }
+        g.carry(i, false, move steps, now, mut poller, mut out)
+    }
+}
+
+// Local discovery
+
+priv fn Gates.open_lsd(mut g: Gates, i: u64, random: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let own = btorrent.nat.Scoped.of(g.all[i].site.address)
+    let mask = g.all[i].site.post.netmask ?? (if own.ip is .V4(_) { std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) } else { std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED) })
+    let l = btorrent.nat.Lsd.new(own, mask, random ^ g.all[i].turn.to_u64(), false)
+    let any = if own.ip is .V4(_) { std.sys.SocketAddr.unspecified(btorrent.nat.LSD_PORT) } else { std.sys.SocketAddr.unspecified_v6(btorrent.nat.LSD_PORT) }
+    match (try g.open(i, LOCAL, any, .Some((l.group().ip(), btorrent.nat.LSD_HOPS)), mut poller)) {
+        .Ok(_) => g.all[i].lsd.push(move l),
+        .Err(e) => out.push(.Post(.LsdError { local: own.ip, error: btorrent.Fault.system(e) })),
+    }
+}
+
+priv fn Gates.close_lsd(mut g: Gates, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    g.all[i].lsd.clear()
+    g.shut(i, LOCAL, mut poller)
+}
+
+priv fn Gates.local_steps(mut g: Gates, i: u64, move steps: Vec<btorrent.nat.LsdStep>, mut out: Vec<GateNews>) needs { std.sys.Net } {
+    for x in steps {
+        match x {
+            .Send { to, bytes } => if g.send(i, LOCAL, to, bytes) is .Some(e) && !g.all[i].lsd.is_empty() {
+                let none: Vec<btorrent.nat.LsdStep> = []
+                g.all[i].lsd[0].send_failed(btorrent.Fault.system(e), mut none)
+            },
+            .Peer { address, info_hash } => out.push(.Neighbour { address, info_hash }),
+            .Log(_) => {},
+        }
+    }
+}
+
+/// Tells every local network that we have a torrent and take its peers on `port`.
+pub fn Gates.announce(mut g: Gates, info_hash: btorrent.Sha1Hash, port: u16, now: u64, mut out: Vec<GateNews>) needs { std.sys.Net } {
+    for i in 0..g.all.len() {
+        if g.all[i].lsd.is_empty() { continue }
+        let steps: Vec<btorrent.nat.LsdStep> = []
+        g.all[i].lsd[0].announce(info_hash, port, now, mut steps)
+        g.local_steps(i, move steps, mut out)
+    }
+}
+
+/// Reads what came in on one of the sockets.
+pub fn Gates.ready(mut g: Gates, token: std.sys.Token, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll } {
+    let number = token.raw ^ GATES
+    let (turn, kind) = ((number / KINDS_OF_SOCKET).to_u32(), number % KINDS_OF_SOCKET)
+    for _ in 0u32..64 {
+        let i = g.all.find_index({ x => x.turn == turn }) ?? return
+        let raw = g.all[i].fds[kind]
+        if raw < 0 { return }
+        let packet = std.mem.take(mut g.input)
+        packet.clear()
+        let fd = std.os.from_raw(raw)
+        let got = try std.sys.Net.recv_from(fd, mut packet, LARGEST)
+        keep(move fd)
+        if got is .Ok(info) {
+            if kind == LOCAL {
+                let steps: Vec<btorrent.nat.LsdStep> = []
+                if !g.all[i].lsd.is_empty() { g.all[i].lsd[0].received(info.addr, packet.view_of(), mut steps) }
+                g.local_steps(i, move steps, mut out)
+            } else {
+                let steps: Vec<btorrent.nat.MapStep> = []
+                if kind == PMP { if !g.all[i].pmp.is_empty() { g.all[i].pmp[0].received(info.addr, packet.view_of(), now, mut steps) } } else if !g.all[i].pnp.is_empty() { g.all[i].pnp[0].received(info.addr, packet.view_of(), now, mut steps) }
+                g.carry(i, kind != PMP, move steps, now, mut poller, mut out)
+            }
+        }
+        g.input = move packet
+        if got is .Err(e) && e.kind is .WouldBlock { return }
+    }
+}
+
+/// Does what is due.
+pub fn Gates.tick(mut g: Gates, now: u64, mut poller: std.sys.Poller, mut out: Vec<GateNews>) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..g.all.len() {
+        let steps: Vec<btorrent.nat.MapStep> = []
+        if !g.all[i].pmp.is_empty() && is_due(g.all[i].pmp[0].next_deadline(), now) { g.all[i].pmp[0].tick(now, mut steps) }
+        g.carry(i, false, move steps, now, mut poller, mut out)
+        let steps: Vec<btorrent.nat.MapStep> = []
+        if !g.all[i].pnp.is_empty() && is_due(g.all[i].pnp[0].next_deadline(), now) { g.all[i].pnp[0].tick(now, mut steps) }
+        g.carry(i, true, move steps, now, mut poller, mut out)
+        let steps: Vec<btorrent.nat.LsdStep> = []
+        if !g.all[i].lsd.is_empty() && is_due(g.all[i].lsd[0].next_deadline(), now) { g.all[i].lsd[0].tick(now, mut steps) }
+        g.local_steps(i, move steps, mut out)
+    }
+    g.sweep(now, mut poller)
+}
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
