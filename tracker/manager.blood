@@ -6,6 +6,10 @@ priv const MAX_ADDRESSES: u64 = 16
 priv const NEXT_ADDRESS: u64 = 250_000_000
 /// A connect older than this is sent again when another request needs it, in case it was lost.
 priv const STALE_CONNECT: u64 = SECOND
+/// When a packet without an answer is sent again, counted from the first time.
+priv const AGAIN: [u64; 2] = [SECOND, 3 * SECOND]
+/// UDP trackers that are remembered for not answering.
+priv const MOST_SILENT: u64 = 4096
 /// Seconds a UDP tracker is left alone after a failure, at least.
 priv const UDP_RETRY: u32 = 30
 /// UDP and IP headers, which libtorrent counts too.
@@ -106,6 +110,18 @@ priv fn key_of(socket: u32, t: Target) -> str {
 /// An announce or scrape that is on its way to one address.
 priv struct Sent { target: Target, link: u64, transaction: u32, until: u64, reused: bool }
 
+/// When a packet goes out again if no answer comes.
+@derive(Copy)
+priv struct Again { first: u64, times: u64, at: Option<u64> }
+
+priv fn Again.never() -> Again { Again { first: 0, times: 0, at: .None } }
+priv fn Again.from(now: u64) -> Again { Again { first: now, times: 0, at: .Some(now + AGAIN[0]) } }
+priv fn Again.is_due(a: Again, now: u64) -> bool { if a.at is .Some(t) { t <= now } else { false } }
+priv fn Again.next(a: Again) -> Again {
+    let n = a.times + 1
+    Again { first: a.first, times: n, at: if n < AGAIN.len() { .Some(a.first + AGAIN[n]) } else { .None } }
+}
+
 /// A connection one job waits for.
 @derive(Copy)
 priv struct Wait { link: u64, until: u64 }
@@ -135,6 +151,9 @@ priv struct Job {
     next_at: Option<u64>
     waits: Vec<Wait>
     sent: Option<Sent>
+    /// What `sent` is about, to send it again.
+    packet: Vec<u8>
+    again: Again
     /// A connection the tracker had forgotten was made again, which is done once.
     renewed: bool
 }
@@ -150,6 +169,7 @@ priv struct Link {
     connection: Option<u64>
     transaction: u32
     sent_at: u64
+    again: Again
     until: u64
     waiting: Vec<u64>
 }
@@ -171,6 +191,8 @@ pub struct Manager {
     priv links: Vec<Link>
     priv free_links: Vec<u64>
     priv by_target: std.SecureMap<str, u64>
+    /// Trackers that let a request run out and have not answered since. They get every packet once.
+    priv silent: std.SecureMap<str, bool>
     /// How many links there may be before old ones are cleared out.
     priv most_links: u64
     priv transactions: std.SecureMap<u32, Owner>
@@ -188,7 +210,7 @@ pub fn Manager.new(random: [u8; 16], settings: btorrent.Settings) -> Manager {
     let key = std.crypto.SipKey.from_bytes(random)
     Manager {
         key, limits: Limits.of(settings), jobs: [], free_jobs: [], links: [], free_links: [],
-        by_target: std.SecureMap.with_key(key), most_links: 64, transactions: std.SecureMap.with_key(key), drawn: 0,
+        by_target: std.SecureMap.with_key(key), silent: std.SecureMap.with_key(key), most_links: 64, transactions: std.SecureMap.with_key(key), drawn: 0,
         queue: [], running: 0, timers: std.BinaryHeap.new(), totals: Totals {},
     }
 }
@@ -428,7 +450,7 @@ priv fn Manager.add(mut m: Manager, move job: Job) -> u64 {
 priv fn new_job(move request: Request, kind: Kind) -> Job {
     Job {
         id: 0, kind, request: move request, fetch: .None, until: .None, end: 0, wake: 0, host: "", port: 0, path: "",
-        targets: [], next: 0, next_at: .None, waits: [], sent: .None, renewed: false,
+        targets: [], next: 0, next_at: .None, waits: [], sent: .None, packet: [], again: Again.never(), renewed: false,
     }
 }
 
@@ -592,6 +614,7 @@ priv fn Manager.connect(mut m: Manager, s: u64, target: Target, now: u64, mut ou
     m.jobs[s].waits.push(Wait { link: link_id, until: now + receive })
     if fresh || now - m.links[l].sent_at >= STALE_CONNECT {
         m.links[l].sent_at = now
+        if fresh && !m.silent.contains(m.links[l].key) { m.links[l].again = Again.from(now) }
         let b = std.bytes.Bytes.with_capacity(16)
         btorrent.tracker.udp.write_connect(mut b, m.links[l].transaction)
         m.send(socket.id, target, move b, mut out)
@@ -603,7 +626,7 @@ priv fn Manager.new_link(mut m: Manager, move key: str, socket: u32, target: Tar
     let taken = try m.free_links.pop()
     let s = taken.unwrap_or(m.links.len())
     let transaction = m.transaction(.Link(n | s))
-    let link = Link { id: n | s, key: key.clone(), target: target.clone(), socket, connection: .None, transaction, sent_at: 0, until: 0, waiting: [] }
+    let link = Link { id: n | s, key: key.clone(), target: target.clone(), socket, connection: .None, transaction, sent_at: 0, again: Again.never(), until: 0, waiting: [] }
     m.by_target.insert(move key, n | s)
     if s == m.links.len() { m.links.push(move link) } else { m.links[s] = move link }
     s
@@ -626,10 +649,43 @@ priv fn Manager.clear_links(mut m: Manager, now: u64) {
 }
 
 priv fn Manager.send(mut m: Manager, socket: u32, target: Target, move b: std.bytes.Bytes, mut out: Vec<Action>) {
-    m.totals.sent += b.len() + UDP_OVERHEAD
-    let packet = std.bytes.Bytes.into_vec(move b)
+    m.send_packet(socket, target, std.bytes.Bytes.into_vec(move b), mut out)
+}
+
+priv fn Manager.send_packet(mut m: Manager, socket: u32, target: Target, move packet: Vec<u8>, mut out: Vec<Action>) {
+    m.totals.sent += packet.len() + UDP_OVERHEAD
     if target.address is .Some(to) { out.push(.Send { socket, to, packet: move packet }) }
     else { out.push(.SendNamed { socket, host: target.host.clone(), port: target.port, packet: move packet }) }
+}
+
+/// Whether the job's packets go out again when no answer comes. Scrapes and goodbyes can do without.
+priv fn Manager.insists(m: Manager, s: u64) -> bool { !m.jobs[s].request.scrape && !is_stop(m.jobs[s].request) }
+
+/// Sends what may have been lost once more: the same packet, so that the tracker can tell.
+priv fn Manager.send_again(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) {
+    if !m.insists(s) { return }
+    let sent = m.jobs[s].sent.clone()
+    if sent is .Some(x) && m.jobs[s].again.is_due(now) && m.jobs[s].request.socket is .Some(socket) {
+        m.jobs[s].again = m.jobs[s].again.next()
+        let packet = m.jobs[s].packet.clone()
+        m.send_packet(socket.id, x.target, move packet, mut out)
+    }
+    for i in 0..m.jobs[s].waits.len() {
+        let .Some(l) = m.link(m.jobs[s].waits[i].link) else { continue }
+        if m.links[l].connection is .Some(_) || !m.links[l].again.is_due(now) { continue }
+        m.links[l].again = m.links[l].again.next()
+        m.links[l].sent_at = now
+        let b = std.bytes.Bytes.with_capacity(16)
+        btorrent.tracker.udp.write_connect(mut b, m.links[l].transaction)
+        let target = m.links[l].target.clone()
+        m.send(m.links[l].socket, target, move b, mut out)
+    }
+}
+
+/// Remembers that a tracker did not answer in time.
+priv fn Manager.note_silent(mut m: Manager, key: str) {
+    if m.silent.len() >= MOST_SILENT { m.silent = std.SecureMap.with_key(m.key) }
+    m.silent.insert(key.clone(), true)
 }
 
 /// Stops waiting for connections and answers.
@@ -657,7 +713,10 @@ priv fn Manager.send_request(mut m: Manager, s: u64, l: u64, reused: bool, now: 
         if !m.limits.anonymous && (try std.sys.Ipv4Addr.parse(m.limits.announce_ip)) is .Ok(a) { ip = a.addr }
         btorrent.tracker.udp.write_announce(mut b, connection, transaction, m.jobs[s].request, m.jobs[s].path, ip)
     }
-    m.send(m.links[l].socket, target, move b, mut out)
+    let packet = std.bytes.Bytes.into_vec(move b)
+    m.send_packet(m.links[l].socket, target, packet.clone(), mut out)
+    m.jobs[s].packet = move packet
+    m.jobs[s].again = if m.silent.contains(m.links[l].key) { Again.never() } else { Again.from(now) }
     let link = m.links[l].id
     m.jobs[s].sent = .Some(Sent { target: move target, link, transaction, until: now + limit(m.limits.receive), reused })
     m.schedule(s)
@@ -675,6 +734,7 @@ priv fn Manager.link_packet(mut m: Manager, id: u64, action: u32, socket: u32, f
     if action != btorrent.tracker.udp.CONNECT { return false }
     let .Some(connection) = btorrent.tracker.udp.read_connect(p) else { return false }
     let _ = m.transactions.remove(m.links[l].transaction)
+    let _ = m.silent.remove(m.links[l].key)
     m.links[l].connection = .Some(connection)
     m.links[l].until = now + m.limits.token_expiry
     let waiting = std.mem.replace(mut m.links[l].waiting, [])
@@ -750,8 +810,15 @@ priv fn Manager.schedule(mut m: Manager, s: u64) {
     if m.jobs[s].kind == .Free { return }
     let at = m.jobs[s].until ?? std.u64.MAX
     if m.jobs[s].next_at is .Some(t) { at = std.num.min(at, t) }
-    if m.jobs[s].sent is .Some(x) { at = std.num.min(at, x.until) }
-    for w in m.jobs[s].waits { at = std.num.min(at, w.until) }
+    let insists = m.insists(s)
+    if m.jobs[s].sent is .Some(x) {
+        at = std.num.min(at, x.until)
+        if insists && m.jobs[s].again.at is .Some(t) { at = std.num.min(at, t) }
+    }
+    for w in m.jobs[s].waits {
+        at = std.num.min(at, w.until)
+        if insists && m.link(w.link) is .Some(l) && m.links[l].again.at is .Some(t) { at = std.num.min(at, t) }
+    }
     if at == std.u64.MAX || (m.jobs[s].wake != 0 && m.jobs[s].wake <= at) { return }
     m.jobs[s].wake = at
     m.timers.push(std.Reverse.new((at, m.jobs[s].id)))
@@ -768,6 +835,7 @@ priv fn Manager.look_at(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) 
     let expired = false
     if m.jobs[s].sent is .Some(x) && x.until <= now {
         expired = true
+        if m.jobs[s].request.socket is .Some(k) { m.note_silent(key_of(k.id, x.target)) }
         if m.link(x.link) is .Some(l) { m.drop_link(l) }
     }
     let i: u64 = 0
@@ -778,9 +846,14 @@ priv fn Manager.look_at(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) 
             continue
         }
         expired = true
-        if m.link(w.link) is .Some(l) { forget(mut m.links[l].waiting, id) }
+        if m.link(w.link) is .Some(l) {
+            forget(mut m.links[l].waiting, id)
+            let key = m.links[l].key.clone()
+            m.note_silent(key)
+        }
         let _ = try m.jobs[s].waits.remove(i)
     }
+    m.send_again(s, now, mut out)
     if expired && m.jobs[s].next_at is .None { m.target_failed(s, late, now, mut out) }
     else if m.jobs[s].next_at is .Some(t) && t <= now { m.advance(s, now, mut out) }
     if m.job(id) is .Some(k) { m.schedule(k) }
