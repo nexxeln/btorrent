@@ -78,6 +78,9 @@ run vpn0:6881 vpn0 10.9.9.9 50
 run vpn0:6881 vpn0 '[fd09::9]' 200
 run 0.0.0.0:6881 10.2.0.2 10.9.9.9 200
 echo "how packets looked:"; sort "$work/seen" | uniq -c
+# `peer_dscp` is 1 unless a program sets it, and marks what goes to peers over TCP and all of UDP.
+for way in "tcp v4" "udp v4" "tcp v6" "udp v6"; do [ "$(count vpn0 "$way dscp1")" != 0 ] || { echo "FAILED: no $way packet has the mark"; exit 1; }; done
+[ "$(count vpn0 "udp v4 dscp0")" = 0 ] || { echo "FAILED: a UDP packet has no mark"; exit 1; }
 
 # Without the setting a session does take the other way, so the watcher would have seen it.
 i link del vpn0
