@@ -1,0 +1,301 @@
+/// Networks of our own nodes in simulated time, as libtorrent's simulations set them up.
+namespace btorrent.dht
+
+/// Every packet takes this long.
+priv const TRAVEL: u64 = 50_000_000
+
+priv struct Travelling { due: u64, from: Endpoint, to: Endpoint, bytes: Vec<u8> }
+
+/// `nodes` only answer. `own` is the node under test, on one socket for each address in `mine`.
+priv struct Net { nodes: Vec<Node<Store>>, at: std.SecureMap<Ip, u32>, homes: Vec<(Id, Endpoint)>, own: Node<Store>, mine: Vec<Endpoint>, queue: std.VecDeque<Travelling>, now: u64, events: Vec<Event>, first: Vec<Vec<u8>> }
+
+priv fn sim_settings() -> btorrent.Settings {
+    let s = btorrent.Settings {}
+    s.dht_ignore_dark_internet = false
+    s.dht_restrict_routing_ips = false
+    s.dht_upload_rate_limit = 1_000_000_000
+    s
+}
+
+priv fn random_ip(mut r: Random, v6: bool) -> Ip {
+    loop {
+        let ip = if v6 { Ip { v6: true, hi: r.word(), lo: r.word() } } else { Ip.v4((r.word() >> 32).to_u32()) }
+        if !ip.is_local() && !ip.is_unspecified() { return ip }
+    }
+}
+
+priv fn network(mut r: Random, mine: [Endpoint]) -> Net {
+    let own = Node.new(State.empty(), sim_settings(), new_secret(mut r))
+    Net { nodes: [], at: std.SecureMap.with_key(r.map_key()), homes: [], own: move own, mine: mine.to_vec(), queue: std.VecDeque.new(), now: START_TIME, events: [], first: [] }
+}
+
+/// Adds nodes that know a fair share of each other, more of those that are far away.
+priv fn populate(mut n: Net, mut r: Random, count: u64, v6: bool) {
+    let out = Output.new()
+    let from = n.nodes.len()
+    let homes: Vec<(Id, Endpoint)> = []
+    for i in 0..count {
+        let home = random_ip(mut r, v6).with_port(6881)
+        let node = Node.new(State.empty(), sim_settings(), new_secret(mut r))
+        let _ = node.add_socket(0, home.socket(), .Some(home.ip().address()), n.now, mut out)
+        homes.push((node.core.parts[0].table.id(), home))
+        n.at.insert(home.ip(), (from + i).to_u32())
+        n.nodes.push(move node)
+    }
+    let options = Options.of(sim_settings())
+    let filter = btorrent.policy.IpFilter.new()
+    for i in 0..count {
+        let room: [u8; 160] = [8; 160]
+        for b in 0u64..4 { room[b] = 128u8 >> b.to_u8() }
+        // A step that shares no factor with the count visits everyone once.
+        let step = 1 + r.below(count - 1)
+        while gcd(step, count) != 1 { step = 1 + r.below(count - 1) }
+        let k = r.below(count)
+        for _ in 0..count {
+            k = (k + step) % count
+            if k == i { continue }
+            let bucket = 159 - distance_exp(homes[i].0, homes[k].0).to_u64()
+            if room[bucket] == 0 { continue }
+            room[bucket] -= 1
+            let trip = (10 + r.below(300)).to_u16()
+            let _ = n.nodes[from + i].core.parts[0].table.seen(homes[k].0, homes[k].1, trip, options, filter, n.now, mut out)
+        }
+    }
+    for h in homes { n.homes.push(h) }
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let z = x % y
+        x = y
+        y = z
+    }
+    x
+}
+
+/// Puts packets on their way and keeps the events of the node under test.
+priv fn post(mut n: Net, from: Option<Endpoint>, mut out: Output) {
+    for i in 0..out.packets.len() {
+        let p = out.packets[i]
+        let home = from ?? n.mine[p.socket.to_u64()]
+        n.queue.push_back(Travelling { due: n.now + TRAVEL, from: home, to: Endpoint.of(p.to), bytes: out.packet(i).to_vec() })
+        if from is .None && n.first.len() < 8 { n.first.push(out.packet(i).to_vec()) }
+    }
+    if from is .None {
+        let events: Vec<Event> = []
+        std.mem.swap(mut events, mut out.events)
+        for e in move events { n.events.push(move e) }
+    }
+    out.clear()
+}
+
+priv fn run_for(mut n: Net, length: u64) {
+    let end = n.now + length
+    let out = Output.new()
+    loop {
+        let next = std.num.min(end, n.own.next_deadline() ?? end)
+        let arrives = if n.queue.front() is .Some(p) { p.due } else { std.u64.MAX }
+        if arrives <= next {
+            let .Some(p) = n.queue.pop_front() else { break }
+            n.now = std.num.max(n.now, p.due)
+            if n.mine.find_index({ m => m == p.to }) is .Some(s) {
+                let _ = n.own.packet(s.to_u32(), p.from.socket(), p.bytes, n.now, mut out)
+                post(mut n, .None, mut out)
+            } else if n.at.get_cloned(p.to.ip()) is .Some(i) {
+                let _ = n.nodes[i.to_u64()].packet(0, p.from.socket(), p.bytes, n.now, mut out)
+                post(mut n, .Some(p.to), mut out)
+            }
+            continue
+        }
+        n.now = std.num.max(n.now, next)
+        n.own.tick(n.now, mut out)
+        post(mut n, .None, mut out)
+        if n.now >= end { break }
+    }
+}
+
+/// Starts the node under test from eight nodes of each family.
+priv fn join(mut n: Net, per_family: u64) {
+    let out = Output.new()
+    for i in 0..n.mine.len() {
+        let m = n.mine[i]
+        let _ = n.own.add_socket(i.to_u32(), m.socket(), .Some(m.ip().address()), n.now, mut out)
+        for k in 0u64..8 { n.own.state.nodes.push(n.homes[i * per_family + k].1.socket()) }
+    }
+    n.own.start(n.now, mut out)
+    post(mut n, .None, mut out)
+}
+
+test "a node that joins 3000 others fills eight buckets" {
+    let r = test_random(60)
+    let n = network(mut r, [addr("50.0.0.1")?.with_port(6881)])
+    populate(mut n, mut r, 3000, false)
+    join(mut n, 3000)
+    let out = Output.new()
+    let _ = n.own.announce(r.id().hash(), 6881, AnnounceOptions {}, n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 500 * SECOND)
+    let s = n.own.status(n.now)
+    assert s[0].buckets.len() >= 8
+    assert s[0].nodes + s[0].spare >= 50
+    let c = btorrent.Counters.new()
+    n.own.count(mut c)
+    assert c.get(.DhtNodes) > 2
+}
+
+test "the first query of a new node says it is starting" {
+    let r = test_random(61)
+    let n = network(mut r, [addr("50.0.0.1")?.with_port(6881)])
+    populate(mut n, mut r, 20, false)
+    let out = Output.new()
+    n.own.add_router(n.homes[0].1.socket(), n.now, mut out)
+    let _ = n.own.add_socket(0, n.mine[0].socket(), .None, n.now, mut out)
+    n.own.start(n.now, mut out)
+    post(mut n, .None, mut out)
+    assert inner_int(n.first[0], "a", "bs") == .Some(1)
+}
+
+priv fn two_families(seed: u8) -> Net fails { std.Malformed } {
+    let r = test_random(seed)
+    let n = network(mut r, [addr("50.0.0.1")?.with_port(6881), addr("2001:db8:5::1")?.with_port(6881)])
+    populate(mut n, mut r, 100, false)
+    populate(mut n, mut r, 100, true)
+    join(mut n, 100)
+    run_for(mut n, 2 * SECOND)
+    n
+}
+
+test "a node on two families announces on both and finds peers on both" {
+    let n = two_families(62)?
+    let hash = hex_id("3031323334353637383930313233343536373839").hash()
+    let out = Output.new()
+    let _ = n.own.announce(hash, 6881, AnnounceOptions {}, n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 2 * SECOND)
+    n.events.clear()
+    let _ = n.own.get_peers(hash, n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 2 * SECOND)
+    let found = [false, false]
+    for e in n.events { if e is .Peers { peers, .. } { for p in peers { for i in 0u64..2 { if n.mine[i].socket() == p { found[i] = true } } } } }
+    assert found[0] && found[1]
+}
+
+test "a value stored on two families is reported once when fetched" {
+    let n = two_families(63)?
+    let out = Output.new()
+    let value = text_of(b"immutable item")
+    assert n.own.put_item(value, n.now, mut out) is .Some(_)
+    post(mut n, .None, mut out)
+    run_for(mut n, 2 * SECOND)
+    let _ = n.own.get_item(value_target(value).hash(), n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 2 * SECOND)
+    let got = 0u64
+    for e in n.events {
+        if e is .ImmutableItem { value: v, target, .. } {
+            assert v == value && Id.of(target) == value_target(value)
+            got += 1
+        }
+    }
+    assert got == 1
+}
+
+test "a signed value is asked for once on each family and fetched" {
+    let n = two_families(64)?
+    let out = Output.new()
+    let seed: [u8; 32] = [3; 32]
+    let key = std.crypto.ed25519_public(seed)
+    let value = text_of(b"mutable item")
+    let number = n.own.put_signed(key, b"", n.now, mut out) ?? 0
+    post(mut n, .None, mut out)
+    run_for(mut n, 1 * SECOND)
+    let sockets: Vec<u32> = []
+    for e in n.events { if e is .ItemWanted { lookup, socket, .. } { if lookup == number { sockets.push(socket) } } }
+    assert sockets.len() == 2 && sockets[0] != sockets[1]
+    for s in sockets { assert n.own.write_item(number, s, value, 1, sign_item(seed, value, b"", 1), n.now, mut out) }
+    post(mut n, .None, mut out)
+    run_for(mut n, 1 * SECOND)
+    let _ = n.own.get_signed(key, b"", n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 2 * SECOND)
+    let sure = 0u64
+    for e in n.events {
+        if e is .MutableItem { item, authoritative, .. } {
+            assert item.value == value
+            if authoritative { sure += 1 }
+        }
+    }
+    assert sure == 1
+}
+
+test "answers stay within five percent of the upload limit" {
+    let s = btorrent.Settings {}
+    s.dht_block_ratelimit = 100000
+    s.dht_ignore_dark_internet = false
+    s.dht_upload_rate_limit = 400
+    let b = bed_with(addr("40.30.20.10")?.with_port(8888), s)
+    let n = Node.new(State.empty(), s, [1; 32])
+    let own = b.source
+    let _ = n.add_socket(0, own.socket(), .Some(own.ip().address()), b.now, mut b.out)
+    b.out.clear()
+    let from = addr("10.20.30.40")?.with_port(4444)
+    let received = 0u64
+    for _ in 0..2000 {
+        b.now += 10_000_000
+        let _ = n.packet(0, from.socket(), b"d1:ad2:id20:ababababababababababe1:y1:q1:q4:pinge", b.now, mut b.out)
+        received += b.out.bytes.len()
+        b.out.clear()
+    }
+    // The first second's worth was there from the start.
+    let rate = (received - 400).to_f64() / 20.0
+    assert rate > 380.0 && rate < 420.0
+    let c = btorrent.Counters.new()
+    n.count(mut c)
+    assert c.get(.DhtMessagesIn) == 2000
+    assert c.get(.DhtMessagesInDropped) + c.get(.DhtPingIn) == 2000
+}
+
+test "a socket can go while its lookups run" {
+    let r = test_random(65)
+    let n = network(mut r, [addr("40.30.20.10")?.with_port(8888)])
+    populate(mut n, mut r, 50, false)
+    join(mut n, 50)
+    let out = Output.new()
+    let number = n.own.get_peers(r.id().hash(), n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 70_000_000)
+    n.own.remove_socket(0, n.now, mut out)
+    post(mut n, .None, mut out)
+    let ended = 0u64
+    for e in n.events { if e is .PeersDone { lookup, .. } { if lookup == number { ended += 1 } } }
+    assert ended == 1
+    run_for(mut n, 30 * SECOND)
+    assert n.own.status(n.now).len() == 0
+    assert n.own.add_socket(0, n.mine[0].socket(), .None, n.now, mut out)
+    post(mut n, .None, mut out)
+    run_for(mut n, 5 * SECOND)
+    assert n.own.status(n.now).len() == 1
+}
+
+test "a query the caller handles itself is answered by the caller" {
+    let b = bed(false)
+    b.node.set_hooks(["test_good"])
+    let from = addr("10.0.0.1")?.with_port(20)
+    assert query(mut b, "test_good", from, args()).len() == 0
+    let message: Vec<u8> = []
+    for e in b.events { if e is .Query { message: m, address, .. } { if address == from.socket() { message = m.clone() } } }
+    assert asks(message) == "test_good"
+    assert b.node.respond(0, from.socket(), message, b"d1:rd4:goodi1eee", mut b.out)
+    settle(mut b)
+    let r = take_sent(mut b, from)
+    let d = read(r)
+    assert d.flaw() is .None && kind_of(r) == "r" && std.slice.eq(d.get_text("t") ?? b"", b"10")
+    assert inner_int(r, "r", "good") == .Some(1) && inner_int(r, "r", "p") == .Some(20)
+    assert std.slice.eq(inner(r, "r", "id"), b.node.core.parts[0].table.id().hash().bytes)
+    assert Endpoint.read(d.get_text("ip") ?? b"") == .Some(from)
+    assert b.node.respond(0, from.socket(), message, b"d1:eli203e2:noee", mut b.out)
+    settle(mut b)
+    assert refusal_of(take_sent(mut b, from)) == (203, "no")
+}
