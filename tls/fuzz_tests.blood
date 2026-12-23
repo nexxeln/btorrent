@@ -1,0 +1,163 @@
+/// Damaged input to everything here that reads bytes from outside. A trap fails the test.
+namespace btorrent.tls
+
+priv fn damage(mut g: std.rand.Rng, input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = input.to_vec()
+    if out.is_empty() { return out }
+    for _ in 0..1 + g.below(4) {
+        let i: u64 = g.below(out.len())
+        out[i] = match g.below(4) {
+            0 => 0
+            1 => 0xff
+            2 => out[i] ^ (1u64 << g.below(8)).to_u8()
+            _ => g.below(256).to_u8()
+        }
+    }
+    if g.below(4) == 0 { out.truncate(g.below(out.len() + 1)) }
+    out
+}
+
+/// The messages of a whole handshake up to the server's Finished, one by one.
+priv fn genuine(club: Club, move own: Identity) -> Vec<Vec<u8>> fails { Broken } {
+    let to_b = std.bytes.Bytes.new()
+    let to_a = std.bytes.Bytes.new()
+    let b = Handshake.accept([2; 32], TEST_NOW)
+    b.admit(club, .Some(own))
+    let a = try { test_more(Handshake.connect(club, .None, "aabb", [1; 32], TEST_NOW).step(mut to_a, mut to_b)?)? } catch { broken => { b.abort(); fail broken } }
+    a.abort()
+    let b = test_more(b.step(mut to_b, mut to_a)?)?
+    let all: Vec<u8> = b.messages.view_of().to_vec()
+    b.abort()
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end: u64 = at + 4 + std.bytes.load_u24_be(all, at + 1).to_u64()
+        out.push(all.view_of()[at..end].to_vec())
+        at = end
+    }
+    out
+}
+
+priv const WAITS: [Wait; 11] = [
+    .ServerHello, .EncryptedExtensions, .CertificateRequest, .ServerCertificate, .ServerVerify, .ServerFinished,
+    .ClientHello, .ClientCertificate, .ClientVerify, .ClientFinished, .Over,
+]
+
+test "damaged handshake messages end in a refusal, whatever is waited for" (seed: u64) {
+    provide { std.sys.Host } {
+        let g = std.rand.seeded(seed)
+        let club = test_club("temporary")?
+        let messages: Vec<Vec<u8>> = genuine(club, test_identity()?)?
+        let own: Vec<u8> = pem_find(test_file("peer_certificate.pem")?, "CERTIFICATE") ?? []
+        for msg in messages {
+            for wait in WAITS {
+                for _ in 0u64..4 {
+                    let bad: Vec<u8> = damage(mut g, msg)
+                    if bad.len() < 4 { continue }
+                    let peer: Member = club_admit(club, [own.clone()], .Client, TEST_NOW)?
+                    let hs = Handshake.connect(club, .None, "aabb", [1; 32], TEST_NOW)
+                    hs.client = g.below(2) == 0
+                    if g.below(2) == 0 { hs.peer = .Some(peer) }
+                    hs.wait = wait
+                    let tx = std.bytes.Bytes.new()
+                    let went: Result<Option<Went>, Broken> = try { take_message(mut hs, bad, mut tx)? }
+                    hs.abort()
+                    // Nobody can finish: no Finished here fits the messages before it.
+                    assert !(went is .Ok(.Some(.Done)))
+                }
+            }
+        }
+    }
+}
+
+priv enum Ended { More, Asked, Failed(Reason) }
+
+priv fn feed_hello(input: [u8], piece: u64) -> Ended {
+    let hs = Handshake.accept([2; 32], TEST_NOW)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let to: u64 = std.num.min<u64>(input.len, at + piece)
+        rx.push_bytes(input[at..to])
+        at = to
+        let went: Result<Progress, Broken> = try { hs.step(mut rx, mut tx)? }
+        match went {
+            .Ok(Progress.More { hs: next }) => {
+                if at == input.len { next.abort(); return .More }
+                hs = next
+            }
+            .Ok(Progress.Asked { hs: next, .. }) => { next.abort(); return .Asked }
+            .Ok(Progress.Done { conn }) => { conn.end(); return .Failed(.NoCertificate) }
+            .Err(broken) => return .Failed(broken.reason)
+        }
+    }
+}
+
+test "a damaged hello gives the same answer whole and in pieces" (seed: u64) {
+    provide { std.sys.Host } {
+        let g = std.rand.seeded(seed)
+        let club = test_club("temporary")?
+        let hello = std.bytes.Bytes.new()
+        let none = std.bytes.Bytes.new()
+        test_more(Handshake.connect(club, .None, "aabb", [1; 32], TEST_NOW).step(mut none, mut hello)?)?.abort()
+        assert feed_hello(hello, 1) is .Asked
+        for _ in 0u64..50 {
+            let bad: Vec<u8> = damage(mut g, hello)
+            let whole: Ended = feed_hello(bad, bad.len() + 1)
+            let pieces: Ended = feed_hello(bad, 1 + g.below(40))
+            assert (whole is .Asked) == (pieces is .Asked) && (whole is .More) == (pieces is .More)
+        }
+    }
+}
+
+test "damaged certificates are refused or still signed by the torrent's" (seed: u64) {
+    provide { std.sys.Host } {
+        let g = std.rand.seeded(seed)
+        let club = test_club("temporary")?
+        let good: Vec<u8> = pem_find(test_file("peer_certificate.pem")?, "CERTIFICATE") ?? []
+        for _ in 0u64..100 {
+            let bad: Vec<u8> = damage(mut g, good)
+            if std.bytes.eq(bad, good) { continue }
+            assert admitted(club, [bad], TEST_NOW) is .Some(_)
+        }
+    }
+}
+
+test "damaged records never reach the caller as data" (seed: u64) {
+    provide { std.sys.Host } {
+        let g = std.rand.seeded(seed)
+        let secret: [u8; 48] = [3; 48]
+        for _ in 0u64..50 {
+            let a = conn_new(.Aes128GcmSha256, secret, secret)
+            let b = conn_new(.Aes128GcmSha256, secret, secret)
+            let wire = std.bytes.Bytes.new()
+            let back = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let sealed: Result<(), Broken> = try { a.seal("one record of data", mut wire)? }
+            let bad = std.bytes.Bytes.from_vec(damage(mut g, wire))
+            let same: bool = std.bytes.eq(bad, wire)
+            let _ = try { b.open(mut bad, mut plain, mut back)? }
+            a.end()
+            b.end()
+            assert sealed is .Ok(_)
+            assert plain.is_empty() || same
+        }
+    }
+}
+
+test "damaged key files do no harm" (seed: u64) {
+    provide { std.sys.Host } {
+        let g = std.rand.seeded(seed)
+        let cert: Vec<u8> = test_file("peer_certificate.pem")?
+        let key: Vec<u8> = test_file("peer_private_key.pem")?
+        // Damage to the count of rounds would only make this slow.
+        let der: Vec<u8> = pem_find(key, "ENCRYPTED PRIVATE KEY") ?? []
+        for _ in 0u64..10 {
+            let bad: Vec<u8> = damage(mut g, der)
+            let rounds: [u8] = [2, 2, 8, 0]
+            if std.bytes.find(bad, 0, bad.len(), rounds) == bad.len() { continue }
+            let _ = try { Identity.from_pem(cert, pem_write(bad, "ENCRYPTED PRIVATE KEY"), "test")?.wipe() }
+        }
+    }
+}

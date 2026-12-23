@@ -5,14 +5,6 @@
 /// to send.
 namespace btorrent.tls
 
-/// Who this side is and whom it expects.
-priv enum Part {
-    /// This side connected, to a peer that must be in the club.
-    Member { club: Club }
-    /// This side was connected to. The other names the torrent it wants before anything else.
-    Host { club: Option<Club> }
-}
-
 @derive(Copy, Eq)
 priv enum Wait { Start, ServerHello, EncryptedExtensions, CertificateRequest, ServerCertificate, ServerVerify, ServerFinished, ClientHello, Choice, ClientCertificate, ClientVerify, ClientFinished, Over }
 
@@ -40,7 +32,11 @@ priv const RETRY: [u8; 32] = [
 /// A handshake in progress. It ends when `step` answers `Done` or fails, or in `abort`.
 pub struct Handshake {
     priv guard: tls.WipeGuard
-    priv part: Part
+    priv client: bool
+    /// The torrent. A server learns which from the client.
+    priv club: Option<Club>
+    /// What this side shows.
+    priv own: Option<Identity>
     priv wait: Wait
     /// Unix seconds, at which certificates are judged.
     priv now: i64
@@ -83,9 +79,9 @@ pub enum Progress {
     Done { conn: Conn }
 }
 
-priv fn handshake_new(move part: Part, wait: Wait, sni: str, seed: [u8; 32], now: i64) -> Handshake {
+priv fn handshake_new(client: bool, wait: Wait, sni: str, seed: [u8; 32], now: i64) -> Handshake {
     Handshake {
-        guard: tls.WipeGuard.new(), part, wait, now, seed, sni: sni.clone(), session: []
+        guard: tls.WipeGuard.new(), client, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
         suite: .Aes128GcmSha256, group: .X25519, retried: false, cookie: []
         messages: std.bytes.Bytes.new(), secrets: no_secrets(), schedule: tls.KeySchedule.early(.Sha256)
         read: blank_half(), write: blank_half(), protected: false, sealing: false
@@ -95,18 +91,22 @@ priv fn handshake_new(move part: Part, wait: Wait, sni: str, seed: [u8; 32], now
 }
 
 /// Starts a connection to a peer. `sni` is the torrent's info hash in hex, by which the other side
-/// finds the torrent. `seed` must be 32 fresh random bytes and `now` is in Unix seconds.
-pub fn Handshake.connect(club: Club, sni: str, seed: [u8; 32], now: i64) -> Handshake {
-    let hs = handshake_new(Part.Member { club: club.clone() }, .Start, sni, seed, now)
+/// finds the torrent. `own` is what this side shows; without it, no peer lets this side in. `seed` must be 32 fresh random bytes and `now` is in Unix seconds.
+pub fn Handshake.connect(club: Club, move own: Option<Identity>, sni: str, seed: [u8; 32], now: i64) -> Handshake {
+    let hs = handshake_new(true, .Start, sni, seed, now)
     hs.session = draw(seed, "session").to_vec()
+    hs.admit(club, move own)
     hs
 }
 
 /// Starts the other end of a connection a peer made.
-pub fn Handshake.accept(seed: [u8; 32], now: i64) -> Handshake { handshake_new(Part.Host { club: .None }, .ClientHello, "", seed, now) }
+pub fn Handshake.accept(seed: [u8; 32], now: i64) -> Handshake { handshake_new(false, .ClientHello, "", seed, now) }
 
 /// Answers `Progress.Asked` with the torrent. Step again right after, with whatever `rx` holds.
-pub fn Handshake.admit(mut hs: Handshake, club: Club) { hs.part = Part.Host { club: .Some(club.clone()) } }
+pub fn Handshake.admit(mut hs: Handshake, club: Club, move own: Option<Identity>) {
+    hs.club = .Some(club.clone())
+    wipe_identity(std.mem.replace<Option<Identity>>(mut hs.own, move own))
+}
 
 /// Answers `Progress.Asked` when there is no such SSL torrent. Send `tx` and close.
 pub fn Handshake.refuse(move hs: Handshake, mut tx: std.bytes.Bytes) -> Reason {
@@ -119,21 +119,12 @@ pub fn Handshake.refuse(move hs: Handshake, mut tx: std.bytes.Bytes) -> Reason {
 pub fn Handshake.abort(move hs: Handshake) {
     std.mem.volatile_zero(mut hs.seed)
     forget(mut hs.secrets)
-    let Handshake { guard, read, write, schedule, part, .. } = hs
-    match part {
-        Part.Member { club } => forget_club(club)
-        Part.Host { club: .Some(club) } => forget_club(club)
-        Part.Host { club: .None } => {}
-    }
+    let Handshake { guard, read, write, schedule, own, .. } = hs
+    wipe_identity(move own)
     read.wipe()
     write.wipe()
     schedule.wipe()
     tls.internal.disarm_wipe_guard(move guard)
-}
-
-priv fn forget_club(c: Club) {
-    let own: Club = c.clone()
-    own.zeroize()
 }
 
 /// Takes the handshake as far as `rx` allows. Send what it appends to `tx` after every call, also a
@@ -166,7 +157,7 @@ priv fn answer(mut hs: Handshake, why: Reason, mut tx: std.bytes.Bytes) {
 
 priv fn handshake_conn(move hs: Handshake) -> Conn {
     let suite: tls.CipherSuite = hs.suite
-    let client: bool = hs.part is Part.Member { .. }
+    let client: bool = hs.client
     let mine: [u8; 48] = if client { hs.secrets.client_data } else { hs.secrets.server_data }
     let theirs: [u8; 48] = if client { hs.secrets.server_data } else { hs.secrets.client_data }
     let conn = conn_new(suite, mine, theirs)
@@ -182,7 +173,7 @@ priv fn drive(mut hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Byte
         hs.wait = .ServerHello
     }
     if hs.wait == .Choice {
-        if hs.part is Part.Host { club: .None } { return .Asked }
+        if hs.club is .None { return .Asked }
         host_flight(mut hs, mut tx)?
     }
     loop {
@@ -301,7 +292,7 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
             if hs.inbox.len() != 0 { fail Broken.rule(.KeyBoundary) }
             if take_client_hello(mut hs, msg, body, mut tx)? {
                 hs.wait = .Choice
-                if hs.part is Part.Host { club: .None } { return .Some(.Asked) }
+                if hs.club is .None { return .Some(.Asked) }
                 host_flight(mut hs, mut tx)?
             }
         }
@@ -324,14 +315,6 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
 }
 
 priv fn unexpected() -> Broken { Broken.rule(.UnexpectedMessage) }
-
-priv fn club_of(hs: Handshake) -> Club fails { Broken } {
-    match hs.part {
-        Part.Member { club } => club.clone()
-        Part.Host { club: .Some(club) } => club.clone()
-        Part.Host { club: .None } => fail Broken { reason: .UnknownName }
-    }
-}
 
 /// Sends whole messages, sealed once there are keys, and adds them to the transcript.
 priv fn push_messages(mut hs: Handshake, messages: [u8], version: u16, mut tx: std.bytes.Bytes) {
@@ -527,8 +510,8 @@ priv fn read_codes(src: [u8], ext: Cut, width: u64) -> Vec<u16> fails { Broken }
 priv fn take_certificate(mut hs: Handshake, kind: u8, msg: Vec<u8>, body: Cut) fails { Broken } {
     if kind != CERTIFICATE { fail unexpected() }
     let certs: Vec<Vec<u8>> = read_certificates(msg, body, true)?
-    let club: Club = club_of(hs)?
-    let end: End = if hs.part is Part.Member { .. } { .Server } else { .Client }
+    let .Some(club) = hs.club else { fail Broken { reason: .UnknownName } }
+    let end: End = if hs.client { .Server } else { .Client }
     hs.peer = .Some(club_admit(club, certs, end, hs.now)?)
     hs.messages.push_bytes(msg)
 }
@@ -564,14 +547,14 @@ priv fn take_finished(mut hs: Handshake, kind: u8, msg: Vec<u8>, body: Cut, secr
 }
 
 /// Appends a Certificate message with this side's certificate, or with none.
-priv fn push_certificate(club: Club, mut out: std.bytes.Bytes) {
+priv fn push_certificate(own: Option<Identity>, mut out: std.bytes.Bytes) {
     out.push_byte(CERTIFICATE)
     let body: u64 = open_len(mut out, 3)
     out.push_byte(0)
     let list: u64 = open_len(mut out, 3)
-    if club.identity is .Some(own) {
+    if own is .Some(id) {
         let cert: u64 = open_len(mut out, 3)
-        out.push_bytes(own.certificate())
+        out.push_bytes(id.certificate())
         close_len(mut out, cert, 3)
         out.push_u16_be(0)
     }
@@ -592,13 +575,13 @@ priv fn choose_scheme(key: tls.ServerKey, theirs: Vec<u16>) -> tls.SigScheme fai
 }
 
 /// Appends a CertificateVerify over every message before it.
-priv fn push_verify(hs: Handshake, own: Identity, signer: End, mut out: std.bytes.Bytes) fails { Broken } {
+priv fn push_verify(hs: Handshake, signer: End, mut out: std.bytes.Bytes) fails { Broken } {
     let hash: tls.HashAlg = hs.suite.hash()
-    let key: tls.ServerKey = try { own.key()? } catch { btorrent.Fault { .. } => fail Broken.rule(.InternalError) }
+    let .Some(own) = hs.own else { fail Broken { reason: .NoCertificate } }
     let signed: Result<Vec<u8>, Broken> = try {
-        let scheme: tls.SigScheme = choose_scheme(key, hs.schemes)?
+        let scheme: tls.SigScheme = choose_scheme(own.key, hs.schemes)?
         let digest: [u8; 48] = digest_of(hash, hs.messages)
-        let sig: Vec<u8> = try { key.sign_scheme(scheme, verify_input(signer, digest[0..hash.len()]), draw(hs.seed, "signature"))? } catch {
+        let sig: Vec<u8> = try { own.key.sign_scheme(scheme, verify_input(signer, digest[0..hash.len()]), draw(hs.seed, "signature"))? } catch {
             tls.BadSignature {} => fail Broken.rule(.InternalError)
         }
         let body = std.bytes.Bytes.new()
@@ -607,7 +590,6 @@ priv fn push_verify(hs: Handshake, own: Identity, signer: End, mut out: std.byte
         body.push_bytes(sig)
         body.into_vec()
     }
-    key.wipe()
     match signed {
         .Ok(body) => {
             out.push_byte(CERTIFICATE_VERIFY)
@@ -619,13 +601,13 @@ priv fn push_verify(hs: Handshake, own: Identity, signer: End, mut out: std.byte
 }
 
 /// Appends this side's certificate, if there is a point in it, its proof and its Finished.
-priv fn push_proof(mut hs: Handshake, club: Club, signer: End, secret: [u8; 48], mut tx: std.bytes.Bytes) fails { Broken } {
+priv fn push_proof(mut hs: Handshake, signer: End, secret: [u8; 48], mut tx: std.bytes.Bytes) fails { Broken } {
     let cert = std.bytes.Bytes.new()
-    push_certificate(club, mut cert)
+    push_certificate(hs.own, mut cert)
     push_messages(mut hs, cert, TLS12, mut tx)
-    if club.identity is .Some(own) {
+    if hs.own is .Some(_) {
         let verify = std.bytes.Bytes.new()
-        push_verify(hs, own, signer, mut verify)?
+        push_verify(hs, signer, mut verify)?
         push_messages(mut hs, verify, TLS12, mut tx)
     }
     push_finished(mut hs, secret, mut tx)
@@ -646,8 +628,7 @@ priv fn member_flight(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken
     // Equipment on the way may expect the old change_cipher_spec (§D.4).
     tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut tx)
     if hs.asked {
-        let club: Club = club_of(hs)?
-        push_proof(mut hs, club, .Client, hs.secrets.client, mut tx)?
+        push_proof(mut hs, .Client, hs.secrets.client, mut tx)?
     } else {
         push_finished(mut hs, hs.secrets.client, mut tx)
     }
@@ -754,8 +735,7 @@ priv fn push_server_hello(hs: Handshake, random: [u8; 32], retry: bool, mut out:
 
 /// Everything the server says, once it knows the torrent.
 priv fn host_flight(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken } {
-    let club: Club = club_of(hs)?
-    if club.identity is .None { fail Broken { reason: .NoCertificate } }
+    if hs.own is .None { fail Broken { reason: .NoCertificate } }
     let hello = std.bytes.Bytes.new()
     push_server_hello(hs, draw(hs.seed, "server random"), false, mut hello)
     push_messages(mut hs, hello, TLS12, mut tx)
@@ -776,7 +756,7 @@ priv fn host_flight(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken }
     close_len(mut out, exts, 2)
     close_len(mut out, body, 3)
     push_messages(mut hs, out, TLS12, mut tx)
-    push_proof(mut hs, club, .Server, hs.secrets.server, mut tx)?
+    push_proof(mut hs, .Server, hs.secrets.server, mut tx)?
     data_secrets(mut hs)
     // Whatever follows the server's Finished is under its data key, alerts included (§4.4.4).
     install(mut hs.write, hs.suite, hs.secrets.server_data)
@@ -784,18 +764,18 @@ priv fn host_flight(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken }
 }
 
 /// Runs two handshakes against each other. Answers both connections, or why the first to fail did.
-priv fn test_pair(member: Club, host: Club, now: i64) -> (Conn, Conn) fails { Broken } {
-    let a = Handshake.connect(member, "aabb", [1; 32], now)
+priv fn test_pair(club: Club, move member: Option<Identity>, move host: Option<Identity>, now: i64) -> (Conn, Conn) fails { Broken } {
+    let a = Handshake.connect(club, move member, "aabb", [1; 32], now)
     let b = Handshake.accept([2; 32], now)
-    test_join(move a, move b, host)?
+    test_join(move a, move b, club, move host)?
 }
 
-priv fn test_join(move a: Handshake, move b: Handshake, host: Club) -> (Conn, Conn) fails { Broken } {
+priv fn test_join(move a: Handshake, move b: Handshake, club: Club, move host: Option<Identity>) -> (Conn, Conn) fails { Broken } {
     let to_b = std.bytes.Bytes.new()
     let to_a = std.bytes.Bytes.new()
-    let a = try { test_more(a.step(mut to_a, mut to_b)?)? } catch { broken => { b.abort(); fail broken } }
-    let b = try { test_asked(b.step(mut to_b, mut to_a)?)? } catch { broken => { a.abort(); fail broken } }
-    b.admit(host)
+    let a = try { test_more(a.step(mut to_a, mut to_b)?)? } catch { broken => { b.abort(); wipe_identity(move host); fail broken } }
+    let b = try { test_asked(b.step(mut to_b, mut to_a)?)? } catch { broken => { a.abort(); wipe_identity(move host); fail broken } }
+    b.admit(club, move host)
     let b = try { test_more(b.step(mut to_b, mut to_a)?)? } catch { broken => { a.abort(); fail broken } }
     let left = try { test_done(a.step(mut to_a, mut to_b)?)? } catch { broken => { b.abort(); fail broken } }
     let right = try { test_done(b.step(mut to_b, mut to_a)?)? } catch { broken => { left.end(); fail broken } }
@@ -829,12 +809,6 @@ priv fn test_done(move p: Progress) -> Conn fails { Broken } {
     }
 }
 
-priv fn test_member() -> Club needs { std.sys.Fs } fails { std.sys.IoError, btorrent.Fault } {
-    let club = test_club("temporary")?
-    club.identity = .Some(test_identity()?)
-    club
-}
-
 /// Data, a change of keys and a goodbye.
 priv fn test_talk(mut a: Conn, mut b: Conn) fails { Broken } {
     let wire = std.bytes.Bytes.new()
@@ -859,9 +833,9 @@ priv fn test_talk(mut a: Conn, mut b: Conn) fails { Broken } {
 }
 
 /// Why a connection between the two fails, if it does.
-priv fn test_outcome(member: Club, host: Club, now: i64) -> Option<Reason> {
+priv fn test_outcome(club: Club, move member: Option<Identity>, move host: Option<Identity>, now: i64) -> Option<Reason> {
     try {
-        let (a, b): (Conn, Conn) = test_pair(member, host, now)?
+        let (a, b): (Conn, Conn) = test_pair(club, move member, move host, now)?
         let talked: Result<(), Broken> = try { test_talk(mut a, mut b)? }
         a.end()
         b.end()
@@ -874,31 +848,32 @@ priv fn test_outcome(member: Club, host: Club, now: i64) -> Option<Reason> {
 
 test "two peers of an SSL torrent agree on keys and exchange data both ways" {
     provide { std.sys.Host } {
-        let club = test_member()?
-        assert test_outcome(club, club, TEST_NOW) == .None
+        let club = test_club("temporary")?
+        assert test_outcome(club, .Some(test_identity()?), .Some(test_identity()?), TEST_NOW) == .None
     }
+}
+
+priv fn test_expired() -> Identity needs { std.sys.Fs } fails { std.sys.IoError, btorrent.Fault } {
+    Identity.from_pem(test_file("invalid_peer_certificate.pem")?, test_file("invalid_peer_private_key.pem")?, "test")?
 }
 
 test "a peer with no certificate or an expired one is turned away" {
     provide { std.sys.Host } {
-        let club = test_member()?
-        let bare = test_club("temporary")?
-        assert test_outcome(bare, club, TEST_NOW) == .Some(.NoPeerCertificate)
-        assert test_outcome(club, bare, TEST_NOW) == .Some(.NoCertificate)
-        let expired = test_club("temporary")?
-        expired.identity = .Some(Identity.from_pem(test_file("invalid_peer_certificate.pem")?, test_file("invalid_peer_private_key.pem")?, "test")?)
-        assert test_outcome(expired, club, TEST_NOW) is .Some(.Cert { .. })
-        assert test_outcome(club, expired, TEST_NOW) is .Some(.Cert { .. })
+        let club = test_club("temporary")?
+        assert test_outcome(club, .None, .Some(test_identity()?), TEST_NOW) == .Some(.NoPeerCertificate)
+        assert test_outcome(club, .Some(test_identity()?), .None, TEST_NOW) == .Some(.NoCertificate)
+        assert test_outcome(club, .Some(test_expired()?), .Some(test_identity()?), TEST_NOW) is .Some(.Cert { .. })
+        assert test_outcome(club, .Some(test_identity()?), .Some(test_expired()?), TEST_NOW) is .Some(.Cert { .. })
     }
 }
 
 /// What a client without a certificate reads after a server turned it away.
-priv fn test_turned_away(club: Club, bare: Club) -> Option<Reason> fails { Broken } {
+priv fn test_turned_away(club: Club, own: Identity) -> Option<Reason> fails { Broken } {
     let to_b = std.bytes.Bytes.new()
     let to_a = std.bytes.Bytes.new()
-    let a = test_more(Handshake.connect(bare, "aabb", [1; 32], TEST_NOW).step(mut to_a, mut to_b)?)?
+    let a = test_more(Handshake.connect(club, .None, "aabb", [1; 32], TEST_NOW).step(mut to_a, mut to_b)?)?
     let b = try { test_asked(Handshake.accept([2; 32], TEST_NOW).step(mut to_b, mut to_a)?)? } catch { broken => { a.abort(); fail broken } }
-    b.admit(club)
+    b.admit(club, .Some(own.duplicate()))
     let b = try { test_more(b.step(mut to_b, mut to_a)?)? } catch { broken => { a.abort(); fail broken } }
     let conn = try { test_done(a.step(mut to_a, mut to_b)?)? } catch { broken => { b.abort(); fail broken } }
     let turned: bool = try {
@@ -913,7 +888,11 @@ priv fn test_turned_away(club: Club, bare: Club) -> Option<Reason> fails { Broke
 
 test "a client that is turned away can read why" {
     provide { std.sys.Host } {
-        assert test_turned_away(test_member()?, test_club("temporary")?)? == .Some(.Alert { code: 116 })
+        let club = test_club("temporary")?
+        let own = test_identity()?
+        let read: Result<Option<Reason>, Broken> = try { test_turned_away(club, own)? }
+        own.wipe()
+        assert read is .Ok(.Some(.Alert { code: 116 }))
     }
 }
 
