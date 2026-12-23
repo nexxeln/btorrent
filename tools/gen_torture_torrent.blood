@@ -1,0 +1,397 @@
+/// Makes torrent files that push the limits: many pieces, many files, deep folders, long names. Their
+/// hashes are made up, so there is no content that matches them.
+namespace btorrent.tools.gen_torture_torrent
+
+priv const USAGE: str = """
+gen_torture_torrent - generate torture .torrent files
+
+usage: gen_torture_torrent [options]
+
+options:
+  --num-files N        number of files in the torrent (default 10)
+  --file-size S        size of each file in bytes (default 1M).
+                       Accepts K, M, G suffixes
+  --piece-size P       piece size in bytes (default 1M, must be a
+                       power of 2 >= 16K). Accepts K, M, G suffixes
+  --dir-depth D        nested directory depth (default 0)
+  --branching B        branching factor at each non-leaf directory
+                       level (default 1). Files are evenly
+                       distributed across the B^D leaves
+  --dir-name-len L     length of each directory name (default 16)
+  --file-name-len L    length of each file name (default 16)
+  --num-symlinks N     mark the last N files as symlinks. Must be less
+                       than --num-files since file 0 has to be a regular
+                       file (default 0). See --symlink-mode for what
+                       the targets look like
+  --symlink-mode M     symlink-target layout (default 'file'):
+                         file  - all point at file 0 (a regular file)
+                         chain - symlink i points at file i-1, forming
+                                 a chain back to the last regular file.
+                                 Stresses the 2nd pass in
+                                 sanitize_symlinks() and its dir_links
+                                 traversal
+                         dir   - all point at the directory containing
+                                 file 0. Stresses is_directory() (which
+                                 lazily sorts m_paths and uses
+                                 lower_bound). Most useful with
+                                 --dir-depth >= 1 so the target differs
+                                 from the torrent root
+  --num-duplicates N   add N extra file entries whose names differ only
+                       in capitalization, to exercise duplicate-
+                       filename resolution (which compares case-
+                       insensitively). Works for v1, v2 and hybrid
+                       (default 0)
+  --file-name-suffix S append S to every generated file name (e.g.
+                       ".txt"). The suffix counts against
+                       --file-name-len, so a 260-char name with a
+                       4-char suffix has 4 fewer pad bytes. Used to
+                       get a '.' into the last 10 chars of long names
+                       so sanitize_append_path_element() takes the
+                       extension-pickup branch
+  --invalid-utf8-names pad directory and file names with the
+                       invalid-utf8 byte 0xFF instead of 'x'. Every
+                       padded byte then goes through the "replace with
+                       _" branch of sanitize_append_path_element()
+  --num-trackers N     add N synthetic tracker URLs (default 0)
+  --num-tiers T        distribute the synthetic trackers across T tiers
+                       round-robin (default 1, i.e. all in tier 0).
+                       T == --num-trackers gives one tracker per tier
+  --num-url-seeds N    add N synthetic url-list entries (default 0)
+  --num-dht-nodes N    add N synthetic DHT bootstrap nodes (default 0)
+  --num-similar N      add N synthetic 'similar' info-hashes
+                       (BEP 38, default 0)
+  --num-collections N  add N synthetic 'collections' strings
+                       (BEP 38, default 0)
+  --comment-len N      generate a synthetic 'comment' field of N bytes
+                       (default 0 = no comment)
+  --created-by-len N   generate a synthetic 'created by' field of N
+                       bytes (default 0 = no created-by)
+  --name NAME          torrent name and root directory (default torture)
+  --version V          v1, v2 or hybrid (default hybrid)
+  --output PATH        output .torrent file (default <name>.torrent)
+  --tracker URL        add a tracker. May be repeated
+  --help               show this help and exit
+
+Examples:
+
+  Many files under a few nested directories with long names:
+    gen_torture_torrent --num-files 10000 --dir-depth 4 --branching 1 \\
+                        --dir-name-len 200 --file-size 16K
+
+  A bushy tree of small files:
+    gen_torture_torrent --num-files 5000 --dir-depth 4 --branching 5
+
+  Many pieces in a single file:
+    gen_torture_torrent --num-files 1 --file-size 8G --piece-size 16K
+
+"""
+
+priv struct Job {
+    files: i32 = 10
+    file_size: i64 = 1048576
+    piece_size: i32 = 1048576
+    depth: i32 = 0
+    branching: i32 = 1
+    dir_name: i32 = 16
+    file_name: i32 = 16
+    suffix: str = ""
+    /// Pad names with a byte that is not UTF-8.
+    bad_names: bool = false
+    links: i32 = 0
+    link_mode: str = "file"
+    duplicates: i32 = 0
+    trackers: i32 = 0
+    tiers: i32 = 1
+    web_seeds: i32 = 0
+    dht_nodes: i32 = 0
+    similar: i32 = 0
+    collections: i32 = 0
+    comment: i32 = 0
+    creator: i32 = 0
+    name: str = "torture"
+    format: btorrent.TorrentFormat = .Hybrid
+    output: str = ""
+    own_trackers: Vec<str> = []
+}
+
+/// `std::stoll`, with the text it fails with.
+priv fn whole(text: str) -> (i64, u64) fails { btorrent.tools.Stop } {
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || (b[i] >= '\t' && b[i] <= '\r')) { i += 1 }
+    let start = i
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let digits = i
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i == digits { fail btorrent.tools.Stop { why: "stoll" } }
+    let from = if b[start] == '+' { digits } else { start }
+    let n = try { std.num.parse_i64(text[from..i].clone())? } catch { _ => fail btorrent.tools.Stop { why: "stoll" } }
+    (n, i)
+}
+
+priv fn size_of(text: str) -> i64 fails { btorrent.tools.Stop } {
+    if text.is_empty() { fail btorrent.tools.Stop { why: "empty size value" } }
+    let (n, end) = whole(text)?
+    if end == text.len() { return n }
+    if end + 1 != text.len() { fail btorrent.tools.Stop { why: "trailing garbage in size value: $text" } }
+    match text.byte(end) {
+        'k' | 'K' => n * 1024,
+        'm' | 'M' => n * 1048576,
+        'g' | 'G' => n * 1073741824,
+        _ => fail btorrent.tools.Stop { why: "unrecognized size suffix: ${text[end..]}" },
+    }
+}
+
+/// How reading the options ended before there was work to do.
+priv struct Ended { code: u8, out: str, err: str }
+
+priv fn Job.read(args: Vec<str>) -> Job fails { btorrent.tools.Stop, Ended } {
+    let j = Job {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--help" || a == "-h" { fail Ended { code: 0, out: USAGE, err: "" } }
+        if a == "--invalid-utf8-names" {
+            j.bad_names = true
+            continue
+        }
+        if !is_option(a) { fail Ended { code: 1, out: USAGE, err: "unrecognized option: $a\n\n" } }
+        if i >= args.len() { fail Ended { code: 1, out: "", err: "$a requires an argument\n" } }
+        let v = args[i]
+        let n = btorrent.tools.atoi(v)
+        i += 1
+        match a {
+            "--num-files" => { j.files = n },
+            "--file-size" => { j.file_size = size_of(v)? },
+            "--piece-size" => { j.piece_size = btorrent.tools.cut(size_of(v)?) },
+            "--dir-depth" => { j.depth = n },
+            "--branching" => { j.branching = n },
+            "--dir-name-len" => { j.dir_name = n },
+            "--file-name-len" => { j.file_name = n },
+            "--num-symlinks" => { j.links = n },
+            "--symlink-mode" => { j.link_mode = v.clone() },
+            "--num-duplicates" => { j.duplicates = n },
+            "--file-name-suffix" => { j.suffix = v.clone() },
+            "--num-trackers" => { j.trackers = n },
+            "--num-tiers" => { j.tiers = n },
+            "--num-url-seeds" => { j.web_seeds = n },
+            "--num-dht-nodes" => { j.dht_nodes = n },
+            "--num-similar" => { j.similar = n },
+            "--num-collections" => { j.collections = n },
+            "--comment-len" => { j.comment = n },
+            "--created-by-len" => { j.creator = n },
+            "--name" => { j.name = v.clone() },
+            "--output" => { j.output = v.clone() },
+            "--tracker" => j.own_trackers.push(v.clone()),
+            _ => match v {
+                "v1" => { j.format = .V1 },
+                "v2" => { j.format = .V2 },
+                "hybrid" => { j.format = .Hybrid },
+                _ => fail Ended { code: 1, out: "", err: "unrecognized --version: $v (expected v1, v2 or hybrid)\n" },
+            },
+        }
+    }
+    j
+}
+
+priv const OPTIONS: [str; 23] = [
+    "--num-files", "--file-size", "--piece-size", "--dir-depth", "--branching", "--dir-name-len", "--file-name-len", "--num-symlinks",
+    "--symlink-mode", "--num-duplicates", "--file-name-suffix", "--num-trackers", "--num-tiers", "--num-url-seeds", "--num-dht-nodes",
+    "--num-similar", "--num-collections", "--comment-len", "--created-by-len", "--name", "--output", "--tracker", "--version",
+]
+
+priv fn is_option(a: str) -> bool {
+    for o in OPTIONS { if o == a { return true } }
+    false
+}
+
+/// What is wrong with the options, or an empty text.
+priv fn Job.flaw(j: Job) -> str {
+    if j.files <= 0 { return "--num-files must be >= 1" }
+    if j.file_size < 0 { return "--file-size must be >= 0" }
+    if j.piece_size < 16384 || j.piece_size & (j.piece_size - 1) != 0 { return "--piece-size must be a power of 2 >= 16384" }
+    if j.depth < 0 { return "--dir-depth must be >= 0" }
+    if j.branching < 1 { return "--branching must be >= 1" }
+    let counts: [i32; 9] = [j.links, j.duplicates, j.trackers, j.web_seeds, j.dht_nodes, j.similar, j.collections, j.comment, j.creator]
+    for n in counts { if n < 0 { return "--num-* and --*-len values must be >= 0" } }
+    if j.tiers < 1 { return "--num-tiers must be >= 1" }
+    if j.links >= j.files { return "--num-symlinks must be less than --num-files (file 0 is needed as the symlink target)" }
+    if j.link_mode != "file" && j.link_mode != "chain" && j.link_mode != "dir" { return "--symlink-mode must be one of: file, chain, dir" }
+    if j.file_name.to_i64() < ("f_${j.files - 1}_".len() + j.suffix.len()).to_i64() { return "--file-name-len too small for prefix + suffix" }
+    if j.depth > 0 && j.dir_name.to_i64() < "L${j.depth - 1}_${j.branching - 1}_".len().to_i64() { return "--dir-name-len too small for prefix" }
+    ""
+}
+
+/// What stands in a name for a byte that is not UTF-8 until [[spoil]] puts it there.
+priv const SPOILED: u8 = 127
+
+/// `base` filled up to `length`.
+priv fn Job.pad(j: Job, base: str, length: i64) -> str {
+    let out = base.clone()
+    while out.len().to_i64() < length { out.push_byte(if j.bad_names { SPOILED } else { 'x' }) }
+    out
+}
+
+/// Puts bytes that are not UTF-8 in the names of a finished torrent. The library writes sound names
+/// only. A mark counts where it fills up a name, after `f_7_` or `L0_2_`, for hashes have such bytes too.
+priv fn spoil(mut torrent: Vec<u8>) {
+    let i: u64 = 0
+    while i < torrent.len() {
+        if torrent[i] != SPOILED || !ends_a_prefix(torrent, i) {
+            i += 1
+            continue
+        }
+        while i < torrent.len() && torrent[i] == SPOILED {
+            torrent[i] = 255
+            i += 1
+        }
+    }
+}
+
+priv fn ends_a_prefix(b: [u8], end: u64) -> bool {
+    if end < 4 || b[end - 1] != '_' { return false }
+    let i = end - 1
+    while i > 0 && b[i - 1] >= '0' && b[i - 1] <= '9' { i -= 1 }
+    if i == end - 1 || i < 2 || b[i - 1] != '_' { return false }
+    b[i - 2] == 'f' || (b[i - 2] >= '0' && b[i - 2] <= '9')
+}
+
+/// Every folder that holds files, below the torrent's own.
+priv fn Job.folders(j: Job) -> Vec<str> {
+    let all: Vec<str> = [""]
+    for level in 0..j.depth {
+        let next: Vec<str> = []
+        for a in all {
+            for i in 0..j.branching {
+                let part = j.pad("L${level}_${i}_", j.dir_name.to_i64())
+                next.push(if a.is_empty() { part } else { "$a/$part" })
+            }
+        }
+        all = move next
+    }
+    all
+}
+
+/// Copies of one name that differ in their capitals only, which the bits of `i` choose.
+priv fn twin(i: i32) -> str {
+    let b = std.bytes.of_str("duplicatefile")
+    let rest = i
+    for j in 0..b.len() {
+        if rest & 1 == 1 { b[j] -= 32 }
+        rest >>= 1
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+priv fn put32(mut b: [u8], at: u64, n: u32) { for i in 0u64..4 { b[at + i] = (n >> (i.to_u32() * 8) & 255).to_u8() } }
+
+/// Hashes nothing has, which differ from each other.
+priv fn fake1(n: u32) -> btorrent.Sha1Hash {
+    let b: [u8; 20] = [165; 20]
+    put32(mut b, 0, n)
+    btorrent.Sha1Hash { bytes: b }
+}
+priv fn fake2(file: u32, piece: u32) -> btorrent.Sha256Hash {
+    let b: [u8; 32] = [90; 32]
+    put32(mut b, 0, file)
+    put32(mut b, 4, piece)
+    btorrent.Sha256Hash { bytes: b }
+}
+
+priv fn Job.list(j: Job, folders: Vec<str>) -> Vec<btorrent.FileEntry> {
+    let out: Vec<btorrent.FileEntry> = []
+    let many = folders.len().to_i32()
+    let n: i32 = 0
+    for f in 0..many {
+        let here = j.files / many + if f < j.files % many { 1 } else { 0 }
+        let folder = if folders[f.to_u64()].is_empty() { j.name.clone() } else { "${j.name}/${folders[f.to_u64()]}" }
+        for _ in 0..here {
+            let start = "f_${n}_"
+            let path = "$folder/${j.pad(start, j.file_name.to_i64() - j.suffix.len().to_i64())}${j.suffix}"
+            let entry = btorrent.FileEntry { path, size: j.file_size.to_u64(), offset: 0 }
+            if n >= j.files - j.links {
+                entry.size = 0
+                entry.symlink = .Some(match j.link_mode {
+                    "chain" => out[n.to_u64() - 1].path.clone(),
+                    "dir" => std.path.parent(out[0].path) ?? "",
+                    _ => out[0].path.clone(),
+                })
+            }
+            out.push(entry)
+            n += 1
+        }
+    }
+    for i in 0..j.duplicates { out.push(btorrent.FileEntry { path: "${j.name}/${twin(i)}", size: j.file_size.to_u64(), offset: 0 }) }
+    out
+}
+
+priv fn repeated(c: str, n: i32) -> str {
+    let out = ""
+    for _ in 0..n { out.push(c) }
+    out
+}
+
+priv fn Job.make(j: Job) -> Vec<u8> needs { std.sys.Stdio, std.sys.Clock } fails { btorrent.Fault } {
+    let folders = j.folders()
+    let many = folders.len().to_i32()
+    btorrent.tools.say("directory leaves: $many, files per leaf: ${j.files / many} (+1 in the first ${j.files % many} leaves)\n")
+    let t = btorrent.NewTorrent.new(j.list(folders), btorrent.CreateOptions { format: j.format, piece_length: j.piece_size.to_u32() })?
+    btorrent.tools.say("pieces: ${t.layout.pieces()}\nfiles (after canonicalization): ${t.layout.files.len()}\ntotal size: ${t.layout.total} bytes\n")
+    if j.format != .V2 { for p in 0..t.layout.pieces() { t.set_v1(p, fake1(p))? } }
+    if j.format != .V1 {
+        for f in 0..t.layout.files.len() {
+            let size = t.layout.files[f].size
+            if t.layout.files[f].pad || size == 0 { continue }
+            for p in 0..((size - 1) / j.piece_size.to_u64() + 1).to_u32() { t.set_v2(f.to_u32(), p, fake2(f.to_u32(), p))? }
+        }
+    }
+    for url in j.own_trackers { t.trackers.push(btorrent.Tracker { url: url.clone() }) }
+    for i in 0..j.trackers { t.trackers.push(btorrent.Tracker { url: "http://tracker$i.torture.example/announce", tier: (i % j.tiers & 255).to_u8() }) }
+    for i in 0..j.web_seeds { t.web_seeds.push("http://seed$i.torture.example/") }
+    for i in 0..j.dht_nodes { t.dht_nodes.push(("node$i.torture.example", (6881 + i % 1024).to_u16())) }
+    for i in 0..j.similar { t.similar.push(fake1(i.to_u32() + 0x80000000)) }
+    for i in 0..j.collections { t.collections.push("torture-collection-$i") }
+    t.comment = repeated("c", j.comment)
+    t.created_by = repeated("b", j.creator)
+    t.created = std.sys.Clock.wall().ns / 1_000_000_000
+    t.write()?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let j = Job.read(args)?
+        let flaw = j.flaw()
+        if !flaw.is_empty() {
+            btorrent.tools.warn("$flaw\n")
+            return 1
+        }
+        let output = if j.output.is_empty() { "${j.name}.torrent" } else { j.output.clone() }
+        let torrent = j.make()?
+        if j.bad_names { spoil(mut torrent) }
+        let size = torrent.len()
+        let wrote = try std.sys.Fs.write(output, torrent)
+        if !wrote.is_ok() {
+            btorrent.tools.warn("could not open output: $output\n")
+            return 1
+        }
+        btorrent.tools.say("wrote $size bytes to $output\n")
+        0
+    } catch {
+        Ended { code, out, err } => {
+            btorrent.tools.warn(err)
+            btorrent.tools.say(out)
+            code
+        },
+        btorrent.tools.Stop { why } => {
+            btorrent.tools.warn("error: $why\n")
+            1
+        },
+        btorrent.Fault { category, code, message } => {
+            btorrent.tools.warn("error: ${btorrent.tools.what(btorrent.Fault { category: category.clone(), code, message: message.clone() })}\n")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { run(btorrent.tools.arguments()) }

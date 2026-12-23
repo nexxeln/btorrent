@@ -1,0 +1,184 @@
+/// Makes a torrent file of a file or folder.
+namespace btorrent.tools.make_torrent
+
+priv const USAGE: str = """
+usage: make_torrent FILE [OPTIONS]
+
+Generates a torrent file from the specified file
+or directory and writes it to standard out
+
+
+OPTIONS:
+-w url        adds a web seed to the torrent with
+              the specified url
+-t url        adds the specified tracker to the
+              torrent. For multiple trackers, specify more
+              -t options. Specify a dash character "-" as a tracker to indicate
+              the following trackers should be in a higher tier.
+-c comment    sets the comment to the specified string
+-C creator    sets the created-by field to the specified string
+-s bytes      specifies a piece size for the torrent
+              This has to be a power of 2, minimum 16kiB
+-l            Don't follow symlinks, instead encode them as
+              links in the torrent file
+-o file       specifies the output filename of the torrent file
+              If this is not specified, the torrent file is
+              printed to the standard out, except on windows
+              where the filename defaults to a.torrent
+-r file       add root certificate to the torrent, to verify
+              the HTTPS tracker
+-S info-hash  add a similar torrent by info-hash. The similar
+              torrent is expected to share some files with this one
+-L collection add a collection name to this torrent. Other torrents
+              in the same collection is expected to share files
+              with this one.
+-2            Only generate V2 metadata
+-T            Include file timestamps in the .torrent file.
+
+"""
+
+priv struct Job {
+    path: str
+    options: btorrent.CreateOptions = btorrent.CreateOptions {}
+    out: str = ""
+    certificate: str = ""
+    comment: str = ""
+    creator: str = "libtorrent"
+    web_seeds: Vec<str> = []
+    trackers: Vec<btorrent.Tracker> = []
+    collections: Vec<str> = []
+    similar: Vec<btorrent.Sha1Hash> = []
+}
+
+/// Reads the options. What it fails with comes before the usage text.
+priv fn Job.read(args: Vec<str>) -> Job fails { btorrent.tools.Stop } {
+    if args.len() < 2 { fail btorrent.tools.Stop { why: "" } }
+    let j = Job { path: args[1].clone() }
+    let size: i32 = 0
+    let tier: u8 = 0
+    let i: u64 = 2
+    while i < args.len() {
+        if !args[i].starts_with("-") { fail btorrent.tools.Stop { why: "" } }
+        let flag: u8 = if args[i].len() > 1 { args[i].byte(1) } else { 0 }
+        i += 1
+        match flag {
+            'l' => { j.options.links = true; continue },
+            '2' => { j.options.format = .V2; continue },
+            'T' => { j.options.times = true; continue },
+            _ => {},
+        }
+        if i >= args.len() { fail btorrent.tools.Stop { why: "" } }
+        let value = args[i]
+        i += 1
+        match flag {
+            'w' => j.web_seeds.push(value.clone()),
+            't' => { if value == "-" { tier += 1 } else { j.trackers.push(btorrent.Tracker { url: value.clone(), tier }) } },
+            's' => { size = btorrent.tools.atoi(value) },
+            'o' => { j.out = value.clone() },
+            'C' => { j.creator = value.clone() },
+            'c' => { j.comment = value.clone() },
+            'r' => { j.certificate = value.clone() },
+            'L' => j.collections.push(value.clone()),
+            'S' => {
+                if value.len() != 40 { fail btorrent.tools.Stop { why: "invalid info-hash for -S. Expected 40 hex characters\n" } }
+                let .Some(h) = btorrent.codec.from_hex(value) else { fail btorrent.tools.Stop { why: "invalid info-hash for -S\n" } }
+                if btorrent.Sha1Hash.read(h) is .Some(x) { j.similar.push(x) }
+            },
+            _ => fail btorrent.tools.Stop { why: "" },
+        }
+    }
+    // A size below zero is one libtorrent refuses as well.
+    j.options.piece_length = if size < 0 { 3 } else { size.to_u32() }
+    j
+}
+
+/// Whether a file or folder goes into the torrent: everything whose name does not start with a dot.
+priv fn wanted(path: str) -> bool needs { std.sys.Stdio } {
+    let parts = path.split("/")
+    if parts[parts.len() - 1].starts_with(".") { return false }
+    btorrent.tools.warn("$path\n")
+    true
+}
+
+/// Shows each piece as it is done, until `last` of them are.
+priv fn show_pieces(p: btorrent.CreateProgress, size: u64, last: u64, over: std.sync.Atomic<bool>) needs { std.sys.Stdio, std.sys.Clock } {
+    let shown: u64 = 0
+    loop {
+        let ended = over.load(.Acquire)
+        let done = p.done() / size
+        if ended && p.done() == p.total() { done = last }
+        while shown < done && shown < last {
+            btorrent.tools.warn("\r$shown/$last")
+            shown += 1
+        }
+        if ended { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn hash(mut t: btorrent.NewTorrent, base: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { btorrent.Error } {
+    let p = btorrent.CreateProgress.new()
+    let over = std.sync.Atomic.new(false)
+    let size = t.layout.piece_length.to_u64()
+    let last = t.layout.pieces().to_u64()
+    let r = scope {
+        let shower = fork { show_pieces(p, size, last, over) }
+        let r = try t.hash_files(base, 0, p)
+        over.store(true, .Release)
+        shower.join_ok()
+        r
+    }
+    r?
+}
+
+priv fn make(j: Job) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { btorrent.Error, btorrent.Fault, btorrent.tools.Stop } {
+    let path = if j.path.starts_with("/") { j.path.clone() } else { "${try { std.sys.Fs.resolve(".")? } catch { e => fail btorrent.Fault.system(e) }}/${j.path}" }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let _ = wanted(path)
+        fail btorrent.tools.Stop { why: "no files specified.\n" }
+    }
+    let files = try { btorrent.list_files(path, btorrent.ListOptions { links: j.options.links }, { f => wanted(f) })? } catch { _ => [] }
+    if files.is_empty() { fail btorrent.tools.Stop { why: "no files specified.\n" } }
+    let t = btorrent.NewTorrent.new(files, j.options)?
+    for x in j.trackers { t.trackers.push(x.clone()) }
+    for x in j.web_seeds { t.web_seeds.push(x.clone()) }
+    for x in j.collections { t.collections.push(x.clone()) }
+    for x in j.similar { t.similar.push(x) }
+    let end = path.len()
+    if path.ends_with("/") { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    hash(mut t, path[..end].clone())?
+    btorrent.tools.warn("\n")
+    t.created_by = j.creator.clone()
+    t.comment = j.comment.clone()
+    t.created = std.sys.Clock.wall().ns / 1_000_000_000
+    if !j.certificate.is_empty() { t.ssl_cert = std.text.from_utf8(btorrent.tools.slurp(j.certificate)?) ?? "" }
+    t.write()?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let j = try { Job.read(args)? } catch { e => {
+        btorrent.tools.warn("${e.why}$USAGE")
+        return 1
+    } }
+    try {
+        let torrent = make(j)?
+        if j.out.is_empty() { let _ = try std.sys.Stdio.write_out(torrent) } else { btorrent.tools.spill(j.out, torrent)? }
+        0
+    } catch {
+        btorrent.tools.Stop { why } => {
+            btorrent.tools.warn(if why.ends_with("\n") { why.clone() } else { "ERROR: $why\n" })
+            1
+        },
+        btorrent.Fault { category, code, message } => {
+            btorrent.tools.warn("ERROR: ${btorrent.tools.what(btorrent.Fault { category: category.clone(), code, message: message.clone() })}\n")
+            1
+        },
+        btorrent.Error { message, fault, .. } => {
+            btorrent.tools.warn("ERROR: ${match fault { .Some(f) => btorrent.tools.what(f), .None => message.clone() }}\n")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks } { run(btorrent.tools.arguments()) } }
