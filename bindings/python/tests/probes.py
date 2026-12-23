@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -914,6 +915,7 @@ SURE = {
     "file_progress_alert": "files", "piece_availability_alert": "piece_availability", "torrent_deleted_alert": "info_hash info_hashes",
     "torrent_removed_alert": "info_hash info_hashes", "url_seed_alert": "error", "tracker_error_alert": "error times_in_row version",
     "tracker_announce_alert": "event version", "add_torrent_alert": "error", "torrent_delete_failed_alert": "error info_hash info_hashes", "torrent_conflict_alert": "handle",
+    "invalid_request_alert": "request handle", "peer_error_alert": "error op handle", "peer_ban_alert": "handle",
 }
 CALLS = {"url_seed_alert": "server_url error_message", "tracker_error_alert": "tracker_url", "tracker_announce_alert": "tracker_url"}
 EXPECTED = (
@@ -1046,6 +1048,125 @@ def conflict(folder):
         note("torrent_conflict_alert", lambda: h.status().errc.value(), "error of %d" % i)
 
 
+class Crook:
+    """A peer that does what no real one would."""
+
+    def __init__(self, session, info_hash, name):
+        self.s = socket.create_connection(("127.0.0.1", session.listen_port()), 5)
+        self.s.settimeout(0.05)
+        self.came = b""
+        self.s.sendall(b"\x13BitTorrent protocol" + bytes(7) + b"\x04" + info_hash + name.ljust(20, b"-"))
+        self.shaken = False
+        self.asked = []
+
+    def tell(self, kind, *numbers, tail=b""):
+        body = bytes([kind]) + b"".join(n.to_bytes(4, "big") for n in numbers) + tail
+        self.s.sendall(len(body).to_bytes(4, "big") + body)
+
+    def hear(self):
+        """Notes the blocks the session asks for."""
+        try:
+            self.came += self.s.recv(65536)
+        except OSError:
+            pass
+        if not self.shaken and len(self.came) >= 68:
+            self.shaken, self.came = True, self.came[68:]
+        while self.shaken and len(self.came) >= 4 and len(self.came) >= 4 + int.from_bytes(self.came[:4], "big"):
+            size = int.from_bytes(self.came[:4], "big")
+            body, self.came = self.came[4 : 4 + size], self.came[4 + size :]
+            if body[:1] == b"\x06":
+                self.asked.append(tuple(int.from_bytes(body[i : i + 4], "big") for i in (1, 5, 9)))
+        return self.asked
+
+
+def crooked(folder):
+    """What a session tells of peers that send nothing, send nonsense and ask for what is not there."""
+    # One piece of two blocks, so that a single peer is asked for all of it.
+    data = b"".join(hash_of(i) for i in range(4096))[:32768]
+    info = {b"name": b"bent.bin", b"piece length": 32768, b"length": len(data), b"pieces": b"".join(hashlib.sha1(data[i : i + 32768]).digest() for i in range(0, len(data), 32768))}
+    mask = lt.alert_category.all & ~(lt.alert_category.session_log | lt.alert_category.torrent_log | lt.alert_category.peer_log | lt.alert_category.picker_log | lt.alert_category.dht_log)
+    s = lt.session(dict(QUIET, alert_mask=mask, enable_outgoing_utp=False, enable_incoming_utp=False, allow_multiple_connections_per_ip=True, piece_timeout=1, request_timeout=1))
+    a = lt.load_torrent_buffer(lt.bencode({b"info": info}))
+    a.save_path, a.flags = os.path.join(folder, "bent"), lt.torrent_flags.apply_ip_filter
+    h = s.add_torrent(a)
+    until(lambda: str(h.status().state) == "downloading")
+    digest = hashlib.sha1(lt.bencode(info)).digest()
+
+    def look(names, had):
+        for a in s.pop_alerts():
+            name = type(a).__name__
+            if name in names and name not in had:
+                start = len(OUT)
+                ask_alert(a)
+                had[name] = OUT[start:]
+                del OUT[start:]
+        return len(had) == len(names)
+
+    def sees(names, step):
+        had = {}
+        until(lambda: step() and False or look(names, had), 15)
+        return had
+
+    def compare(name, step):
+        had = sees([name], step)
+        note(name, lambda: name in had)
+        OUT.extend(had.get(name, []))
+
+    def ready(name):
+        p = Crook(s, digest, name)
+        p.tell(14)
+        p.tell(1)
+        until(lambda: p.hear())
+        return p
+
+    # Asks for a piece that is not there, before it says that it wants anything.
+    p = Crook(s, digest, b"-XX0001-asks")
+    until(lambda: p.hear() or p.shaken)
+    p.tell(6, 0, 16384, 16384)
+    compare("invalid_request_alert", p.hear)
+    p.s.close()
+    # Takes requests and never answers.
+    p = ready(b"-XX0001-waits")
+    had = sees(["peer_snubbed_alert", "block_timeout_alert"], p.hear)
+    OUT.extend(had.get("peer_snubbed_alert", []))
+    # Only whether it came, and not what it says, while btorrent never posts it. The same goes for unwanted_block_alert.
+    note("block_timeout_alert", lambda: "block_timeout_alert" in had)
+    p.s.close()
+    # A piece without a byte.
+    p = ready(b"-XX0001-empty")
+    p.tell(7, *p.asked[0][:2])
+    note("empty_piece", lambda: "peer_error_alert" in sees(["peer_error_alert"], p.hear))
+    p.s.close()
+    # A message that is not one.
+    p = Crook(s, digest, b"-XX0001-bent")
+    until(lambda: p.hear() or p.shaken)
+    p.tell(6, 1)
+    compare("peer_error_alert", p.hear)
+    p.s.close()
+    # Data that is wrong, for all it is asked.
+    p = ready(b"-XX0001-lies")
+    done = []
+
+    def lie():
+        for block in p.hear():
+            if block not in done:
+                done.append(block)
+                try:
+                    p.tell(7, *block[:2], tail=b"x" * block[2])
+                except OSError:
+                    pass
+
+    compare("peer_ban_alert", lie)
+    p.s.close()
+    # A block nobody asked for, from a peer that lets us have none.
+    p = Crook(s, digest, b"-XX0001-gives")
+    p.tell(14)
+    until(lambda: p.hear() or p.shaken)
+    p.tell(7, 0, 16384, tail=data[16384:])
+    note("unwanted_block_alert", lambda: "unwanted_block_alert" in sees(["unwanted_block_alert"], p.hear))
+    p.s.close()
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) == 2 else ""
     if what not in ("record", "check", "names"):
@@ -1054,7 +1175,7 @@ def main():
     folder = tempfile.mkdtemp()
     HIDE[folder] = "FOLDER"
     try:
-        for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder), lambda: swarm(folder), lambda: conflict(folder)):
+        for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder), lambda: swarm(folder), lambda: crooked(folder), lambda: conflict(folder)):
             part()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
