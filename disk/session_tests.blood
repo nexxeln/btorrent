@@ -421,3 +421,129 @@ test "upload mode that the caller turns on while the disk is full stays on when 
         assert st.state == .Downloading && st.flags.upload_mode && st.num_pieces < st.pieces.len()
     }
 }
+
+/// Eight files, of which the first two are a piece each and the others share the last. Answers their torrent.
+priv fn eight_files(dir: str) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "t"))?
+    let (data, files): (Vec<u8>, Vec<FileEntry>) = ([], [])
+    let sizes: [u64; 8] = [0x40000, 0x40000, 4300, 0, 400, 4300, 6, 4]
+    for i in 0u64..8 {
+        let one: Vec<u8> = []
+        for k in 0..sizes[i] { one.push((k * 7 + k / 253 + i * 13).to_u8()) }
+        std.sys.Fs.write(std.path.join(dir, "t/$i"), one)?
+        files.push(FileEntry { path: "t/$i", size: sizes[i], offset: 0 })
+        data.append_copy(one)
+    }
+    let made = NewTorrent.new(files, CreateOptions { format: .V1, piece_length: 0x40000 })?
+    for piece in 0..made.layout.pieces() {
+        let at = piece.to_u64() * 0x40000
+        let h = made.hash_piece(piece, data.view_of()[at..at + made.layout.piece_size(piece).to_u64()])
+        made.set_piece(piece, h)?
+    }
+    AddTorrent.from_torrent(made.write()?, dir)?
+}
+
+/// Adds the torrent to a session, waits until its files were checked and answers its status.
+priv fn checked(p: AddTorrent) -> TorrentStatus needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let (s, lanes) = start(alone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p.clone())?.torrent
+        let _ = until(mut s, "torrent_checked")?
+        s.status(t)?
+    }
+}
+
+test "a torrent whose skipped file has pieces of its own is finished without it, and needs no part file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-skipped")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = eight_files(dir.path())?
+        assert checked(p)?.state == .Seeding
+        p.file_priorities = [Priority.NORMAL, Priority.SKIP]
+        for there in [true, false] {
+            if !there { std.sys.Fs.remove(dir.join("t/1"))? }
+            let st = checked(p)?
+            assert st.state is .Finished | .Seeding && st.num_pieces == if there { 3 } else { 2 }
+        }
+        let .Some(hash) = p.info_hash else { assert false; return }
+        assert !std.sys.Fs.exists(dir.join(".${hash.best().hex()}.parts"))? && !std.sys.Fs.exists(dir.join("t/1"))?
+    }
+}
+
+test "a torrent misses the piece that a skipped file without a part file shares" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-shared")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = eight_files(dir.path())?
+        p.file_priorities = [Priority.NORMAL, Priority.NORMAL, Priority.SKIP]
+        std.sys.Fs.remove(dir.join("t/2"))?
+        let st = checked(p)?
+        assert st.state == .Downloading && st.num_pieces == 2 && st.pieces.len() == 3 && !st.pieces.has(2)
+    }
+}
+
+test "checking leaves a file that is too long as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-longer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = one_file(dir.path(), 9)?
+        let size = std.sys.Fs.stat(dir.join("temporary"))?.len + 100
+        std.sys.Fs.write(dir.join("temporary"), Vec.filled(size, 0u8))?
+        assert checked(p)?.num_pieces == 0
+        assert std.sys.Fs.stat(dir.join("temporary"))?.len == size
+    }
+}
+
+test "checking a torrent again finds the one piece that changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-again")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = one_file(dir.path(), 9)?
+        let config = alone()
+        config.settings.checking_mem_usage = 1
+        let (s, lanes) = start(move config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(t)?.state == .Seeding
+            let bytes = std.sys.Fs.read(dir.join("temporary"))?
+            for i in 0u64..4 { bytes[i] = '0' }
+            std.sys.Fs.write(dir.join("temporary"), bytes)?
+            s.recheck(t)?
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            let st = s.status(t)?
+            assert st.state == .Downloading && st.num_pieces == st.pieces.len().to_u32() - 1 && !st.pieces.has(0)
+        }
+    }
+}
+
+test "a torrent that was stopped before it started is never checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-stopped")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = one_file(dir.path(), 9)?
+        p.flags.auto_managed = false
+        p.flags.paused = true
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            for _ in 0u32..10 {
+                for a in s.wait_alerts(50_000_000)? { assert !(a.alert is .TorrentChecked { .. }) }
+            }
+            let st = s.status(t)?
+            assert st.state is .CheckingResumeData | .CheckingFiles && st.flags.paused && !st.flags.auto_managed && st.num_pieces == 0
+        }
+    }
+}
