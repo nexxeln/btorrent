@@ -12,15 +12,18 @@ priv const STRIP: u32 = 262144
 priv const STRETCH: u64 = 4194304
 
 /// How far the last check is. Any task may read it, or stop the check.
-pub struct Progress { priv done: Atomic<u64>, priv good: Atomic<u64>, priv stop: Atomic<bool>, priv running: Atomic<bool> }
+pub struct Progress { priv done: Atomic<u64>, priv good: Atomic<u64>, priv stop: Atomic<bool>, priv running: Atomic<bool>, priv held: Atomic<bool> }
 
-priv fn no_progress() -> Progress { Progress { done: Atomic.new(0), good: Atomic.new(0), stop: Atomic.new(false), running: Atomic.new(false) } }
+priv fn no_progress() -> Progress { Progress { done: Atomic.new(0), good: Atomic.new(0), stop: Atomic.new(false), running: Atomic.new(false), held: Atomic.new(false) } }
 /// Pieces looked at.
 pub fn Progress.done(p: Progress) -> u64 { p.done.load(.Relaxed) }
 /// Pieces that passed.
 pub fn Progress.good(p: Progress) -> u64 { p.good.load(.Relaxed) }
 /// Whether a check goes on now.
 pub fn Progress.is_running(p: Progress) -> bool { p.running.load(.Acquire) }
+/// While it is on, no check begins, and one that goes on ends once the pieces it has begun are looked at.
+pub fn Progress.hold(p: Progress, on: bool) { p.held.store(on, .Release) }
+priv fn is_held(p: Progress) -> bool { p.held.load(.Acquire) }
 /// Ends the check soon. Pieces it did not reach count as missing.
 pub fn Progress.stop(p: Progress) { stop_check(p) }
 
@@ -41,26 +44,32 @@ priv fn start_over(p: Progress) {
 /// matches the root.
 pub fn check(s: Store, m: btorrent.Metainfo, workers: u64) -> Option<Failure> needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
     let found: Vec<Layer> = []
-    check_and_learn(s, m, workers, mut found)
+    let _ = s.progress.held.swap(false, .AcqRel)
+    check_and_learn(s, m, workers, 0, mut found).failure
 }
+
+/// How a check ended. `next` is the piece to go on from when it was held.
+priv struct Looked { failure: Option<Failure> = .None, next: Option<u32> = .None }
 
 /// The hashes of all pieces of one file, which its root proves.
 @derive(Eq)
 pub struct Layer { pub file: u32, pub hashes: Vec<btorrent.Sha256Hash> }
 
-/// Like [[check]]. Adds the piece hashes to `found` that `m` lacks and that whole files gave away.
-pub fn check_and_learn(s: Store, m: btorrent.Metainfo, workers: u64, mut found: Vec<Layer>) -> Option<Failure> needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
-    for i in 0..s.layout.pieces() { s.forget(i) }
+/// Like [[check]], for the pieces from `from` on. Adds the piece hashes to `found` that `m` lacks and that
+/// whole files gave away.
+priv fn check_and_learn(s: Store, m: btorrent.Metainfo, workers: u64, from: u32, mut found: Vec<Layer>) -> Looked needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    for i in from..s.layout.pieces() { s.forget(i) }
     start_over(s.progress)
+    count(s.progress.done, from.to_u64())
     s.progress.running.store(true, .Release)
-    let failure = look_at_all(s, m, workers, mut found)
+    let end = look_at_all(s, m, workers, from.to_u64(), mut found)
     s.progress.running.store(false, .Release)
-    failure
+    end
 }
 
-priv fn look_at_all(s: Store, m: btorrent.Metainfo, workers: u64, mut found: Vec<Layer>) -> Option<Failure> needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+priv fn look_at_all(s: Store, m: btorrent.Metainfo, workers: u64, start: u64, mut found: Vec<Layer>) -> Looked needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
     let pieces = s.layout.pieces().to_u64()
-    let next = Atomic.new(0u64)
+    let next = Atomic.new(start)
     let absent = bits(s.layout.files.len())
     let wide = m.pieces_at is .Some(_) && !has_v2(s) && s.layout.piece_length >= 16384 && s.layout.piece_length % 64 == 0
     let run = std.num.max(if wide { 8 } else { 1 }, STRETCH / s.layout.piece_length.to_u64())
@@ -69,7 +78,7 @@ priv fn look_at_all(s: Store, m: btorrent.Metainfo, workers: u64, mut found: Vec
     let roots: Mutex<Vec<Vec<btorrent.Sha256Hash>>> = Mutex.new([Vec.filled(pieces_of(s, f), btorrent.Sha256Hash.zero()) for f in unknown])
     std.tasks.parallel_for(std.num.max(workers, 1), |_| {
         let w = Desk.new()
-        while !is_stopped(s.progress) {
+        while !is_stopped(s.progress) && !is_held(s.progress) {
             let from = next.fetch_add(run, .Relaxed)
             if from >= pieces { break }
             let i = from
@@ -108,14 +117,17 @@ priv fn look_at_all(s: Store, m: btorrent.Metainfo, workers: u64, mut found: Vec
     })
     let failure = Mutex.into_inner(move first)
     let all = Mutex.into_inner(move roots)
-    if failure.is_some() { return failure }
+    if failure.is_some() { return Looked { failure } }
+    let reached = next.load(.Relaxed)
+    // The hashes of files without piece hashes are only good together, so those files are read again.
+    if reached < pieces && !is_stopped(s.progress) { return Looked { next: .Some(if unknown.is_empty() { reached.to_u32() } else { 0 }) } }
     for n in 0..unknown.len() {
         if all[n].contains(btorrent.Sha256Hash.zero()) { continue }
         let filler = btorrent.codec.merkle.pad((s.layout.piece_length / btorrent.BLOCK).trailing_zeros())
         let root = btorrent.codec.merkle.root(all[n], btorrent.codec.merkle.width(all[n].len()), filler)
         if s.layout.files[unknown[n]].root != .Some(root) {
             // With v1 hashes every piece of the file has passed, so it is the root that is wrong.
-            if m.pieces_at is .Some(_) { return .Some(refused(.TorrentInconsistentHashes, .CheckResume, .None)) }
+            if m.pieces_at is .Some(_) { return Looked { failure: .Some(refused(.TorrentInconsistentHashes, .CheckResume, .None)) } }
             continue
         }
         let from = s.layout.files[unknown[n]].offset / s.layout.piece_length.to_u64()
@@ -126,7 +138,7 @@ priv fn look_at_all(s: Store, m: btorrent.Metainfo, workers: u64, mut found: Vec
         }
         found.push(Layer { file: unknown[n], hashes: all[n].clone() })
     }
-    .None
+    Looked {}
 }
 
 priv fn pieces_of(s: Store, file: u32) -> u64 { (s.layout.files[file].size + s.layout.piece_length.to_u64() - 1) / s.layout.piece_length.to_u64() }

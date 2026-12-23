@@ -96,22 +96,63 @@ fn Session.load(mut s: Session, i: u64, all: bool) needs { std.sys.Clock, std.sy
         let blocks = (m.layout.piece_size(p.piece).to_u64() + BLOCK.to_u64() - 1) / BLOCK.to_u64()
         if p.blocks.len() >= blocks && p.blocks.count() >= blocks { whole.push(p.piece) }
     }
-    let resume = btorrent.disk.Resume {
-        have: if known && !seed { .Some(t.done.clone()) } else { .None }, seed, whole, trust: s.config.settings.no_recheck_incomplete_resume
-        links: if all || blind { [] } else { s.shared_files(i) }
+    let resume = if all { btorrent.disk.Resume {} } else {
+        btorrent.disk.Resume {
+            have: if known && !seed { .Some(t.done.clone()) } else { .None }, seed, whole, trust: s.config.settings.no_recheck_incomplete_resume
+            links: if blind { [] } else { s.shared_files(i) }
+        }
     }
     let tasks = std.num.max(s.config.settings.hashing_threads, 1).to_u64()
     let torrent = t.id
+    let paused = s.is_still(i)
+    if s.torrents[i].waits is .Some(from) {
+        s.torrents[i].waits = .None
+        s.torrents[i].checked_from = from
+        s.torrents[i].loading = true
+        s.torrents[i].checked = .Some((from, s.torrents[i].done.clone()))
+        s.fabric.with({ f => f.hold_check(torrent, paused) })
+        s.send_job(torrent, .Check { metainfo: move metainfo, tasks, from })
+        return
+    }
     s.torrents[i].flags.seed_mode = seed
     if blind {
         if !seed { s.fabric.with({ f => f.vouch(torrent, s.torrents[i].done) }) }
         s.ready(i, s.torrents[i].done.clone(), seed)
         return
     }
+    s.torrents[i].checked_from = 0
     s.torrents[i].loading = true
     if all { s.torrents[i].checked = .Some((0, Bitfield.new(m.layout.pieces().to_u64()))) }
-    s.enter(i, if all { .CheckingFiles } else { .CheckingResumeData })
-    s.send_job(torrent, if all { .Check { metainfo: move metainfo, tasks } } else { .Load { resume, metainfo: move metainfo, tasks } })
+    s.enter(i, .CheckingResumeData)
+    s.fabric.with({ f => f.hold_check(torrent, paused) })
+    s.send_job(torrent, .Load { resume, metainfo: move metainfo, tasks })
+}
+
+/// Says which pieces are here from `from` on, and which files they complete. libtorrent says so as it
+/// finds them.
+priv fn Session.tell_pieces(mut s: Session, i: u64, from: u32, pieces: Bitfield) {
+    let torrent = s.torrents[i].id
+    let .Some(m) = s.torrents[i].metainfo else { return }
+    let size = m.layout.piece_length.to_u64()
+    let ends: Vec<(u32, u32)> = []
+    let missing: Vec<u32> = [0]
+    for p in 0..pieces.len() { missing.push(missing[p] + if pieces.has(p) { 0 } else { 1 }) }
+    for f in 0..m.layout.files.len() {
+        let x = m.layout.files[f]
+        if x.pad || x.size == 0 { continue }
+        let (first, last) = (x.offset / size, (x.offset + x.size - 1) / size)
+        if last >= from.to_u64() && last < pieces.len() && missing[last + 1] == missing[first] { ends.push((last.to_u32(), f.to_u32())) }
+    }
+    ends.sort()
+    let at: u64 = 0
+    for p in from..pieces.len().to_u32() {
+        if !pieces.has(p.to_u64()) { continue }
+        s.alerts.post_one_of_many(.PieceFinished { torrent, piece: p })
+        while at < ends.len() && ends[at].0 <= p {
+            s.alerts.post_one_of_many(.FileCompleted { torrent, file: ends[at].1 })
+            at += 1
+        }
+    }
 }
 
 /// Gives the torrent to the lanes with these pieces, or with all of them for an `unproven` seed.
@@ -127,6 +168,16 @@ priv fn Session.ready(mut s: Session, i: u64, pieces: Bitfield, unproven: bool) 
     }
     s.torrents[i].home = true
     s.begin(i)
+}
+
+/// Says that a torrent is paused, if that had to wait for the disk.
+fn Session.hush(mut s: Session, i: u64) {
+    if !std.mem.replace(mut s.torrents[i].hushes, false) { return }
+    let torrent = s.torrents[i].id
+    if s.torrents[i].home { s.send_job(torrent, .Release) }
+    s.alerts.post(.TorrentPaused { torrent })
+    // Lanes that still have peers of it have none of its files.
+    for x in mut s.leaving { if x.torrent == torrent { x.quiet = true } }
 }
 
 /// Notes a piece of an unproven seed that matched its hash.
@@ -154,20 +205,23 @@ fn Session.heed_disk(mut s: Session, r: btorrent.disk.Report, now: u64) needs { 
     }
     match r.kind {
         .Load | .Check => {
-            if s.is_leaving(torrent) {
-                s.let_go(torrent)
+            let mine = if s.spot(torrent) is .Some(i) { s.torrents[i].loading } else { false }
+            if !mine {
+                if s.is_leaving(torrent) { s.let_go(torrent) }
                 return
             }
             let .Some(i) = s.spot(torrent) else { return }
             s.torrents[i].loading = false
             s.torrents[i].checked = .None
             match r.done {
-                .Loaded { pieces, checked, oversized, unproven, layers, rejected, failure } => {
+                .Loaded { pieces, checked, oversized, unproven, layers, rejected, failure, next } => {
                     if rejected is .Some(f) {
                         s.alerts.post(.FastresumeRejected { torrent, path: s.failed_path(torrent, f), operation: f.operation, error: f.fault.clone() })
                     }
                     if checked { s.enter(i, .CheckingFiles) }
                     if checked && pieces.count() > 0 { s.torrents[i].unsaved.progress = true }
+                    let from = s.torrents[i].checked_from
+                    if !unproven { s.tell_pieces(i, if next is .Some(n) && n < from { pieces.len().to_u32() } else { from }, pieces) }
                     if !oversized.is_empty() { s.alerts.post(.OversizedFile { torrent }) }
                     if !layers.is_empty() { s.torrents[i].learn(layers) }
                     if failure is .Some(f) {
@@ -175,7 +229,19 @@ fn Session.heed_disk(mut s: Session, r: btorrent.disk.Report, now: u64) needs { 
                         s.disk_failed(i, f)
                         return
                     }
+                    let goes_on = next
+                    // Resume data that knows only the first pieces comes from a check that was not over.
+                    if r.kind == .Load && !checked && !unproven && s.torrents[i].origin.have_pieces is .Some(have) && have.len() < pieces.len() { goes_on = .Some(have.len().to_u32()) }
+                    if goes_on is .Some(n) {
+                        s.torrents[i].done = pieces.clone()
+                        s.torrents[i].origin.have_pieces = .Some(pieces.clone())
+                        s.torrents[i].waits = .Some(n)
+                        s.enter(i, .CheckingFiles)
+                        s.hush(i)
+                        return
+                    }
                     s.ready(i, pieces, unproven)
+                    s.hush(i)
                     for l in layers { s.teach(i, l.file.to_u64(), now) }
                 },
                 .Failed { failure } => s.disk_failed(i, failure),
@@ -228,6 +294,7 @@ fn Session.heed_disk(mut s: Session, r: btorrent.disk.Report, now: u64) needs { 
                 },
                 _ => if why is .Resume { info } { s.give_resume_data(i, info) } else { s.alerts.post(.CacheFlushed { torrent }) },
             }
+            if !s.torrents[i].loading && !s.torrents[i].flushes.any({ f => f is .Resume { .. } }) { s.hush(i) }
         },
         .Delete => {
             s.close_files(torrent)
@@ -239,6 +306,7 @@ fn Session.heed_disk(mut s: Session, r: btorrent.disk.Report, now: u64) needs { 
                     .Failed { failure } => s.alerts.answer(.TorrentDeleteFailed { torrent, info_hash, error: failure.fault.clone() }),
                     _ => s.alerts.answer(.TorrentDeleted { torrent, info_hash }),
                 }
+                s.alerts.answer(.TorrentRemoved { torrent, info_hash })
                 s.alerts.label(torrent, name, info_hash)
                 return
             }
@@ -313,6 +381,8 @@ pub fn Session.recheck(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails
     s.torrents[i].recheck = true
     s.torrents[i].flags.seed_mode = false
     s.torrents[i].unsaved.config = true
+    s.torrents[i].waits = .None
+    s.enter(i, .CheckingResumeData)
     let _ = s.withdraw(i, Leaving { torrent: id, name: s.torrents[i].name.clone(), hash: s.torrents[i].hash, lanes: 0, removed: false, delete: .Nothing, quiet: true })
 }
 
