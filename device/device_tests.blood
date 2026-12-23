@@ -1,0 +1,207 @@
+namespace btorrent.device
+
+/// Why binding to `interface` failed.
+priv fn refusal(fd: std.os.Fd, interface: str) -> std.sys.IoKind needs { Device } {
+    try { Device.bind_to(fd, interface)?; std.sys.IoKind.Exists } catch { std.sys.IoError { kind, .. } => kind }
+}
+
+priv fn port(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    .localhost(std.sys.Net.local_port(fd)?)
+}
+
+test "a UDP or TCP socket is bound to an interface and says so" {
+    provide { std.sys.Net.Live, System } {
+        for family in [std.sys.IpFamily.V4, .V6] {
+            for kind in [std.sys.SockKind.Datagram, .Stream] {
+                let fd = std.sys.Net.socket(family, kind)?
+                defer std.sys.Net.close_quiet(move fd)
+                assert Device.bound_to(fd)? == ""
+                Device.bind_to(fd, "lo")?
+                assert Device.bound_to(fd)? == "lo"
+            }
+        }
+    }
+}
+
+test "without the system calls binding fails and datagrams still move" {
+    provide { std.sys.Net.Live, Device.None } {
+        let a = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(a)?)
+        let bound = try { Device.bind_to(a, "lo")?; true } catch { std.sys.IoError { .. } => false }
+        assert !bound
+        assert !Device.coalesce(a, true)
+        assert Device.send_segments(a, to, b"aabbc", 2)? == 5
+        let into: [u8; 100] = [0; 100]
+        let got = Device.receive_segments(a, mut into)?
+        assert got == Received { from: to, len: 2, segment: 2 }
+        assert std.slice.eq(into[0..2], b"aa")
+        let packets: [Packet; 4] = [Packet { peer: to, start: 0, len: 0 }; 4]
+        assert Device.receive_batch(a, mut into, mut packets)? == 1
+        assert packets[0] == Packet { peer: to, start: 0, len: 2 }
+        assert std.slice.eq(into[0..2], b"bb")
+    }
+}
+
+test "binding to a missing interface or a bad name fails and leaves nothing bound" {
+    provide { std.sys.Net.Live, System } {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert refusal(fd, "nosuch0") == .Other { code: 19 }
+        assert refusal(fd, "") == .Invalid
+        assert refusal(fd, "lo\0x") == .Invalid
+        assert refusal(fd, "a-name-of-16-chr") == .Other { code: 19 }
+        assert Device.bound_to(fd)? == ""
+    }
+}
+
+test "segments sent in one call arrive joined or one by one" {
+    provide { std.sys.Net.Live, System } {
+        let a = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move b)
+        let data: [u8; 5000] = [0; 5000]
+        for i in 0..5000 { data[i] = (i % 251).to_u8() }
+        let into: [u8; 65535] = [0; 65535]
+
+        assert Device.send_segments(a, port(b)?, data, 1452)? == 5000
+        for len in [1452u64, 1452, 1452, 644] {
+            let got = Device.receive_segments(b, mut into)?
+            assert got == Received { from: port(a)?, len, segment: len.to_u32() }
+        }
+        assert std.slice.eq(into[0..644], data[4356..5000])
+
+        assert Device.coalesce(b, true)
+        assert Device.send_segments(a, port(b)?, data, 1452)? == 5000
+        let got = Device.receive_segments(b, mut into)?
+        assert got == Received { from: port(a)?, len: 5000, segment: 1452 }
+        assert std.slice.eq(into[0..5000], data)
+
+        assert Device.send_segments(a, port(b)?, data[0..100], 1452)? == 100
+        assert Device.receive_segments(b, mut into)? == Received { from: port(a)?, len: 100, segment: 100 }
+    }
+}
+
+test "sending and receiving say whether to wait, shrink or give up" {
+    provide { std.sys.Net.Live, System } {
+        let a = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let into: [u8; 65535] = [0; 65535]
+        let empty = try { Device.receive_segments(a, mut into)?; std.sys.IoKind.Exists } catch { std.sys.IoError { kind, .. } => kind }
+        assert empty == .WouldBlock
+        let many = try { Device.send_segments(a, port(a)?, into[0..65], 1)?; std.sys.IoKind.Exists } catch { std.sys.IoError { kind, .. } => kind }
+        assert many == .Other { code: std.os.EMSGSIZE }
+        let zero = try { Device.send_segments(a, port(a)?, into[0..65], 0)?; std.sys.IoKind.Exists } catch { std.sys.IoError { kind, .. } => kind }
+        assert zero == .Invalid
+        assert Device.send_segments(a, port(a)?, into[0..64], 1)? == 64
+        for _ in 0..64 { assert Device.receive_segments(a, mut into)?.len == 1 }
+        assert Device.send_segments(a, port(a)?, into[0..100], 100)? == 100
+        let small = try { Device.receive_segments(a, mut into[0..99])?; std.sys.IoKind.Exists } catch { std.sys.IoError { kind, .. } => kind }
+        assert small == .Other { code: std.os.EMSGSIZE }
+    }
+}
+
+test "a batch carries packets for several peers and keeps their bounds" {
+    provide { std.sys.Net.Live, System } {
+        let a = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move b)
+        let packets = [
+            Packet { peer: port(b)?, start: 0, len: 3 },
+            Packet { peer: port(a)?, start: 3, len: 2 },
+            Packet { peer: port(b)?, start: 5, len: 0 },
+            Packet { peer: port(b)?, start: 5, len: 200 },
+        ]
+        let data: [u8; 205] = [7; 205]
+        let _ = std.slice.copy_bytes(mut data, b"abcde")
+        assert Device.send_batch(a, data, packets)? == 4
+        let into: [u8; 800] = [0; 800]
+        let got: [Packet; 8] = [Packet { peer: .localhost(0), start: 0, len: 9 }; 8]
+        assert Device.receive_batch(b, mut into, mut got)? == 3
+        let from = port(a)?
+        assert got[0] == Packet { peer: from, start: 0, len: 3 }
+        assert std.slice.eq(into[0..3], b"abc")
+        assert got[1] == Packet { peer: from, start: 100, len: 0 }
+        // 200 bytes don't fit the 100 each packet has here.
+        assert got[2] == Packet { peer: from, start: 200, len: 0 }
+        assert Device.receive_batch(a, mut into, mut got)? == 1
+        assert std.slice.eq(into[0..2], b"de")
+    }
+}
+
+test "an IPv4 sender looks like one on a socket for both families" {
+    provide { std.sys.Net.Live, System } {
+        let both = std.sys.Net.socket(.V6, .Datagram)?
+        defer std.sys.Net.close_quiet(move both)
+        Device.only_v6(both, false)?
+        std.sys.Net.bind(both, .unspecified_v6(0))?
+        let a = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        assert Device.send_segments(a, port(both)?, b"x", 1)? == 1
+        let into: [u8; 100] = [0; 100]
+        assert Device.receive_segments(both, mut into)?.from == port(a)?
+    }
+}
+
+test "the loopback interface is listed with its address, mask and flags" {
+    provide { std.sys.Net.Live, System } {
+        let all = Device.interfaces()?
+        let i = all.find_index { x => x.address == .V4(std.sys.Ipv4Addr.LOCALHOST) } ?? all.len()
+        assert all[i].name == "lo"
+        assert all[i].netmask == netmask(8, .V4)
+        assert all[i].loopback && all[i].up && all[i].preferred && all[i].index > 0
+        assert Device.routes()?.any { r => r.name == "lo" }
+    }
+}
+
+test "a packet to a joined group arrives on the interface that joined" {
+    provide { std.sys.Net.Live, System } {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        Device.reuse_address(fd, true)?
+        std.sys.Net.bind(fd, .unspecified(0))?
+        let group = std.sys.Ipv4Addr.from_bits(0xefc0988f)
+        Device.join(fd, .V4(group), .V4(std.sys.Ipv4Addr.LOCALHOST), 0, 1)?
+        assert Device.send_segments(fd, .v4(group, std.sys.Net.local_port(fd)?), b"hi", 2)? == 2
+        let into: [u8; 100] = [0; 100]
+        assert Device.receive_segments(fd, mut into)?.len == 2
+    }
+}
+
+test "socket options are taken by both families" {
+    provide { std.sys.Net.Live, System } {
+        for family in [std.sys.IpFamily.V4, .V6] {
+            let fd = std.sys.Net.socket(family, .Datagram)?
+            defer std.sys.Net.close_quiet(move fd)
+            Device.dont_fragment(fd, true)?
+            Device.dont_fragment(fd, false)?
+            Device.traffic_class(fd, 1)?
+            Device.buffers(fd, 100000, 0)?
+            Device.reuse_port(fd, true)?
+        }
+        let watch = Device.watch_addresses()?
+        defer std.sys.Net.close_quiet(move watch)
+        assert !Device.addresses_changed(watch)?
+    }
+}
+
+test "netlink answers of any shape are read without a trap" {
+    let r = std.rand.seeded(7)
+    for _ in 0..20000 {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..1 + r.below(4) {
+            let len = r.below(15) * 4
+            b.push_u32_le((if r.below(5) == 0 { r.below(100) } else { len + 16 }).to_u32())
+            b.push_u16_le([NEW_LINK, NEW_ADDRESS, NEW_ROUTE, DONE, ERROR][r.below(5)])
+            b.push_u16_le(0)
+            b.push_u64_le(1)
+            for i in 0..len { b.push_byte(if r.below(2) == 0 { r.below(24).to_u8() } else { r.below(256).to_u8() }) }
+        }
+        let _ = read_interfaces(b.view_of(), b.view_of())
+        let _ = read_routes(b.view_of(), b.view_of())
+        let _ = tells_of_address(b.view_of())
+        try { let _ = progress(b.view_of(), 1)? } catch { std.os.Errno { .. } => {} }
+    }
+}
