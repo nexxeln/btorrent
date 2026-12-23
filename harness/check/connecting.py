@@ -114,9 +114,10 @@ def narrow(library, on):
             b.do(hands.add, WIDE.bytes, source)
             assert b.do(hands.seeding)
             a.do(hands.add, WIDE.bytes, target, [(LEECH, b.do(hands.port))])
-            told = {x["warning_code"] if "warning_code" in x else x["message"] for x in a.do(hands.rest, 8) if x["what"] == "performance"}
+            told = {x["warning_code"] for x in a.do(hands.rest, 8) if x["what"] == "performance"}
             got = a.do(hands.status, "total_payload_download")[0]
-            return ["%d" % got, "told: %r" % sorted(map(str, told))]
+            # By then half a megabyte with the headers, and several without.
+            return ["fast" if got > 2 << 20 else "slow", "told: %r" % sorted(told)]
 
 
 beside("rate_limit_ip_overhead: headers of packets count against the limits", narrow, True, False)
@@ -135,9 +136,13 @@ def rounds(library, interval):
                 fakes[-1].listen(0.2)
             # Nobody is there, and it takes as long as this runs until each has failed too often.
             a.do(meet, [(SERVER, port) for port in range(2, 8)])
-            time.sleep(max(0, start + 130 - time.monotonic()))
-            gone = [x["at"] - start for x in a.do(hands.rest, 0.2) if x["what"] == "peer_disconnected" and x["endpoint"][0] != SERVER]
-            return ["every %d s: %d rounds" % (interval, len(gone))] + ["%d s later" % round(b - a) for a, b in zip(gone, gone[1:])]
+            # An alert has the time at which it was read, and a peer that says nothing for two minutes would leave.
+            while (left := start + 130 - time.monotonic()) > 0:
+                heard = a.do(hands.rest, min(left, 10))
+                for f in fakes:
+                    f.send(bytes(4))
+            gone = [x["at"] - start for x in heard if x["what"] == "peer_disconnected" and x["endpoint"][0] != SERVER]
+            return ["every %d s: %d rounds" % (interval, len(gone))] + ["%d s later" % (5 * round((b - a) / 5)) for a, b in zip(gone, gone[1:])]
 
 
 @check("peer_turnover_interval: the time between two rounds")
@@ -145,6 +150,7 @@ def between():
     cases = [(library, interval) for library in (THEIRS, OURS) for interval in (15, 100)]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         often, once, *ours = pool.map(lambda x: rounds(*x), cases)
-    if len(often) < 3 or len(once) != 1:
+    # After the second round the session is no longer full, so there is no third.
+    if len(often) != 2 or not once[0].endswith(": 1 rounds"):
         return ["the setting changes nothing in libtorrent: %r %r" % (often, once)]
     return differ(often + once, ours[0] + ours[1])

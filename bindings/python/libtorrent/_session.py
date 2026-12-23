@@ -53,7 +53,7 @@ def _bad_handle():
 
 # What a state is called in libtorrent, by its number in btorrent.
 _STATES = (7, 1, 2, 3, 4, 5)
-_WARNINGS = (0, 1, 3, 2, 4, 5, 6, 0, 9, 10)
+_WARNINGS = (0, 1, 2, 3, 4, 5, 6, 0, 9, 10)
 
 
 def _state(i):
