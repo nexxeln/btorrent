@@ -56,8 +56,8 @@ test "sessions download over uTP when TCP is off" {
     }
 }
 
-/// Answers how often a peer was connected to in `time`, and the status after it.
-priv fn call_on(settings: Settings, time: u64) -> (u32, TorrentStatus) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+/// Answers when a peer that hangs up on every call was connected to in `time`, and the status after it.
+priv fn call_on(settings: Settings, time: u64) -> (Vec<u64>, TorrentStatus) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
     let peer = door()?
     defer std.sys.Net.close_quiet(move peer)
     let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
@@ -68,25 +68,54 @@ priv fn call_on(settings: Settings, time: u64) -> (u32, TorrentStatus) needs { s
         defer work.join_ok()
         defer s.stop()
         let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [9; 20] })), save_path: "/tmp", peers: [at] })?.torrent
-        let calls: u32 = 0
+        let calls: Vec<u64> = []
         let end = std.sys.Clock.now() + time
         while std.sys.Clock.now() < end {
             let _ = s.wait_alerts(5_000_000)?
-            // Hangs up on every call.
-            if knocked(peer) { calls += 1 }
+            if knocked(peer) { calls.push(std.sys.Clock.now()) }
         }
-        (calls, s.status(t)?)
+        let status = s.status(t)?
+        (move calls, move status)
     }
 }
 
-test "a peer that hangs up is left alone after max_failcount failures" {
+test "a peer that refuses the connection is left alone after max_failcount failures" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
         let set = direct()
         set.min_reconnect_time = 0
         set.max_failcount = 2
-        let (calls, status) = call_on(set, 2_000_000_000)?
-        assert calls == 2
-        assert status.known_peers == 1 && status.connect_candidates == 0
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            // Nobody listens on port 2, and port 1 is no peer.
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [9; 20] })), save_path: "/tmp", peers: [std.sys.SocketAddr.localhost(2)] })?.torrent
+            let calls: u32 = 0
+            let end = std.sys.Clock.now() + 2_000_000_000
+            while std.sys.Clock.now() < end {
+                for a in s.wait_alerts(5_000_000)? { if a.alert is .PeerDisconnected { operation, .. } { if operation == .Connect { calls += 1 } } }
+            }
+            let status = s.status(t)?
+            assert calls == 2
+            assert status.known_peers == 1 && status.connect_candidates == 0
+        }
+    }
+}
+
+test "a peer that hangs up is called again and again, min_reconnect_time apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = direct()
+        // Without this a second call follows at once, to try it the other way.
+        set.out_enc_policy = .Disabled
+        set.min_reconnect_time = 2
+        set.max_failcount = 2
+        let (calls, status) = call_on(set, 10_000_000_000)?
+        assert calls.len() >= 3
+        // Peers are timed in whole seconds.
+        for i in 1..calls.len() { assert calls[i] - calls[i - 1] > 1_000_000_000 }
+        assert status.known_peers == 1
     }
 }
 
@@ -95,7 +124,7 @@ test "nobody is called while enable_outgoing_tcp and enable_outgoing_utp leave n
         let set = direct()
         set.enable_outgoing_tcp = false
         let (calls, status) = call_on(set, 700_000_000)?
-        assert calls == 0 && status.connect_candidates == 1
+        assert calls.is_empty() && status.connect_candidates == 1
     }
 }
 
@@ -164,6 +193,45 @@ test "a peer that sends bad pieces is banned and not called again" {
         assert told
         assert status.connections == 0 && status.known_peers == 1 && status.connect_candidates == 0
     }
+}
+
+/// Answers how often a seed connects to another seed in a second and a half.
+priv fn seeds_meet() -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-seeds")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let set = direct()
+    set.min_reconnect_time = 0
+    let (one, lanes) = start(Config { settings: set.clone(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer one.stop()
+        let there = one.add(p.clone())?.torrent
+        while one.listen_port() == 0 || one.status(there)?.state != .Seeding { let _ = one.wait_alerts(1_000_000)? }
+        let (two, others) = start(Config { settings: set, lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer two.stop()
+            let q = p.clone()
+            q.peers = [std.sys.SocketAddr.localhost(one.listen_port())]
+            let _ = two.add(q)?
+            let calls: u32 = 0
+            let end = std.sys.Clock.now() + 1_500_000_000
+            while std.sys.Clock.now() < end {
+                let _ = one.wait_alerts(1_000_000)?
+                for a in two.wait_alerts(1_000_000)? { if a.alert is .PeerConnect { .. } { calls += 1 } }
+            }
+            calls
+        }
+    }
+}
+
+test "a seed calls another seed once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert seeds_meet()? == 1 }
 }
 
 test "a session that finds its own address hangs up and does not call again" {
