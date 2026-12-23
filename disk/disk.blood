@@ -23,7 +23,16 @@ priv struct Files {
     tallies: Vec<Tally>
     /// Reads that passed by how long they took, `SLOTS` for each stripe.
     latency: Vec<Atomic<u64>>
+    /// The folders files were opened in last, so that the next file there needs no walk.
+    folders: Vec<Mutex<Option<Kept>>>
 }
+
+/// `path` starts with the save folder.
+priv struct Kept { store: u64, path: str, since: u64, handle: Shared<Handle> }
+
+/// How many folders are kept, and for how many nanoseconds. Somebody else may move a folder.
+priv const KEPT: u64 = 16
+priv const KEPT_FOR: u64 = 1_000_000_000
 
 /// `waits` counts how often a caller found the stripe taken.
 priv struct Stripe { open: Vec<Open>, hits: u64, misses: u64, waits: u64 }
@@ -100,7 +109,9 @@ pub fn Disk.new(settings: btorrent.Settings) -> Disk {
     for _ in 0..STRIPES * 3 { tallies.push(Tally.new()) }
     let latency: Vec<Atomic<u64>> = []
     for _ in 0..STRIPES * SLOTS { latency.push(Atomic.new(0)) }
-    Disk { files: Shared.new(Files { stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), tallies: move tallies, latency: move latency }) }
+    let folders: Vec<Mutex<Option<Kept>>> = []
+    for _ in 0..KEPT { folders.push(Mutex.new(.None)) }
+    Disk { files: Shared.new(Files { folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), tallies: move tallies, latency: move latency }) }
 }
 
 priv fn pool_size(s: btorrent.Settings) -> u64 { if s.file_pool_size < 1 { 1 } else { s.file_pool_size.to_u64() } }
@@ -192,7 +203,8 @@ pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
 /// Lets go of the table. The last one to do so finds it empty: a store closes its files first.
 priv fn files_release(move files: Shared<Files>) needs { std.sys.Fs } {
     files.release_with { move f => {
-        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _, ascii: _, tallies: _, latency: _ } = move f
+        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _, ascii: _, tallies: _, latency: _, folders } = move f
+    for x in move folders { drop_kept(Mutex.into_inner(move x)) }
         Vec.drain_with(move stripes) { move m => {
             let Stripe { open, hits: _, misses: _, waits: _ } = Mutex.into_inner(move m)
             Vec.drain_with(move open) { move o => Open.release(move o) }
@@ -270,7 +282,40 @@ priv fn files_trim(f: Files) needs { std.sys.Fs } {
     }
 }
 
-priv fn files_drop_where(f: Files, which: (Open) -> bool) needs { std.sys.Fs } { let _ = files_drop_some(f, std.u64.MAX) { o => which(o) } }
+/// Closes the files `which` picks, and all kept folders.
+priv fn files_drop_where(f: Files, which: (Open) -> bool) needs { std.sys.Fs } {
+    let _ = files_drop_some(f, std.u64.MAX) { o => which(o) }
+    for i in 0..KEPT { drop_kept(f.folders[i].with { mut k => std.mem.replace(mut k, .None) }) }
+}
+
+priv fn drop_kept(move k: Option<Kept>) needs { std.sys.Fs } {
+    if move k is .Some(x) {
+        let Kept { store: _, path: _, since: _, handle } = move x
+        let_go(move handle)
+    }
+}
+
+priv fn kept_at(path: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let b: [u8] = path
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    (h >> 32) % KEPT
+}
+
+/// The open folder `path`, when a file of the store was opened there just now.
+priv fn files_folder(f: Files, store: u64, path: str) -> Option<Shared<Handle>> {
+    let now = std.perf.now_ns()
+    f.folders[kept_at(path)].with { mut k =>
+        if k is .Some(x) && x.store == store && x.path == path && now.saturating_sub(x.since) < KEPT_FOR { .Some(x.handle.share()) } else { .None }
+    }
+}
+
+/// Keeps a folder open. Its descriptor is ours from here on.
+priv fn files_keep(f: Files, store: u64, path: str, raw: i32) needs { std.sys.Fs } {
+    let hold: Option<Kept> = .Some(Kept { store, path: path.clone(), since: std.perf.now_ns(), handle: Shared.new(Handle { raw }) })
+    f.folders[kept_at(path)].with { mut k => std.mem.swap(mut k, mut hold) }
+    drop_kept(move hold)
+}
 
 /// Closes up to `most` of the files `which` picks. One in use closes once its call is done.
 priv fn files_drop_some(f: Files, most: u64, which: (Open) -> bool) -> u64 needs { std.sys.Fs } {
