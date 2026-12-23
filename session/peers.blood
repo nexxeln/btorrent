@@ -6,9 +6,26 @@ namespace btorrent
 /// ban, which resume data keeps.
 priv const OURSELVES: u32 = 31
 
+/// Our addresses, for ranking peers: as others see them, and those that only the local network sees. The first of
+/// each kind counts, as in libtorrent.
+priv fn Session.ourselves(s: Session, port: u16) -> btorrent.policy.Ourselves {
+    let us = btorrent.policy.Ourselves { port }
+    for l in s.listeners {
+        for a in [l.vote.address(), .Some(l.address.ip())] {
+            let .Some(ip) = a else { continue }
+            let near = ip == l.address.ip() && btorrent.policy.is_local(ip)
+            match ip {
+                .V4(x) => if near { if us.near_v4 == std.sys.Ipv4Addr.UNSPECIFIED { us.near_v4 = x } } else if us.v4 == std.sys.Ipv4Addr.UNSPECIFIED { us.v4 = x },
+                .V6(x) => if near { if us.near_v6 == std.sys.Ipv6Addr.UNSPECIFIED { us.near_v6 = x } } else if us.v6 == std.sys.Ipv6Addr.UNSPECIFIED { us.v6 = x },
+            }
+        }
+    }
+    us
+}
+
 /// What the torrent's peer list follows.
 fn Session.peer_rules(s: Session, i: u64) -> btorrent.policy.Rules {
-    let us = btorrent.policy.Ourselves { port: s.torrent_port(i) }
+    let us = s.ourselves(s.torrent_port(i))
     let r = btorrent.policy.Rules.of(s.config.settings, s.torrents[i].flags.paused, us)
     r.finished = s.torrents[i].wants_nothing()
     r
@@ -293,7 +310,7 @@ fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.So
     let .Some(i) = s.spot(id) else { return }
     if s.shuns(i, address) {
         s.say_blocked(i, address, .IpFilter)
-        s.links.end(peer, Fault.of(.BannedByIpFilter))
+        s.turn_away(peer, Fault.of(.BannedByIpFilter), now)
         return
     }
     let blocked: Option<BlockReason> = match transport {
@@ -302,12 +319,12 @@ fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.So
         _ => .None,
     }
     if s.fits_torrent(i, transport) is .Some(fault) {
-        s.links.end(peer, fault)
+        s.turn_away(peer, fault, now)
         return
     }
     if blocked is .Some(reason) {
         s.say_blocked(i, address, reason)
-        s.links.end(peer, Fault.of(.InvalidInfoHash))
+        s.turn_away(peer, Fault.of(.InvalidInfoHash), now)
         return
     }
     let local = std.sys.SocketAddr.unspecified(0)
@@ -316,6 +333,7 @@ fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.So
     let rules = s.peer_rules(i)
     let erased: Vec<btorrent.policy.Known> = []
     let link = btorrent.policy.Link { peer, remote: .Ip(address), local: .Ip(local), outgoing: false }
+    let entry = s.room_for(i, peer, address, transport, rules.us)
     match s.torrents[i].peers.arrived(move link, rules, now, mut erased) {
         .Keep { known, replaces, down, up } => {
             let before = (down, up)
@@ -324,6 +342,11 @@ fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.So
                 s.links.end(old, Fault.of(.DuplicatePeerId))
             }
             s.adopt(peer, known, before)
+            if entry is .Instead(worst) { s.part(worst, Fault.of(.TooManyConnections), false, now) }
+            if entry == .Refuse {
+                s.turn_away(peer, Fault.of(.TooManyConnections), now)
+                return
+            }
             s.torrents[i].called = true
             if s.links.index(peer) is .Some(k) { s.classify(k) }
             s.log_connection(peer)
@@ -332,13 +355,40 @@ fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.So
             s.links.send(peer, .Accept { peer, torrent })
         },
         .Refuse { code, also } => {
-            s.links.end(peer, Fault.of(code))
+            s.turn_away(peer, Fault.of(code), now)
             if also is .Some(other) {
                 if s.links.index(other) is .Some(k) && s.links.list[k].known is .Some(x) { s.torrents[i].peers.set_failures(x, OURSELVES) }
                 s.part(other, Fault.of(code), false, now)
             }
         },
     }
+}
+
+/// Closes a connection from a peer that its torrent does not take. As in libtorrent, the alert about its end
+/// names no torrent then.
+priv fn Session.turn_away(mut s: Session, peer: btorrent.lane.Peer, fault: Fault, now: u64) {
+    if s.links.index(peer) is .Some(k) {
+        s.unlist(k, btorrent.policy.Ended {}, now)
+        s.links.list[k].torrent = .None
+    }
+    s.links.end(peer, fault)
+}
+
+/// Whether a torrent has room for `peer`, which just connected to us, or whose place it takes.
+priv fn Session.room_for(mut s: Session, i: u64, peer: btorrent.lane.Peer, address: std.sys.SocketAddr, transport: Transport, us: btorrent.policy.Ourselves) -> btorrent.policy.Entry {
+    let most = s.torrents[i].origin.max_connections.to_i64()
+    if most <= 0 { return .Enter }
+    let id = s.torrents[i].id
+    let peers: Vec<btorrent.policy.Occupant> = []
+    for k in s.links.list {
+        if k.torrent != .Some(id) || k.peer == peer || k.parted is .Some(_) { continue }
+        // Numbers of outgoing connections grow, so they tell which attempt is the oldest.
+        peers.push(btorrent.policy.Occupant { peer: k.peer, connecting: k.outgoing && !k.connected, since: k.peer.number.to_u64(), rank: us.rank(k.address) })
+    }
+    let classes = s.classes.for_peer(address.ip(), transport)
+    let limit = s.classes.connection_limit(classes, most)
+    s.classes.leave_all(mut classes)
+    btorrent.policy.admit(peers, us.rank(address), most, limit)
 }
 
 /// A peer hung up before the handshake. If TCP was only faster, the peer may still speak uTP.
