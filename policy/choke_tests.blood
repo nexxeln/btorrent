@@ -1,0 +1,230 @@
+namespace btorrent.policy
+
+priv const T0: u64 = 1_000_000_000_000
+
+/// Peers that stay connected while rounds go by.
+priv struct Crowd {
+    c: Choker
+    peers: Vec<Chokable>
+    torrents: Vec<Uploading>
+    s: btorrent.Settings
+    now: u64
+    /// Seconds each peer had a slot.
+    open: Vec<u64>
+}
+
+priv fn crowd(n: u64, move s: btorrent.Settings) -> Crowd {
+    let peers: Vec<Chokable> = []
+    for i in 0..n { peers.push(Chokable { peer: btorrent.lane.Peer { number: i.to_u32() }, torrent: 0, interested: true }) }
+    Crowd { c: Choker.new(T0), peers, torrents: [Uploading { piece_length: 16384, total_size: 1 << 20 }], s, now: T0, open: Vec.filled(n, 0) }
+}
+
+/// Runs one second, as a session would.
+priv fn Crowd.second(mut w: Crowd) {
+    let out: Vec<Verdict> = []
+    if choke(mut w.c, w.peers, w.torrents, w.s, w.now, mut out) {
+        for p in mut w.peers {
+            p.down = 0
+            p.up = 0
+        }
+    }
+    for v in out {
+        let i = v.peer.number
+        if w.peers[i].choked && !v.choked {
+            w.peers[i].unchoked_at = w.now
+            w.peers[i].up_since_unchoked = 0
+        }
+        if v.optimistic && !w.peers[i].optimistic { w.peers[i].optimistic_at = w.now }
+        w.peers[i].choked = v.choked
+        w.peers[i].optimistic = v.optimistic
+    }
+    for i in 0..w.peers.len() { if !w.peers[i].choked { w.open[i] += 1 } }
+    w.now += SECOND
+}
+
+priv fn Crowd.unchoked(w: Crowd) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in w.peers { if !p.choked { out.push(p.peer.number) } }
+    out
+}
+
+test "peers that wait take turns, for equally long" {
+    let w = crowd(20, btorrent.Settings { unchoke_slots_limit: 1, num_optimistic_unchoke_slots: 1 })
+    for _ in 0..20 * 90u64 { w.second() }
+    for s in w.open { assert s > 88 && s < 92 }
+}
+
+test "the slots go to who sends us most, and one in five to who waits" {
+    let w = crowd(40, btorrent.Settings { unchoke_slots_limit: 10 })
+    for i in 0..40u64 { w.peers[i].down = if i % 5 == 0 { 1000 + i } else { i } }
+    w.second()
+    let got = w.unchoked()
+    assert got.len() == 10
+    for i in 0..8u32 { assert got.contains(i * 5) }
+    let trials: u64 = 0
+    for p in w.peers { if p.optimistic { trials += 1 } }
+    assert trials == 2
+}
+
+test "a class with more priority goes before any amount sent" {
+    let w = crowd(10, btorrent.Settings { unchoke_slots_limit: 2 })
+    for p in mut w.peers { p.down = 1 << 40 }
+    w.peers[6].priority = 2
+    w.peers[6].down = 0
+    w.second()
+    assert w.unchoked().contains(6)
+}
+
+test "peers without interest, a handshake or a running torrent get no slot" {
+    let w = crowd(6, btorrent.Settings { unchoke_slots_limit: 10 })
+    w.torrents.push(Uploading { piece_length: 16384, total_size: 1 << 20, paused: true })
+    w.peers[0].interested = false
+    w.peers[1].ready = false
+    w.peers[2].torrent = 1
+    w.peers[3].always = true
+    w.peers[0].choked = false
+    w.second()
+    assert w.unchoked() == [4u32, 5]
+}
+
+test "without a slot limit everyone interested is unchoked" {
+    let w = crowd(300, btorrent.Settings { unchoke_slots_limit: -1 })
+    w.peers[7].interested = false
+    w.second()
+    assert w.unchoked().len() == 299
+}
+
+test "with no slots nobody is unchoked" {
+    let w = crowd(30, btorrent.Settings { unchoke_slots_limit: 0 })
+    for _ in 0..40u64 { w.second() }
+    assert w.unchoked().is_empty()
+}
+
+test "a torrent never has more uploads than it may, and the rest of the slots go to others" {
+    let w = crowd(30, btorrent.Settings { unchoke_slots_limit: 10 })
+    w.torrents[0].max_uploads = 3
+    w.torrents.push(Uploading { piece_length: 16384, total_size: 1 << 20 })
+    for i in 0..30u64 {
+        w.peers[i].torrent = (i / 15).to_u32()
+        w.peers[i].down = 100 - i
+    }
+    for _ in 0..100u64 {
+        w.second()
+        let first: u64 = 0
+        for i in w.unchoked() { if i < 15 { first += 1 } }
+        assert first <= 3
+    }
+    assert w.unchoked().len() == 10
+}
+
+test "when seeding, a peer that got its share of pieces makes way" {
+    let w = crowd(3, btorrent.Settings { unchoke_slots_limit: 2, seeding_piece_quota: 2, optimistic_unchoke_interval: 100000 })
+    w.second()
+    let first = 9u32
+    for p in w.peers { if !p.choked && !p.optimistic { first = p.peer.number } }
+    assert first < 3
+    for _ in 0..59u64 {
+        w.peers[first].up += 100000
+        w.peers[first].up_since_unchoked += 100000
+        w.second()
+        assert !w.peers[first].choked
+    }
+    for _ in 0..20u64 {
+        w.peers[first].up += 100000
+        w.peers[first].up_since_unchoked += 100000
+        w.second()
+    }
+    assert w.peers[first].choked
+}
+
+test "the fastest upload algorithm keeps the peers that take the most" {
+    let w = crowd(20, btorrent.Settings { unchoke_slots_limit: 5, seed_choking_algorithm: .FastestUpload })
+    for i in 0..20u64 { w.peers[i].up = i * 7 % 20 }
+    w.second()
+    let got = w.unchoked()
+    for i in 0..20u64 { if i * 7 % 20 >= 16 { assert got.contains(i.to_u32()) } }
+}
+
+test "the anti-leech algorithm favours peers that have little or nearly everything" {
+    let w = crowd(9, btorrent.Settings { unchoke_slots_limit: 3, seed_choking_algorithm: .AntiLeech })
+    for i in 0..9u64 { w.peers[i].pieces = (i * 8).to_u32() }
+    w.second()
+    let got = w.unchoked()
+    assert got.contains(0) && got.contains(8)
+}
+
+test "the rate-based choker opens a slot for each peer fast enough" {
+    let w = crowd(20, btorrent.Settings { unchoke_slots_limit: 1, choking_algorithm: .RateBased })
+    w.second()
+    assert w.c.slots() == 1
+    for _ in 0..14u64 { w.second() }
+    let rates: [u64; 5] = [1500, 3500, 5500, 7100, 100000]
+    for i in 0..5u64 { w.peers[i].up = rates[i] * 15 }
+    w.second()
+    // 100000 >= 1024, 7100 >= 3072, 5500 >= 5120, but 3500 < 7168. One more is always open.
+    assert w.c.slots() == 4
+}
+
+test "a peer that earns a regular slot leaves its optimistic one to another" {
+    let w = crowd(10, btorrent.Settings { unchoke_slots_limit: 2, num_optimistic_unchoke_slots: 1 })
+    w.second()
+    let trial = 0u32
+    for p in w.peers { if p.optimistic { trial = p.peer.number } }
+    for _ in 0..14u64 { w.second() }
+    w.peers[trial].down = 5000
+    w.second()
+    assert !w.peers[trial].choked && !w.peers[trial].optimistic
+    assert w.unchoked().len() == 2
+    let trials: u64 = 0
+    for p in w.peers { if p.optimistic { trials += 1 } }
+    assert trials == 1
+}
+
+test "hurrying brings the next round forward but keeps rounds a second apart" {
+    let w = crowd(4, btorrent.Settings {})
+    let start = w.now
+    w.second()
+    assert w.c.next_deadline() == .Some(start + 15 * SECOND)
+    w.c.hurry(false)
+    assert w.c.next_deadline() == .Some(start + SECOND)
+}
+
+test "a newly interested peer is unchoked at once while there are slots" {
+    let s = btorrent.Settings { unchoke_slots_limit: 4 }
+    assert unchoke_at_once(s, false, 3, 0, 0)
+    assert !unchoke_at_once(s, false, 4, 0, 0)
+    assert unchoke_at_once(s, true, 4, 0, 0)
+    assert !unchoke_at_once(s, false, 3, 2, 2)
+    assert !unchoke_at_once(btorrent.Settings { choking_algorithm: .RateBased }, false, 0, 0, 0)
+    assert unchoke_at_once(btorrent.Settings { unchoke_slots_limit: -1 }, false, 9999, 0, 0)
+}
+
+test "a round picks the same peers as sorting them all" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let kinds: [btorrent.SeedChokingAlgorithm; 3] = [.RoundRobin, .FastestUpload, .AntiLeech]
+    let n = 1 + r.below(200)
+    let w = crowd(n, btorrent.Settings { unchoke_slots_limit: r.below(60).to_i64(), seed_choking_algorithm: kinds[r.below(3)] })
+    for p in mut w.peers {
+        p.down = r.below(6)
+        p.up = r.below(6)
+        p.up_total = r.below(1 << 20)
+        p.up_since_unchoked = r.below(1 << 20)
+        p.pieces = r.below(64).to_u32()
+        p.priority = (1 + r.below(2)).to_u8()
+        p.unchoked_at = r.below(T0)
+        p.choked = r.below(2) == 0
+        p.interested = r.below(5) > 0
+    }
+    let all: Vec<Place> = []
+    for i in 0..n { if w.peers[i].interested { all.push(place(w.peers[i], i.to_u32(), w.torrents[0], w.s, w.now)) } }
+    let slots = w.s.unchoke_slots_limit.to_u64()
+    let kept = std.num.max(1, slots / 5)
+    let regular = if slots > kept { slots - kept } else { 0 }
+    all.sort_by(|x, y| if (x.a, x.b, x.c) != (y.a, y.b, y.c) { std.Ord.cmp((y.a, y.b, y.c), (x.a, x.b, x.c)) } else { std.Ord.cmp(x.peer, y.peer) })
+    w.second()
+    for i in 0..all.len() {
+        let p = w.peers[all[i].peer]
+        if i < regular { assert !p.choked && !p.optimistic } else { assert p.choked != p.optimistic }
+    }
+    assert w.unchoked().len() == std.num.min(slots, all.len())
+}
