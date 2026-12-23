@@ -95,6 +95,34 @@ priv fn door() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoErro
     fd
 }
 
+/// Runs the session with a STUN server beside it that says where a question came from, on 127.0.0.1, and notes
+/// whether there was one.
+priv fn run_beside(mut s: Session, stun: std.os.Fd, mut asked: bool, time: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(20_000_000)?
+        let into = std.bytes.Bytes.new()
+        while (try std.sys.Net.recv_from(stun, mut into, 2048)) is .Ok(d) {
+            asked = true
+            let answer = std.bytes.Bytes.new()
+            answer.push_bytes([0x01, 0x01, 0, 12])
+            if into.len() >= 20 { answer.push_bytes(into.view_range(4, 20)) }
+            // The address and port are mixed with the cookie (RFC 8489 §14.2).
+            answer.push_bytes([0, 0x20, 0, 8, 0, 1])
+            answer.push_u16_be(d.addr.port() ^ 0x2112)
+            answer.push_bytes([127 ^ 0x21, 0x12, 0xa4, 1 ^ 0x42])
+            let _ = try std.sys.Net.send_to(stun, d.addr, answer)
+            into.clear()
+        }
+    }
+}
+
+priv fn was_asked(mut asked: bool) -> bool {
+    let was = asked
+    asked = false
+    was
+}
+
 /// Puts a session among a peer, trackers, a web seed, a DHT node and a proxy that note every contact,
 /// moves it to each of the hidden settings, and answers what it did wrong.
 ///
@@ -121,11 +149,19 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
     defer std.sys.Net.close_quiet(move node)
     std.sys.Net.set_nonblocking(node, true)?
     let nodes = "127.0.0.1:${std.sys.Net.local_port(node)?}"
+    let signal = door()?
+    defer std.sys.Net.close_quiet(move signal)
+    let stun = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move stun)
+    std.sys.Net.set_nonblocking(stun, true)?
+    let asked = false
+    let stun_at = "127.0.0.1:${std.sys.Net.local_port(stun)?}"
     let web_at = std.sys.Net.local_port(web)?
     let udp_at = std.sys.Net.local_port(udp)?
     let settings = direct()
     settings.enable_dht = true
     settings.dht_bootstrap_nodes = nodes.clone()
+    settings.webtorrent_stun_server = stun_at.clone()
     let (s, lanes) = start(Config { settings: settings.clone(), lanes: 2 })?
     defer lanes.close()
     scope {
@@ -135,7 +171,7 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
         s.allow_utp()
         let torrent = AddTorrent {
             info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", peers: [peer_at], web_seeds: ["http://127.0.0.1:$web_at/"]
-            trackers: [Tracker { url: "udp://127.0.0.1:$udp_at" }, Tracker { url: "http://127.0.0.1:$web_at/announce" }]
+            trackers: [Tracker { url: "udp://127.0.0.1:$udp_at" }, Tracker { url: "http://127.0.0.1:$web_at/announce" }, Tracker { url: "ws://127.0.0.1:${std.sys.Net.local_port(signal)?}/announce" }]
         }
         let first = s.add(torrent.clone())?.torrent
         // Web seeds wait for the metadata, so this one has it. Looking a name up is a contact too.
@@ -143,18 +179,21 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
         whole.save_path = "/tmp"
         whole.web_seeds = ["http://localhost:${std.sys.Net.local_port(seed)?}/"]
         let second = s.add(move whole)?.torrent
-        run_for(mut s, 1_000_000_000)?
+        run_beside(mut s, stun, mut asked, 1_000_000_000)?
         if !knocked(peer) { wrong.push("the peer was not contacted before") }
         if !knocked(web) { wrong.push("the HTTP tracker was not contacted before") }
         if !knocked(seed) { wrong.push("the web seed was not contacted before") }
         if !heard(udp) { wrong.push("the UDP tracker was not contacted before") }
         if !heard_utp(utp) { wrong.push("the peer was not tried over uTP before") }
         if !heard(node) { wrong.push("the DHT node was not contacted before") }
+        if !was_asked(mut asked) { wrong.push("the STUN server was not contacted before") }
+        if !knocked(signal) { wrong.push("the WebSocket tracker was not contacted before") }
         let hash: u8 = 2
         for h in hidden(std.sys.Net.local_port(proxy)?) {
             let port = s.listen_port()
             let away = h.clone()
             away.enable_dht = true
+            away.webtorrent_stun_server = stun_at.clone()
             // Looking a name up is a contact as well, and this one leads to the same node.
             away.dht_bootstrap_nodes = "$nodes,localhost:${std.sys.Net.local_port(node)?}"
             match (try s.apply(away.clone())) {
@@ -162,11 +201,12 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
                 .Err(e) => if e.kind != .NoRoute { wrong.push(e.message.clone()) },
             }
             // What the lanes had begun before they heard of it.
-            run_for(mut s, 100_000_000)?
-            for d in [knocked(peer), knocked(web), knocked(seed)] { let _ = d }
+            run_beside(mut s, stun, mut asked, 100_000_000)?
+            for d in [knocked(peer), knocked(web), knocked(seed), knocked(signal)] { let _ = d }
             while heard(udp) {}
             while heard(utp) {}
             while heard(node) {}
+            asked = false
             torrent.info_hash = .Some(.V1(Sha1Hash { bytes: [hash; 20] }))
             let _ = s.add(torrent.clone())?
             s.connect_peer(first, peer_at)?
@@ -180,7 +220,7 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
             s.add_tracker(first, Tracker { url: "http://127.0.0.1:$web_at/$hash" })?
             s.pause(first)?
             s.resume(first)?
-            run_for(mut s, 1_500_000_000)?
+            run_beside(mut s, stun, mut asked, 1_500_000_000)?
             if knocked(peer) { wrong.push("settings $hash: contacted a peer") }
             if heard(utp) { wrong.push("settings $hash: tried a peer over uTP") }
             if knocked(web) { wrong.push("settings $hash: contacted a tracker or web seed") }
@@ -188,6 +228,8 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
             if knocked(proxy) { wrong.push("settings $hash: contacted the proxy") }
             if heard(udp) { wrong.push("settings $hash: sent a packet to a tracker") }
             if heard(node) { wrong.push("settings $hash: contacted a DHT node") }
+            if was_asked(mut asked) { wrong.push("settings $hash: contacted a STUN server") }
+            if knocked(signal) { wrong.push("settings $hash: contacted a WebSocket tracker") }
             if s.listen_port() != 0 { wrong.push("settings $hash: still says it listens") }
             if port != 0 {
                 if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
@@ -197,7 +239,7 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
             }
             hash += 1
             s.apply(settings.clone())?
-            run_for(mut s, 1_500_000_000)?
+            run_beside(mut s, stun, mut asked, 1_500_000_000)?
             if !knocked(peer) { wrong.push("settings $hash: did not come back") }
             if !knocked(web) { wrong.push("settings $hash: did not come back to the HTTP tracker") }
             if !knocked(seed) { wrong.push("settings $hash: did not come back to the web seed") }
@@ -206,6 +248,9 @@ priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std
             if !heard_utp(utp) { wrong.push("settings $hash: did not come back over uTP") }
             if !heard(node) { wrong.push("settings $hash: did not come back to the DHT") }
             while heard(node) {}
+            if !was_asked(mut asked) { wrong.push("settings $hash: did not come back to the STUN server") }
+            asked = false
+            if !knocked(signal) { wrong.push("settings $hash: did not come back to the WebSocket tracker") }
             if s.listen_port() == 0 { wrong.push("settings $hash: did not listen again") }
         }
     }
