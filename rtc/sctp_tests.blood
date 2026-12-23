@@ -1,0 +1,135 @@
+namespace btorrent.rtc
+
+priv struct Pipe { a: Sctp, b: Sctp, now: u64, g: std.rand.Rng, to_a: Vec<(u64, Vec<u8>)>, to_b: Vec<(u64, Vec<u8>)>, sent: u64 }
+
+priv fn pipe(seed: u64, longest: u32) -> Pipe {
+    Pipe {
+        a: Sctp.new(true, false, 5000, 5000, longest, [1; 32], 0), b: Sctp.new(false, true, 5000, 5000, longest, [2; 32], 0)
+        now: 0, g: std.rand.seeded(seed), to_a: [], to_b: [], sent: 0
+    }
+}
+
+/// Lets a millisecond pass. A packet takes 10 ms and up to `jitter` more, and `loss` of 100 are lost.
+priv fn pipe_step(mut p: Pipe, loss: u64, jitter: u64) {
+    p.now += 1_000_000
+    for side in [true, false] {
+        let due: Vec<(u64, Vec<u8>)> = []
+        if side { std.mem.swap(mut due, mut p.to_a) } else { std.mem.swap(mut due, mut p.to_b) }
+        for (at, data) in due {
+            if at > p.now { if side { p.to_a.push((at, data.clone())) } else { p.to_b.push((at, data.clone())) } }
+            else if side { p.a.packet(data, p.now) } else { p.b.packet(data, p.now) }
+        }
+        loop {
+            let out = std.bytes.Bytes.new()
+            if !(if side { p.a.next_packet(p.now, mut out) } else { p.b.next_packet(p.now, mut out) }) { break }
+            assert out.len() <= SCTP_PACKET && out.len() % 4 == 0
+            p.sent += 1
+            if p.g.below(100) < loss { continue }
+            let at: u64 = p.now + (10 + p.g.below(jitter + 1)) * 1_000_000
+            if side { p.to_b.push((at, out.into_vec())) } else { p.to_a.push((at, out.into_vec())) }
+        }
+    }
+}
+
+priv fn pattern(n: u64) -> Vec<u8> { [((i * 7 + i / 251) & 0xff).to_u8() for i in 0..n] }
+
+/// Sends `n` bytes each way and answers the milliseconds it took, if all of it arrived as it was.
+priv fn pipe_carry(mut p: Pipe, n: u64, loss: u64, jitter: u64) -> Option<u64> {
+    let text: Vec<u8> = pattern(n)
+    let (at_a, at_b): (u64, u64) = (0, 0)
+    let (in_a, in_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for ms in 0u64..600_000 {
+        at_a += p.a.send(text.view_of()[at_a..n])
+        at_b += p.b.send(text.view_of()[at_b..n])
+        pipe_step(mut p, loss, jitter)
+        let _ = p.a.receive(mut in_a)
+        let _ = p.b.receive(mut in_b)
+        if in_a.len() >= n && in_b.len() >= n { return if std.bytes.eq(in_a, text) && std.bytes.eq(in_b, text) { .Some(ms) } else { .None } }
+    }
+    .None
+}
+
+test "a channel opens and carries a stream both ways, whatever the length of its messages" {
+    for longest in [0u32, 1u32, 100u32, 1132u32, 16384u32, 262144u32] {
+        let p = pipe(1, longest)
+        let n: u64 = if longest == 1 { 3000 } else { 300_000 }
+        assert pipe_carry(mut p, n, 0, 0) is .Some(_)
+        // The last answers are still on their way.
+        for _ in 0u64..100 { pipe_step(mut p, 0, 0) }
+        assert p.a.is_open() && p.b.is_open() && p.a.kept == 0 && p.a.flight == 0
+    }
+}
+
+test "a stream arrives whole with packets lost and mixed" (seed: u64) {
+    let p = pipe(seed, 0)
+    assert pipe_carry(mut p, 400_000, seed % 20, seed % 30) is .Some(_)
+    assert p.a.held_bytes == 0 && p.b.held_bytes == 0
+}
+
+test "closing the channel ends it for both once everything has arrived" (seed: u64) {
+    let p = pipe(seed, 0)
+    assert pipe_carry(mut p, 1000, 0, 0) is .Some(_)
+    let last: Vec<u8> = pattern(100_000)
+    assert p.a.send(last) == 100_000
+    p.a.close()
+    let heard = std.bytes.Bytes.new()
+    for _ in 0u64..60_000 {
+        pipe_step(mut p, seed % 20, 5)
+        let _ = p.b.receive(mut heard)
+    }
+    assert std.bytes.eq(heard, last)
+    assert p.b.ended() == .Some(.Closed) && p.a.ended() == .Some(.Closed)
+    assert p.a.is_over() && p.b.is_over() && p.a.space() == 0
+}
+
+test "a reader that stops makes the sender wait, and loses nothing" {
+    let p = pipe(5, 0)
+    let n: u64 = 12_000_000
+    let text: Vec<u8> = pattern(n)
+    let at: u64 = 0
+    for _ in 0u64..5000 {
+        at += p.a.send(text.view_of()[at..n])
+        pipe_step(mut p, 0, 0)
+    }
+    assert p.b.available() <= RECEIVE_WINDOW && p.b.available() > RECEIVE_WINDOW - 10000 && at < n
+    let heard = std.bytes.Bytes.new()
+    for _ in 0u64..60_000 {
+        at += p.a.send(text.view_of()[at..n])
+        pipe_step(mut p, 0, 0)
+        let _ = p.b.receive(mut heard)
+        if heard.len() == n { break }
+    }
+    assert std.bytes.eq(heard, text)
+}
+
+test "a peer that falls silent is given up, and text ends the connection" {
+    let p = pipe(1, 0)
+    assert pipe_carry(mut p, 1000, 0, 0) is .Some(_)
+    let q = pipe(1, 0)
+    assert pipe_carry(mut q, 1000, 0, 0) is .Some(_)
+    let _ = p.a.send("x")
+    for _ in 0u64..120_000 { pipe_step(mut p, 100, 0) }
+    assert p.a.ended() == .Some(.TimedOut)
+    q.a.blocks.push_back(Block { data: b"hello".to_vec(), kind: KIND_TEXT })
+    q.a.kept += 5
+    for _ in 0u64..100 { pipe_step(mut q, 0, 0) }
+    assert q.b.ended() == .Some(.Text)
+}
+
+test "any packet is taken or dropped without harm" (seed: u64) {
+    let p = pipe(seed, 0)
+    for step in 0u64..400 {
+        if step > 60 { let _ = p.a.send(pattern(p.g.below(5000))); let _ = p.b.send(pattern(p.g.below(5000))) }
+        for i in 0..p.to_b.len() {
+            if p.g.below(4) == 0 && p.to_b[i].1.len() > 0 {
+                let j: u64 = p.g.below(std.num.min<u64>(p.to_b[i].1.len(), 60))
+                p.to_b[i].1[j] = p.g.below(256).to_u8()
+            }
+            if p.g.below(50) == 0 { let n: u64 = p.g.below(p.to_b[i].1.len() + 1); p.to_b[i].1.truncate(n) }
+        }
+        pipe_step(mut p, 5, 5)
+        assert p.b.held_bytes + p.b.available() <= RECEIVE_WINDOW
+        let sink = std.bytes.Bytes.new()
+        let _ = p.b.receive(mut sink)
+    }
+}
