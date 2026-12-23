@@ -1169,12 +1169,15 @@ def crooked(folder):
 
 
 # What only our answers have, and libtorrent's instead. It forgets the scripts that serve pieces (BEP 17) when it
-# writes resume data. All else in these answers has to be the same.
+# writes resume data, and overlooks them in torrent files. All else in these answers has to be the same.
 _LIST = '["list", "bytes:%s"]' % b"http://h/".hex()
 KEPT = {
     "write_resume_data": (', ["bytes:%s", %s]' % (b"httpseeds".hex(), _LIST), ""),
     "write_resume_data_buf": (b"9:httpseedsl9:http://h/e".hex(), ""),
-    "read_resume_data": ('"http_seeds": ["list", "http://h/"]', '"http_seeds": ["list"]'),
+    **{
+        name: ('"http_seeds": ["list", "http://h/"]', '"http_seeds": ["list"]')
+        for name in ("read_resume_data", "load_torrent_file", "load_torrent_buffer")
+    },
 }
 
 
