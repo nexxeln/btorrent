@@ -9,11 +9,11 @@ pub fn Lane.listen(mut l: Lane, address: std.sys.SocketAddr, transport: btorrent
         l.b.events.push(.ListenFailed { address, transport, operation: .SockOpen, fault: fault.clone() })
         return
     }
-    if transport == .Utp {
-        l.open_port(address, homes, mut poller)
+    if is_utp(transport) {
+        l.open_port(address, homes, mut poller, transport)
         return
     }
-    if transport != .Tcp || !btorrent.carrier.accepts_directly(l.settings) {
+    if (transport != .Tcp && transport != .TcpSsl) || !btorrent.carrier.accepts_directly(l.settings) {
         l.b.events.push(.ListenFailed { address, transport, operation: .SockOpen, fault: btorrent.Fault.system(std.sys.io_of(std.os.ENOTSUP, "")) })
         return
     }
@@ -41,11 +41,17 @@ pub fn Lane.accept(mut l: Lane, listener: u64, mut poller: std.sys.Poller) needs
         let _ = std.os.into_raw(move own)
         if raw < 0 { return }
         let from = remote(raw) ?? l.listeners[listener].address
-        let slot = l.place(l.next_incoming(), from, .Tcp, false)
+        let transport = l.listeners[listener].transport
+        let slot = l.place(l.next_incoming(), from, transport, false)
         l.conns[slot].fd = raw
         l.conns[slot].live = true
         l.b.desk.counters.add(.OnAcceptCounter, 1)
-        l.arrived(slot)
+        if is_tls(transport) && !l.await_veil(slot) {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            l.forget(slot, btorrent.Fault.of(.NoEntropy), .SslHandshake)
+            continue
+        }
+        if !is_tls(transport) { l.arrived(slot) }
         l.watch(slot, .SockAccept, mut poller)
     }
 }
@@ -93,7 +99,7 @@ pub fn Lane.connect(mut l: Lane, peer: Peer, torrent: btorrent.TorrentId, addres
         return
     }
     let through = btorrent.carrier.proxied(l.settings, .Peers)
-    if transport == .Utp && !through {
+    if is_utp(transport) && !through {
         if l.connect_utp(slot) {
             l.recount(slot)
             if fallback is .Some(wait) { l.enter(slot, wait) }
@@ -104,11 +110,11 @@ pub fn Lane.connect(mut l: Lane, peer: Peer, torrent: btorrent.TorrentId, addres
             return
         }
     }
-    if transport == .Utp && fallback is .Some(_) {
+    if is_utp(transport) && fallback is .Some(_) {
         // There is no way to take with uTP, so there is no race.
-        l.conns[slot].transport = .Tcp
+        l.conns[slot].transport = over_tcp(transport)
         l.conns[slot].fell_back = .Some(false)
-    } else if transport != .Tcp {
+    } else if transport != .Tcp && transport != .TcpSsl {
         l.forget(slot, btorrent.Fault.system(std.sys.io_of(std.os.ENOTSUP, "")), .SockOpen)
         return
     }
@@ -200,12 +206,18 @@ pub fn Lane.greet(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.P
         if open { l.recount(slot) }
         return open
     }
+    let torrent = held.view_linear()[i].torrent
+    if is_tls(l.conns[slot].transport) && l.conns[slot].veil is .None { return l.start_veil(slot, torrent, held, mut poller) }
+    if l.unfit(slot, torrent) is .Some(f) {
+        l.close(slot, f, .Bittorrent, held, mut poller)
+        return false
+    }
     let t = held.view_linear()[i].swarm
     let hash = first_hash(t.hash)
     l.conns[slot].phase = .Shaking
     l.recount(slot)
     l.b.events.push(.Connected { peer: l.conns[slot].name, local: l.own_address(slot) })
-    if !l.conns[slot].encrypt {
+    if !l.conns[slot].encrypt || l.conns[slot].veil is .Some(_) {
         l.conns[slot].p.greet(t, hash, l.b.now, mut l.conns[slot].out)
         return true
     }
@@ -282,6 +294,11 @@ pub fn Lane.shake(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, input: 
     let start = btorrent.wire.Handshake.read(l.conns[slot].early)
     if start is .Partial && l.conns[slot].early.len() < 20 { return }
     let sealed = start is .Foreign
+    if sealed && l.conns[slot].veil is .Some(_) {
+        // A peer with TLS may not encrypt in another way too.
+        l.close(slot, btorrent.Fault.of(.InvalidInfoHash), .Bittorrent, held, mut poller)
+        return
+    }
     let refused: Option<btorrent.Fault> = try {
         btorrent.carrier.admit(l.settings.in_enc_policy, sealed)?
         .None
@@ -344,6 +361,10 @@ priv fn Lane.begin(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut pol
         l.close(slot, btorrent.Fault.of(.InvalidInfoHash), .Bittorrent, held, mut poller)
         return
     }
+    if l.unfit(slot, held.view_linear()[i].torrent) is .Some(f) {
+        l.close(slot, f, .Bittorrent, held, mut poller)
+        return
+    }
     let failed: Option<btorrent.Fault> = try {
         l.conns[slot].p.begin(held.view_linear()[i].swarm, .Some(l.conns[slot].address.ip()), l.b.now, mut l.conns[slot].out, mut l.b.desk)?
         .None
@@ -366,6 +387,10 @@ pub fn Lane.admit(mut l: Lane, slot: u64, torrent: Option<btorrent.TorrentId>, h
         return
     }
     l.conns[slot].torrent = torrent
+    if l.unfit(slot, held.view_linear()[i].torrent) is .Some(f) {
+        l.close(slot, f, .Bittorrent, held, mut poller)
+        return
+    }
     l.conns[slot].phase = .Shaking
     // Its peer id comes after the name. When the whole handshake came at once, it is used already.
     l.credit(l.conns[slot].early.len() + if l.conns[slot].p.shaken { 20 } else { 0 })

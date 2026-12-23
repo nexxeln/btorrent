@@ -64,6 +64,12 @@ pub struct Lane {
     /// TLS towards web seeds, and space for what it opens.
     shields: btorrent.http.Shields
     plain: std.bytes.Bytes
+    /// There were random bytes, so TLS can be used.
+    armed: bool
+    /// TLS with the peers of SSL torrents, and a buffer that takes turns with theirs.
+    veils: Vec<Veil>
+    veiled: std.bytes.Bytes
+    badges: std.sync.Shared<Badges>
     /// What to add to seconds of the lane's clock for seconds since 1970.
     unix: i64
     errands: Errands
@@ -75,25 +81,29 @@ fn Lane.new(index: u32, lanes: u32, start: u64) -> Lane {
     Lane {
         index, lanes, rules: btorrent.wire.PeerSettings.from(settings), settings, configured: false, barred: false, conns: [], free: [], slots: Map.new(), listeners: [], ports: [], datagrams: std.bytes.Bytes.new(), stream: std.bytes.Bytes.new(), incoming: 0, busy: []
         reported: start, ticked: start, races: [], stalled: [], retry: 0, pause: SOON, idle: true, errands: Errands.new()
-        shields: btorrent.http.Shields.new([0; 32], tls.TrustStore.new()), plain: std.bytes.Bytes.new(), unix: 0
+        shields: btorrent.http.Shields.new([0; 32], tls.TrustStore.new()), plain: std.bytes.Bytes.new(), armed: false, veils: Vec.new_linear<Veil>(), veiled: std.bytes.Bytes.new(), badges: std.sync.Shared.new(Badges.new()), unix: 0
         b: Bench { now: start, desk: btorrent.wire.Desk.new(), scratch: std.bytes.Bytes.new(), events: [], owed: [], hands: false, segs: [], head: std.bytes.Bytes.new() }
     }
 }
 
 /// Readies the lane for TLS to web seeds. Without random bytes it trusts no server.
 priv fn Lane.arm(mut l: Lane, homes: Homes) needs { std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.release_with(std.mem.replace(mut l.badges, homes.badges.share()), { move b => b.close() })
     l.unix = std.sys.Clock.wall().ns / 1_000_000_000 - (l.b.now / 1_000_000_000).to_i64()
     let b = try { std.sys.Random.bytes(32)? } catch { _ => return }
     if b.len() < 32 { return }
     let secret: [u8; 32] = [0; 32]
     for i in 0u64..32 { secret[i] = b[i] }
     l.shields.trust(secret, homes.trusted())
+    l.armed = true
 }
 
 /// Wipes the keys a lane has.
 fn Lane.end(move l: Lane) needs { std.sys.Fs } {
-    let Lane { shields, errands, .. } = move l
+    let Lane { shields, errands, veils, badges, .. } = move l
     shields.close()
+    close_veils(move veils)
+    std.sync.Shared.release_with(move badges, { move b => b.close() })
     errands.close()
 }
 
@@ -430,7 +440,7 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
         .Listen { address, transport } => l.listen(address, transport, homes, mut poller),
         .SendDatagrams { address, datagrams } => l.send_datagrams(address, datagrams),
         .Unlisten { address, transport } => {
-            if transport == .Utp { for p in 0..l.ports.len() { if l.ports[p].address == address { l.close_port(p, held, homes, mut poller) } } }
+            if is_utp(transport) { for p in 0..l.ports.len() { if l.ports[p].address == address { l.close_port(p, held, homes, mut poller) } } }
             for i in 0..l.listeners.len() {
                 if l.listeners[i].address == address && l.listeners[i].transport == transport { l.unlisten(i, mut poller) }
             }
@@ -550,6 +560,11 @@ priv fn Lane.attach(mut l: Lane, torrent: btorrent.TorrentId, done: btorrent.Bit
             let_go(std.mem.replace(mut held[i], Held { torrent, home: move home, swarm: move swarm, used: l.b.now }))
             for slot in 0..l.conns.len() {
                 if !l.conns[slot].live || l.conns[slot].phase != .Open || l.conns[slot].torrent != .Some(torrent) { continue }
+                // The metadata may say that peers need a certificate.
+                if l.unfit(slot, torrent) is .Some(f) {
+                    l.close(slot, f, .Bittorrent, held, mut poller)
+                    continue
+                }
                 let failed: Option<btorrent.Fault> = try {
                     l.conns[slot].p.learned(held.view_linear()[i].swarm, l.b.now, mut l.conns[slot].out, mut l.b.desk)?
                     .None
@@ -578,6 +593,7 @@ pub fn Lane.forget(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: bto
     l.conns[slot].tunnel.clear()
     l.conns[slot].seal.clear()
     l.conns[slot].cipher.clear()
+    l.drop_veil(slot)
     l.conns[slot].p = btorrent.wire.Peer.new(true, l.rules, l.b.now)
     let _ = l.slots.remove(peer)
     l.free.push(slot)
@@ -597,6 +613,7 @@ pub fn Lane.close(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: btor
     l.b.desk.late.clear()
     l.tell_moved(slot)
     l.drop_rival(slot, mut poller)
+    l.leave_veil(slot)
     if l.conns[slot].utp is .Some((p, id)) {
         l.ports[p].slots[id.slot.to_u64()] = NOBODY
         l.ports[p].u.close(id, btorrent.wire.close_reason(fault), l.b.now, mut l.ports[p].out)
@@ -637,7 +654,7 @@ priv fn Lane.receive(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut 
             },
         }
         if n == 0 {
-            l.close(slot, end_of_file(), .SockRead, held, mut poller)
+            l.close(slot, l.end_of_stream(slot), .SockRead, held, mut poller)
             return
         }
         l.digest(slot, held, homes, mut rx, mut poller)
@@ -658,6 +675,11 @@ pub fn Lane.digest(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut rx
         if l.conns[slot].live { l.recount(slot) }
         return
     }
+    if l.conns[slot].veil is .Some(_) && l.conns[slot].phase != .Tunneling { l.unveil(slot, held, homes, rx, mut poller) } else { l.hear(slot, held, homes, mut rx, n, mut poller) }
+}
+
+/// Uses bytes that are no longer encrypted. `n` is how many were read for them.
+pub fn Lane.hear(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut rx: std.bytes.Bytes, n: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
     match l.conns[slot].phase {
         .Open => {
             let (peer, torrent) = (l.conns[slot].name, l.conns[slot].torrent)
@@ -710,7 +732,10 @@ pub fn Lane.push(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Po
         }
         if l.conns[slot].unread is .Some(_) { l.stall(slot) }
         if l.conns[slot].queued() == 0 || !l.conns[slot].may_send() { break }
-        l.conns[slot].encode()
+        if l.encode(slot) is .Err(f) {
+            l.close(slot, f, .SockWrite, held, mut poller)
+            return
+        }
         match l.put(slot) {
             .Ok(n) => {
                 l.conns[slot].went(n, l.b.now)
