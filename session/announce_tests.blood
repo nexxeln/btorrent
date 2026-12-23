@@ -376,3 +376,88 @@ priv fn count_asks(p: AddTorrent, log: std.sync.Channel<str>, mut counts: Vec<u6
 test "announcing again waits for the tracker's interval, unless the program is impatient" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert asks_again()? == [1u64, 1, 2] }
 }
+
+priv layer Counted(asked: std.sync.Shared<std.sync.Mutex<u32>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sync.Shared.with_mutex(asked, |mut n: u32| { n += 1 })
+        ["127.0.0.1"]
+    }
+}
+
+/// Answers each announce with six peers and `padding` more bytes, and never by a connection that stays.
+priv fn wordy(web: std.os.Fd, padding: u64, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        while (try std.sys.Net.accept_nonblocking(web)) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let b = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv_upto(fd, mut b, 8192)
+            let body = "d8:intervali1800e4:junk$padding:${"x".repeat(padding)}5:peers36:${"\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}".repeat(6)}e"
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))
+            std.sys.Net.close_quiet(move fd)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Announces two torrents to `name.test`, the second `gap` nanoseconds after the first. Answers how often the
+/// name was looked up, how many replies came and what the errors were.
+priv fn announce_twice(settings: Settings, padding: u64, gap: u64) -> (u32, u32, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let web = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move web)
+    std.sys.Net.set_nonblocking(web, true)?
+    let port = std.sys.Net.local_port(web)?
+    let asked = std.sync.Shared.new_mutex<u32>(0)
+    defer std.sync.Shared.release_mutex(move asked)
+    let over = std.sync.Atomic.new(false)
+    let replies: u32 = 0
+    let errors: Vec<str> = []
+    let set = settings.clone()
+    set.alert_mask = -1
+    set.listen_interfaces = "127.0.0.1:0"
+    set.enable_dht = false
+    set.stop_tracker_timeout = 0
+    scope {
+        let server = fork { wordy(web, padding, over) }
+        defer server.join_ok()
+        defer over.store(true, .Release)
+        provide { Counted(asked) } {
+            let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                for n in 1u8..3 {
+                    let _ = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [n; 20] })), save_path: "/tmp", trackers: [Tracker { url: "http://name.test:$port/announce" }] })?
+                    let begun = std.sys.Clock.now()
+                    let heard = false
+                    while (!heard && std.sys.Clock.now() < begun + 10_000_000_000) || std.sys.Clock.now() < begun + gap {
+                        for a in s.wait_alerts(10_000_000)? {
+                            match a.alert {
+                                .TrackerReply { .. } => { replies += 1; heard = true },
+                                .TrackerError { error, .. } => { errors.push(error.message.clone()); heard = true },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (std.sync.Shared.with_mutex(asked, |mut n: u32| -> u32 { n }), replies, errors)
+}
+
+test "a tracker's name is looked up again once resolver_cache_timeout is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert announce_twice(Settings {}, 0, 1_500_000_000)? == (1, 2, [])
+        assert announce_twice(Settings { resolver_cache_timeout: 1 }, 0, 1_500_000_000)? == (2, 2, [])
+    }
+}
+
+test "a tracker may say as much as max_http_recv_buffer_size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert announce_twice(Settings { max_http_recv_buffer_size: 20_000 }, 18_000, 0)?.1 == 2
+        let o = announce_twice(Settings { max_http_recv_buffer_size: 20_000 }, 21_000, 0)?
+        assert o.1 == 0 && o.2 == ["File too large", "File too large"]
+    }
+}

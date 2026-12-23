@@ -7,6 +7,8 @@ priv enum Reply {
     File(u64)
     /// The same with every byte wrong.
     Wrong(u64)
+    /// A script that serves pieces of 16 KiB of a torrent with one file (BEP 17). Its path here is without a query.
+    Script
     Moved(str)
     Status(str)
     /// These bytes as they are.
@@ -27,6 +29,8 @@ priv struct Sim {
     pages: Vec<Page>
     /// Web seeds, and the value of the `Authorization` header that goes with each.
     seeds: Vec<(str, str)>
+    /// Scripts that serve pieces.
+    scripts: Vec<str> = []
     settings: Settings = Settings {}
     /// Adds the web seeds only once the torrent has been running this many milliseconds.
     late: Option<u64> = .None
@@ -54,6 +58,8 @@ priv struct Outcome {
     /// Host names that were looked up here.
     names: Vec<str> = []
     said: Vec<Alert> = []
+    /// What the connections were to.
+    kinds: Vec<PeerKind> = []
     /// Web seeds the session would still use, and those it writes to resume data.
     seeds: Vec<str> = []
     kept: Vec<str> = []
@@ -113,13 +119,21 @@ priv fn answer_for(host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, mut got: st
     }
     heads.push("$at$path\r\n$head")
     let reply = Reply.Status("404 Not Found")
-    for p in pages { if p.host == at && p.path == path { reply = p.reply.clone() } }
+    for p in pages { if p.host == at && (p.path == path || (p.reply is .Script && path.starts_with("${p.path}?"))) { reply = p.reply.clone() } }
     let out = std.bytes.Bytes.new()
     match reply {
         .Silence => {},
         .Raw(s) => out.push_str(s),
         .Status(s) => out.push_str("HTTP/1.1 $s\r\nContent-Length: 0\r\n\r\n"),
         .Moved(to) => out.push_str("HTTP/1.1 301 Moved Permanently\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n"),
+        .Script => {
+            let words = path.split("&piece=")[1].split("&ranges=")
+            let ends = words[1].split("-")
+            let base = (std.num.parse_u64(words[0]) ?? 0) * 0x4000
+            let body = files[0].view_of()[base + (std.num.parse_u64(ends[0]) ?? 0)..base + (std.num.parse_u64(ends[1]) ?? 0) + 1]
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n")
+            out.push_bytes(body)
+        },
         .File(i) | .Wrong(i) => {
             let ends = header_line(head, "Range").replace("bytes=", "").split("-")
             let from = std.num.parse_u64(ends[0]) ?? 0
@@ -246,6 +260,7 @@ priv fn follow_sim(mut s: Session, p: AddTorrent, sim: Sim, mut out: Outcome) ne
             if a.alert is .PeerConnect { .. } && sim.fickle { s.remove_web_seed(t, sim.seeds[0].0)? }
             out.said.push(a.alert.clone())
         }
+        for x in s.peers(t)? { if !out.kinds.contains(x.kind) { out.kinds.push(x.kind) } }
     }
     out.seeds = s.web_seeds(t)?
     out.kept = s.torrents[s.index(t)?].params([]).web_seeds.clone()
@@ -265,6 +280,7 @@ priv fn Sim.run(sim: Sim) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.
     p.save_path = to.path().clone()
     if sim.tracker.len() > 0 { p.trackers = [Tracker { url: sim.tracker.clone() }] }
     for u in sim.seeds { if u.1.is_empty() && sim.late is .None { p.web_seeds.push(u.0.clone()) } }
+    p.http_seeds = sim.scripts.clone()
 
     let hosts: Vec<str> = []
     for x in sim.pages { if !hosts.contains(x.host) { hosts.push(x.host.clone()) } }
@@ -533,6 +549,35 @@ priv fn Outcome.sizes(o: Outcome) -> Vec<u64> {
 /// One server with one file of 128 KiB.
 priv fn one_server(move reply: Reply, settings: Settings) -> Sim {
     Sim { files: [("big", 0x20000)], pages: [page(HERE_ONE, "/big", reply)], seeds: [("http://2.2.2.2:8080/", "")], settings: settings.clone() }
+}
+
+test "a torrent comes from a script that serves pieces, and the peer list says what each server is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .Hybrid] {
+            let o = Sim { files: [("big", 0x1c123)], format, pages: [page(HERE_ONE, "/seed.php", .Script)], seeds: [], scripts: ["http://2.2.2.2:8080/seed.php"] }.run()?
+            assert o.finished && o.right && o.clean() && o.kinds == [PeerKind.HttpSeed]
+            assert o.hits.all({ h => h.starts_with("2.2.2.2:8080/seed.php?info_hash=") }) && o.seeds.is_empty() && o.kept.is_empty()
+        }
+        assert one_server(.File(0), Settings {}).run()?.kinds == [PeerKind.WebSeed]
+    }
+}
+
+test "scripts that serve pieces are added once, listed, removed and kept apart from web seeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        defer s.stop()
+        let p = AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [7; 20] })), save_path: "/tmp", web_seeds: ["http://a.com/"], http_seeds: ["http://a.com/"] }
+        let t = s.add(p)?.torrent
+        for u in ["http://a.com/", "http://b.com/x.php"] { s.add_http_seed(t, u)? }
+        assert s.http_seeds(t)? == ["http://a.com/", "http://b.com/x.php"] && s.web_seeds(t)? == ["http://a.com/"]
+        let saved = s.torrents[s.index(t)?].params([]).to_resume_data()
+        assert AddTorrent.from_resume_data(saved)?.http_seeds == ["http://a.com/", "http://b.com/x.php"] && AddTorrent.from_resume_data(saved)?.web_seeds == ["http://a.com/"]
+        s.remove_http_seed(t, "http://a.com/")?
+        assert s.http_seeds(t)? == ["http://b.com/x.php"] && s.web_seeds(t)? == ["http://a.com/"]
+        s.remove_web_seed(t, "http://b.com/x.php")?
+        assert s.http_seeds(t)? == ["http://b.com/x.php"]
+    }
 }
 
 test "one request to a web server asks for as much as the settings allow" {
