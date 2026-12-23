@@ -1,0 +1,109 @@
+/// A viewer who jumps in a film from a web server, faster than with libtorrent.
+namespace btorrent
+
+/// Serves up to four connections at once, each at 3 MB a second, as a real web server does.
+priv fn steady_to_all(door: std.os.Fd, path: str, seen: Served) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let body = try { std.sys.Fs.read(path)? } catch { _ => return }
+    let sent: Vec<Atomic<bool>> = []
+    for _ in 0..body.len() / BLOCK.to_u64() + 1 { sent.push(Atomic.new(false)) }
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 { all.push_linear(fork { steady_one(door, body, sent, seen) }) }
+        all.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+priv fn steady_one(door: std.os.Fd, body: [u8], sent: [Atomic<bool>], seen: Served) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !seen.over.load(.Acquire) {
+        let taken = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
+        if taken < 0 {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        let fd = std.os.from_raw(taken)
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let queue = std.sync.Channel.unbounded<(u64, u64)>()
+        defer std.sync.Channel.release(move queue)
+        let open: Atomic<u64> = Atomic.new(0)
+        scope {
+            let reader = fork { hear_requests(fd, queue, open, seen) }
+            answer_steadily(fd, body, queue, open, seen, sent)
+            reader.join_ok()
+        }
+    }
+}
+
+priv fn answer_steadily(fd: std.os.Fd, body: [u8], queue: std.sync.Channel<(u64, u64)>, open: Atomic<u64>, seen: Served, sent: [Atomic<bool>]) needs { std.sys.Net, std.sys.Clock } {
+    let due = std.sys.Clock.now()
+    loop {
+        let (from, stop) = match (try queue.recv()) { .Ok(x) => x, .Err(_) => return }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${stop - from}\r\nContent-Range: bytes $from-${stop - 1}/${body.len()}\r\n\r\n")
+        let at = from
+        while at < stop {
+            let end = std.num.min(at + BLOCK.to_u64(), stop)
+            out.push_bytes(body[at..end])
+            if (try std.sys.Net.send(fd, out)) is .Err(_) { return }
+            out.clear()
+            if sent[at / BLOCK.to_u64()].swap(true, .AcqRel) { let _ = seen.twice.fetch_add(end - at, .AcqRel) }
+            let _ = open.fetch_sub(end - at, .AcqRel)
+            due = std.num.max(due, std.sys.Clock.now().saturating_sub(20_000_000)) + (end - at) * 1_000_000_000 / 3_000_000
+            let now = std.sys.Clock.now()
+            if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+            at = end
+        }
+    }
+}
+
+/// How many milliseconds pass until the first bytes of a range are here.
+priv fn first_of(mut s: Session, id: TorrentId, from: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let began = std.sys.Clock.now()
+    while s.want_range(id, 0, from, MIB_OF_FILM)? == 0 && std.sys.Clock.now() < began + 20_000_000_000 { let _ = s.wait_alerts(5_000_000)? }
+    (std.sys.Clock.now() - began) / 1_000_000
+}
+
+/// A piece takes 87 ms at 3 MB a second. What the server was asked for before takes about a second, which libtorrent waits
+/// for, since it keeps one connection to a server and cannot take a request back. A second connection for the pieces that
+/// are due need not wait for it, and wastes nothing, because the first goes on with what it was asked for.
+test "a jump does not wait for what a web server was asked for before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-urgent")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-urgent")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = torrent_of(from.path(), [("film", 56 * MIB_OF_FILM)], CreateOptions { format: .V1, piece_length: 262144 })?
+        p.have_pieces = .None
+        p.save_path = to.path().clone()
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let _ = try std.sys.Net.set_nonblocking(door, true)
+        p.web_seeds.push("http://127.0.0.1:${std.sys.Net.local_port(door)?}/film")
+        let path = std.path.join(from.path(), "film")
+        let seen = Served { most: Atomic.new(0), twice: Atomic.new(0), over: Atomic.new(false) }
+        let waited: Vec<u64> = []
+        let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, urlseed_max_request_bytes: 1048576 }, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let server = fork { steady_to_all(door, path, seen) }
+            defer server.join_ok()
+            defer seen.over.store(true, .Release)
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            // In order, so that no jump goes to pieces the server was asked for already.
+            p.flags.sequential_download = true
+            let id = s.add(move p)?.torrent
+            let start = std.sys.Clock.now()
+            while std.sys.Clock.now() < start + 3_000_000_000 { let _ = s.wait_alerts(10_000_000)? }
+            for n in [50u64, 40, 30, 45, 35] {
+                waited.push(first_of(mut s, id, n * MIB_OF_FILM)?)
+                let _ = read_on(mut s, id, n * MIB_OF_FILM, 2 * MIB_OF_FILM)?
+            }
+        }
+        let twice = seen.twice.load(.Acquire)
+        std.sys.Stdio.eprintln("waited $waited ms, $twice bytes sent twice")
+        assert twice == 0
+        for ms in waited { assert ms <= 300 }
+    }
+}

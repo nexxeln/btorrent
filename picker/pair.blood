@@ -1,0 +1,113 @@
+/// A web server can't be told to forget what it was asked for, so a reader who jumps would wait for all of it.
+/// A second connection to the same server fetches the pieces with a deadline meanwhile. Neither of the two is
+/// asked for a block that the other still owes.
+namespace btorrent.picker
+
+/// How long pieces with a deadline may wait behind what a web server was asked for before.
+priv const BEHIND: u64 = 250 * MS
+/// Bytes per second of a server that has sent nothing yet.
+priv const GUESS: u64 = 131072
+
+/// Says that a peer is the second connection to a web server, and only for pieces with a deadline. `first` is the
+/// other connection, if it is open.
+pub fn Picker.pair(mut p: Picker, second: btorrent.lane.Peer, first: Option<btorrent.lane.Peer>) {
+    let .Some(m) = p.find(second) else { return }
+    p.members[m].urgent = true
+    let .Some(of) = first else { return }
+    let .Some(o) = p.find(of) else { return }
+    p.members[m].twin = of.number
+    p.members[o].twin = second.number
+    p.members[o].awaits = false
+}
+
+/// Whether pieces with a deadline should have a second connection to the web server behind `peer`.
+pub fn Picker.wants_second(mut p: Picker, peer: btorrent.lane.Peer, now: u64) -> bool {
+    let .Some(m) = p.find(peer) else { return false }
+    if p.due.len() == 0 || p.members[m].urgent || p.members[m].twin != NONE || p.backlog(m, now) <= BEHIND { return false }
+    for i in 0..std.num.min(p.due.len(), PLAN.to_u64()) {
+        let piece = p.due[i].piece
+        if !has_bit(p.members[m].have, piece) { continue }
+        p.pieces.open_blocks(piece, mut p.free)
+        if p.free.len() > 0 { return true }
+    }
+    false
+}
+
+/// Keeps pieces with a deadline for a second connection that is about to open, or no longer.
+pub fn Picker.await_second(mut p: Picker, peer: btorrent.lane.Peer, on: bool) { if p.find(peer) is .Some(m) { p.members[m].awaits = on } }
+
+/// How long a peer that owes blocks has sent none of them. 0 when it owes nothing.
+pub fn Picker.quiet(p: Picker, peer: btorrent.lane.Peer, now: u64) -> u64 { if p.find(peer) is .Some(m) { p.silence(m, now) } else { 0 } }
+
+/// Whether any piece has a deadline.
+pub fn Picker.is_hurried(p: Picker) -> bool { p.due.len() > 0 }
+
+priv fn Picker.silence(p: Picker, m: u32, now: u64) -> u64 { if p.members[m].asked_count == 0 { 0 } else { now - std.num.min(now, p.members[m].heard) } }
+
+priv fn Picker.twin_of(p: Picker, m: u32) -> u32 {
+    let number = p.members[m].twin
+    if number == NONE { NONE } else { p.index.get_cloned(number) ?? NONE }
+}
+
+/// Whether the other connection to the same server owes a block.
+fn Picker.twin_owes(p: Picker, m: u32, b: Block) -> bool {
+    let t = p.twin_of(m)
+    t != NONE && has_block(p.members[t].asked, b.piece, b.block)
+}
+
+/// Nanoseconds a connection to a web server needs for one more block. The same server sends as fast on its other one.
+priv fn Picker.pace(p: Picker, m: u32, now: u64) -> u64 {
+    let speed = p.speed(m, now)
+    let t = p.twin_of(m)
+    if speed == 0 && t != NONE { speed = p.speed(t, now) }
+    btorrent.BLOCK.to_u64() * SECOND / if speed == 0 { GUESS } else { std.num.max(speed, 50) }
+}
+
+/// Nanoseconds until a connection to a web server has sent all it was asked for.
+priv fn Picker.backlog(p: Picker, m: u32, now: u64) -> u64 {
+    if p.members[m].asked_count == 0 { return 0 }
+    std.num.max(p.pace(m, now) * p.members[m].asked_count.to_u64(), p.silence(m, now))
+}
+
+/// Whether the pieces with a deadline are for the other connection.
+fn Picker.stands_back(p: Picker, m: u32, now: u64) -> bool {
+    !p.members[m].urgent && (p.members[m].awaits || p.members[m].twin != NONE) && p.backlog(m, now) > BEHIND
+}
+
+/// Gives a connection the pieces with a deadline that it would finish sooner than the other one. Answers how many
+/// blocks that were, and whether it may have others too. The first connection waits while the second is behind.
+fn Picker.take_part(mut p: Picker, me: u32, want: u32, now: u64) -> (u32, bool) {
+    let other = p.twin_of(me)
+    let mine = p.backlog(me, now)
+    let theirs = if other == NONE { 0 } else { p.backlog(other, now) }
+    let (my_pace, their_pace) = (p.pace(me, now), if other == NONE { 0 } else { p.pace(other, now) })
+    let left_over = other != NONE && p.members[other].urgent && p.members[other].asked_count > 0
+    let got: u32 = 0
+    let looked: u32 = 0
+    for i in 0..p.due.len() {
+        if got >= want || looked >= PLAN { break }
+        let piece = p.due[i].piece
+        if !has_bit(p.members[me].have, piece) { continue }
+        p.pieces.open_blocks(piece, mut p.free)
+        let blocks = std.mem.take(mut p.free)
+        looked += blocks.len().to_u32() + 1
+        let my_end = mine + my_pace * blocks.len()
+        let their_end = theirs + their_pace * blocks.len()
+        let is_theirs = other != NONE && (their_end < my_end || (their_end == my_end && p.members[other].urgent))
+        if blocks.len() > 0 && is_theirs {
+            theirs = their_end
+            left_over = true
+        } else {
+            for b in blocks {
+                if got >= want { break }
+                if !p.hand(me, Block { piece, block: b }, How {}) { continue }
+                add_block(mut p.picked, Block { piece, block: b })
+                mine += my_pace
+                p.note_asked(i, now, mine)
+                got += 1
+            }
+        }
+        p.free = move blocks
+    }
+    (got, !p.members[me].urgent && !left_over)
+}

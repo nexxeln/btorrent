@@ -23,15 +23,82 @@ fn Session.run_seeds(mut s: Session, i: u64, now: u64) {
         if s.torrents[i].attached { s.drop_seeds(i, now) }
         return
     }
-    let most = s.torrents[i].origin.max_connections
-    let here: i64 = 0
-    for k in s.links.list { if k.torrent == .Some(s.torrents[i].id) { here += 1 } }
-    if s.links.sockets().to_i64() >= s.most_connections() || (most > 0 && here >= most.to_i64()) { return }
+    if !s.has_room(i) { return }
     let steps: Vec<btorrent.http.SeedStep> = []
     let script = s.script_of(i)
     let rules = s.seed_rules()
     s.torrents[i].seeds.connect(rules, script, now, mut steps)
     s.carry_out(i, move steps, now)
+}
+
+/// Whether the limits leave the torrent room for one more connection.
+priv fn Session.has_room(s: Session, i: u64) -> bool {
+    let most = s.torrents[i].origin.max_connections
+    let here: i64 = 0
+    for k in s.links.list { if k.torrent == .Some(s.torrents[i].id) { here += 1 } }
+    s.links.sockets().to_i64() < s.most_connections() && (most <= 0 || here < most.to_i64())
+}
+
+/// How long a second connection stays without anything to fetch.
+priv const LINGER: u64 = 5_000_000_000
+/// How long a server gets no second connection after one that failed, or that it left unanswered.
+priv const ALONE: u64 = 60_000_000_000
+/// How long a second connection may send nothing while the first is free, besides four round trips.
+priv const SILENT: u64 = 250_000_000
+
+/// Opens a second connection to each web server that has pieces with a deadline and is busy with others.
+fn Session.hurry_seeds(mut s: Session, i: u64, now: u64) {
+    if !s.config.settings.urlseed_urgent_connection || !s.pickers[i].is_hurried() || s.torrents[i].seeds.is_empty() || !s.wants_seeds(i) { return }
+    for k in 0..s.links.list.len() {
+        let link = s.links.list[k]
+        let .Some(seed) = link.seed else { continue }
+        if link.urgent || link.id is .None || s.torrent_of(k) != .Some(i) || !s.pickers[i].wants_second(link.peer, now) || s.second_link(i, seed) is .Some(_) { continue }
+        let most = s.config.settings.max_web_seed_connections
+        let open: i64 = 0
+        for j in 0..s.links.list.len() { if s.links.list[j].seed is .Some(_) && s.torrent_of(j) == .Some(i) { open += 1 } }
+        if (most > 0 && open >= most) || !s.has_room(i) { return }
+        let .Some((dial, source)) = s.torrents[i].seeds.second(seed, s.seed_rules(), s.script_of(i), now) else { continue }
+        let peer = link.peer
+        s.pickers[i].await_second(peer, true)
+        s.links.connect_seed(s.torrents[i].id, seed, dial, source, now)
+        s.classify(s.links.list.len() - 1)
+        return
+    }
+}
+
+/// Closes a second connection that has nothing to do, or that leaves the first one waiting for no good reason. Some
+/// servers take a second connection and answer it only when the first is gone.
+fn Session.check_second(mut s: Session, i: u64, seed: btorrent.http.SeedId, now: u64) {
+    let .Some(k) = s.second_link(i, seed) else { return }
+    let peer = s.links.list[k].peer
+    let quiet = s.pickers[i].quiet(peer, now)
+    if s.pickers[i].asked(peer) > 0 { s.links.list[k].busy = now }
+    let free = if s.seed_link(i, seed) is .Some(f) { s.links.list[f].hungry is .Some(_) } else { false }
+    let idle = s.links.list[k].id is .Some(_) && s.pickers[i].asked(peer) == 0 && now > s.links.list[k].busy + LINGER
+    if !idle && !(free && quiet > SILENT + 4 * s.links.list[k].way) { return }
+    if idle { s.torrents[i].seeds.leave_second(seed, now) } else { s.torrents[i].seeds.leave_second(seed, now + ALONE) }
+    s.links.list[k].seed = .None
+    s.links.send(peer, .Close { peer, fault: Fault.of(if idle { .TorrentFinished } else { .TimedOutInactivity }), operation: .Bittorrent })
+}
+
+/// The same for every web server, and gives the first connections another try.
+fn Session.check_seconds(mut s: Session, i: u64, now: u64) {
+    if s.torrents[i].seeds.is_empty() { return }
+    for k in 0..s.links.list.len() {
+        if !s.links.list[k].urgent || s.torrent_of(k) != .Some(i) { continue }
+        s.feed_first(i, k, now)
+        if s.links.list[k].seed is .Some(seed) { s.check_second(i, seed, now) }
+    }
+}
+
+/// Feeds the first connection to a web server when the second one has sent something, because it may be waiting for that.
+fn Session.feed_first(mut s: Session, i: u64, k: u64, now: u64) {
+    let .Some(seed) = s.links.list[k].seed else { return }
+    if !s.links.list[k].urgent {
+        s.check_second(i, seed, now)
+        return
+    }
+    if s.seed_link(i, seed) is .Some(f) { s.feed(f, now) }
 }
 
 /// Closes the connections to web seeds. They may be used again at once.
@@ -44,7 +111,12 @@ priv fn Session.drop_seeds(mut s: Session, i: u64, now: u64) {
 }
 
 priv fn Session.seed_link(s: Session, i: u64, seed: btorrent.http.SeedId) -> Option<u64> {
-    for k in 0..s.links.list.len() { if s.links.list[k].seed == .Some(seed) && s.torrent_of(k) == .Some(i) { return .Some(k) } }
+    for k in 0..s.links.list.len() { if s.links.list[k].seed == .Some(seed) && !s.links.list[k].urgent && s.torrent_of(k) == .Some(i) { return .Some(k) } }
+    .None
+}
+
+priv fn Session.second_link(s: Session, i: u64, seed: btorrent.http.SeedId) -> Option<u64> {
+    for k in 0..s.links.list.len() { if s.links.list[k].urgent && s.links.list[k].seed == .Some(seed) && s.torrent_of(k) == .Some(i) { return .Some(k) } }
     .None
 }
 
@@ -72,19 +144,21 @@ priv fn Session.carry_out(mut s: Session, i: u64, move steps: Vec<btorrent.http.
                         s.torrents[i].seeds.refuse(seed, Fault.of(.BannedByIpFilter), mut more)
                         continue
                     }
-                    s.links.connect_seed(torrent, seed, dial, source)
+                    s.links.connect_seed(torrent, seed, dial, source, now)
                     s.classify(s.links.list.len() - 1)
                 },
-                .Has { seed, pieces, moved } => if s.seed_link(i, seed) is .Some(k) {
+                .Has { seed, pieces, moved } => for x in [s.seed_link(i, seed), s.second_link(i, seed)] {
+                    let .Some(k) = x else { continue }
                     let peer = s.links.list[k].peer
                     if moved is .Some(m) { s.links.send(peer, .SeedMoved { peer, file: m.0, path: m.1.clone() }) }
                     s.offer(i, k, pieces)
                     s.weigh(k, now)
                 },
-                .Close { seed, fault } => if s.seed_link(i, seed) is .Some(k) {
+                .Close { seed, fault } => for x in [s.seed_link(i, seed), s.second_link(i, seed)] {
+                    let .Some(k) = x else { continue }
                     let peer = s.links.list[k].peer
                     s.links.list[k].seed = .None
-                    s.links.send(peer, .Close { peer, fault, operation: .Bittorrent })
+                    s.links.send(peer, .Close { peer, fault: fault.clone(), operation: .Bittorrent })
                 },
                 .Alert { url, message, error } => s.alerts.post(.UrlSeed { torrent, url, message, error }),
             }
@@ -101,7 +175,7 @@ priv fn Session.offer(mut s: Session, i: u64, k: u64, pieces: Bitfield) {
 }
 
 /// The way to a web seed is open. Nothing else says so than its first call for work.
-fn Session.seed_opened(mut s: Session, k: u64) {
+fn Session.seed_opened(mut s: Session, k: u64, now: u64) {
     let .Some(seed) = s.links.list[k].seed else { return }
     if s.links.list[k].id is .Some(_) { return }
     let .Some(i) = s.torrent_of(k) else { return }
@@ -115,6 +189,15 @@ fn Session.seed_opened(mut s: Session, k: u64) {
     s.links.list[k].pieces = pieces.clone()
     s.alerts.post(.PeerConnect { torrent, peer: address, peer_id: id, outgoing: true, transport: s.links.list[k].transport })
     let _ = s.pickers[i].peer_joined(peer, pieces)
+    s.links.list[k].way = now - std.num.min(now, s.links.list[k].dialed)
+    s.links.list[k].busy = now
+    if s.links.list[k].urgent {
+        let first = s.seed_link(i, seed)
+        s.pickers[i].pair(peer, if first is .Some(f) && s.links.list[f].id is .Some(_) { .Some(s.links.list[f].peer) } else { .None })
+    } else if s.second_link(i, seed) is .Some(x) && s.links.list[x].id is .Some(_) {
+        s.offer(i, x, pieces)
+        s.pickers[i].pair(s.links.list[x].peer, .Some(peer))
+    }
 }
 
 /// The connection to a web seed ended, or never opened.
@@ -124,7 +207,13 @@ fn Session.seed_closed(mut s: Session, peer: btorrent.lane.Peer, fault: Fault, o
     let .Some(i) = s.spot(torrent) else { return }
     s.pickers[i].peer_left(peer)
     s.alerts.post(.PeerDisconnected { torrent, peer: link.address, peer_id: link.id ?? PeerId { bytes: [0; 20] }, transport: link.transport, operation, error: fault.clone(), reason: 0 })
-    if link.seed is .Some(seed) {
+    if link.urgent {
+        if link.seed is .Some(seed) {
+            s.torrents[i].seeds.leave_second(seed, if link.payload_down > 0 { now + 1_000_000_000 } else if s.wants_seeds(i) { now + ALONE } else { now })
+            if s.seed_link(i, seed) is .Some(f) { s.pickers[i].await_second(s.links.list[f].peer, false) }
+        }
+        s.rush(i, now)
+    } else if link.seed is .Some(seed) {
         let steps: Vec<btorrent.http.SeedStep> = []
         let rules = s.seed_rules()
         if !s.wants_seeds(i) {
