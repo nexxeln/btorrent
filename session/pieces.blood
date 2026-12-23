@@ -1,0 +1,118 @@
+/// Calls about single pieces: how much each matters, when it is due and how far it is.
+namespace btorrent
+
+/// How much each piece matters. Empty before the metadata.
+pub fn Session.piece_priorities(s: Session, id: TorrentId) -> Vec<Priority> fails { Error } { s.torrents[s.index(id)?].pieces.clone() }
+
+/// How much one piece matters. `NORMAL` before the metadata, `SKIP` for a piece the torrent does not have.
+pub fn Session.piece_priority(s: Session, id: TorrentId, piece: u32) -> Priority fails { Error } {
+    let i = s.index(id)?
+    if s.torrents[i].metainfo is .None { return Priority.NORMAL }
+    let all = s.torrents[i].pieces.view_of()
+    if piece.to_u64() < all.len() { all[piece.to_u64()] } else { Priority.SKIP }
+}
+
+/// Changes how much some pieces matter, until a file priority changes, which sets all pieces again.
+/// Pieces the torrent does not have are passed over, and a complete torrent stays as it is.
+pub fn Session.set_piece_priorities(mut s: Session, id: TorrentId, changes: [(u32, Priority)]) needs { std.sys.Clock } fails { Error } {
+    let i = s.known(id)?
+    if s.torrents[i].done.is_full() { return }
+    for c in changes {
+        if c.1.level > Priority.TOP.level { continue }
+        s.torrents[i].set_piece(c.0, c.1)
+        s.pickers[i].set_priority(c.0, c.1)
+    }
+    s.wishes_changed(i)
+}
+
+/// Goes by new priorities: the state that follows, and which peers have something we want.
+priv fn Session.wishes_changed(mut s: Session, i: u64) needs { std.sys.Clock } {
+    s.torrents[i].changed = true
+    if s.torrents[i].state != .CheckingResumeData && s.torrents[i].state != .CheckingFiles { s.settle(i) }
+    s.weigh_all(i, std.sys.Clock.now())
+}
+
+/// The priority of each file. Before the metadata, those that were set so far.
+pub fn Session.file_priorities(s: Session, id: TorrentId) -> Vec<Priority> fails { Error } { s.torrents[s.index(id)?].file_priorities.clone() }
+
+/// Changes how much one file matters, and all of its pieces.
+pub fn Session.set_file_priority(mut s: Session, id: TorrentId, file: u32, priority: Priority) needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    let all = s.torrents[i].file_priorities.clone()
+    if s.torrents[i].metainfo is .Some(_) && file.to_u64() >= all.len() { fail Error.invalid("the torrent has no file $file") }
+    if file >= 1000000 { fail Error.invalid("no torrent has a file $file") }
+    while all.len() <= file.to_u64() { all.push(Priority.NORMAL) }
+    all[file.to_u64()] = priority
+    s.set_file_priorities(id, all)?
+}
+
+/// Answers with `Alert.FilePriorities`.
+pub fn Session.post_file_priorities(mut s: Session, id: TorrentId) fails { Error } {
+    let priorities = s.file_priorities(id)?
+    s.alerts.answer(.FilePriorities { torrent: id, priorities })
+}
+
+/// Wants a piece `within` some nanoseconds and before everything else, also when it was skipped. Its
+/// blocks go to the peers that would send them soonest.
+pub fn Session.set_piece_deadline(mut s: Session, id: TorrentId, piece: u32, within: u64) needs { std.sys.Clock } fails { Error } {
+    let i = s.known(id)?
+    if piece.to_u64() >= s.torrents[i].done.len() { fail Error.invalid("the torrent has no piece $piece") }
+    if s.torrents[i].done.has(piece.to_u64()) { return }
+    let now = std.sys.Clock.now()
+    let skipped = s.torrents[i].pieces[piece.to_u64()].level == 0
+    s.torrents[i].set_piece(piece, Priority.TOP)
+    let _ = s.pickers[i].set_deadline(piece, now + within)
+    if skipped { s.wishes_changed(i) }
+    s.rush(i, now)
+}
+
+/// Drops the deadline of a piece, which then gets the lowest priority, as in libtorrent. Set another to
+/// have it sooner.
+pub fn Session.clear_piece_deadline(mut s: Session, id: TorrentId, piece: u32) fails { Error } {
+    let i = s.known(id)?
+    for d in s.pickers[i].deadlines() { if d.0 == piece { s.torrents[i].set_piece(piece, Priority.LOW) } }
+    s.pickers[i].clear_deadline(piece)
+}
+
+pub fn Session.clear_piece_deadlines(mut s: Session, id: TorrentId) fails { Error } {
+    let i = s.known(id)?
+    for d in s.pickers[i].deadlines() { s.torrents[i].set_piece(d.0, Priority.LOW) }
+    s.pickers[i].clear_deadlines()
+}
+
+/// Fetches the pieces from `first` to `last` in order, and the others by how rare they are.
+pub fn Session.set_sequential_range(mut s: Session, id: TorrentId, first: u32, last: u32) fails { Error } {
+    let i = s.known(id)?
+    if first > last || last.to_u64() >= s.torrents[i].done.len() { fail Error.invalid("the torrent has no pieces $first to $last") }
+    s.torrents[i].flags.sequential_download = true
+    s.torrents[i].reading = .Some((first, last + 1))
+    s.torrents[i].changed = true
+    s.follow(i)
+}
+
+/// How many connected peers have each piece. Empty before the metadata.
+pub fn Session.piece_availability(s: Session, id: TorrentId) -> Vec<u32> fails { Error } {
+    let i = s.index(id)?
+    if s.torrents[i].metainfo is .None { [] } else { s.pickers[i].availability() }
+}
+
+/// Answers with `Alert.PieceAvailability`.
+pub fn Session.post_piece_availability(mut s: Session, id: TorrentId) fails { Error } {
+    let counts = s.piece_availability(id)?
+    s.alerts.answer(.PieceAvailability { torrent: id, counts })
+}
+
+/// The pieces that are started and not here yet, block by block.
+pub fn Session.downloading_pieces(s: Session, id: TorrentId) -> Vec<DownloadingPiece> fails { Error } {
+    let i = s.index(id)?
+    if s.torrents[i].metainfo is .None { return [] }
+    let addresses: Map<u32, std.sys.SocketAddr> = Map.new()
+    for k in s.links.list { if k.torrent == .Some(id) { addresses.insert(k.peer.number, k.address) } }
+    s.pickers[i].downloading(addresses)
+}
+
+/// Answers with `Alert.PieceInfo`.
+pub fn Session.post_downloading_pieces(mut s: Session, id: TorrentId) fails { Error } {
+    let pieces = s.downloading_pieces(id)?
+    s.alerts.answer(.PieceInfo { torrent: id, pieces })
+}
