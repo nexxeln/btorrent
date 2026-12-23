@@ -4,8 +4,16 @@ namespace btorrent.lane
 /// Bytes an incoming peer may send before the session has answered for its torrent.
 priv const EARLY: u64 = 65536
 
-pub fn Lane.listen(mut l: Lane, address: std.sys.SocketAddr, transport: btorrent.Transport, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    if transport != .Tcp {
+pub fn Lane.listen(mut l: Lane, address: std.sys.SocketAddr, transport: btorrent.Transport, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random, btorrent.device.Device } {
+    if l.offline() is .Some(fault) {
+        l.b.events.push(.ListenFailed { address, transport, operation: .SockOpen, fault: fault.clone() })
+        return
+    }
+    if transport == .Utp {
+        l.open_port(address, homes, mut poller)
+        return
+    }
+    if transport != .Tcp || !btorrent.carrier.accepts_directly(l.settings) {
         l.b.events.push(.ListenFailed { address, transport, operation: .SockOpen, fault: btorrent.Fault.system(std.sys.io_of(std.os.ENOTSUP, "")) })
         return
     }
@@ -23,19 +31,33 @@ pub fn Lane.listen(mut l: Lane, address: std.sys.SocketAddr, transport: btorrent
     }
 }
 
-pub fn Lane.accept(mut l: Lane, listener: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+pub fn Lane.accept(mut l: Lane, listener: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
     for _ in 0u32..64 {
         if listener >= l.listeners.len() || l.listeners[listener].fd < 0 { return }
         let own = std.os.from_raw(l.listeners[listener].fd)
         let raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(own)?) } catch { _ => -1 }
         let _ = std.os.into_raw(move own)
         if raw < 0 { return }
-        let peer = Peer.incoming(l.index, l.lanes, l.incoming)
-        l.incoming = (l.incoming + 1) % (2147483647 / l.lanes - 1)
-        let slot = l.place(peer, l.listeners[listener].address, .Tcp, false)
+        let from = remote(raw) ?? l.listeners[listener].address
+        let slot = l.place(l.next_incoming(), from, .Tcp, false)
         l.conns[slot].fd = raw
+        l.conns[slot].live = true
         l.watch(slot, .SockAccept, mut poller)
     }
+}
+
+/// The number of the next peer that connects in.
+pub fn Lane.next_incoming(mut l: Lane) -> Peer {
+    let peer = Peer.incoming(l.index, l.lanes, l.incoming)
+    l.incoming = (l.incoming + 1) % (2147483647 / l.lanes - 1)
+    peer
+}
+
+/// Who is at the other end of a socket. The system can only say with `device.System`.
+priv fn remote(raw: i32) -> Option<std.sys.SocketAddr> needs { btorrent.device.Device } {
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    (try btorrent.device.Device.remote(fd)).ok()
 }
 
 /// Gives a new connection to the poller.
@@ -53,21 +75,44 @@ pub fn Lane.connect(mut l: Lane, peer: Peer, torrent: btorrent.TorrentId, addres
     let slot = l.place(peer, address, transport, true)
     l.conns[slot].torrent = .Some(torrent)
     l.conns[slot].encrypt = encrypt
+    if l.offline() is .Some(fault) {
+        l.forget(slot, fault, .SockOpen)
+        return
+    }
+    let through = btorrent.carrier.proxied(l.settings, .Peers)
+    if transport == .Utp && !through {
+        if !l.connect_utp(slot) { l.forget(slot, btorrent.Fault.system(std.sys.io_of(std.os.EAFNOSUPPORT, "")), .SockOpen) }
+        return
+    }
     if transport != .Tcp {
         l.forget(slot, btorrent.Fault.system(std.sys.io_of(std.os.ENOTSUP, "")), .SockOpen)
         return
     }
+    l.conns[slot].through = through
+    let to = address
+    if through {
+        // Never the peer itself: a proxy that can't be reached must not give the user away.
+        let proxy = btorrent.http.Proxy.of(l.settings)
+        match (try std.sys.SocketAddr.parse_ip(proxy.host, proxy.port)) {
+            .Ok(a) => { to = a },
+            .Err(_) => {
+                l.forget(slot, btorrent.Fault.system(std.sys.io_of(std.os.EHOSTUNREACH, "")), .HostnameLookup)
+                return
+            },
+        }
+    }
     try {
-        let started = std.sys.Net.connect_start(address)?
+        let started = std.sys.Net.connect_start(to)?
         match move started {
             .Connected(fd) => { l.conns[slot].fd = std.os.into_raw(move fd) },
             .InProgress(fd) => { l.conns[slot].fd = std.os.into_raw(move fd) },
         }
+        l.conns[slot].live = true
         l.watch(slot, .Connect, mut poller)
     } catch { e => l.forget(slot, btorrent.Fault.system(e), .Connect) }
 }
 
-/// Finishes an outgoing connect and says hello. False when it failed.
+/// Finishes an outgoing TCP connect and says hello. False when it failed.
 pub fn Lane.connected(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let own = std.os.from_raw(l.conns[slot].fd)
     let failed: Option<btorrent.Fault> = try {
@@ -79,6 +124,42 @@ pub fn Lane.connected(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.s
         l.close(slot, f, .Connect, held, mut poller)
         return false
     }
+    if !l.conns[slot].through { return l.greet(slot, held, mut poller) }
+    let started = try { btorrent.carrier.Tunnel.start(btorrent.http.Proxy.of(l.settings), .Address(l.conns[slot].address), mut l.conns[slot].out)? }
+    match started {
+        .Ok(.Some(t)) => {
+            l.conns[slot].tunnel.push(t)
+            l.conns[slot].phase = .Tunneling
+            true
+        },
+        .Ok(.None) => {
+            l.close(slot, btorrent.Fault.system(std.sys.io_of(std.os.EHOSTUNREACH, "")), .Connect, held, mut poller)
+            false
+        },
+        .Err(f) => {
+            l.close(slot, f, .Connect, held, mut poller)
+            false
+        },
+    }
+}
+
+/// Takes what the proxy says, until it has connected us to the peer.
+pub fn Lane.dig(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    let plain = std.bytes.Bytes.new()
+    let step = try { l.conns[slot].tunnel[0].feed(input, mut l.conns[slot].out, mut plain)? }
+    match step {
+        .Err(f) => l.close(slot, f, .Connect, held, mut poller),
+        .Ok(.Done) => {
+            l.conns[slot].tunnel.clear()
+            if !l.greet(slot, held, mut poller) || plain.len() == 0 { return }
+            if l.conns[slot].phase == .Sealing { l.unseal(slot, held, homes, plain, mut poller) } else { l.shake(slot, held, homes, plain, mut poller) }
+        },
+        .Ok(_) => {},
+    }
+}
+
+/// Says hello on a connection that just opened. False when that failed.
+pub fn Lane.greet(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else {
         l.close(slot, btorrent.Fault.of(.TorrentRemoved), .Bittorrent, held, mut poller)
         return false
@@ -121,7 +202,7 @@ pub fn Lane.unseal(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, input:
     match step {
         .Err(f) => {
             // libtorrent answers a peer it turns away here, so it must not close before that is out.
-            let _ = l.conns[slot].send()
+            let _ = l.put(slot)
             l.close(slot, f, btorrent.carrier.Mse.operation(f), held, mut poller)
         },
         .Ok(false) => {},
