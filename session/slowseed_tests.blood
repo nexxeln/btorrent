@@ -1,0 +1,153 @@
+/// Web servers that are slow or broken, against a run of libtorrent 2.1.2. It was asked to download the same
+/// two files from the same servers, and connected and asked as the tests here expect.
+namespace btorrent
+
+/// What a server does with the requests that come in one read.
+@derive(Copy, Eq)
+priv enum Flaw {
+    /// Answers the first and forgets the others.
+    Forgets
+    /// Sends 40,000 bytes of the first answer, then nothing more on this connection.
+    Stalls
+    /// Sends the same and hangs up.
+    Cuts
+    /// Hangs up at once.
+    HangsUp
+    /// Resets the connection, without a look at the requests.
+    Resets
+    /// Never answers.
+    Sleeps
+    /// Answers with what is not HTTP.
+    Babbles
+    /// Answers with another range than asked for.
+    Shifts
+    /// Says that it is busy.
+    Busy
+}
+
+/// Serves the files below `dir` in this way, one connection after the other. Tells what each was asked for, as
+/// `path from-to` with commas between.
+priv fn flawed(door: std.os.Fd, dir: str, flaw: Flaw, over: Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let all: Vec<str> = []
+    while !over.load(.Acquire) {
+        let taken = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
+        if taken < 0 {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        let fd = std.os.from_raw(taken)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        defer std.sys.Net.close_quiet(move fd)
+        let asked: Vec<str> = []
+        let got = std.bytes.Bytes.new()
+        let silent = false
+        loop {
+            // Closing a connection with something left to read resets it.
+            let n = try { std.sys.Net.recv_upto(fd, mut got, if flaw == .Resets { 9 } else { 65536 })? } catch { _ => 0 }
+            if n == 0 || flaw == .Resets { break }
+            let text = std.text.from_utf8_lossy(got)
+            if !text.ends_with("\r\n\r\n") { continue }
+            got.clear()
+            let first = asked.len()
+            for r in text.split("\r\n\r\n") { if !r.is_empty() { asked.push("${r.split(" ")[1]} ${header_line(r, "Range").replace("bytes=", "")}") } }
+            if silent || flaw == .Sleeps { continue }
+            if flaw == .HangsUp { break }
+            let words = asked[first].split(" ")
+            let ends = words[1].split("-")
+            let body = try { std.sys.Fs.read("$dir${words[0]}")? } catch { _ => [] }
+            let from = std.num.parse_u64(ends[0]) ?? 0
+            let to = std.num.parse_u64(ends[1]) ?? 0
+            let shift: u64 = if flaw == .Shifts { 1 } else { 0 }
+            let short = flaw == .Stalls || flaw == .Cuts
+            let out = std.bytes.Bytes.new()
+            match flaw {
+                .Babbles => out.push_str("hello there\r\n\r\n"),
+                .Busy => out.push_str("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"),
+                _ => {
+                    out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to + 1 - from}\r\nContent-Range: bytes ${from + shift}-${to + shift}/${body.len()}\r\n\r\n")
+                    out.push_bytes(body[from..if short { std.num.min(from + 40_000, to + 1) } else { to + 1 }])
+                },
+            }
+            if (try std.sys.Net.send(fd, out)) is .Err(_) || flaw == .Cuts { break }
+            silent = short
+        }
+        let line = ""
+        for a in asked { line.push(if line.is_empty() { a } else { ", $a" }) }
+        all.push(line)
+    }
+    all
+}
+
+/// Downloads `t/a` and `t/b` from such a server for at most so many seconds, with a timeout of one second and
+/// half a minute's wait. Answers whether they came, and what each connection asked for.
+priv fn from_flawed(flaw: Flaw, seconds: u64) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-slow")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-slow")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = torrent_of(from.path(), [("t/a", 100_000), ("t/b", 60_000)], CreateOptions { format: .V1, piece_length: 16384 })?
+    p.have_pieces = .None
+    p.save_path = to.path().clone()
+    let root = from.path().clone()
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let _ = try std.sys.Net.set_nonblocking(door, true)
+    p.web_seeds.push("http://127.0.0.1:${std.sys.Net.local_port(door)?}/")
+    let over: Atomic<bool> = Atomic.new(false)
+    let finished = false
+    let asked: Vec<str> = []
+    let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, urlseed_timeout: 1 }, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let server = fork { flawed(door, root, flaw, over) }
+        let work = fork { lanes.run() }
+        let ran: Result<(), Error> = try {
+            let _ = s.add(move p)?
+            let end = std.sys.Clock.now() + seconds * 1_000_000_000
+            while !finished && std.sys.Clock.now() < end { for a in s.wait_alerts(10_000_000)? { if a.alert is .TorrentFinished { .. } { finished = true } } }
+        }
+        s.stop()
+        work.join_ok()
+        over.store(true, .Release)
+        asked = server.join_ok()
+        ran?
+    }
+    if finished { for f in ["t/a", "t/b"] { if std.sys.Fs.read(from.join(f))? != std.sys.Fs.read(to.join(f))? { fail Error.invalid("$f differs") } } }
+    (finished, asked)
+}
+
+priv const ALL: str = "/t/a 0-99999, /t/b 0-59999"
+
+test "a web server that answers one request of two serves the torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = from_flawed(.Forgets, 15)?
+        assert o == (true, [ALL.clone(), "/t/b 0-59999"])
+    }
+}
+
+test "a block that a web server began is not asked for again after a timeout or a hang-up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for flaw in [Flaw.Stalls, .Cuts] {
+            let o = from_flawed(flaw, 25)?
+            assert o == (true, [ALL.clone(), "/t/a 40000-99999, /t/b 0-59999", "/t/a 80000-99999, /t/b 0-59999", "/t/b 0-59999", "/t/b 40000-59999"])
+        }
+    }
+}
+
+test "a web server that says nothing or hangs up is asked again a second later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for flaw in [Flaw.Sleeps, .HangsUp, .Resets] {
+            let o = from_flawed(flaw, 5)?
+            assert !o.0 && o.1.len() >= 2 && o.1.len() <= 6 && o.1.all({ a => a == if flaw == .Resets { "" } else { ALL } })
+        }
+    }
+}
+
+test "a web server that answers nonsense is left alone for a while" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for flaw in [Flaw.Babbles, .Shifts, .Busy] {
+            let o = from_flawed(flaw, 4)?
+            assert o == (false, [ALL.clone()])
+        }
+    }
+}
