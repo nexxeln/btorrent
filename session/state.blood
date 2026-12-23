@@ -1,0 +1,165 @@
+/// What a session keeps from one run to the next.
+namespace btorrent
+
+/// Which parts of the state to read or write.
+@derive(Copy)
+pub struct StateParts { pub settings: bool = true, pub dht: bool = true, pub filter: bool = true, pub extensions: bool = true }
+
+/// State that libtorrent saved loads here, and libtorrent loads ours.
+pub struct SessionState {
+    pub settings: Settings
+    pub dht: btorrent.dht.State
+    /// Flags for IP addresses.
+    pub filter: btorrent.policy.IpFilter
+    /// What extensions saved, by name. btorrent has none that save, and keeps what it read.
+    pub extensions: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+pub fn SessionState.new() -> SessionState { SessionState { settings: Settings {}, dht: btorrent.dht.State.empty(), filter: btorrent.policy.IpFilter.new(), extensions: [] } }
+
+/// Reads saved state. Settings it does not mention keep their defaults. Names nobody knows, values of
+/// the wrong kind and ranges that make no sense are passed over. Only input that is no bencoding fails.
+pub fn SessionState.read(b: [u8], parts: StateParts) -> SessionState fails { Fault } {
+    let s = SessionState.new()
+    let doc = codec.Node.parse(b, codec.Limits {})?
+    let root = doc.root()
+    if parts.settings {
+        if root.get_dict("dht") is .Some(d) { read_old_dht(mut s.settings, d) }
+        if root.get_dict("settings") is .Some(d) { read_settings(mut s.settings, d) }
+    }
+    if parts.dht && root.get_dict("dht state") is .Some(d) { s.dht = btorrent.dht.State.read(d.raw()) }
+    if parts.extensions && root.get_dict("extensions") is .Some(d) {
+        let pair = d.first_pair()
+        while pair is .Some(p) {
+            if p.value.text() is .Some(t) && p.key.text() is .Some(k) { s.extensions.push((k.to_vec(), t.to_vec())) }
+            pair = p.after()
+        }
+        s.extensions = in_order(s.extensions)
+    }
+    if parts.filter {
+        let rules: Vec<(std.sys.IpAddr, std.sys.IpAddr, u32)> = []
+        for (key, size) in [("ip_filter4", 4u64), ("ip_filter6", 16)] {
+            let .Some(list) = root.get_list(key) else { continue }
+            let item = list.first()
+            while item is .Some(n) {
+                if n.text() is .Some(t) && t.len() >= size * 2 + 4 {
+                    let flags: u32 = 0
+                    for x in t[size * 2..size * 2 + 4] { flags = flags << 8 | x.to_u32() }
+                    rules.push((address_at(t[..size]), address_at(t[size..size * 2]), flags))
+                }
+                item = n.after()
+            }
+        }
+        let _ = s.filter.add_rules(move rules)
+    }
+    s
+}
+
+/// Sorted by name. Of two with one name the last stays.
+priv fn in_order(list: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let sorted = list.clone()
+    sorted.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for i in 0..sorted.len() {
+        if i + 1 < sorted.len() && sorted[i].0 == sorted[i + 1].0 { continue }
+        out.push(sorted[i].clone())
+    }
+    out
+}
+
+/// An address from its 4 or 16 bytes.
+priv fn address_at(b: [u8]) -> std.sys.IpAddr {
+    if b.len() == 4 {
+        let a: u32 = 0
+        for x in b { a = a << 8 | x.to_u32() }
+        return .V4(std.sys.Ipv4Addr { addr: a })
+    }
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..16u64 { bytes[i] = b[i] }
+    .V6(std.sys.Ipv6Addr.from_octets(bytes))
+}
+
+/// A number as libtorrent holds it. One too large for it becomes the largest it can hold.
+priv fn in_32_bits(i: i64) -> i64 { if i > 2147483647 { 2147483647 } else if i < -2147483648 { -2147483648 } else { i } }
+
+priv fn read_settings(mut s: Settings, d: codec.Node) {
+    let pair = d.first_pair()
+    while pair is .Some(p) {
+        if p.key.text() is .Some(k) {
+            let name = std.text.from_utf8_slice(k) catch { std.Malformed { .. } => "" }
+            if p.value.int() is .Some(i) {
+                if !s.set_number(name, in_32_bits(i)) { let _ = s.set_flag(name, i != 0) }
+            } else if p.value.text() is .Some(t) { let _ = s.set_text(name, codec.repair(t)) }
+        }
+        pair = p.after()
+    }
+}
+
+/// Settings of the DHT from before they were settings like the others.
+priv fn read_old_dht(mut s: Settings, d: codec.Node) {
+    for name in ["max_peers_reply", "search_branching", "max_fail_count", "max_torrents", "max_dht_items", "max_peers", "max_torrent_search_reply", "block_timeout", "block_ratelimit", "item_lifetime"] {
+        if d.get_int(name) is .Some(i) { let _ = s.set_number("dht_$name", in_32_bits(i)) }
+    }
+    for name in ["restrict_routing_ips", "restrict_search_ips", "extended_routing_table", "aggressive_lookups", "privacy_lookups", "enforce_node_id", "ignore_dark_internet", "read_only"] {
+        if d.get_int(name) is .Some(i) { let _ = s.set_flag("dht_$name", i != 0) }
+    }
+}
+
+/// The state as bencoding, with only those settings that differ from their defaults.
+pub fn SessionState.write(s: SessionState, parts: StateParts) -> Vec<u8> {
+    let w = codec.Writer.new()
+    w.begin_dict()
+    if parts.dht {
+        w.key("dht state")
+        w.raw(s.dht.write())
+    }
+    if parts.extensions {
+        w.key("extensions")
+        w.begin_dict()
+        for e in in_order(s.extensions) { w.key_text(e.0, e.1) }
+        w.end()
+    }
+    if parts.filter {
+        w.key("ip_filter4")
+        w.begin_list()
+        for r in s.filter.v4_ranges() { put_range(mut w, .V4(r.first), .V4(r.last), r.flags) }
+        w.end()
+        w.key("ip_filter6")
+        w.begin_list()
+        for r in s.filter.v6_ranges() { put_range(mut w, .V6(r.first), .V6(r.last), r.flags) }
+        w.end()
+    }
+    if parts.settings {
+        w.key("settings")
+        put_settings(mut w, s.settings)
+    }
+    w.end()
+    w.into_vec()
+}
+
+priv fn put_range(mut w: codec.Writer, first: std.sys.IpAddr, last: std.sys.IpAddr, flags: u32) {
+    let b = std.bytes.Bytes.with_capacity(36)
+    for a in [first, last] {
+        match a {
+            .V4(x) => for i in 0..4u32 { b.push_byte((x.addr >> (24 - i * 8) & 255).to_u8()) }
+            .V6(x) => b.push_bytes(x.octets())
+        }
+    }
+    for i in 0..4u32 { b.push_byte((flags >> (24 - i * 8) & 255).to_u8()) }
+    w.text(b)
+}
+
+priv fn put_settings(mut w: codec.Writer, s: Settings) {
+    let plain = Settings {}
+    let names = Settings.names()
+    names.sort_by { a, b => a.name.cmp(b.name) }
+    w.begin_dict()
+    for n in names {
+        match n.kind {
+            .Text => if s.text(n.name) is .Some(v) && plain.text(n.name) != .Some(v.clone()) { w.key_text(n.name, v) }
+            .Flag => if s.flag(n.name) is .Some(v) && plain.flag(n.name) != .Some(v) { w.key_flag(n.name, v) }
+            .Number => if s.number(n.name) is .Some(v) && plain.number(n.name) != .Some(v) { w.key_int(n.name, in_32_bits(v)) }
+        }
+    }
+    w.end()
+}
