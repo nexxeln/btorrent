@@ -10,8 +10,9 @@ priv layer Ahead(by: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs
 
 priv const SEC: u64 = 1_000_000_000
 
-/// What the torrents said, with the second and the time each alert is from, and how they stood in the end.
-priv struct Shelf { said: Vec<(u64, u64, Alert)> = [], status: Vec<TorrentStatus> = [] }
+/// What the torrents said, with the second and the time each alert is from, how many ran and how many seeded or
+/// downloaded after each turn of the session, and how they stood in the end.
+priv struct Shelf { said: Vec<(u64, u64, Alert)> = [], turns: Vec<(u64, u64)> = [], status: Vec<TorrentStatus> = [] }
 
 priv fn Shelf.count(w: Shelf, which: |Alert| -> bool) -> u64 {
     let n: u64 = 0
@@ -22,12 +23,13 @@ priv fn Shelf.count(w: Shelf, which: |Alert| -> bool) -> u64 {
 priv fn Shelf.running(w: Shelf) -> u64 { w.status.filter({ x => !x.paused }).len() }
 
 /// Lets a second pass, and waits for the disk and the lanes, which take no time in the simulation.
-priv fn pass(mut s: Session, by: std.sync.Shared<std.sync.Atomic<u64>>, second: u64, mut said: Vec<(u64, u64, Alert)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+priv fn pass(mut s: Session, by: std.sync.Shared<std.sync.Atomic<u64>>, second: u64, mut w: Shelf) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
     let _ = by.with({ a => a.fetch_add(SEC, .AcqRel) })
     let turns: u32 = 0
     loop {
         let news = s.wait_alerts(1_000_000)?
-        for a in news { said.push((second, a.at, a.alert.clone())) }
+        for a in news { w.said.push((second, a.at, a.alert.clone())) }
+        w.turns.push((s.torrents.count({ t => !t.flags.paused }), s.torrents.count({ t => t.state is .Downloading | .Seeding })))
         turns += 1
         if turns > 5_000 || (news.is_empty() && s.leaving.is_empty() && !s.torrents.any({ t => t.loading })) { break }
     }
@@ -59,7 +61,7 @@ priv fn shelve(settings: Settings, n: u64, seeds: bool, flags: TorrentFlags, sec
             }
             for second in 0..seconds {
                 then(mut s, second)
-                pass(mut s, by, second, mut out.said)?
+                pass(mut s, by, second, mut out)?
             }
             for id in s.torrents() { out.status.push(s.status(id)?) }
         }
@@ -115,29 +117,9 @@ test "torrents that are not auto-managed are neither started nor stopped" {
     }
 }
 
-/// Goes through what ten torrents said, and answers how many run in the end. While one is checked, one more than
-/// three may run, and only the first may run before any is at `goal`.
-priv fn three_and_one(w: Shelf, goal: State) -> i64 {
-    let started: i64 = 0
-    let there: i64 = 0
-    for x in w.said {
-        match x.2 {
-            .TorrentResumed { .. } => { started += 1 },
-            .TorrentPaused { .. } => {
-                assert started > 0
-                started -= 1
-            },
-            .StateChanged { from, to, .. } => {
-                if from == goal { there -= 1 }
-                if to == goal { there += 1 }
-                assert started <= 4
-                assert started <= 1 || there > 0
-            },
-            _ => {},
-        }
-    }
-    started
-}
+/// Whether, while one is checked, at most three others ran, and nobody but the first before any was checked.
+/// `TorrentPaused` comes once the files are closed, so the alerts alone would count some that no longer run.
+priv fn three_and_one(w: Shelf) -> bool { w.turns.all({ x => x.0 <= 4 && (x.0 <= 1 || x.1 > 0) }) }
 
 test "ten seeds are checked one by one, and three of them seed" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
@@ -145,7 +127,7 @@ test "ten seeds are checked one by one, and three of them seed" {
         set.active_checking = 1
         set.active_seeds = 3
         let w = shelve(set, 10, true, MANAGED, 660, |mut _s, _t| {})?
-        assert three_and_one(w, .Seeding) == 3 && w.running() == 3
+        assert three_and_one(w) && w.running() == 3
         for x in w.status { assert x.flags.auto_managed && x.state == .Seeding }
     }
 }
@@ -156,7 +138,7 @@ test "ten torrents are checked one by one, and three of them download" {
         set.active_checking = 1
         set.active_downloads = 3
         let w = shelve(set, 10, false, MANAGED, 660, |mut _s, _t| {})?
-        assert three_and_one(w, .Downloading) == 3 && w.running() == 3
+        assert three_and_one(w) && w.running() == 3
         for x in w.status { assert x.flags.auto_managed && x.state == .Downloading }
     }
 }
@@ -225,5 +207,170 @@ test "a torrent that is checked again keeps the time it seeded" {
         assert before >= 4_990 && w.count({ a => a is .StateChanged { to, .. } && to == .CheckingFiles }) == 2
         let x = w.status[0]
         assert x.state == .Seeding && x.seeding_seconds >= before && x.seeding_seconds <= before + 11
+    }
+}
+
+/// libtorrent's `test_optimistic_unchoke.cpp`: one slot and twenty peers that wait, for half an hour. Answers for how
+/// many milliseconds each had the slot.
+priv fn take_turns(peers: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-turns")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    p.flags = TorrentFlags { paused: false, auto_managed: false }
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let by = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move by)
+    let had: Vec<u64> = Vec.filled(peers, 0u64)
+    provide { Ahead(by) } {
+        let set = direct()
+        set.allow_multiple_connections_per_ip = true
+        set.unchoke_slots_limit = 1
+        set.num_optimistic_unchoke_slots = 1
+        set.peer_timeout = 9999
+        set.inactivity_timeout = 9999
+        set.alert_mask = 1
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            s.set_peer_class_filter(everyone())
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+            let fds: Vec<std.os.Fd> = []
+            defer fds.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+            let input: Vec<std.bytes.Bytes> = []
+            let open: Vec<bool> = Vec.filled(peers, false)
+            for name in 0..peers {
+                let (fd, _) = call_in(s.listen_port(), hash, (name + 1).to_u8(), false)?
+                fds.push_linear(move fd)
+                let _ = std.sys.Net.send(fds[fds.len() - 1], [0, 0, 0, 1, 2])?
+                input.push(std.bytes.Bytes.new())
+            }
+            run_for(mut s, 300_000_000)?
+            let turns: u32 = 0
+            // The first half minute belongs to whoever came first.
+            for second in 0u64..30 + peers * 90 {
+                let _ = by.with({ a => a.fetch_add(SEC, .AcqRel) })
+                for _ in 0..3 { let _ = s.wait_alerts(1_000_000)? }
+                for i in 0..peers {
+                    hear_choke(fds[i], mut input[i], mut open[i], mut turns)
+                    if open[i] && second >= 30 { had[i] += 1000 }
+                }
+            }
+        }
+    }
+    had
+}
+
+test "twenty peers have the one slot for equally long" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let had = take_turns(20)?
+        let all: u64 = 0
+        for ms in had {
+            all += ms
+            assert ms >= 88_500 && ms <= 91_500
+        }
+        assert all >= 1_790_000
+    }
+}
+
+/// How a download that is under way is stopped, in `test_torrent_status.cpp`.
+@derive(Copy, Eq)
+priv enum Halt { Pause, Gracefully, Session, Never }
+
+/// Downloads slowly for five seconds, stops as told, and lets two minutes pass. Without a stop the download gets as
+/// fast as it can, and ends while no torrent may seed. Answers how the torrent stands and how often it was paused.
+priv fn stopped_by(how: Halt) -> (TorrentStatus, u64, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    p.flags = TorrentFlags { paused: false, auto_managed: false }
+    let by = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move by)
+    let paused: u64 = 0
+    let steady = true
+    let last: Option<TorrentStatus> = .None
+    provide { Ahead(by) } {
+        let set = direct()
+        set.active_seeds = 0
+        set.dont_count_slow_torrents = false
+        let (seed, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let (leech, others) = start(Config { settings: set, lanes: 1 })?
+            defer others.close()
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let there = seed.add(p.clone())?.torrent
+            while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.flags = TorrentFlags { paused: how == .Never, auto_managed: how == .Never }
+            q.download_limit = if how == .Never { 500_000 } else { 100_000 }
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            let t = leech.add(q)?.torrent
+            let whole: Option<u64> = .None
+            for second in 0u64..125 {
+                if second == 5 {
+                    match how { .Pause => leech.pause(t)?, .Gracefully => leech.pause_gracefully(t)?, .Session => leech.pause_session(), .Never => {} }
+                }
+                let _ = by.with({ a => a.fetch_add(SEC, .AcqRel) })
+                let end = std.sys.Clock.now() + 60_000_000
+                while std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    for a in leech.wait_alerts(1_000_000)? { if a.alert is .TorrentPaused { .. } { paused += 1 } }
+                }
+                let x = leech.status(t)?
+                if x.seeding_seconds > 1 || x.finished_seconds > 1 { steady = false }
+                if x.state == .Seeding && whole is .None { whole = .Some(x.active_seconds) }
+                if whole is .Some(n) && x.active_seconds > n + 1 { steady = false }
+                last = .Some(x)
+            }
+        }
+    }
+    let .Some(x) = last else { fail Error.no_metadata() }
+    (x, paused, steady)
+}
+
+test "a download's clock stops when it is paused in any way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for how in [Halt.Pause, .Gracefully, .Session] {
+            let (x, paused, steady) = stopped_by(how)?
+            assert paused == 1 && steady && x.state == .Downloading
+            assert x.active_seconds >= 5 && x.active_seconds <= 6 && x.seeding_seconds == 0 && x.finished_seconds == 0
+        }
+    }
+}
+
+test "a download's clock stops when it is whole and none may seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (x, paused, steady) = stopped_by(.Never)?
+        assert paused == 1 && steady && x.state == .Seeding && x.paused
+        assert x.active_seconds < 60
+    }
+}
+
+test "torrents are looked at again every auto_manage_interval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // One of two seeds runs, and keeps its place for half an hour. Someone wants the other, so the next look after
+        // that gives it the place.
+        for (interval, look) in [(700i64, 2100u64), (1000, 2000)] {
+            let set = plain_queue(false)
+            set.auto_manage_interval = interval
+            set.seed_time_limit = 10
+            let w = shelve(set, 2, true, MANAGED, look + 100, |mut s, t| { if t == 10 { for id in s.torrents() { if (try s.status(id)) is .Ok(x) && x.paused { let _ = try s.connect_peer(id, std.sys.SocketAddr.localhost(9)) } } } })?
+            let first: Option<u64> = .None
+            for x in w.said { if x.0 > 5 && x.2 is .TorrentPaused { .. } && first is .None { first = .Some(x.0) } }
+            assert first is .Some(at) && at + 3 >= look && at <= look + 3
+        }
     }
 }
