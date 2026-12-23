@@ -1826,7 +1826,22 @@ def _twenty(b):
 
 def set_piece_hashes(t, path, callback=None, /):
     instance(create_torrent)(t)
-    call("make_files", t._maker, b"/" if t._absolute else string(path))
+    folder = b"/" if t._absolute else string(path)
+    fd = -1
+    try:
+        folder.decode()
+    except UnicodeDecodeError:
+        # btorrent's paths are text, so this one goes by the number of its open folder.
+        try:
+            fd = os.open(folder, os.O_RDONLY)
+            folder = b"/proc/self/fd/%d" % fd
+        except OSError:
+            pass
+    try:
+        call("make_files", t._maker, folder)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if callback is not None:
         for i in range(t.num_pieces()):
             callback(i)
