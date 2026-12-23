@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Shows that a session told to use one interface never sends anything through another one: not while the
-# interface is down, not after it is gone, and that it comes back by itself when the interface does.
+# interface is down, not after it is gone, and that it comes back by itself when the interface does. Behind a
+# proxy it also sends nothing to anyone but the proxy.
 # Needs Linux, sudo and python3. Everything happens in two network namespaces it deletes again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 blood build btorrent.vpn_check.main -o "$work/check" >/dev/null
 in=btv-in out=btv-out
-clean() { sudo pkill -f "$work/watch.py" || true; sudo pkill -f "$work/check" || true; sudo ip netns del $in 2>/dev/null || true; sudo ip netns del $out 2>/dev/null || true; rm -rf "$work"; }
+clean() { sudo pkill -f "$work/watch.py" || true; sudo pkill -f "$work/socks.py" || true; sudo pkill -f "$work/check" || true; sudo ip netns del $in 2>/dev/null || true; sudo ip netns del $out 2>/dev/null || true; rm -rf "$work"; }
 trap clean EXIT
 sudo ip netns add $in; sudo ip netns add $out
 i() { sudo ip -n $in "$@"; }
@@ -44,10 +45,31 @@ while True:
     what = {2: "igmp", 6: "tcp", 17: "udp"}.get(proto)
     if what: print(a[0], what if to in far else "near-" + what, "v4" if kind == 0x800 else "v6", "dscp%d" % mark, own, flush=True)
 P
+# A SOCKS 5 proxy that gives everyone a relay, takes what comes to it and reaches nobody.
+cat > "$work/socks.py" <<'P'
+import socket, threading
+relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); relay.bind(("10.9.9.9", 1081))
+def sink():
+    while True: relay.recv(65535)
+threading.Thread(target=sink, daemon=True).start()
+door = socket.create_server(("10.9.9.9", 1080), backlog=64)
+def serve(c):
+    try:
+        c.recv(512); c.sendall(b"\5\0")
+        q = c.recv(512)
+        if q[1] == 3:
+            c.sendall(b"\5\0\0\1" + socket.inet_aton("10.9.9.9") + (1081).to_bytes(2, "big"))
+            while c.recv(512): pass
+        else: c.sendall(b"\5\5\0\1" + bytes(6))
+    except (OSError, IndexError): pass
+    c.close()
+while True: threading.Thread(target=serve, args=(door.accept()[0],), daemon=True).start()
+P
+sudo ip netns exec $out python3 -I "$work/socks.py" &
 sudo ip netns exec $out python3 -I "$work/watch.py" > "$work/seen" &
 until [ -s "$work/seen" ]; do sleep 0.1; done
 count() { grep -c "^$1 $2" "$work/seen" || true; } # by the start of the line
-# step WHAT some|none: whether anything should reach vpn0. Nothing may reach net0.
+# step WHAT some|none|proxy: whether anything should reach vpn0, and with a proxy nobody else. Nothing may reach net0.
 step() {
   sleep 1
   local tcp udp near; tcp=$(count vpn0 tcp); udp=$(count vpn0 udp); near=$(count vpn0 near)
@@ -55,20 +77,21 @@ step() {
   tcp=$(($(count vpn0 tcp) - tcp)); udp=$(($(count vpn0 udp) - udp)); near=$(($(count vpn0 near) - near))
   local on_net; on_net=$(count net0 "")
   echo "  $1: $tcp TCP and $udp UDP packets on vpn0 and $near to routers and neighbours, $on_net on net0"
-  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near = 0 ]; }; } || { [ "$2" = none ] && [ $((tcp + udp + near)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
+  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near = 0 ]; }; } || { [ "$2" = proxy ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near != 0 ]; }; } || { [ "$2" = none ] && [ $((tcp + udp + near)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
 }
 go() { sudo ip netns exec $in setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$work/check" "$@" 2> "$work/said" & }
-run() { # LISTEN EXITS FAR METRIC: the system prefers net0, whose metric is 100, when METRIC is higher
-  echo "listen_interfaces=$1 outgoing_interfaces=$2 to $3, metric $4"
+run() { # LISTEN EXITS FAR METRIC [PROXY]: the system prefers net0, whose metric is 100, when METRIC is higher
+  local some=some; [ -z "${5:-}" ] || some=proxy
+  echo "listen_interfaces=$1 outgoing_interfaces=$2 to $3, metric $4${5:+, proxy $5}"
   i link del vpn0 2>/dev/null || true
   link vpn0 2; up vpn0 2 "$4"
-  go "$1" "$2" "$3" 40
+  go "$1" "$2" "$3" 40 ${5:+"$5"}
   local pid=$!
-  step "vpn0 is up" some
+  step "vpn0 is up" $some
   i link set vpn0 down; step "vpn0 is down" none
-  up vpn0 2 "$4"; step "vpn0 is up again" some
+  up vpn0 2 "$4"; step "vpn0 is up again" $some
   i route del default dev vpn0; i -6 route del default dev vpn0; sleep 1; i link del vpn0; step "vpn0 is gone" none
-  link vpn0 2; up vpn0 2 "$4"; step "a new vpn0 is there" some
+  link vpn0 2; up vpn0 2 "$4"; step "a new vpn0 is there" $some
   sudo pkill -f "$work/check" || true; wait $pid || true
   sort "$work/said" | uniq -c
 }
@@ -85,6 +108,18 @@ for way in "tcp v4" "udp v4" "tcp v6" "udp v6"; do [ "$(count vpn0 "$way dscp1")
 # Without the setting a session does take the other way, so the watcher would have seen it.
 i link del vpn0
 go 0.0.0.0:6881 "" 10.9.9.9 4
-sleep 4
+wait $! || true
+# The system tells routers a second time that it left a group.
+sleep 3
 { [ "$(count net0 tcp)" != 0 ] && [ "$(count net0 near)" != 0 ]; } || { echo "FAILED: the watcher sees nothing"; exit 1; }
 echo "ok: nothing told to use vpn0 went through net0"
+
+# Behind a proxy it takes net0 as well, but only to the proxy. The peers and trackers are at 10.9.9.8 now, where every
+# packet would count as one to a neighbour, like those of port mapping and local discovery.
+tcp=$(count net0 tcp) udp=$(count net0 udp) near=$(count net0 near)
+go 0.0.0.0:6881 "" 10.9.9.8 6 10.9.9.9
+sleep 7
+tcp=$(($(count net0 tcp) - tcp)) udp=$(($(count net0 udp) - udp)) near=$(($(count net0 near) - near))
+echo "behind a proxy: $tcp TCP and $udp UDP packets to it, $near to anyone else"
+if [ $tcp = 0 ] || [ $udp = 0 ] || [ $near != 0 ]; then echo FAILED; sort "$work/seen" | uniq -c; sort "$work/said" | uniq -c; exit 1; fi
+echo "ok: a session behind a proxy speaks to nobody else"
