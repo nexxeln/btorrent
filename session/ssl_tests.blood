@@ -396,3 +396,155 @@ test "certificates that can't be used are reported and SSL ports are listed apar
         assert wrong.is_empty()
     }
 }
+
+/// Answers one HTTPS client at a time, as a tracker without peers and as a web seed, until `over`. It lets in
+/// only clients that show a certificate of the torrent's. Notes the first line of each request.
+priv fn serve_club(door: std.os.Fd, cert: str, data: [u8], over: std.sync.Atomic<bool>, lines: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    let club = btorrent.tls.Club.new(pem_text("root_ca_cert.pem")?, "temporary")?
+    let (chain, key) = (pem_text("${cert}_certificate.pem")?, pem_text("${cert}_private_key.pem")?)
+    let own = btorrent.tls.Identity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(key), "test")?
+    defer own.wipe()
+    let pause = std.sync.WaitFlag.new()
+    while !over.load(.Acquire) {
+        match move (try std.sys.Net.accept_nonblocking(door)) {
+            .Err(_) => { let _ = pause.wait_timeout(1_000_000) },
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.set_nonblocking(fd, true)?
+                let _: Option<()> = try serve_member(fd, club, own, data, over, lines)
+            },
+        }
+    }
+}
+
+priv fn serve_member(fd: std.os.Fd, club: btorrent.tls.Club, own: btorrent.tls.Identity, data: [u8], over: std.sync.Atomic<bool>, lines: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, btorrent.tls.Broken } {
+    let hs = Vec.new_linear<btorrent.tls.Handshake>()
+    defer hs.drain_with({ move h => h.abort() })
+    hs.push_linear(btorrent.tls.Handshake.accept([6; 32], std.sys.Clock.wall().ns / 1_000_000_000))
+    let conn = Vec.new_linear<btorrent.tls.Conn>()
+    defer conn.drain_with({ move c => c.end() })
+    let (rx, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let pause = std.sync.WaitFlag.new()
+    let open = true
+    while open && !over.load(.Acquire) {
+        let tx = std.bytes.Bytes.new()
+        match (try std.sys.Net.recv_upto(fd, mut rx, 65536)) {
+            .Ok(n) => { open = n > 0 },
+            .Err(e) => { open = e.kind is .WouldBlock },
+        }
+        if (try hs.pop_linear()) is .Ok(h) {
+            match move h.step(mut rx, mut tx)? {
+                .More { hs: next } => hs.push_linear(move next),
+                .Asked { hs: next, .. } => {
+                    next.admit(club, .Some(own.duplicate()))
+                    hs.push_linear(move next)
+                    open = true
+                },
+                .Check { hs: next } => next.abort(),
+                .Done { conn: c } => conn.push_linear(move c),
+            }
+        }
+        if conn.len_linear() > 0 { let _ = conn[0].open(mut rx, mut plain, mut tx)? }
+        let text = std.text.from_utf8_lossy(plain.view_of())
+        if text.contains("\r\n\r\n") {
+            plain.clear()
+            let line = text.split("\r\n")[0].clone()
+            lines.with({ mut l => l.push(line.clone()) })
+            let answer = std.bytes.Bytes.new()
+            if line.contains("/announce") {
+                answer.push_str("HTTP/1.1 200 OK\r\nContent-Length: 28\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:ee")
+            } else {
+                let (from, to) = range_of(text, data.len)
+                answer.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to - from}\r\nContent-Range: bytes $from-${to - 1}/${data.len}\r\n\r\n")
+                answer.push_bytes(data[from..to])
+            }
+            conn[0].seal(answer, mut tx)?
+        }
+        let sent: u64 = 0
+        while sent < tx.len() && !over.load(.Acquire) {
+            match (try std.sys.Net.send_from(fd, tx, sent)) {
+                .Ok(n) => { sent += n },
+                .Err(e) => { if !(e.kind is .WouldBlock) { return }; let _ = pause.wait_timeout(1_000_000) },
+            }
+        }
+        let _ = pause.wait_timeout(500_000)
+    }
+}
+
+/// The bytes a request asks for with `Range: bytes=a-b`.
+priv fn range_of(request: str, size: u64) -> (u64, u64) {
+    for line in request.split("\r\n") {
+        let parts: Vec<str> = [w.clone() for w in line.split("bytes=")]
+        if parts.len() != 2 { continue }
+        let ends: Vec<str> = [w.clone() for w in parts[1].split("-")]
+        if ends.len() != 2 { continue }
+        let from = std.num.min(std.num.parse_u64(ends[0]) ?? 0, size)
+        return (from, std.num.clamp((std.num.parse_u64(ends[1]) ?? size) + 1, from, size))
+    }
+    (0, size)
+}
+
+/// Downloads an SSL torrent that has an HTTPS server for a tracker and a web seed, and no peers. Answers whether
+/// it is all here, what the server was asked and what was said.
+priv fn from_club_server(cert: str) -> (bool, Vec<str>, Vec<Alert>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = ssl_torrent(from.path())?
+    let data = std.sys.Fs.read(from.join("temporary")?)?
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let port = std.sys.Net.local_port(door)?
+    p.save_path = to.path()
+    p.trackers = [Tracker { url: "https://127.0.0.1:$port/announce" }]
+    p.web_seeds = ["https://127.0.0.1:$port/temporary"]
+    let config = ssl_config("127.0.0.1:0,127.0.0.1:0s", false)
+    config.settings.ssrf_mitigation = false
+    let over = std.sync.Atomic.new(false)
+    let lines = std.sync.Mutex.new(Vec<str>.new())
+    defer { let _ = std.sync.Mutex.into_inner(move lines) }
+    let said: Vec<Alert> = []
+    let done = false
+    let (s, lanes) = start(config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let server = fork { let _: Option<()> = try serve_club(door, cert, data, over, lines) }
+        defer server.join_ok()
+        defer over.store(true, .Release)
+        let t = s.add(p)?.torrent
+        show_cert(mut s, t)?
+        let end = std.sys.Clock.now() + if cert == "web" { 8_000_000_000 } else { 2_000_000_000 }
+        while std.sys.Clock.now() < end && !(done && said.any({ a => a is .TrackerReply { .. } })) {
+            for a in s.wait_alerts(5_000_000)? { said.push(a.alert.clone()) }
+            done = s.status(t)?.state == .Seeding
+        }
+    }
+    if done && std.sys.Fs.read(to.join("temporary")?)? != data { done = false }
+    (done, lines.with({ l => l.clone() }), said)
+}
+
+test "an SSL torrent's HTTPS tracker and web seed prove their host with the torrent's certificate" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The server lets nobody in without a certificate for the torrent, so ours was shown as well.
+        let (done, lines, said) = from_club_server("web")?
+        assert done && lines.any({ l => l.contains("/announce") }) && lines.any({ l => l.contains("/temporary") })
+        assert said.any({ a => a is .TrackerReply { .. } })
+    }
+}
+
+test "an SSL torrent asks nothing of an HTTPS server that is not signed for or names another host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for cert in ["invalid_peer", "peer"] {
+            let (done, lines, said) = from_club_server(cert)?
+            assert !done && lines.is_empty()
+            // As in libtorrent, a tracker's failed TLS is a failed read.
+            assert said.any({ a => a is .TrackerError { operation, error, .. } && operation == .SockRead && error.category == "asio.ssl" && error.code == 167772294 })
+            assert said.any({ a => a is .PeerDisconnected { operation, .. } && operation == .SslHandshake })
+        }
+    }
+}
