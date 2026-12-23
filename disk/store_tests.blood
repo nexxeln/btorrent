@@ -1,0 +1,164 @@
+namespace btorrent.disk
+
+/// Three files over pieces of 40 bytes, with a pad file before the last.
+priv fn small_layout() -> btorrent.FileLayout {
+    let l = btorrent.FileLayout.new("t", 40)
+    l.push(btorrent.FileEntry { path: "t/a", size: 30, offset: 0 })
+    l.push(btorrent.FileEntry { path: "t/sub/b", size: 25, offset: 0 })
+    l.push(btorrent.FileEntry { path: "t/.pad/25", size: 25, offset: 0, pad: true })
+    l.push(btorrent.FileEntry { path: "t/c", size: 10, offset: 0 })
+    l
+}
+
+/// A store in a new folder.
+priv struct Rig { dir: std.r#test.TempDir, disk: Disk, s: Store }
+
+priv fn rig(settings: btorrent.Settings, move layout: btorrent.FileLayout, move options: Options) -> Rig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Failure } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-disk")?
+    let disk = Disk.new(settings)
+    match move (try Store.open(disk, move layout, dir.path(), move options)) {
+        .Ok(s) => Rig { dir: move dir, disk: move disk, s: move s }
+        .Err(e) => {
+            Disk.close(move disk)
+            std.r#test.TempDir.close_quiet(move dir)
+            fail e
+        }
+    }
+}
+
+priv fn clean(move r: Rig) needs { std.sys.Fs } {
+    let Rig { dir, disk, s } = move r
+    quit(move s)
+    Disk.close(move disk)
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn quit(move s: Store) needs { std.sys.Fs } { let _ = try s.finish() }
+
+priv fn sample(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(((i * 7 + seed) % 251).to_u8()) }
+    out
+}
+
+test "a piece can be read only once it passed, and not written after" {
+    provide { std.sys.Host } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let data = sample(40, 3)
+        r.s.write(0, 0, data[0..13])?
+        r.s.write(0, 13, data[13..])?
+        let out = std.bytes.Bytes.new()
+        assert (try r.s.read(0, 0, 40, mut out)).is_err()
+        r.s.read_back(0, 0, 40, mut out)?
+        assert out.view_of() == data
+        r.s.passed(0)
+        out.clear()
+        r.s.read(0, 5, 30, mut out)?
+        assert out.view_of() == data[5..35]
+        assert (try r.s.write(0, 0, data)).is_err()
+        r.s.forget(0)
+        assert (try r.s.read(0, 0, 1, mut out)).is_err()
+        assert std.sys.Fs.read(r.dir.join("t/a"))? == data[0..30]
+        assert std.sys.Fs.stat(r.dir.join("t/sub/b"))?.len == 25
+    }
+}
+
+test "a pad file reads as zeros, is never made, and refuses other bytes" {
+    provide { std.sys.Host } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let data = sample(40, 9)
+        assert error_of(try r.s.write(1, 0, data)) == .Some(refused(.FailedHashCheck, .FileWrite, .Some(2)))
+        for i in 15u64..40 { data[i] = 0 }
+        r.s.write(1, 0, data)?
+        let out = std.bytes.Bytes.new()
+        r.s.read_back(1, 0, 40, mut out)?
+        assert out.view_of() == data
+        assert !std.sys.Fs.exists(r.dir.join("t/.pad"))?
+    }
+}
+
+test "a range outside the piece, and a piece that does not exist, fail" {
+    provide { std.sys.Host } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let out = std.bytes.Bytes.new()
+        r.s.passed(2)
+        r.s.passed(3)
+        r.s.passed(std.u32.MAX)
+        assert !r.s.has(3)
+        assert (try r.s.write(0, 39, [1u8, 2])).is_err()
+        assert (try r.s.write(std.u32.MAX, 0, [1u8])).is_err()
+        assert (try r.s.write(0, std.u32.MAX, [1u8])).is_err()
+        assert (try r.s.read(2, 0, 11, mut out)).is_err()
+        assert (try r.s.read(2, std.u32.MAX, std.u32.MAX, mut out)).is_err()
+        assert is_open_failure(try r.s.read(2, 0, 10, mut out))
+        assert out.is_empty()
+    }
+}
+
+test "a store refuses names that lead out of the save folder" {
+    for bad in ["../x", "/x", "a/../../x", "a//b", "", ".", "a/./b", "a/\0b"] {
+        let l = btorrent.FileLayout.new("t", 16)
+        l.push(btorrent.FileEntry { path: bad.clone(), size: 4, offset: 0 })
+        provide { std.sys.Host } {
+            let r: Option<Rig> = try rig(btorrent.Settings {}, move l, Options {})
+            let refused = match move r { .Some(x) => { clean(move x); false }, .None => true }
+            assert refused
+        }
+    }
+}
+
+test "a link in the save folder is never followed" {
+    provide { std.sys.Host } {
+        let out = std.r#test.TempDir.with_prefix("btorrent-outside")?
+        defer std.r#test.TempDir.close_quiet(move out)
+        std.sys.write_text(out.join("a"), "mine")?
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        std.sys.Fs.make_dir_all(r.dir.join("t"))?
+        std.sys.Fs.symlink(out.path(), r.dir.join("t/sub"))?
+        std.sys.Fs.symlink(out.join("a"), r.dir.join("t/a"))?
+        std.sys.Fs.symlink(out.join("new"), r.dir.join("t/c"))?
+        assert is_open_failure(try r.s.write(0, 0, [1u8]))
+        assert is_open_failure(try r.s.write(0, 30, [1u8]))
+        assert is_open_failure(try r.s.write(2, 0, [1u8]))
+        let got = std.bytes.Bytes.new()
+        assert is_open_failure(try r.s.read_back(0, 0, 4, mut got))
+        assert std.sys.Fs.read_text(out.join("a"))? == "mine"
+        assert std.sys.Fs.list(out.path())?.len() == 1
+        let t = Store.open(r.disk, small_layout(), r.dir.path(), Options { follow_links: true })?
+        defer quit(move t)
+        t.write(2, 0, [1u8])?
+        assert std.sys.Fs.exists(out.join("new"))?
+    }
+}
+
+priv fn error_of(r: Result<(), Failure>) -> Option<Failure> {
+    match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+priv fn is_open_failure(r: Result<(), Failure>) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.operation is .FileOpen }
+}
+
+test "no more files stay open than the settings allow" {
+    provide { std.sys.Host } {
+        let l = btorrent.FileLayout.new("t", 16)
+        for i in 0u64..40 { l.push(btorrent.FileEntry { path: "f$i", size: 16, offset: 0 }) }
+        let r = rig(btorrent.Settings { file_pool_size: 5 }, move l, Options {})?
+        defer clean(move r)
+        for i in 0u32..40 {
+            r.s.write(i, 0, sample(16, i.to_u64()))?
+            assert r.disk.open_files() <= 5
+        }
+        let out = std.bytes.Bytes.new()
+        for i in 0u32..40 {
+            out.clear()
+            r.s.read_back(i, 0, 16, mut out)?
+            assert out.view_of() == sample(16, i.to_u64())
+        }
+        assert r.disk.stats().misses >= 75
+    }
+}

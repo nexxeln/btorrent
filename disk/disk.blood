@@ -1,0 +1,189 @@
+/// What every torrent of a session shares on disk: the open files and the counters.
+namespace btorrent.disk
+
+priv const STRIPES: u64 = 64
+
+/// The session's disk. Make one, and give it to every [[Store.open]].
+pub struct Disk { priv files: Shared<Files> }
+
+/// The open files of all torrents, `limit` of them at most once the calls under way are done.
+///
+/// They are spread over stripes so that lanes writing different files never wait for each other. A
+/// stripe is locked to find or open a file, never while its bytes are read or written.
+priv struct Files {
+    stripes: Vec<Mutex<Stripe>>
+    limit: Atomic<u64>
+    open: Atomic<u64>
+    /// Counts openings, which is how the files used longest ago are found.
+    turn: Atomic<u64>
+    now: Atomic<u64>
+    stores: Atomic<u64>
+}
+
+priv struct Stripe { open: Vec<Open>, stats: Stats }
+
+priv struct Open { store: u64, file: u32, write: bool, turn: u64, used: u64, handle: Shared<Handle> }
+
+/// An open descriptor. The last one to let go of it closes it.
+priv struct Handle { raw: i32 }
+
+/// What the disk did so far.
+@derive(Copy, Eq, Show, Default)
+pub struct Stats {
+    /// Calls that found their file open, and calls that opened it.
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub read_ops: u64 = 0
+    pub write_ops: u64 = 0
+    pub bytes_read: u64 = 0
+    pub bytes_written: u64 = 0
+}
+
+priv fn Stats.add(mut a: Stats, b: Stats) {
+    a.hits += b.hits
+    a.misses += b.misses
+    a.read_ops += b.read_ops
+    a.write_ops += b.write_ops
+    a.bytes_read += b.bytes_read
+    a.bytes_written += b.bytes_written
+}
+
+pub fn Disk.new(settings: btorrent.Settings) -> Disk {
+    let stripes: Vec<Mutex<Stripe>> = []
+    for _ in 0..STRIPES { stripes.push(Mutex.new(Stripe { open: [], stats: Stats {} })) }
+    Disk { files: Shared.new(Files { stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0) }) }
+}
+
+priv fn pool_size(s: btorrent.Settings) -> u64 { if s.file_pool_size < 1 { 1 } else { s.file_pool_size.to_u64() } }
+
+/// Takes over changed settings. A lower `file_pool_size` closes files at once.
+pub fn Disk.apply(d: Disk, settings: btorrent.Settings) needs { std.sys.Fs } {
+    d.files.with { f => {
+        f.limit.store(pool_size(settings), .Relaxed)
+        files_trim(f)
+    } }
+}
+
+/// Tells the disk the time, for `last_use`, and closes files unused for `idle` nanoseconds.
+/// 0 keeps them open.
+pub fn Disk.tick(d: Disk, now: u64, idle: u64) needs { std.sys.Fs } {
+    d.files.with { f => {
+        f.now.store(now, .Relaxed)
+        if idle > 0 { files_drop_where(f) { o => now.saturating_sub(o.used) >= idle } }
+    } }
+}
+
+/// How many files are open.
+pub fn Disk.open_files(d: Disk) -> u64 { d.files.with { f => f.open.load(.Relaxed) } }
+
+pub fn Disk.stats(d: Disk) -> Stats { d.files.with { f => files_sum(f) } }
+
+priv fn files_sum(f: Files) -> Stats {
+    let all = Stats {}
+    for i in 0..STRIPES { all.add(f.stripes[i].with { mut s => s.stats }) }
+    all
+}
+
+/// Closes every file still open. Call it after the last [[Store.finish]].
+pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
+    let Disk { files } = move d
+    files.with { f => files_drop_where(f) { _ => true } }
+    files_release(move files)
+}
+
+/// Lets go of the table. The last one to do so finds it empty: a store closes its files first.
+priv fn files_release(move files: Shared<Files>) needs { std.sys.Fs } {
+    files.release_with { move f => {
+        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _ } = move f
+        Vec.drain_with(move stripes) { move m => {
+            let Stripe { open, stats: _ } = Mutex.into_inner(move m)
+            Vec.drain_with(move open) { move o => Open.release(move o) }
+        } }
+    } }
+}
+
+priv fn Open.release(move o: Open) needs { std.sys.Fs } {
+    let Open { store: _, file: _, write: _, turn: _, used: _, handle } = move o
+    let_go(move handle)
+}
+
+priv fn let_go(move h: Shared<Handle>) needs { std.sys.Fs } {
+    h.release_with { move last => shut(std.os.from_raw(last.raw)) }
+}
+
+/// Lends the descriptor for one call.
+priv fn with_fd<R>(h: Shared<Handle>, f: (std.os.Fd) -> R from { f } fails E) -> R fails E {
+    let fd = std.os.from_raw(h.with { x => x.raw })
+    defer forget(move fd)
+    f(fd)?
+}
+
+priv fn forget(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+priv fn stripe_of(store: u64, file: u32) -> u64 { (store * 31 + file.to_u64()) % STRIPES }
+
+/// A file of a store, which stays open for as long as the caller holds it.
+priv fn files_take(f: Files, of: Store, file: u32, write: bool) -> Shared<Handle> needs { std.sys.Fs } fails { Failure } {
+    let store = of.id
+    let now = f.now.load(.Relaxed)
+    let turn = f.turn.load(.Relaxed)
+    let (handle, opened) = Mutex.with_try(f.stripes[stripe_of(store, file)], |mut s| {
+        let at = s.find(store, file)
+        let known = at < s.open.len()
+        if known && (s.open[at].write || !write) {
+            s.stats.hits += 1
+            s.open[at].turn = turn
+            s.open[at].used = now
+            (s.open[at].handle.share(), false)
+        } else {
+            let fd = open_file(of, file, write)?
+            s.stats.misses += 1
+            let handle = Shared.new(Handle { raw: std.os.into_raw(move fd) })
+            let mine = handle.share()
+            let fresh = Open { store, file, write, turn: turn + 1, used: now, handle: move handle }
+            if known { Open.release(std.mem.replace(mut s.open[at], move fresh)) } else { s.open.push(move fresh) }
+            (move mine, !known)
+        }
+    })
+    if opened {
+        count(f.open, 1)
+        count(f.turn, 1)
+        files_trim(f)
+    }
+    handle
+}
+
+priv fn count(c: Atomic<u64>, n: u64) { let _ = c.fetch_add(n, .Relaxed) }
+
+priv fn Stripe.find(s: Stripe, store: u64, file: u32) -> u64 {
+    for i in 0..s.open.len() { if s.open[i].store == store && s.open[i].file == file { return i } }
+    s.open.len()
+}
+
+/// Closes the files used longest ago until no more than `limit` are open.
+priv fn files_trim(f: Files) needs { std.sys.Fs } {
+    while f.open.load(.Relaxed) > f.limit.load(.Relaxed) {
+        let oldest: u64 = std.u64.MAX
+        for i in 0..STRIPES { f.stripes[i].with { mut s => { for o in s.open { oldest = std.num.min(oldest, o.turn) } } } }
+        if oldest == std.u64.MAX { return }
+        let _ = files_drop_some(f, 1) { o => o.turn <= oldest }
+    }
+}
+
+priv fn files_drop_where(f: Files, which: (Open) -> bool) needs { std.sys.Fs } { let _ = files_drop_some(f, std.u64.MAX) { o => which(o) } }
+
+/// Closes up to `most` of the files `which` picks. One in use closes once its call is done.
+priv fn files_drop_some(f: Files, most: u64, which: (Open) -> bool) -> u64 needs { std.sys.Fs } {
+    let gone: u64 = 0
+    for i in 0..STRIPES {
+        f.stripes[i].with { mut s => {
+            let at: u64 = 0
+            while at < s.open.len() && gone < most {
+                if which(s.open[at]) {
+                    if (try s.open.swap_remove(at)).ok() is .Some(o) { Open.release(move o); gone += 1; let _ = f.open.fetch_sub(1, .Relaxed) }
+                } else { at += 1 }
+            }
+        } }
+    }
+    gone
+}
