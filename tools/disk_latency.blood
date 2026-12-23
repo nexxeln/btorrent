@@ -1,0 +1,205 @@
+/// Sums up how long reads from disk took over time, from the counters a session logged.
+namespace btorrent.tools.disk_latency
+
+priv const USAGE: str = """
+usage: disk_latency.py [-h] [--output-dir OUTPUT_DIR] [--interval INTERVAL]
+                       input
+
+"""
+
+priv const HELP: str = """
+
+Summarize disk read-job latency over time from a libtorrent session-stats log
+(the file written by ``client_test -O``, the same format
+parse_session_stats.py reads). libtorrent records read-job latency (queue wait
++ execution + completion-queue wait, measured on the network thread) as a
+histogram of monotonic counters named ``disk.disk_read_latency1`` ..
+``disk.disk_read_latency20``, linear in 30 ms steps: ``disk_read_latencyN``
+counts read jobs whose latency fell in [30*(N-1), 30*N) ms, and the last
+counter (latency20) is the catch-all for >= 570 ms. These are only populated
+in disk-latency-stats builds; without that build flag the buckets stay zero
+and there is nothing to plot. This tool diffs the cumulative buckets between
+samples, groups the resulting per-job counts into fixed wall-clock intervals
+(2 s by default), and from each interval's histogram estimates the median,
+mean, and 95th-percentile latency, reported in milliseconds. collect_latency()
+returns those series plus a single representative number for the whole run --
+the peak interval p95 -- which run_benchmark.py drops into its results table.
+It also keeps the full per-interval histograms, which plot_latency() renders
+as a time x latency heat-map (cell color = number of read jobs in that
+time/latency bin).
+
+positional arguments:
+  input                 session-stats log to parse (client_test -O output)
+
+options:
+  -h, --help            show this help message and exit
+  --output-dir OUTPUT_DIR
+                        directory to write disk_read_latency.png to
+  --interval INTERVAL   bucket interval in seconds (default: 2)
+
+"""
+
+/// The counters `disk.disk_read_latency1` and on. Each stands for 30 ms more than the one before.
+priv const BUCKETS: u64 = 20
+priv const STEP: f64 = 30.0
+
+/// How long reads took in each stretch of time.
+pub struct Series {
+    /// The stretches that had a read.
+    pub busy: u64 = 0
+    /// The longest time that 95 of 100 reads stayed under in any stretch, in milliseconds.
+    pub peak: f64 = 0.0
+    /// The reads by how long they took, for every stretch from the first to the last.
+    pub grid: Vec<Vec<i64>> = []
+    pub start: f64 = 0.0
+    pub interval: f64
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let c = btorrent.tools.Command {
+        name: "disk_latency.py", usage: USAGE, help: HELP, needs: ["input"],
+        choices: [btorrent.tools.Choice { names: ["--output-dir"] }, btorrent.tools.Choice { names: ["--interval"] }],
+    }
+    try {
+        let a = c.read(args)?
+        let interval = c.number(a, "--interval", 2.0)?
+        let folder = btorrent.tools.tidy(a.get("--output-dir", "."))
+        try { std.sys.Fs.make_dir_all(folder)? } catch { _ => fail btorrent.tools.Stop { why: "cannot make $folder" } }
+        let s = collect(btorrent.tools.tidy(a.get("input", "")), interval)?
+        let picture = btorrent.tools.below(folder, "disk_read_latency.png")
+        if s.plot(picture, "disk read latency")? {
+            btorrent.tools.say("wrote $picture\n")
+        } else if s.busy == 0 {
+            btorrent.tools.say("no disk read-latency samples found (needs a disk-latency-stats build)\n")
+        } else {
+            btorrent.tools.say("gnuplot not installed; skipped latency plot\n")
+        }
+        btorrent.tools.say("peak interval p95 read latency: ${btorrent.tools.fixed(s.peak, 3)} ms\n")
+        0
+    } catch {
+        btorrent.tools.Ended { code, out, err } => btorrent.tools.Ended { code, out: out.clone(), err: err.clone() }.tell(),
+        btorrent.tools.Stop { why } => btorrent.tools.give_up(btorrent.tools.Stop { why: why.clone() }),
+    }
+}
+
+/// The time the middle of a bucket stands for, in milliseconds.
+priv fn middle(bucket: u64) -> f64 { STEP * bucket.to_f64() + STEP / 2.0 }
+
+/// The middle of the bucket that `part` of all reads reach.
+priv fn reached(reads: Vec<i64>, part: f64, all: i64) -> f64 {
+    let sum: i64 = 0
+    for i in 0..reads.len() {
+        sum += reads[i]
+        if sum.to_f64() >= part * all.to_f64() { return middle(i) }
+    }
+    middle(BUCKETS - 1)
+}
+
+/// Python's `a // b` for numbers that are not whole.
+priv fn whole_parts(a: f64, b: f64) -> f64 {
+    let rest = a % b
+    let n = (a - rest) / b
+    if rest != 0.0 && (b < 0.0) != (rest < 0.0) { n -= 1.0 }
+    let low = n.floor()
+    if n - low > 0.5 { low + 1.0 } else { low }
+}
+
+/// Reads the log at `path`. A log that is not there or has no such counters gives an empty series.
+pub fn collect(path: str, interval: f64) -> Series needs { std.sys.Fs } fails { btorrent.tools.Stop } {
+    let s = Series { interval }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return s }
+    let lines = std.text.split(std.text.from_utf8_lossy(bytes).replace("\r\n", "\n").replace("\r", "\n"), "\n")
+    let at: u64 = 0
+    while at < lines.len() && !lines[at].contains("session stats header:") { at += 1 }
+    if at == lines.len() { return s }
+    let keys = std.text.split(std.text.split(lines[at], "session stats header:")[1].trim(), ", ")
+    let columns: Vec<u64> = []
+    for n in 1..BUCKETS + 1 {
+        let i: u64 = 0
+        while i < keys.len() && keys[i] != "disk.disk_read_latency$n" { i += 1 }
+        if i == keys.len() { return s }
+        columns.push(i)
+    }
+    let by_time: Map<i64, Vec<i64>> = Map.new()
+    let before: Vec<i64> = []
+    let samples: u64 = 0
+    for line in lines.slice(at + 1, lines.len()) {
+        if !line.contains("session stats (") { continue }
+        let .Some(now) = (try counters(line, columns)).ok() else { continue }
+        let time = stamp(line) ?? samples.to_f64()
+        samples += 1
+        if samples > 1 {
+            if interval == 0.0 { fail btorrent.tools.Stop { why: "float floor division by zero" } }
+            let part = whole_parts(time, interval)
+            if part.is_nan() { fail btorrent.tools.Stop { why: "cannot convert float NaN to integer" } }
+            let sums = by_time.lookup(part.to_i64()) ?? std.Vec.filled(BUCKETS, 0)
+            for i in 0..BUCKETS { sums[i] += std.num.max(0, now[i] - before[i]) }
+            by_time.insert(part.to_i64(), sums)
+        }
+        before = now
+    }
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    for k in by_time.keys_view() {
+        first = std.num.min(first, k)
+        last = std.num.max(last, k)
+        let reads = by_time.lookup(k) ?? []
+        let all: i64 = 0
+        for n in reads { all += n }
+        if all == 0 { continue }
+        s.busy += 1
+        s.peak = s.peak.max(reached(reads, 0.95, all))
+    }
+    if by_time.is_empty() { return s }
+    s.start = first.to_f64() * interval
+    for k in first..last + 1 { s.grid.push(by_time.lookup(k) ?? std.Vec.filled(BUCKETS, 0)) }
+    s
+}
+
+priv fn counters(line: str, columns: Vec<u64>) -> Vec<i64> fails { btorrent.tools.Stop } {
+    let values = std.text.split(btorrent.tools.part(std.text.split(line, " values): "), 1)?.trim(), ", ")
+    let out: Vec<i64> = []
+    for c in columns { out.push(btorrent.tools.to_int(btorrent.tools.part(values, c)?)?) }
+    out
+}
+
+/// The time in seconds from the `[<ms>]` a line may begin with.
+priv fn stamp(line: str) -> Option<f64> {
+    if !line.starts_with("[") { return .None }
+    let digits = std.text.split(line[1..].clone(), "]")[0].clone()
+    if digits.is_empty() || digits.len() + 1 == line.len() { return .None }
+    for c in std.bytes.of_str(digits) { if c < '0' || c > '9' { return .None } }
+    try { .Some(btorrent.tools.to_int(digits)?.to_f64() / 1000.0) } catch { _ => .None }
+}
+
+/// Draws time against latency, darker where more reads fell. Answers false when there were none, or
+/// when there is no gnuplot.
+pub fn Series.plot(s: Series, picture: str, title: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { btorrent.tools.Stop } {
+    if s.busy == 0 { return false }
+    let low = std.i64.MAX
+    let high: i64 = 0
+    let cells = ""
+    for i in 0..s.grid.len() {
+        for j in 0..BUCKETS {
+            let n = s.grid[i][j]
+            if n == 0 { continue }
+            low = std.num.min(low, n)
+            high = std.num.max(high, n)
+            let left = s.start + i.to_f64() * s.interval
+            let bottom = STEP * j.to_f64()
+            cells.push("${left + s.interval / 2.0} ${bottom + STEP / 2.0} $left ${left + s.interval} $bottom ${bottom + STEP} $n\n")
+        }
+    }
+    let end = s.start + s.grid.len().to_f64() * s.interval
+    let script = "set title ${btorrent.tools.in_script(title)}\nset xlabel 'time (s)'\nset ylabel 'read latency (ms)'\nset cblabel 'read jobs'\nset nokey\n"
+    script.push(btorrent.tools.frame(btorrent.tools.plot_layout.BOX_LEFT, btorrent.tools.plot_layout.BOX_RIGHT, 0.16, 0.90))
+    script.push("set colorbox user origin screen 0.89, 0.16 size screen 0.018, 0.74\n")
+    script.push("set palette defined (0 '#f7fbff', 1 '#deebf7', 2 '#c6dbef', 3 '#9ecae1', 4 '#6baed6', 5 '#4292c6', 6 '#2171b5', 7 '#08519c', 8 '#08306b')\n")
+    script.push("set object 1 rectangle from graph 0,0 to graph 1,1 behind fillcolor rgb '#f7fbff' fillstyle solid noborder\n")
+    if high > low { script.push("set logscale cb\nset cbrange [$low:$high]\n") } else { script.push("set cbrange [${low - 1}:${high + 1}]\n") }
+    script.push("set xrange [${s.start}:$end]\nset yrange [0:${STEP * BUCKETS.to_f64()}]\nset style fill solid 1.0 noborder\n")
+    script.push("$$cells << EOD\n${cells}EOD\nplot $$cells using 1:2:3:4:5:6:7 with boxxyerror palette\n")
+    btorrent.tools.draw(picture, 1200, 400, script)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { run(btorrent.tools.arguments()) }
