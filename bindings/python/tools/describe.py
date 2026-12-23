@@ -15,16 +15,27 @@ def member(cls, name, value):
         return {"kind": "value", "value": value}
     if isinstance(value, int):
         return {"kind": "value", "value": int(value), "type": type(value).__name__}
+    if isinstance(value, type):
+        return {"kind": "same", "value": value.__name__} if value is cls else describe_class(value)
     if callable(value):
         return {"kind": "method", "doc": value.__doc__}
     if isinstance(value, str):
         return {"kind": "value", "value": value}
     if isinstance(value, dict):
-        return {"kind": "dict", "value": {str(k): int(v) for k, v in value.items()}}
+        return {"kind": "dict", "value": [[k if isinstance(k, str) else int(k), int(v), str(v)] for k, v in value.items()]}
     return {"kind": type(value).__name__}
 
 
 SKIP = {"__module__", "__dict__", "__weakref__", "__doc__", "__instance_size__", "__slots__", "__qualname__", "__static_attributes__", "__firstlineno__"}
+
+
+def describe_class(cls):
+    return {
+        "kind": "class",
+        "name": cls.__name__,
+        "bases": [b.__name__ for b in cls.__bases__ if b.__name__ != "instance"],
+        "members": {k: member(cls, k, v) for k, v in vars(cls).items() if k not in SKIP},
+    }
 
 
 def describe(module):
@@ -34,11 +45,7 @@ def describe(module):
             continue
         value = getattr(module, name)
         if isinstance(value, type):
-            out[name] = {
-                "kind": "class",
-                "bases": [b.__name__ for b in value.__bases__ if b.__name__ != "instance"],
-                "members": {k: member(value, k, v) for k, v in sorted(vars(value).items()) if k not in SKIP},
-            }
+            out[name] = describe_class(value)
         elif callable(value):
             out[name] = {"kind": "function", "doc": value.__doc__}
         else:
@@ -46,5 +53,15 @@ def describe(module):
     return out
 
 
+def settings():
+    """Every setting with the kind of its value and what it is at first, which is nothing for some texts."""
+    known = lt.default_settings()
+    quiet = {"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False, "enable_upnp": False, "enable_natpmp": False}
+    return {k: [type(v).__name__[0], known.get(k)] for k, v in lt.session(quiet).get_settings().items()}
+
+
 if __name__ == "__main__":
-    json.dump(describe(lt), sys.stdout, indent=1, sort_keys=True)
+    found = describe(lt)
+    found["settings"] = {"kind": "settings", "value": settings()}
+    found["presets"] = {"kind": "presets", "value": {f.__name__: f() for f in (lt.min_memory_usage, lt.high_performance_seed)}}
+    json.dump(found, sys.stdout, indent=1)

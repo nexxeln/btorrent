@@ -275,6 +275,9 @@ def python():
     numbers = dict(re.findall(r"\.(\w+)(?: \{ \.\. \})? => (\d+),", body_of("Alert.number")))
     for name, fs in ENUMS["Alert"]:
         lines.append(f'    {numbers[name]}: ("{name}", {[list(f) for f in fs]!r}),'.replace("'", '"'))
+    lines.append("}\n\n# The categories each alert is in, by its number.\nCATEGORIES = {")
+    for name, bits in re.findall(r"\.(\w+)(?: \{ \.\. \})? => (\d+),", body_of("Alert.category")):
+        lines.append(f"    {numbers[name]}: {bits},")
     lines.append("}\n")
     return "\n".join(lines)
 
