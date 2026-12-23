@@ -23,7 +23,7 @@ done
 # Blood links for Microsoft's names. MinGW has the same libraries under its own.
 lib=$work/lib; mkdir "$lib"
 from=/usr/x86_64-w64-mingw32/lib
-for l in kernel32 synchronization bcrypt ws2_32 ucrt; do ln -s "$from/lib$l.a" "$lib/$l.lib"; done
+for l in kernel32 advapi32 synchronization bcrypt ws2_32 ucrt; do ln -s "$from/lib$l.a" "$lib/$l.lib"; done
 ln -s "$from/libvcruntime140_app.a" "$lib/vcruntime.lib"
 for l in legacy_stdio_definitions oldnames; do printf '!<arch>\n' > "$lib/$l.lib"; done
 # What Microsoft's runtime has and MinGW's lacks: a check that the stack has room, and a few names.
@@ -108,6 +108,12 @@ same "the files in the torrent" here.txt there.txt
 # Only the time it was made may differ.
 for w in here there; do sed -E 's/13:creation datei[0-9]+e//' $w.torrent > $w.bare; done
 same "the torrent" here.bare there.bare
+
+here trust here.trust > here.txt
+there trust there.trust > there.txt
+echo "allowed false, trusted false, longer than it is false" | cmp - here.txt
+echo "allowed true, trusted true, longer than it is false" | cmp - there.txt
+echo "only Windows takes a file's length for written"
 
 port=7300
 ready() { for _ in $(seq 900); do if grep -q uploads "$1"; then return; fi; sleep 0.1; done; echo "$1 never got ready"; cat "$1"; exit 1; }
