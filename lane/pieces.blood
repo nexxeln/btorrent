@@ -72,6 +72,9 @@ pub enum Step {
     Nothing
     /// Read these blocks back, hash them and call `Pieces.hashed`.
     Read { first: u32, count: u32, sha: std.crypto.Sha1 }
+    /// The piece is whole, but some of its blocks were written in an earlier session, and nobody has their
+    /// v2 hashes. Read all of it with `Content.prove`, which settles it.
+    Prove
     /// The piece is whole. Compare its v1 hash, find its v2 root and call `Pieces.settle`.
     Check { sha: Option<btorrent.Sha1Hash>, leaves: Vec<btorrent.Sha256Hash>, width: u32 }
 }
@@ -91,6 +94,76 @@ pub enum Verdict {
 pub fn Pieces.begin(mut p: Pieces, done: btorrent.Bitfield) {
     p.open = Map.new()
     p.done = done.clone()
+}
+
+/// Readies the table for lanes that take the torrent up again. Written blocks stay without their hashes, and blocks that were on
+/// their way are free. Late bytes for those change nothing, because every piece gets a new turn.
+pub fn Pieces.go_on(mut p: Pieces, done: btorrent.Bitfield) {
+    p.done = done.clone()
+    for piece in p.open.keys() {
+        let keep = false
+        if !p.done.has(piece.to_u64()) {
+            p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+            let turn = p.turn
+            let _ = p.open.modify(piece, |mut o| { keep = o.go_on(turn) })
+        }
+        if !keep { let _ = p.open.remove(piece) }
+    }
+}
+
+/// Lets go of everyone who had to do with the piece. False when no block of it is here.
+priv fn Open.go_on(mut o: Open, turn: u32) -> bool {
+    let data = o.from.len()
+    for i in 0..data { o.from[i] = OURSELVES }
+    // One that only waits for its v2 hash has all it needs.
+    if o.root is .Some(_) { return true }
+    o.turn = turn
+    // The files may change before the torrent goes on, so the blocks are read again, as after a restart.
+    o.sha = std.crypto.Sha1.new()
+    o.hashed = 0
+    o.held = false
+    if o.width > 0 { o.leaves = Vec.filled(data, btorrent.Sha256Hash.zero()) }
+    for i in 0..data { if o.marks[i] != .Written { o.marks[i] = .Free } }
+    o.reopen()
+}
+
+/// Counts what is left to write. A check only follows a write, so of a piece with all its blocks the last is
+/// fetched again. False when no block is here.
+priv fn Open.reopen(mut o: Open) -> bool {
+    let data = o.from.len()
+    let here: u64 = 0
+    for i in 0..data { if o.marks[i] == .Written { here += 1 } }
+    if here == data && here > 0 {
+        o.marks[data - 1] = .Free
+        here -= 1
+    }
+    o.left = (data - here).to_u32()
+    here > 0
+}
+
+/// Opens a piece with blocks that an earlier session wrote. Only their places are believed: the piece is
+/// read again and checked once it is whole. Nothing happens to a piece that is done or open.
+pub fn Pieces.bring_back(mut p: Pieces, piece: u32, blocks: btorrent.Bitfield, x: Shape) {
+    if piece.to_u64() >= p.done.len() || p.knows(piece) || x.data == 0 { return }
+    let marks: Vec<Mark> = Vec.filled(x.blocks.to_u64(), .Free)
+    for i in 0..x.blocks.to_u64() { if i >= x.data || (i < blocks.len() && blocks.has(i)) { marks[i] = .Written } }
+    let leaves: Vec<btorrent.Sha256Hash> = if x.width > 0 { Vec.filled(x.data.to_u64(), btorrent.Sha256Hash.zero()) } else { [] }
+    p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+    let o = Open { turn: p.turn, marks: move marks, from: Vec.filled(x.data.to_u64(), OURSELVES), left: x.data, sha: std.crypto.Sha1.new(), hashed: 0, held: false, leaves: move leaves, width: x.width, root: .None }
+    if o.reopen() { p.open.insert(piece, move o) }
+}
+
+/// The blocks that are in the files, of every piece that is not done. Padding is left out.
+pub fn Pieces.written(p: Pieces) -> Vec<btorrent.PartialPiece> {
+    let out: Vec<btorrent.PartialPiece> = []
+    for piece in p.open.keys() {
+        let .Some(o) = p.open.get_view(piece) else { continue }
+        let blocks = btorrent.Bitfield.new(o.marks.len())
+        for i in 0..o.from.len() { if o.marks[i] == .Written { blocks.insert(i) } }
+        if blocks.count() > 0 { out.push(btorrent.PartialPiece { piece, blocks }) }
+    }
+    out.sort_by { a, b => a.piece.cmp(b.piece) }
+    out
 }
 
 /// `done` holds the pieces that need no blocks. `layers` is empty for a torrent without v2.
@@ -270,8 +343,9 @@ pub fn Pieces.expects(p: Pieces, piece: u32, root: btorrent.Sha256Hash) -> Optio
 }
 
 priv fn Open.advance(mut o: Open, v1: bool) -> Step {
+    if v1 && o.held { return .Nothing }
+    if o.left == 0 && o.leaves.any({ h => h == btorrent.Sha256Hash.zero() }) { return .Prove }
     if v1 {
-        if o.held { return .Nothing }
         let to = o.hashed
         while to.to_u64() < o.marks.len() && o.marks[to.to_u64()] == .Written { to += 1 }
         if to > o.hashed {
@@ -285,6 +359,13 @@ priv fn Open.advance(mut o: Open, v1: bool) -> Step {
         .Some(btorrent.Sha1Hash { bytes: last.finish() })
     } else { .None }
     .Check { sha, leaves: std.mem.take(mut o.leaves), width: o.width }
+}
+
+/// Like [[Pieces.settle]], for whoever wrote or hashed the last block in `turn`. A piece that was begun
+/// anew since then is left alone.
+pub fn Pieces.judge(mut p: Pieces, piece: u32, turn: u32, sha: Option<bool>, root: Option<btorrent.Sha256Hash>) -> Verdict {
+    let current = if p.open.get_view(piece) is .Some(o) { o.turn == turn && o.left == 0 } else { false }
+    if current { p.settle(piece, sha, root) } else { .Waiting }
 }
 
 /// Judges a whole piece. `sha` says whether its v1 hash is right, `root` is its v2 hash; each is
