@@ -193,3 +193,23 @@ def starve(h):
     for fd in taken:
         os.close(fd)
     return h.alerts[seen:]
+
+
+def view(h, torrent, folder, peer, first, count, limit=60):
+    """Adds a torrent and wants `count` pieces from `first` on at once, as a player does. Returns all pieces in
+    the order in which they were finished until these had been read, and what was read."""
+    add(h, torrent, folder, [peer])
+    t = h.torrents[-1]
+    h.wait(lambda _: t.status().has_metadata, limit)
+    for i in range(count):
+        t.set_piece_deadline(first + i, i * 100, h.lt.deadline_flags_t.alert_when_available)
+    read, order = {}, []
+    end = time.monotonic() + limit
+    while len(read) < count and time.monotonic() < end:
+        h.session.wait_for_alert(50)
+        for a in h.session.pop_alerts():
+            if a.what() == "read_piece":
+                read[a.piece] = bytes(a.buffer)
+            elif a.what() == "piece_finished":
+                order.append(a.piece_index)
+    return order, read

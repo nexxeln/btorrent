@@ -15,7 +15,7 @@ import traceback
 
 import tell
 
-PARTS = ["trackers", "peers", "sessions", "routers", "dhts"]
+PARTS = ["trackers", "peers", "sessions", "routers", "dhts", "early"]
 
 
 def main(args):
