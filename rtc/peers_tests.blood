@@ -1,0 +1,340 @@
+namespace btorrent.rtc
+
+/// A datagram on its way in `Web`.
+priv struct Mail { at: u64, a: std.sys.SocketAddr, b: std.sys.SocketAddr, data: Vec<u8> }
+
+/// Two sessions that reach each other, a tracker in between that passes everything on, and a STUN server.
+/// One millisecond is a step.
+priv struct Web {
+    g: std.rand.Rng, now: u64, loss: u64, delay: u64
+    a: Peers, b: Peers
+    oa: Output, ob: Output
+    mail: Vec<Mail>
+    /// What each side was told, in order.
+    news_a: Vec<Event>, news_b: Vec<Event>
+    /// Whether offers and answers reach the other side.
+    tracked: bool
+    /// How long at most the tracker takes, and what it has yet to pass on.
+    slow: u64
+    held: Vec<(u64, bool, Event)>
+    asked: u64
+    datagrams: u64
+}
+
+priv const STUN_AT: str = "9.9.9.9:3478"
+priv const TORRENT: btorrent.TorrentId = btorrent.TorrentId { number: 7 }
+
+priv fn web(seed: u64, stun: bool) -> Web { web_with(seed, stun, Options {}) }
+
+priv fn web_with(seed: u64, stun: bool, options: Options) -> Web {
+    let g = std.rand.seeded(seed)
+    let (s1, s2): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    for i in 0u64..32 { s1[i] = g.below(256).to_u8(); s2[i] = g.below(256).to_u8() }
+    let w = Web {
+        g, now: SECOND, loss: 0, delay: 10, a: Peers.new(options, s1, 1_800_000_000, SECOND), b: Peers.new(options, s2, 1_800_000_000, SECOND)
+        oa: Output.new(), ob: Output.new(), mail: [], news_a: [], news_b: [], tracked: true, slow: 0, held: [], asked: 0, datagrams: 0
+    }
+    let servers: Vec<std.sys.SocketAddr> = if stun { [addr(STUN_AT)] } else { [] }
+    w.a.set_network([Local { id: 3, address: addr("10.0.0.2:6881") }], servers)
+    w.b.set_network([Local { id: 4, address: addr("10.0.0.3:6881") }], servers)
+    w
+}
+
+priv fn Web.post(mut w: Web, from: std.sys.SocketAddr, out: Output) {
+    for r in out.runs {
+        for i in 0..r.count() {
+            w.datagrams += 1
+            if w.g.below(100) < w.loss { continue }
+            w.mail.push(Mail { at: w.now + w.delay * MILLI, a: from, b: r.to, data: out.datagram(r, i).to_vec() })
+        }
+    }
+}
+
+/// Lets a millisecond pass.
+priv fn Web.step(mut w: Web) {
+    w.now += MILLI
+    let due: Vec<Mail> = std.mem.replace<Vec<Mail>>(mut w.mail, [])
+    for m in due {
+        if m.at > w.now { w.mail.push(m.clone()); continue }
+        if m.b == addr(STUN_AT) {
+            w.asked += 1
+            let .Some(q) = Stun.read(m.data) else { continue }
+            let answer = std.bytes.Bytes.new()
+            Stun { kind: .Success, id: q.id, mapped: .Some(m.a.with_port(50000)) }.write("", mut answer)
+            w.mail.push(Mail { at: w.now + w.delay * MILLI, a: m.b, b: m.a, data: answer.into_vec() })
+        }
+        if m.b == addr("10.0.0.2:6881") { let _ = w.a.packet(3, m.a, m.data, w.now, mut w.oa) }
+        if m.b == addr("10.0.0.3:6881") { let _ = w.b.packet(4, m.a, m.data, w.now, mut w.ob) }
+    }
+    if w.a.next_deadline() is .Some(t) && t <= w.now { w.a.tick(w.now, mut w.oa) }
+    if w.b.next_deadline() is .Some(t) && t <= w.now { w.b.tick(w.now, mut w.ob) }
+    w.settle()
+}
+
+/// Carries what both sides said, and lets the tracker pass on offers and answers.
+priv fn Web.settle(mut w: Web) {
+    loop {
+        w.a.flush(w.now, mut w.oa)
+        w.b.flush(w.now, mut w.ob)
+        let (ea, eb): (Vec<Event>, Vec<Event>) = ([], [])
+        std.mem.swap(mut ea, mut w.oa.events)
+        std.mem.swap(mut eb, mut w.ob.events)
+        if ea.is_empty() && eb.is_empty() && !w.held.any({ h => h.0 <= w.now }) { break }
+        for e in ea {
+            if w.tracked { w.held.push((w.now + w.g.below(w.slow + 1) * MILLI, false, e.clone())) }
+            w.news_a.push(e.clone())
+        }
+        for e in eb {
+            if w.tracked { w.held.push((w.now + w.g.below(w.slow + 1) * MILLI, true, e.clone())) }
+            w.news_b.push(e.clone())
+        }
+        let held: Vec<(u64, bool, Event)> = std.mem.replace<Vec<(u64, bool, Event)>>(mut w.held, [])
+        for (at, to_a, e) in held {
+            if at > w.now { w.held.push((at, to_a, e.clone())); continue }
+            if e is .Offers { offers, .. } { for o in offers { if to_a { w.a.offered(TORRENT, 9, o, w.now, mut w.oa) } else { w.b.offered(TORRENT, 9, o, w.now, mut w.ob) } } }
+            if e is .Answered { answer, .. } { if to_a { w.a.answered(answer, w.now, mut w.oa) } else { w.b.answered(answer, w.now, mut w.ob) } }
+        }
+    }
+    let (oa, ob) = (Output.new(), Output.new())
+    std.mem.swap(mut oa, mut w.oa)
+    std.mem.swap(mut ob, mut w.ob)
+    w.post(addr("10.0.0.2:6881"), oa)
+    w.post(addr("10.0.0.3:6881"), ob)
+}
+
+priv fn Web.run(mut w: Web, ms: u64) { for _ in 0..ms { w.step() } }
+
+priv fn Web.end(move w: Web) {
+    let Web { a, b, .. } = w
+    a.end()
+    b.end()
+}
+
+priv fn connected(news: Vec<Event>) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for e in news { if e is .Connected { socket, .. } { out.push(socket) } }
+    out
+}
+
+priv fn failures(news: Vec<Event>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for e in news { if e is .Failed { fault, .. } { out.push(fault.code) } }
+    out
+}
+
+priv fn blank_description() -> Description { Description { user: "", password: "", fingerprint: Fingerprint { hash: .Sha256, bytes: [] }, setup: .Active } }
+
+priv fn first_offers(news: Vec<Event>) -> Vec<Offer> {
+    for e in news { if e is .Offers { offers, .. } { return offers.clone() } }
+    []
+}
+
+/// Two sessions with one open connection, and its name on either side.
+priv fn joined(seed: u64) -> (Web, Id, Id) {
+    let w = web(seed, false)
+    w.a.invite(TORRENT, 1, w.now, mut w.oa)
+    w.run(500)
+    let (a, b): (Vec<Id>, Vec<Id>) = (connected(w.news_a), connected(w.news_b))
+    if a.is_empty() || b.is_empty() { return (w, Id { slot: 9, generation: 9 }, Id { slot: 9, generation: 9 }) }
+    let (x, y): (Id, Id) = (a[0], b[0])
+    (w, x, y)
+}
+
+/// libtorrent's `signaling_offers`: 10 offers were asked for, and 10 come.
+test "offers come as many as were asked for" {
+    let w = web(1, true)
+    w.a.invite(TORRENT, 10, w.now, mut w.oa)
+    w.tracked = false
+    w.run(100)
+    let ids: Vec<[u8; 20]> = []
+    for e in w.news_a {
+        let .Offers { torrent, offers } = e else { continue }
+        assert torrent == TORRENT && offers.len() == 10
+        for o in offers {
+            let d: Description = (try { Description.read(o.sdp)? } catch { _ => blank_description() })
+            assert d.setup == .Either && !ids.contains(o.id) && d.candidates.len() == 2
+            assert d.candidates[1].address == addr("10.0.0.2:50000") && d.candidates[1].origin == .Server
+            ids.push(o.id)
+        }
+    }
+    assert ids.len() == 10 && w.a.len() == 10 && w.asked == 1
+    w.end()
+}
+
+/// libtorrent's `signaling_connectivity`.
+test "an offer and its answer connect two sessions" (seed: u64) {
+    let w = web(seed, seed % 2 == 0)
+    w.loss = (seed % 4) * 7
+    w.a.invite(TORRENT, 1, w.now, mut w.oa)
+    w.run(if w.loss == 0 { 300 } else { 20000 })
+    let a: Vec<Event> = [e.clone() for e in w.news_a if e is .Connected { .. }]
+    let b: Vec<Event> = [e.clone() for e in w.news_b if e is .Connected { .. }]
+    assert a.len() == 1 && b.len() == 1
+    assert a[0] is .Connected { incoming, from, torrent, .. } && !incoming && torrent == TORRENT && from == addr("10.0.0.3:6881")
+    assert b[0] is .Connected { incoming, from, .. } && incoming && from == addr("10.0.0.2:6881")
+    assert failures(w.news_a).is_empty() && failures(w.news_b).is_empty()
+    w.end()
+}
+
+/// libtorrent's `signaling_stream`: 16 KiB of bytes in random order go from the one that answered to the
+/// one that asked.
+test "a message of 16 KiB arrives whole" (seed: u64) {
+    let (w, a, b) = joined(seed)
+    let message: Vec<u8> = [(i & 0xff).to_u8() for i in 0u64..16384]
+    for i in 1u64..16384 {
+        let j: u64 = w.g.below(i + 1)
+        let (x, y): (u8, u8) = (message[i], message[j])
+        message[i] = y
+        message[j] = x
+    }
+    assert w.b.send(b, message) == 16384
+    w.run(100)
+    assert [e.clone() for e in w.news_a if e == .Readable { socket: a }].len() == 1
+    let heard = std.bytes.Bytes.new()
+    assert w.a.receive(a, mut heard) == 16384 && std.bytes.eq(heard, message)
+    w.end()
+}
+
+/// libtorrent's `write_exact_chunk_boundary`: a write of three times the longest message ends.
+test "a write of a whole number of messages ends, and so do its neighbours" {
+    for off in [0u64, 1u64, 2u64] {
+        let (w, a, b) = joined(off)
+        let longest: u64 = 65536
+        let message: Vec<u8> = std.Vec.filled<u8>(3 * longest + 1 - off, 0x42)
+        assert w.b.send(b, message) == message.len()
+        w.run(2000)
+        let heard = std.bytes.Bytes.new()
+        assert w.a.receive(a, mut heard) == message.len() && std.bytes.eq(heard, message)
+        let before: u64 = w.datagrams
+        w.run(1000)
+        assert w.datagrams - before < 10
+        w.end()
+    }
+}
+
+test "two sessions that send each other offers end up with one connection" (seed: u64) {
+    let w = web(seed, seed % 2 == 0)
+    w.delay = 1 + w.g.below(60)
+    w.slow = w.g.below(400)
+    w.a.invite(TORRENT, 5, w.now, mut w.oa)
+    w.b.invite(TORRENT, 5, w.now, mut w.ob)
+    w.run(125_000)
+    assert connected(w.news_a).len() == 1 && connected(w.news_b).len() == 1
+    let (a, b): (Id, Id) = (connected(w.news_a)[0], connected(w.news_b)[0])
+    assert w.a.send(a, "hello") == 5
+    w.run(100)
+    let heard = std.bytes.Bytes.new()
+    assert w.b.receive(b, mut heard) == 5
+    w.end()
+}
+
+test "an offer without an answer times out, and one past the limit gets none" {
+    let w = web_with(1, false, Options { connection_timeout: 3, max_offers: 2 })
+    w.tracked = false
+    w.a.invite(TORRENT, 3, w.now, mut w.oa)
+    w.step()
+    let offers: Vec<Offer> = first_offers(w.news_a)
+    assert offers.len() == 3
+    for i in 0..offers.len() {
+        // Three peers, as far as anybody can tell.
+        let o: Offer = offers[i].clone()
+        o.sdp = o.sdp.replace("10.0.0.2", "10.0.0.2$i")
+        w.b.offered(TORRENT, 5, o, w.now, mut w.ob)
+        w.b.offered(TORRENT, 5, o, w.now, mut w.ob)
+    }
+    let bad = offers[0]
+    bad.id = [1; 20]
+    bad.sdp = "v=0"
+    w.b.offered(btorrent.TorrentId { number: 8 }, 5, bad, w.now, mut w.ob)
+    w.settle()
+    let answers: Vec<Event> = [e.clone() for e in w.news_b if e is .Answered { .. }]
+    assert answers.len() == 2 && answers[0] is .Answered { tracker, .. } && tracker == 5
+    w.run(2900)
+    assert failures(w.news_a).is_empty()
+    w.run(200)
+    assert failures(w.news_a) == [std.os.ETIMEDOUT, std.os.ETIMEDOUT, std.os.ETIMEDOUT] && failures(w.news_b).len() == 2
+    for e in w.news_a { if e is .Failed { socket, .. } { w.a.close(socket, w.now) } }
+    w.a.flush(w.now, mut w.oa)
+    assert w.a.len() == 0
+    w.end()
+}
+
+test "only the first answer counts, and one that makes no sense fails the offer" {
+    let w = web(1, false)
+    w.tracked = false
+    w.a.invite(TORRENT, 2, w.now, mut w.oa)
+    w.step()
+    let offers: Vec<Offer> = first_offers(w.news_a)
+    w.b.offered(TORRENT, 5, offers[0], w.now, mut w.ob)
+    w.settle()
+    let answer: Answer = match w.news_b[0] { .Answered { answer, .. } => answer.clone(), _ => Answer { offer: [0; 20], peer: btorrent.PeerId { bytes: [0; 20] }, sdp: "" } }
+    w.a.answered(answer, w.now, mut w.oa)
+    let other = answer.clone()
+    other.sdp = "nonsense"
+    w.a.answered(other, w.now, mut w.oa)
+    other.offer = [9; 20]
+    w.a.answered(other, w.now, mut w.oa)
+    w.run(500)
+    assert connected(w.news_a).len() == 1 && failures(w.news_a).is_empty()
+    other.offer = offers[1].id
+    w.a.answered(other, w.now, mut w.oa)
+    w.settle()
+    assert failures(w.news_a).len() == 1
+    w.end()
+}
+
+test "closing hands over what was sent, and the other side hears of it" (seed: u64) {
+    let (w, a, b) = joined(seed)
+    w.loss = seed % 15
+    let message: Vec<u8> = pattern(200_000)
+    assert w.a.send(a, message) == 200_000
+    w.a.close(a, w.now)
+    assert w.a.send(a, "x") == 0
+    w.run(12_000)
+    let heard = std.bytes.Bytes.new()
+    assert w.b.receive(b, mut heard) == 200_000 && std.bytes.eq(heard, message)
+    assert failures(w.news_b) == [std.os.ECONNRESET] && failures(w.news_a).is_empty()
+    w.b.close(b, w.now)
+    w.run(12_000)
+    assert w.a.len() == 0 && w.b.len() == 0 && w.a.next_deadline() is .None && w.a.routes.is_empty() && w.a.names.is_empty() && w.a.offers.is_empty()
+    w.end()
+}
+
+test "a peer that goes away is noticed" {
+    let (w, _, _) = joined(1)
+    w.loss = 100
+    w.run(60_000)
+    assert failures(w.news_a) == [std.os.ETIMEDOUT] && failures(w.news_b) == [std.os.ETIMEDOUT]
+    w.end()
+}
+
+test "a forgotten torrent leaves nothing that waits, and its open connections" {
+    let (w, a, _) = joined(1)
+    w.tracked = false
+    w.a.invite(TORRENT, 4, w.now, mut w.oa)
+    w.a.invite(btorrent.TorrentId { number: 8 }, 2, w.now, mut w.oa)
+    assert w.a.len() == 7
+    w.a.forget(TORRENT)
+    assert w.a.len() == 3 && w.a.space(a) > 0
+    w.end()
+}
+
+test "any datagram is taken without harm" (seed: u64) {
+    let (w, a, b) = joined(seed)
+    for _ in 0u64..300 {
+        let _ = w.a.send(a, pattern(w.g.below(4000)))
+        let _ = w.b.send(b, pattern(w.g.below(4000)))
+        for i in 0..w.mail.len() {
+            let n: u64 = w.mail[i].data.len()
+            if n > 0 && w.g.below(4) == 0 { w.mail[i].data[w.g.below(n)] = w.g.below(256).to_u8() }
+            if w.g.below(40) == 0 { let keep: u64 = w.g.below(n + 1); w.mail[i].data.truncate(keep) }
+        }
+        w.step()
+        let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let _ = w.a.receive(a, mut x)
+        let _ = w.b.receive(b, mut y)
+    }
+    // Damage does not get past DTLS, so the connection still stands.
+    assert failures(w.news_a).is_empty() && failures(w.news_b).is_empty()
+    w.end()
+}

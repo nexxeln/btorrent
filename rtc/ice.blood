@@ -67,6 +67,7 @@ pub struct Agent {
     priv tie: u64
     priv seed: [u8; 32]
     priv drawn: u64 = 0
+    priv mark: u16
     priv locals: Vec<Local>
     priv candidates: Vec<Candidate> = []
     priv asks: Vec<Ask> = []
@@ -77,6 +78,7 @@ pub struct Agent {
     priv chosen: Option<u64> = .None
     priv heard: u64 = 0
     priv paced: u64 = 0
+    priv rtt: u64 = 0
 }
 
 priv fn agent_text(seed: [u8; 32], label: str, len: u64) -> str {
@@ -87,13 +89,14 @@ priv fn agent_text(seed: [u8; 32], label: str, len: u64) -> str {
 }
 
 /// Starts a side with the sockets it has, and asks `servers` for its public addresses. `seed` must be
-/// 32 fresh random bytes.
-pub fn Agent.new(controlling: bool, locals: Vec<Local>, servers: Vec<std.sys.SocketAddr>, seed: [u8; 32], now: u64) -> Agent {
+/// 32 fresh random bytes. The ids of its requests begin with `mark`, so that the answers tell which of
+/// many agents they are for.
+pub fn Agent.new(controlling: bool, locals: Vec<Local>, servers: Vec<std.sys.SocketAddr>, seed: [u8; 32], mark: u16, now: u64) -> Agent {
     let numbers: [u8; 32] = [0; 32]
     tls.hkdf_expand(.Sha256, seed, "ice tie", mut numbers)
     let a = Agent {
         user: agent_text(seed, "ice user", 8), password: agent_text(seed, "ice password", 32),
-        controlling, tie: std.bytes.load_u64_be(numbers, 0), seed, locals: locals.clone()
+        controlling, tie: std.bytes.load_u64_be(numbers, 0), seed, mark, locals: locals.clone()
     }
     for i in 0..locals.len() { a.add_candidate(locals[i].address, .Host, i) }
     for l in locals {
@@ -109,6 +112,15 @@ pub fn Agent.new(controlling: bool, locals: Vec<Local>, servers: Vec<std.sys.Soc
 pub fn Agent.user(a: Agent) -> str { a.user.clone() }
 pub fn Agent.password(a: Agent) -> str { a.password.clone() }
 
+/// Both peers' names, the same on either side.
+fn Agent.both_names(a: Agent) -> str {
+    let theirs: str = match a.peer { .Some((user, _)) => user.clone(), .None => "" }
+    if theirs < a.user { "$theirs ${a.user}" } else { "${a.user} $theirs" }
+}
+
+/// Adds an address of this side that a STUN server told another agent on the same sockets.
+pub fn Agent.add_public(mut a: Agent, c: Candidate) { a.add_candidate(c.address, .Server, 0) }
+
 /// The addresses to tell the other peer, complete once `is_gathered`.
 pub fn Agent.candidates(a: Agent) -> Vec<Candidate> { a.candidates.clone() }
 
@@ -123,6 +135,9 @@ pub fn Agent.path(a: Agent) -> Option<Path> {
     }
 }
 
+/// The round trip in nanoseconds as the last check saw it, or 0.
+pub fn Agent.round_trip(a: Agent) -> u64 { a.rtt }
+
 /// Whether the path that was in use stopped answering, or no pair is left that could work.
 pub fn Agent.is_dead(a: Agent, now: u64) -> bool {
     if a.chosen is .Some(_) { return now > a.heard + CONSENT_LIMIT }
@@ -133,6 +148,8 @@ priv fn Agent.draw_id(mut a: Agent) -> [u8; 12] {
     a.drawn += 1
     let out: [u8; 12] = [0; 12]
     tls.hkdf_expand(.Sha256, a.seed, "ice id ${a.drawn}", mut out)
+    out[0] = (a.mark >> 8).to_u8()
+    out[1] = (a.mark & 0xff).to_u8()
     out
 }
 
@@ -206,19 +223,20 @@ priv fn Agent.choose(mut a: Agent, i: u64, now: u64) {
     a.pairs[i].next = now + CONSENT_EVERY
 }
 
-/// Takes a STUN packet that arrived at `socket`. Others are not for the agent (`is_stun`).
-pub fn Agent.receive(mut a: Agent, socket: u32, from: std.sys.SocketAddr, packet: [u8], now: u64, mut out: Vec<Packet>) {
-    let .Some(m) = Stun.read(packet) else { return }
+/// Takes a STUN packet that arrived at `socket`. Others are not for the agent (`is_stun`). `true` means
+/// that the other peer sent it, which its password proves.
+pub fn Agent.receive(mut a: Agent, socket: u32, from: std.sys.SocketAddr, packet: [u8], now: u64, mut out: Vec<Packet>) -> bool {
+    let .Some(m) = Stun.read(packet) else { return false }
     match m.kind {
         .Request => a.request(m, packet, Path { socket, to: from }, now, mut out)
         .Success | .Failure => a.response(m, packet, Path { socket, to: from }, now)
-        .Indication => {}
+        .Indication => false
     }
 }
 
-priv fn Agent.request(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64, mut out: Vec<Packet>) {
+priv fn Agent.request(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64, mut out: Vec<Packet>) -> bool {
     // The name is ours, a colon, and theirs.
-    if !m.user.starts_with("${a.user}:") || !m.proves(packet, a.password) { return }
+    if !m.user.starts_with("${a.user}:") || !m.proves(packet, a.password) { return false }
     let answer = Stun { kind: .Success, id: m.id }
     if m.unknown != 0 {
         answer = Stun { kind: .Failure, id: m.id, error: 420, unknown: m.unknown }
@@ -233,6 +251,7 @@ priv fn Agent.request(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64,
     let data = std.bytes.Bytes.new()
     answer.write(a.password, mut data)
     out.push(Packet { socket: path.socket, to: path.to, data: data.into_vec() })
+    true
 }
 
 /// Settles who controls when both sides claim the same (RFC 8445 §7.3.1.1). `true` means the other
@@ -254,19 +273,21 @@ priv fn Agent.conflicts(mut a: Agent, claim: Claim) -> bool {
     false
 }
 
-priv fn Agent.response(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64) {
+priv fn Agent.response(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64) -> bool {
     for i in 0..a.asks.len() {
         if !a.asks[i].done && a.asks[i].id == m.id && a.asks[i].socket == path.socket && a.asks[i].server == path.to {
             a.asks[i].done = true
             if m.kind == .Success && m.mapped is .Some(address) { a.add_candidate(address, .Server, 0) }
-            return
+            return false
         }
     }
-    let .Some((_, password)) = a.peer else { return }
+    let .Some((_, password)) = a.peer else { return false }
     let found: Option<u64> = .None
     for i in 0..a.pairs.len() { if a.pairs[i].tries > 0 && a.pairs[i].id == m.id && a.pairs[i].path == path { found = .Some(i) } }
-    let .Some(i) = found else { return }
-    if !m.proves(packet, password) { return }
+    let .Some(i) = found else { return false }
+    if !m.proves(packet, password) { return false }
+    // Counted from the last try, so it can come out too short, but never too long.
+    a.rtt = std.num.max<u64>(now - std.num.min<u64>(now, a.pairs[i].next - wait_after(a.pairs[i].tries - 1)), 1)
     if m.kind == .Failure {
         if m.error == 487 {
             a.controlling = !a.controlling
@@ -275,13 +296,13 @@ priv fn Agent.response(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64
             a.pairs[i].picks = false
             a.pairs[i].id = [0; 12]
         } else { a.pairs[i].state = .Dead }
-        return
+        return true
     }
     if a.chosen == .Some(i) {
         a.heard = now
         a.pairs[i].tries = 0
         a.pairs[i].next = now + CONSENT_EVERY
-        return
+        return true
     }
     let picks: bool = a.pairs[i].picks
     a.pairs[i].state = .Works
@@ -289,6 +310,7 @@ priv fn Agent.response(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64
     a.pairs[i].id = [0; 12]
     if a.first_worked is .None { a.first_worked = .Some(now) }
     if (a.controlling && picks) || (!a.controlling && a.pairs[i].picked) { a.choose(i, now) }
+    true
 }
 
 /// Sends what is due.
@@ -348,6 +370,9 @@ priv fn Agent.pick(mut a: Agent, now: u64) {
     a.pairs[i].next = now
 }
 
+/// How long a request waits for its answer after `tries` others got none.
+priv fn wait_after(tries: u8) -> u64 { std.num.min<u64>(FIRST_WAIT << std.num.min<u64>(tries.to_u64(), 4), MAX_WAIT) }
+
 priv fn Agent.try_pair(mut a: Agent, i: u64, now: u64, mut out: Vec<Packet>) {
     let .Some((user, password)) = a.peer else { return }
     let p: Pair = a.pairs[i]
@@ -371,7 +396,7 @@ priv fn Agent.try_pair(mut a: Agent, i: u64, now: u64, mut out: Vec<Packet>) {
     m.write(key, mut data)
     out.push(Packet { socket: p.path.socket, to: p.path.to, data: data.into_vec() })
     a.pairs[i].tries = std.num.min<u8>(p.tries + 1, 100)
-    a.pairs[i].next = now + std.num.min<u64>(FIRST_WAIT << std.num.min<u64>(p.tries.to_u64(), 4), MAX_WAIT)
+    a.pairs[i].next = now + wait_after(p.tries)
 }
 
 /// When `tick` next has something to do.
