@@ -327,3 +327,97 @@ test "a link in the save folder is followed only when the settings allow it" {
         }
     }
 }
+
+enum AfterFull { Stop, Recover, OnlyUpload }
+
+/// Downloads to a disk that has room for `space` bytes, and for all of it once the download has stopped
+/// there, unless `then` says that it stays full. Answers what the download said and how it stands.
+priv fn onto_full_disk(p: AddTorrent, mut seed: Session, space: u64, then: AfterFull) -> (Vec<Alert>, TorrentStatus) needs { std.sim.Disk, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let port = seed.listen_port()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space })
+    let config = alone()
+    config.settings.optimistic_disk_retry = 1
+    config.settings.min_reconnect_time = 1
+    let (leech, lanes) = start(move config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer leech.stop()
+        let q = p.clone()
+        q.save_path = "/save"
+        q.flags.auto_managed = !(then is .Stop)
+        q.flags.paused = false
+        let t = leech.add(move q)?.torrent
+        leech.connect_peer(t, std.sys.SocketAddr.localhost(port))?
+        let said: Vec<Alert> = []
+        let end = std.sys.Clock.now() + 15_000_000_000
+        while std.sys.Clock.now() < end && leech.status(t)?.state != .Seeding {
+            let full = false
+            let _ = seed.wait_alerts(1_000_000)?
+            for a in leech.wait_alerts(10_000_000)? {
+                if a.alert is .FileError { .. } { full = true }
+                said.push(a.alert.clone())
+            }
+            if full {
+                if then is .Stop { break }
+                if then is .OnlyUpload {
+                    let flags = leech.status(t)?.flags
+                    leech.set_flags(t, flags)?
+                    end = std.sys.Clock.now() + 3_000_000_000
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+        }
+        (move said, leech.status(t)?)
+    }
+}
+
+/// Seeds the torrent of `two_files` to a download on a disk that fills up.
+priv fn seed_to_full_disk(space: u64, then: AfterFull) -> (Vec<Alert>, TorrentStatus) needs { std.sim.Disk, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-full")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = two_files(dir.path())?
+    let (seed, lanes) = start(alone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let t = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(t)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        provide { std.sys.SimFs } { onto_full_disk(p, mut seed, space, then)? }
+    }
+}
+
+test "a full disk ends the download but does not stop the torrent" {
+    provide { std.sys.Host, std.sim.SimDisk, std.tasks.PoolTasks, btorrent.device.System } {
+        let (said, st) = seed_to_full_disk(400_000, .Stop)?
+        assert disk_errors(said) == [std.os.ENOSPC]
+        assert !said.any({ a => a is .TorrentError { .. } })
+        assert st.state == .Downloading && st.flags.upload_mode && !st.flags.paused && st.num_pieces > 0 && st.num_pieces < st.pieces.len()
+    }
+}
+
+test "a download goes on by itself once a full disk has room again" {
+    provide { std.sys.Host, std.sim.SimDisk, std.tasks.PoolTasks, btorrent.device.System } {
+        let (said, st) = seed_to_full_disk(400_000, .Recover)?
+        assert disk_errors(said) == [std.os.ENOSPC]
+        assert st.state == .Seeding && !st.flags.upload_mode
+    }
+}
+
+/// The numbers of the disk errors that were posted.
+priv fn disk_errors(said: Vec<Alert>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for a in said { if a is .FileError { error, .. } { out.push(error.code) } }
+    out
+}
+
+test "upload mode that the caller turns on while the disk is full stays on when there is room again" {
+    provide { std.sys.Host, std.sim.SimDisk, std.tasks.PoolTasks, btorrent.device.System } {
+        let (said, st) = seed_to_full_disk(400_000, .OnlyUpload)?
+        assert disk_errors(said) == [std.os.ENOSPC]
+        assert st.state == .Downloading && st.flags.upload_mode && st.num_pieces < st.pieces.len()
+    }
+}
