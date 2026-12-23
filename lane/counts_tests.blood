@@ -1,0 +1,180 @@
+/// Peers that come and go in different ways, and the counters that move. What is expected was read from
+/// libtorrent 2.1.2 for the same peers.
+namespace btorrent.lane
+
+/// What a peer does.
+@derive(Copy, Eq, Show)
+priv enum Play {
+    NotThere
+    HangsUp
+    /// It closes while bytes of ours wait to be read, which resets the connection.
+    Resets
+    /// It hangs up before it said anything.
+    SaysNothing
+    NamesAnother
+    LongChoke
+    HugeMessage
+    HaveOutOfRange
+    Stays
+}
+
+priv fn hello(name: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 4 }, btorrent.Sha1Hash { bytes: [name; 20] }, btorrent.PeerId { bytes: [97; 20] })
+    out
+}
+
+/// The bytes a peer sends.
+priv fn lines(play: Play) -> std.bytes.Bytes {
+    let out = hello(if play == .NamesAnother { 8 } else { 9 })
+    match play {
+        .NotThere | .SaysNothing => out.clear(),
+        .LongChoke => out.push_bytes([0u8, 0, 0, 1, 15, 0, 0, 0, 2, 0, 0]),
+        .HugeMessage => out.push_bytes([0u8, 0, 0, 1, 15, 127, 255, 255, 255, 7]),
+        .HaveOutOfRange => out.push_bytes([0u8, 0, 0, 1, 15, 0, 0, 0, 5, 4, 0, 1, 134, 159]),
+        .Stays => out.push_bytes([0u8, 0, 0, 1, 15]),
+        _ => {},
+    }
+    out
+}
+
+/// Reads until `n` bytes came or the lane closed.
+priv fn read_all(fd: std.os.Fd, n: u64) needs { std.sys.Net } {
+    let input = std.bytes.Bytes.new()
+    while input.len() < n { if (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) == 0 { return } }
+}
+
+/// Plays a peer until it has nothing more to do, and until `over` if it stays.
+priv fn act(play: Play, incoming: bool, door: std.os.Fd, own: std.sys.SocketAddr, over: Atomic<bool>) needs { std.sys.Net } {
+    if play == .NotThere { return }
+    let fd = match move (if incoming { try std.sys.Net.connect(own, .None) } else { try std.sys.Net.accept(door) }) { .Ok(x) => move x, .Err(_) => return }
+    defer std.sys.Net.close_quiet(move fd)
+    if play == .SaysNothing && !incoming { read_all(fd, 68) }
+    let _ = try std.sys.Net.send_from(fd, lines(play), 0)
+    let pause = std.sync.WaitFlag.new()
+    match play {
+        .HangsUp | .Stays => read_all(fd, 73),
+        // By then the lane has read all and answered.
+        .Resets => { let _ = pause.wait_timeout(100_000_000) },
+        .SaysNothing => {},
+        _ => read_all(fd, 1000),
+    }
+    while play == .Stays && !over.load(.Acquire) { let _ = pause.wait_timeout(1_000_000) }
+}
+
+/// The counters that are not 0.
+priv fn moved(sums: [i64]) -> str {
+    let out: Vec<str> = []
+    let all = btorrent.Metric.all()
+    for i in 0..all.len() {
+        let n = all[i].name
+        if sums[i] != 0 && (n.starts_with("net.") || n.starts_with("peer.") || n.starts_with("sock_bufs.")) { out.push("${n.replace("sock_bufs.", "").replace("net.", "").replace("peer.", "")}=${sums[i]}") }
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+priv fn sum(mut total: Vec<i64>, c: btorrent.Counters) { for i in 0..total.len() { total[i] += c.all()[i] } }
+
+/// Runs a lane with one peer. Answers what it counted while the peer was there, and once all was closed.
+priv fn counted(play: Play, incoming: bool, dir: str) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device, std.tasks.Tasks } fails { std.sys.IoError, btorrent.disk.Failure } {
+    let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+    defer btorrent.disk.Disk.close(move disk)
+    let side = Side.new()?
+    defer side.close()
+    side.homes.put(empty_home(disk, dir, 0)?)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let own = std.sys.SocketAddr.localhost(free_port()?)
+    let address = std.sys.SocketAddr.localhost(if play == .NotThere { free_port()? } else { std.sys.Net.local_port(door)? })
+    let session = std.sys.Poll.open()?
+    let waker = session.waker(std.sys.WAKE_TOKEN)?
+    defer waker.release()
+    let total: Vec<i64> = Vec.filled(btorrent.Metric.all().len(), 0)
+    let live = ""
+    scope {
+        let lane = fork { side.run(waker) }
+        side.tell([.Configure { settings: std.Box.new(btorrent.Settings {}) }])
+        if incoming { side.tell([.Listen { address: own, transport: .Tcp }]) } else { side.tell([.Connect { peer: Peer { number: 0 }, torrent: TORRENT, address, transport: .Tcp, encrypt: false, fallback: .None }]) }
+        let gone: Atomic<bool> = Atomic.new(false)
+        let listening = std.sync.WaitFlag.new()
+        let peer = fork {
+            if incoming { let _ = listening.wait_timeout(10_000_000_000) }
+            act(play, incoming, door, own, gone)
+        }
+        let seen: Vec<std.sys.PollEvent> = []
+        let over = false
+        let stop = std.sys.Clock.now() + 10_000_000_000
+        while !over && std.sys.Clock.now() < stop {
+            let _ = try { std.sys.Poll.wait(mut session, mut seen, .Some(100_000_000))? } catch { _ => 0 }
+            while side.events.try_recv() is .Ok(batch) {
+                for e in batch {
+                    match e {
+                        .Listening { .. } => listening.notify_all(),
+                        .Incoming { peer: p, hash, .. } => side.tell([.Accept { peer: p, torrent: if hash == (btorrent.Sha1Hash { bytes: [9; 20] }) { .Some(TORRENT) } else { .None } }]),
+                        .Closed { .. } => { over = true },
+                        .Counted { counters } => {
+                            sum(mut total, counters)
+                            if play == .Stays && total[btorrent.Metric.NumPeersConnected.index()] == 1 && total[btorrent.Metric.SentBytes.index()] == 73 {
+                                live = moved(total)
+                                over = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        gone.store(true, .Release)
+        side.tell([.Stop])
+        std.tasks.Task.join_ok(move lane)
+        std.tasks.Task.join_ok(move peer)
+        while side.events.try_recv() is .Ok(batch) { for e in batch { if e is .Counted { counters } { sum(mut total, counters) } } }
+    }
+    std.sys.Poll.close(mut session)?
+    (live, moved(total))
+}
+
+/// Whether the lane counts what libtorrent did. libtorrent counts the bytes of a read up to the one that
+/// broke the protocol, and we count them all, so `recv_bytes` is left out of the two plays where that differs.
+priv fn same(play: Play, incoming: bool, want: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, btorrent.device.Device, std.tasks.Tasks } fails { std.sys.IoError, btorrent.disk.Failure } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-counts")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let (live, all) = counted(play, incoming, dir.path())?
+    let got = if play == .Stays { live } else { all }
+    if play is .NamesAnother | .LongChoke {
+        let kept: Vec<str> = []
+        for x in std.text.split(got, " ") { if !x.starts_with("recv_bytes=") { kept.push(x.clone()) } }
+        got = std.text.join(kept, " ")
+    }
+    if got != want { std.sys.Stdio.eprintln("$play $incoming:\n$got, and in libtorrent\n$want") }
+    // Once all is closed, no gauge still counts a connection.
+    got == want && !all.contains("num_")
+}
+
+test "connections we open are counted as libtorrent counts them, however they end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert same(.NotThere, false, "connect_timeouts=1 connrefused_peers=1 disconnected_peers=1 error_outgoing_peers=1 error_tcp_peers=1 sent_ip_overhead_bytes=40")?
+        assert same(.HangsUp, false, "disconnected_peers=1 eof_peers=1 on_read_counter=2 on_write_counter=2 recv_bytes=68 recv_ip_overhead_bytes=160 sent_bytes=73 sent_ip_overhead_bytes=200 socket_recv_size6=1 socket_send_size3=1 socket_send_size6=1")?
+        assert same(.Resets, false, "connreset_peers=1 disconnected_peers=1 on_read_counter=2 on_write_counter=2 recv_bytes=68 recv_ip_overhead_bytes=160 sent_bytes=73 sent_ip_overhead_bytes=200 socket_recv_size6=1 socket_send_size3=1 socket_send_size6=1")?
+        assert same(.SaysNothing, false, "disconnected_peers=1 eof_peers=1 on_read_counter=1 on_write_counter=1 recv_ip_overhead_bytes=80 sent_bytes=68 sent_ip_overhead_bytes=120 socket_send_size6=1")?
+        assert same(.NamesAnother, false, "disconnected_peers=1 error_outgoing_peers=1 error_tcp_peers=1 on_read_counter=1 on_write_counter=1 recv_ip_overhead_bytes=120 sent_bytes=68 sent_ip_overhead_bytes=160 socket_recv_size6=1 socket_send_size6=1")?
+        assert same(.LongChoke, false, "disconnected_peers=1 error_outgoing_peers=1 error_peers=1 error_tcp_peers=1 on_read_counter=1 on_write_counter=1 recv_ip_overhead_bytes=120 sent_bytes=68 sent_ip_overhead_bytes=160 socket_recv_size6=1 socket_send_size6=1")?
+        assert same(.HugeMessage, false, "disconnected_peers=1 error_outgoing_peers=1 error_peers=1 error_tcp_peers=1 on_read_counter=1 on_write_counter=1 recv_bytes=78 recv_ip_overhead_bytes=120 sent_bytes=68 sent_ip_overhead_bytes=160 socket_recv_size6=1 socket_send_size6=1")?
+        assert same(.HaveOutOfRange, false, "disconnected_peers=1 error_outgoing_peers=1 error_peers=1 error_tcp_peers=1 on_read_counter=1 on_write_counter=1 recv_bytes=82 recv_ip_overhead_bytes=120 sent_bytes=68 sent_ip_overhead_bytes=160 socket_recv_size6=1 socket_send_size6=1")?
+        assert same(.Stays, false, "num_peers_connected=1 num_tcp_peers=1 on_read_counter=1 on_write_counter=2 recv_bytes=73 recv_ip_overhead_bytes=160 sent_bytes=73 sent_ip_overhead_bytes=200 socket_recv_size6=1 socket_send_size3=1 socket_send_size6=1")?
+    }
+}
+
+test "connections that peers open are counted as libtorrent counts them, however they end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert same(.HangsUp, true, "disconnected_peers=1 eof_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=2 on_write_counter=1 recv_bytes=20 recv_ip_overhead_bytes=40 sent_bytes=73 sent_ip_overhead_bytes=40 socket_recv_size6=1 socket_send_size6=1")?
+        assert same(.Resets, true, "connreset_peers=1 disconnected_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=2 on_write_counter=1 recv_bytes=20 recv_ip_overhead_bytes=40 sent_bytes=73 sent_ip_overhead_bytes=40 socket_recv_size6=1 socket_send_size6=1")?
+        assert same(.SaysNothing, true, "disconnected_peers=1 eof_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1")?
+        assert same(.NamesAnother, true, "disconnected_peers=1 error_incoming_peers=1 error_tcp_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1 socket_recv_size6=1")?
+        assert same(.LongChoke, true, "disconnected_peers=1 error_incoming_peers=1 error_peers=1 error_tcp_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1 socket_recv_size6=1")?
+        assert same(.HugeMessage, true, "disconnected_peers=1 error_incoming_peers=1 error_peers=1 error_tcp_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1 recv_bytes=30 socket_recv_size6=1")?
+        assert same(.HaveOutOfRange, true, "disconnected_peers=1 error_incoming_peers=1 error_peers=1 error_tcp_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1 recv_bytes=34 socket_recv_size6=1")?
+        assert same(.Stays, true, "incoming_connections=1 num_peers_connected=1 num_tcp_peers=1 on_accept_counter=1 on_read_counter=1 on_write_counter=1 recv_bytes=25 recv_ip_overhead_bytes=40 sent_bytes=73 sent_ip_overhead_bytes=40 socket_recv_size6=1 socket_send_size6=1")?
+    }
+}

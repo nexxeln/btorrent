@@ -1,0 +1,203 @@
+/// Counts connections, how they end and the bytes they move, at the points where libtorrent counts them.
+namespace btorrent.lane
+
+/// How a connection is counted now: over what it goes, and whether it is made.
+@derive(Copy, Eq)
+pub struct Standing { transport: btorrent.Transport, made: bool }
+
+/// Whose fault it is that a connection ends.
+@derive(Copy, Eq, Show)
+priv enum Blame {
+    Nobody
+    /// It could not go on.
+    Failure
+    /// The peer broke the protocol.
+    Peer
+}
+
+/// How a connection stands. One to a web seed is made once TLS is through, as in libtorrent.
+priv fn Lane.standing(l: Lane, slot: u64) -> Standing {
+    let c = l.conns[slot]
+    let tls = c.seed.len() > 0 && c.seed[0].dial.tls
+    let transport: btorrent.Transport = if c.through {
+        if l.settings.proxy_type is .Http | .HttpPassword { if tls { .HttpSsl } else { .Http } } else if tls { .Socks5Ssl } else { .Socks5 }
+    } else if tls { .TcpSsl } else { c.transport }
+    Standing { transport, made: !(c.phase is .Connecting | .Tunneling) && !(c.phase == .Shaking && c.seed.len() > 0) }
+}
+
+/// Counts a connection as what it is now.
+pub fn Lane.recount(mut l: Lane, slot: u64) {
+    let now = l.standing(slot)
+    let was = l.conns[slot].standing
+    if was == .Some(now) { return }
+    l.uncount(slot)
+    l.conns[slot].standing = .Some(now)
+    l.b.desk.counters.add(sockets(now.transport), 1)
+    l.b.desk.counters.add(if now.made { .NumPeersConnected } else { .NumPeersHalfOpen }, 1)
+    if !l.conns[slot].p.outgoing || l.ignored(slot) { return }
+    // The packets that open a connection: one goes out, then one comes in and one more goes out.
+    let bytes: i64 = if l.conns[slot].address.is_v4() { 40 } else { 60 }
+    l.b.desk.counters.add(.SentIpOverheadBytes, bytes)
+    if now.made { l.b.desk.counters.add(.RecvIpOverheadBytes, bytes) }
+}
+
+/// Takes a connection out of the gauges.
+priv fn Lane.uncount(mut l: Lane, slot: u64) {
+    let .Some(was) = l.conns[slot].standing else { return }
+    l.conns[slot].standing = .None
+    l.b.desk.counters.add(sockets(was.transport), -1)
+    l.b.desk.counters.add(if was.made { .NumPeersConnected } else { .NumPeersHalfOpen }, -1)
+}
+
+priv fn sockets(t: btorrent.Transport) -> btorrent.Metric {
+    match t {
+        .Tcp => .NumTcpPeers,
+        .Socks5 => .NumSocks5Peers,
+        .Http => .NumHttpProxyPeers,
+        .Utp => .NumUtpPeers,
+        // libtorrent has no counter for WebRTC.
+        .I2p | .Rtc => .NumI2pPeers,
+        .TcpSsl => .NumSslPeers,
+        .Socks5Ssl => .NumSslSocks5Peers,
+        .HttpSsl => .NumSslHttpProxyPeers,
+        .UtpSsl => .NumSslUtpPeers,
+    }
+}
+
+/// Whether the settings leave a web seed out of the traffic counts.
+priv fn Lane.ignored(l: Lane, slot: u64) -> bool { l.conns[slot].seed.len() > 0 && !l.settings.report_web_seed_downloads }
+
+/// Counts a peer that connected to us.
+pub fn Lane.arrived(mut l: Lane, slot: u64) {
+    l.b.desk.counters.add(.IncomingConnections, 1)
+    l.recount(slot)
+}
+
+/// Counts bytes that a read gave.
+pub fn Lane.heard(mut l: Lane, slot: u64, n: u64) {
+    l.b.desk.counters.add(RECV_SIZES[size_class(n)], 1)
+    // What comes before a peer names its torrent belongs to none, and is not counted.
+    if l.conns[slot].torrent is .None || l.ignored(slot) { return }
+    l.b.desk.counters.add(.RecvBytes, n.to_i64())
+    l.packets(slot, n)
+}
+
+/// Counts what a peer sent after it named its torrent, once it is let in. As in libtorrent, the packets
+/// those bytes came in are not counted.
+pub fn Lane.credit(mut l: Lane, n: u64) { l.b.desk.counters.add(.RecvBytes, n.to_i64()) }
+
+/// Counts bytes that a write took. A write that failed took none.
+pub fn Lane.told(mut l: Lane, slot: u64, n: u64) {
+    l.b.desk.counters.add(.OnWriteCounter, 1)
+    l.b.desk.counters.add(SEND_SIZES[size_class(n)], 1)
+    if l.conns[slot].torrent is .None || l.ignored(slot) { return }
+    l.b.desk.counters.add(.SentBytes, n.to_i64())
+    l.packets(slot, n)
+}
+
+/// Counts bytes of blocks that moved.
+pub fn Lane.payload(mut l: Lane, slot: u64, down: u64, up: u64) {
+    if l.ignored(slot) { return }
+    l.b.desk.counters.add(.RecvPayloadBytes, down.to_i64())
+    l.b.desk.counters.add(.SentPayloadBytes, up.to_i64())
+}
+
+/// Counts what the packets of `n` bytes and their answers cost, by libtorrent's estimate.
+priv fn Lane.packets(mut l: Lane, slot: u64, n: u64) {
+    let header: u64 = if l.conns[slot].address.is_v4() { 40 } else { 60 }
+    let room = 1500 - header
+    let cost = (std.num.max(1, (n + room - 1) / room) * header).to_i64()
+    l.b.desk.counters.add(.SentIpOverheadBytes, cost)
+    l.b.desk.counters.add(.RecvIpOverheadBytes, cost)
+}
+
+priv const RECV_SIZES: [btorrent.Metric; 18] = [
+    .SocketRecvSize3, .SocketRecvSize4, .SocketRecvSize5, .SocketRecvSize6, .SocketRecvSize7, .SocketRecvSize8, .SocketRecvSize9, .SocketRecvSize10, .SocketRecvSize11,
+    .SocketRecvSize12, .SocketRecvSize13, .SocketRecvSize14, .SocketRecvSize15, .SocketRecvSize16, .SocketRecvSize17, .SocketRecvSize18, .SocketRecvSize19, .SocketRecvSize20,
+]
+
+priv const SEND_SIZES: [btorrent.Metric; 18] = [
+    .SocketSendSize3, .SocketSendSize4, .SocketSendSize5, .SocketSendSize6, .SocketSendSize7, .SocketSendSize8, .SocketSendSize9, .SocketSendSize10, .SocketSendSize11,
+    .SocketSendSize12, .SocketSendSize13, .SocketSendSize14, .SocketSendSize15, .SocketSendSize16, .SocketSendSize17, .SocketSendSize18, .SocketSendSize19, .SocketSendSize20,
+]
+
+/// libtorrent's class for a read or write of `n` bytes: under 16, under 32, and so on.
+priv fn size_class(n: u64) -> u64 {
+    let left = n / 16
+    let class: u64 = 0
+    while left > 0 && class < 17 {
+        left /= 2
+        class += 1
+    }
+    class
+}
+
+/// Counts that uTP failed for a connection that goes on over TCP. In libtorrent that is one connection
+/// that ends and another that begins.
+pub fn Lane.gave_up_utp(mut l: Lane, fault: btorrent.Fault) {
+    l.b.desk.counters.add(.ConnectTimeouts, 1)
+    l.b.desk.counters.add(.DisconnectedPeers, 1)
+    l.reason(fault)
+}
+
+/// Counts the end of a connection, before anything of it is forgotten.
+pub fn Lane.parted(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: btorrent.Operation) {
+    l.uncount(slot)
+    if operation == .Connect { l.b.desk.counters.add(.ConnectTimeouts, 1) }
+    l.b.desk.counters.add(.DisconnectedPeers, 1)
+    l.reason(fault)
+    let c = l.conns[slot]
+    let who = blame(fault, operation, c.phase == .Waiting)
+    if who == .Nobody { return }
+    if who == .Peer { l.b.desk.counters.add(.ErrorPeers, 1) }
+    l.b.desk.counters.add(if c.transport == .Utp { .ErrorUtpPeers } else { .ErrorTcpPeers }, 1)
+    l.b.desk.counters.add(if c.p.outgoing { .ErrorOutgoingPeers } else { .ErrorIncomingPeers }, 1)
+    if operation == .Connect || c.seed.len() > 0 || !(c.sealed || c.phase == .Sealing) { return }
+    l.b.desk.counters.add(.ErrorEncryptedPeers, 1)
+    if c.cipher.len() > 0 { l.b.desk.counters.add(.ErrorRc4Peers, 1) }
+}
+
+/// Counts why a connection ended, if libtorrent has a counter for it.
+priv fn Lane.reason(mut l: Lane, fault: btorrent.Fault) { if metric_of(fault) is .Some(m) { l.b.desk.counters.add(m, 1) } }
+
+priv fn metric_of(f: btorrent.Fault) -> Option<btorrent.Metric> {
+    if f == end_of_file() { return .Some(.EofPeers) }
+    if f.category == "system" {
+        for x in SYSTEM { if x.0 == f.code { return .Some(x.1) } }
+        return .None
+    }
+    let .Some(code) = own_code(f) else { return .None }
+    match code {
+        .UploadUploadConnection | .UninterestingUploadPeer | .TorrentAborted | .SelfConnection | .TorrentPaused => .Some(.UninterestingPeers),
+        .TimedOut => .Some(.TransportTimeoutPeers),
+        .TimedOutInactivity | .TimedOutNoRequest | .TimedOutNoInterest => .Some(.TimeoutPeers),
+        .NoMemory => .Some(.NoMemoryPeers),
+        .TooManyConnections => .Some(.TooManyPeers),
+        .TimedOutNoHandshake => .Some(.ConnectTimeouts),
+        _ => .None,
+    }
+}
+
+priv const SYSTEM: [(i32, btorrent.Metric); 12] = [
+    (std.os.ECONNRESET, .ConnresetPeers), (std.os.ECONNREFUSED, .ConnrefusedPeers), (std.os.ECONNABORTED, .ConnabortedPeers), (std.os.ENOTCONN, .NotconnectedPeers),
+    (std.os.EPERM, .PermPeers), (std.os.ENOBUFS, .BufferPeers), (std.os.EHOSTUNREACH, .UnreachablePeers), (std.os.EPIPE, .BrokenPipePeers), (std.os.EADDRINUSE, .AddrinusePeers),
+    (std.os.EACCES, .NoAccessPeers), (std.os.EINVAL, .InvalidArgPeers), (std.os.ETIMEDOUT, .TransportTimeoutPeers),
+]
+
+/// The code of an error of libtorrent's own.
+priv fn own_code(f: btorrent.Fault) -> Option<btorrent.Code> { if f.category == "libtorrent" { btorrent.Code.from_number(f.code) } else { .None } }
+
+/// Whose fault libtorrent takes an error for. `unnamed` says that no torrent took the peer yet.
+priv fn blame(f: btorrent.Fault, operation: btorrent.Operation, unnamed: bool) -> Blame {
+    if operation == .Connect || f.category == "http" { return .Failure }
+    let .Some(code) = own_code(f) else { return .Nobody }
+    match code {
+        .InvalidInfoHash | .SyncHashNotFound | .UnsupportedEncryptionMode | .TorrentRemoved | .SelfConnection | .MissingLocation => .Failure,
+        .TorrentPaused => if unnamed { .Peer } else { .Nobody },
+        .InvalidHave | .InvalidDontHave | .InvalidBitfieldSize | .TooManyRequestsWhenChoked | .InvalidPiece | .InvalidChoke | .InvalidUnchoke | .InvalidInterested | .InvalidNotInterested
+        | .InvalidRequest | .InvalidCancel | .InvalidDhtPort | .InvalidSuggest | .InvalidHaveAll | .InvalidHaveNone | .InvalidReject | .InvalidAllowFast | .InvalidExtended | .InvalidMessage
+        | .InvalidHashRequest | .InvalidHashes | .InvalidHashReject | .InvalidMetadataMessage | .PexMessageTooLarge | .InvalidPexMessage | .PacketTooLarge | .InvalidEncryptionConstant
+        | .UnsupportedEncryptionModeSelected | .InvalidPadSize | .InvalidEncryptHandshake | .HttpParseError | .InvalidRange => .Peer,
+        _ => .Nobody,
+    }
+}
