@@ -70,7 +70,7 @@ pub enum Job {
 
 pub enum Answer {
     Wrote { load: Load }
-    Hashed { home: std.sync.Shared<Home>, owed: Owed, got: Result<std.crypto.Sha1, btorrent.disk.Failure> }
+    Hashed { home: std.sync.Shared<Home>, owed: Owed, got: Result<Digest, btorrent.disk.Failure> }
 }
 
 /// A job, and the lane that wants the answer.
@@ -161,7 +161,7 @@ fn Crew.reserve(c: Crew, me: u32, now: u64) -> bool {
 }
 
 /// Whether a lane other than `me` has nothing to do.
-priv fn Crew.has_hands(c: Crew, me: u32, now: u64) -> bool {
+fn Crew.has_hands(c: Crew, me: u32, now: u64) -> bool {
     c.trays.with({ v =>
         for i in 0..v.len_linear() { if i != me.to_u64() && v.view_linear()[i].free(now) { return true } }
         false
@@ -261,7 +261,7 @@ pub fn perform(move j: Job, mut scratch: std.bytes.Bytes) -> Answer needs { std.
         .Hash { home, owed } => {
             let got = home.with({ x => match x.files() {
                 .Some(c) => try { hash_back(c, owed.from.piece, owed.first, owed.count, owed.sha, mut scratch)? },
-                .None => Result<std.crypto.Sha1, btorrent.disk.Failure>.Ok(owed.sha),
+                .None => Result<Digest, btorrent.disk.Failure>.Ok(owed.sha),
             } })
             .Hashed { home: move home, owed, got }
         },
@@ -276,6 +276,7 @@ priv fn Load.data(x: Load, s: Seg) -> [u8] from { x } {
 /// Writes the blocks that wait, each run with one call. Those that find the files busy go on waiting.
 priv fn Load.write(mut x: Load) needs { std.sys.Fs, btorrent.device.Device } {
     let i: u64 = 0
+    let shared = if x.hash && x.is_mixed() { x.home.with({ h => x.hash_together(h) }) } else { Rows { rows: [], after: [] } }
     // Up to here blocks are written one by one, to find the one that is wrong.
     let singly: u64 = 0
     while i < x.segs.len() {
@@ -293,7 +294,7 @@ priv fn Load.write(mut x: Load) needs { std.sys.Fs, btorrent.device.Device } {
                     x.segs[k].leaf = x.leaf_of(x.segs[k])
                     x.segs[k].fate = .Written
                 }
-                if x.hash { x.add_hash(whole, x.segs[end - 1].block + 1) }
+                if x.hash && !shared.rows.any({ r => r.piece == s.piece && r.turn == s.turn }) { x.add_hash(whole, x.segs[end - 1].block + 1) }
             },
             .Err(e) => if !e.is_busy() {
                 if is_padding(e) && end > i + 1 {
@@ -308,6 +309,77 @@ priv fn Load.write(mut x: Load) needs { std.sys.Fs, btorrent.device.Device } {
         }
         i = end
     }
+    if !shared.rows.is_empty() { x.home.with({ h => x.keep_together(h, shared) }) }
+}
+
+/// Fewer pieces than this are hashed one after the other.
+priv const WORTH_IT: u64 = 5
+
+/// Whether the blocks are of enough pieces to hash them together. Pieces that begin in such a load are then
+/// hashed that way to their end, even if there are few of them at first.
+priv fn Load.is_mixed(x: Load) -> bool {
+    let seen: Vec<u32> = []
+    for s in x.segs { if s.fate == .Waiting && !seen.contains(s.piece) { seen.push(s.piece) } }
+    seen.len() >= WORTH_IT
+}
+
+/// The blocks of one piece that follow each other in a load, as places in `segs`, and the piece's hash before
+/// and after them.
+priv struct Row { piece: u32, turn: u32, blocks: Vec<u32>, before: Digest }
+
+/// What a load adds to the pieces that are hashed together.
+priv struct Rows { rows: Vec<Row>, after: Vec<Digest> }
+
+/// Hashes the blocks of all pieces in the load that can be hashed together, a block of each of eight pieces at a
+/// time. That is before they are written, while the processor still has them near.
+priv fn Load.hash_together(x: Load, h: Home) -> Rows {
+    let rows: Vec<Row> = []
+    let after: Vec<Digest> = []
+    let .Some(c) = h.files() else { return Rows { rows, after } }
+    c.pieces.with({ mut p =>
+        for i in 0..x.segs.len() {
+            let s = x.segs[i]
+            if s.fate != .Waiting || s.to - s.from != btorrent.BLOCK { continue }
+            if rows.find_index({ r => r.piece == s.piece && r.turn == s.turn }) is .Some(k) {
+                if x.segs[rows[k].blocks[rows[k].blocks.len() - 1].to_u64()].block + 1 == s.block { rows[k].blocks.push(i.to_u32()) }
+            } else if p.can_share(s.piece, s.turn, s.block) && p.lend_hash(s.piece, s.turn, s.block) is .Some(d) {
+                rows.push(Row { piece: s.piece, turn: s.turn, blocks: [i.to_u32()], before: d })
+                after.push(d)
+            }
+        }
+    })
+    let done: Vec<u64> = Vec.filled(rows.len(), 0)
+    loop {
+        let who: Vec<u64> = []
+        let data: Vec<[u8]> = []
+        for k in 0..rows.len() {
+            if who.len() == 8 { break }
+            if done[k] == rows[k].blocks.len() { continue }
+            who.push(k)
+            data.push(x.data(x.segs[rows[k].blocks[done[k]].to_u64()]))
+        }
+        if who.is_empty() { break }
+        add_together(mut after, who, data)
+        for k in who { done[k] += 1 }
+    }
+    Rows { rows, after }
+}
+
+/// Gives the hashes back. Those of pieces with a block that was not written are as they were.
+priv fn Load.keep_together(x: Load, h: Home, r: Rows) {
+    let .Some(c) = h.files() else { return }
+    let whole: Vec<bool> = [x.is_written(row) for row in r.rows]
+    c.pieces.with({ mut p =>
+        for k in 0..r.rows.len() {
+            let to = x.segs[r.rows[k].blocks[0].to_u64()].block + if whole[k] { r.rows[k].blocks.len().to_u32() } else { 0 }
+            p.keep_hash(r.rows[k].piece, r.rows[k].turn, to, if whole[k] { r.after[k] } else { r.rows[k].before })
+        }
+    })
+}
+
+priv fn Load.is_written(x: Load, r: Row) -> bool {
+    for i in r.blocks { if x.segs[i.to_u64()].fate != .Written { return false } }
+    true
 }
 
 /// Adds a run that ends before block `to` to its piece's hash, if it comes next. That saves reading it back.
@@ -483,7 +555,7 @@ pub fn Lane.collect(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.
     for a in move all { l.settle(move a, held, homes, mut poller) }
 }
 
-priv fn Lane.settle(mut l: Lane, move a: Answer, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+fn Lane.settle(mut l: Lane, move a: Answer, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
     match move a {
         .Wrote { load } => l.settle_load(move load, held, homes, mut poller),
         .Hashed { home, owed, got } => {
@@ -502,7 +574,7 @@ priv fn Lane.settle(mut l: Lane, move a: Answer, held: Vec<Held>, homes: Homes, 
     }
 }
 
-priv fn note_hashed(h: Home, o: Owed, sha: std.crypto.Sha1) -> Step {
+priv fn note_hashed(h: Home, o: Owed, sha: Digest) -> Step {
     let .Some(c) = h.files() else { return .Nothing }
     c.pieces.with({ mut p => p.hashed(o.from.piece, o.from.turn, o.first + o.count, sha) })
 }
@@ -511,20 +583,23 @@ priv fn note_hashed(h: Home, o: Owed, sha: std.crypto.Sha1) -> Step {
 priv fn note_written(h: Home, segs: Vec<Seg>) -> Vec<(Arriving, Step)> {
     let steps: Vec<(Arriving, Step)> = []
     let .Some(c) = h.files() else { return steps }
-    let i: u64 = 0
-    while i < segs.len() {
-        let s = segs[i]
-        if s.fate != .Written {
-            i += 1
-            continue
-        }
-        let end = run_end(segs, i)
+    c.pieces.with({ mut p =>
+        let i: u64 = 0
         let leaves: Vec<Option<btorrent.Sha256Hash>> = []
-        for k in i..end { leaves.push(segs[k].leaf) }
-        let step = c.pieces.with({ mut p => p.wrote_run(s.piece, s.turn, s.block, leaves) })
-        if !(step is .Nothing) { steps.push((s.arriving(), move step)) }
-        i = end
-    }
+        while i < segs.len() {
+            let s = segs[i]
+            if s.fate != .Written {
+                i += 1
+                continue
+            }
+            let end = run_end(segs, i)
+            leaves.clear()
+            for k in i..end { leaves.push(segs[k].leaf) }
+            let step = p.wrote_run(s.piece, s.turn, s.block, leaves)
+            if !(step is .Nothing) { steps.push((s.arriving(), move step)) }
+            i = end
+        }
+    })
     steps
 }
 

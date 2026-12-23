@@ -1,0 +1,112 @@
+/// Pieces that are hashed together have to end with the hashes they have alone.
+namespace btorrent.lane
+
+test "a piece has the same hash alone, with others, and with both in turn" (seed: u64) {
+    let t = btorrent.wire.Dice.new(seed)
+    let n = t.uint_span(1, 9)
+    let (all, whole): (Vec<Digest>, Vec<Vec<u8>>) = ([], [])
+    for _ in 0..n {
+        all.push(Digest.new())
+        whole.push([])
+    }
+    for _ in 0..t.uint_span(1, 12) {
+        let who: Vec<u64> = []
+        for k in 0..n { if who.len() < 8 && (all[k].is_shared() || whole[k].is_empty()) && t.bool() { who.push(k) } }
+        if who.is_empty() { continue }
+        let size = t.uint_span(1, 40) * 64
+        let parts: Vec<Vec<u8>> = []
+        for k in who { parts.push(piece_data(t.uint_span(0, 1000).to_u32(), size.to_u32())) }
+        let views: Vec<[u8]> = []
+        for p in parts { views.push(p.view_of()) }
+        add_together(mut all, who, views)
+        for i in 0..who.len() { whole[who[i]].push_bytes(parts[i]) }
+        // One goes on alone.
+        let k = who[0]
+        let more = piece_data(7, 128)
+        all[k].update(more)
+        whole[k].push_bytes(more)
+    }
+    for k in 0..n { assert all[k].finish(whole[k].len()) == btorrent.Sha1Hash { bytes: std.crypto.sha1(whole[k]) } }
+}
+
+priv const WIDE: u32 = 10
+priv const DEEP: u32 = 8
+
+/// Ten pieces of eight blocks.
+priv fn wide_home(disk: btorrent.disk.Disk, dir: str) -> Home needs { std.sys.Fs } fails { btorrent.disk.Failure } {
+    let layout = btorrent.FileLayout.new("t", DEEP * btorrent.BLOCK)
+    layout.push(btorrent.FileEntry { path: "t", size: (WIDE * DEEP * btorrent.BLOCK).to_u64(), offset: 0 })
+    let hashes: Vec<u8> = []
+    for i in 0..WIDE { hashes.push_bytes(std.crypto.sha1(piece_data(i, DEEP * btorrent.BLOCK))) }
+    home(1, hashes, btorrent.disk.Store.open(disk, layout, dir, btorrent.disk.Options {})?, btorrent.Bitfield.new(WIDE.to_u64()))
+}
+
+priv fn take_one(h: Home, piece: u32, block: u32) -> Claim {
+    let .Some(c) = h.files() else { return .Taken }
+    c.pieces.with({ mut p => p.take(piece, block, SENDER, c.shape(piece), false) })
+}
+
+/// The order a woven download has its blocks in, disturbed now and then.
+priv fn woven(mut t: btorrent.wire.Dice) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for row in 0..DEEP / 4 { for piece in 0..WIDE { for b in 0u32..4 { out.push((piece, row * 4 + b)) } } }
+    for _ in 0..t.uint_span(0, 6) {
+        let (i, j) = (t.uint_span(0, out.len() - 1), t.uint_span(0, out.len() - 1))
+        let x = out[i]
+        out[i] = out[j]
+        out[j] = x
+    }
+    out
+}
+
+test "of pieces that come in turn, all with right bytes pass and none with a wrong one" (seed: u64) {
+    let t = btorrent.wire.Dice.new(seed)
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-woven")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let poller = std.sys.Poll.open()?
+        let homes = Homes.new()
+        defer homes.close()
+        homes.put(wide_home(disk, dir.path())?)
+        let l = Lane.new(0, 2, 10_000_000_000)
+        defer l.end()
+        homes.crew.join(0)
+        let held = Vec.new_linear<Held>()
+        l.hold(TORRENT, mut held, homes)
+        let order = woven(mut t)
+        let spoilt: Option<(u32, u32)> = if t.bool() { .Some((t.uint_span(0, 9).to_u32(), t.uint_span(0, 7).to_u32())) } else { .None }
+        let at: u64 = 0
+        while at < order.len() {
+            let n = std.num.min(order.len() - at, if t.bool() { 32 } else { t.uint_span(1, 40) })
+            let bytes = std.bytes.Bytes.new()
+            let segs: Vec<Seg> = []
+            for (piece, block) in order[at..at + n] {
+                let claim = held.view_linear()[0].home.with({ h => take_one(h, piece, block) })
+                let .Ours { turn, .. } = claim else { continue }
+                let data = piece_data(piece, DEEP * btorrent.BLOCK)
+                if spoilt == .Some((piece, block)) { data[block * btorrent.BLOCK + 5] = data[block * btorrent.BLOCK + 5] ^ 1 }
+                let from = bytes.len().to_u32()
+                bytes.push_bytes(data[block * btorrent.BLOCK..(block + 1) * btorrent.BLOCK])
+                segs.push(Seg { piece, turn, block, from, to: from + btorrent.BLOCK, head: false, covers: 0, fate: .Waiting, leaf: .None })
+            }
+            at += n
+            let load = Load { peer: SENDER, torrent: TORRENT, home: held.view_linear()[0].home.share(), bytes: move bytes, head: std.bytes.Bytes.new(), segs: move segs, failures: [], counted: false, hash: t.uint_span(0, 5) > 0, queued: 0 }
+            l.errands.out.push(TORRENT)
+            l.settle(perform(.Write { load: move load }, mut l.b.scratch), held, homes, mut poller)
+        }
+        let (passed, failed): (Vec<u32>, Vec<u32>) = ([], [])
+        for e in std.mem.take(mut l.b.events) {
+            if e is .Passed { piece, .. } { passed.push(piece) }
+            if e is .Failed { piece, .. } { failed.push(piece) }
+        }
+        passed.sort()
+        let bad: Vec<u32> = if spoilt is .Some(x) { [x.0] } else { [] }
+        let good: Vec<u32> = []
+        for p in 0..WIDE { if !bad.contains(p) { good.push(p) } }
+        held.drain_with({ move h => let_go(move h) })
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+        assert (passed, failed) == (good, bad)
+    }
+}

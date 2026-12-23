@@ -167,6 +167,10 @@ pub struct Peer {
     priv leases: Fifo<btorrent.lane.Lease>
     /// Blocks in `urgent` and `leases`.
     priv leased: u32
+    /// Whole pieces are asked for eight at a time, a part of each in turn, so that they can be hashed together.
+    pub weaves: bool
+    /// Which of the first leases has its turn.
+    priv strand: u64
     /// Blocks to keep asked for.
     priv target: u32
     priv max_out: u32
@@ -218,7 +222,7 @@ pub fn Peer.new(outgoing: bool, settings: PeerSettings, now: u64) -> Peer {
         reader: Reader.new(Rules {}), named: false, shaken: false, v2: false, knows_pieces: false, has_metadata: true, judged: false
         introduced: false, offered: false, hungry: false, slow_start: true, wanted: false, owing: false, asks_unsent: 0, later: .None
         hashes_at: 0, hashless: false, held: .None, wanted_hashes: 0
-        asks: Fifo.new(), urgent: Fifo.new(), leases: Fifo.new(), leased: 0, target: FIRST_TARGET, max_out: settings.max_out
+        asks: Fifo.new(), urgent: Fifo.new(), leases: Fifo.new(), leased: 0, weaves: false, strand: 0, target: FIRST_TARGET, max_out: settings.max_out
         allowed: [], suggested: [], requests: Fifo.new(), offers: [], super_seeded: (.None, .None)
         metadata_asks: Fifo.new(), metadata_out: 0, hashes: [], address: .None, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_ask: now, last_piece: now, last_request: now
         last_payload_out: now, choked_at: 0, early: 0, unchoked_at: now, lost_interest: now, left_us: now, ticked: now
@@ -664,21 +668,35 @@ pub fn Peer.lease(mut p: Peer, l: btorrent.lane.Lease, urgent: bool, mut desk: D
         desk.returned.push(l)
         return
     }
-    if urgent { p.urgent.push(l) } else { p.leases.push(l) }
     p.leased += l.count
+    if urgent {
+        p.urgent.push(l)
+        return
+    }
+    // The rest of a piece that the last answer had no room for.
+    for i in 0..p.leases.len() {
+        let a = p.leases.at(i)
+        if a.piece == l.piece && a.first + a.count == l.first {
+            p.leases.put(i, btorrent.lane.Lease { piece: a.piece, first: a.first, count: a.count + l.count })
+            return
+        }
+    }
+    p.leases.push(l)
 }
 
 /// Whether to ask the session for more leases, and for how many. Answers once until a lease comes or
 /// something changes. Call it after `next` answered `None`.
 pub fn Peer.hunger(mut p: Peer) -> Option<Hunger> {
     if p.hungry || !p.open || !p.we_are_interested || (p.chokes_us && p.allowed.is_empty()) { return .None }
-    if p.leased > p.target / 2 { return .None }
+    // Pieces asked for in turn all end late, so new ones have to be here while much of the old ones is left.
+    let few = p.weaves && p.leases.len() < WOVEN + 2
+    if p.leased > p.target / 2 && !few { return .None }
     p.hungry = true
     let live = p.asks.len().to_u32()
     let free = if live < p.target { p.target - live } else { 0 }
-    let want = free + p.target
+    let want = std.num.max(free + p.target, if few { p.leased + SOME_MORE } else { 0 })
     if want <= p.leased { return .None }
-    .Some(Hunger { queued: live + p.leased, want: want - p.leased, rate: p.down.speed, round_trip: p.answer_time.mean() * 1_000_000 })
+    .Some(Hunger { queued: live + p.leased, want: want - p.leased, rate: if p.weaves { std.num.max(p.down.speed, WEAVING_SPEED) } else { p.down.speed }, round_trip: p.answer_time.mean() * 1_000_000 })
 }
 
 /// The session has new pieces for this peer, so `hunger` may answer again.
@@ -711,7 +729,8 @@ pub fn Peer.refill(mut p: Peer, t: Swarm, now: u64, mut out: std.bytes.Bytes, mu
 
 /// Asks for the first block of the first lease.
 priv fn Peer.ask_next(mut p: Peer, t: Swarm, urgent: bool, mut out: std.bytes.Bytes, mut live: u32) {
-    let l = if urgent { p.urgent.at(0) } else { p.leases.at(0) }
+    let i = if urgent { 0 } else { p.next_strand() }
+    let l = if urgent { p.urgent.at(0) } else { p.leases.at(i) }
     let there = l.first < t.blocks(l.piece)
     if there {
         let r = t.block(l.piece, l.first)
@@ -725,8 +744,34 @@ priv fn Peer.ask_next(mut p: Peer, t: Swarm, urgent: bool, mut out: std.bytes.By
     if urgent {
         if rest.count == 0 { let _ = p.urgent.take(0) } else { p.urgent.put(0, rest) }
     } else {
-        if rest.count == 0 { let _ = p.leases.take(0) } else { p.leases.put(0, rest) }
+        if rest.count == 0 {
+            // A new piece takes its place, so that the others keep their turns.
+            if p.weaves && p.leases.len() > WOVEN {
+                let l = p.leases.take(WOVEN)
+                p.leases.put(i, l)
+                p.strand += 1
+            } else { let _ = p.leases.take(i) }
+        } else {
+            p.leases.put(i, rest)
+            if p.weaves && rest.first % STRAND == 0 { p.strand += 1 }
+        }
     }
+}
+
+/// How many pieces are asked for in turn, and how many blocks of each. A read of 512 KiB then has as much of
+/// each piece, wherever it begins.
+priv const WOVEN: u64 = 8
+priv const WORTH_WEAVING: u64 = 5
+priv const SOME_MORE: u32 = 256
+/// A peer that is asked like that sends at least this much a second, which its speed only shows after a while.
+priv const WEAVING_SPEED: u64 = 100_000_000
+priv const STRAND: u32 = 4
+
+/// The lease whose turn it is to be asked for.
+priv fn Peer.next_strand(mut p: Peer) -> u64 {
+    let n = std.num.min(p.leases.len(), WOVEN)
+    if !p.weaves || n < WORTH_WEAVING || p.strand >= n { p.strand = 0 }
+    p.strand
 }
 
 priv fn Peer.find_ask(p: Peer, piece: u32, start: u32) -> Option<u64> {
