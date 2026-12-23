@@ -112,11 +112,11 @@ fn Lane.greet_seed(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.
     true
 }
 
-/// Uses bytes a web seed sent.
-fn Lane.hear_seed(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+/// Uses bytes a web seed sent. `input` may be another buffer afterwards, as in `send_off`.
+fn Lane.hear_seed(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut input: std.bytes.Bytes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
     l.conns[slot].seed[0].web.hear(l.b.now)
     if !l.conns[slot].seed[0].dial.tls {
-        l.fetch(slot, held, input, mut poller)
+        l.fetch(slot, held, homes, mut input, mut poller)
         return
     }
     let plain = std.mem.take(mut l.plain)
@@ -127,7 +127,7 @@ fn Lane.hear_seed(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut poll
         l.conns[slot].phase = .Fetching
         l.nourish(slot)
     }
-    if plain.len() > 0 { l.fetch(slot, held, plain, mut poller) }
+    if plain.len() > 0 { l.fetch(slot, held, homes, mut plain, mut poller) }
     l.plain = move plain
     if !l.conns[slot].live { return }
     match opened {
@@ -144,21 +144,22 @@ fn Lane.hear_seed(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut poll
 }
 
 /// Takes the answers of a web seed apart. Without input it does what needs none, such as padding.
-priv fn Lane.fetch(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
-    let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return }
+priv fn Lane.fetch(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut input: std.bytes.Bytes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let (peer, torrent) = (l.conns[slot].name, l.conns[slot].torrent)
+    let .Some(i) = find(held.view_linear(), torrent) else { return }
+    l.b.hands = l.gathers(homes, input.len())
     let failed: Option<Failure> = held.view_linear()[i].home.with({ home =>
         try {
             l.conns[slot].collect(input, home, mut l.b)?
             .None
         } catch { f => .Some(f) }
     })
-    if failed is .Some(f) {
-        l.close(slot, f.fault, f.operation, held, mut poller)
-        return
+    if failed is .Some(f) { l.close(slot, f.fault, f.operation, held, mut poller) } else {
+        l.mark(slot)
+        if l.conns[slot].stall.len() > 0 { l.stall(slot) }
+        l.nourish(slot)
     }
-    l.mark(slot)
-    if l.conns[slot].stall.len() > 0 { l.stall(slot) }
-    l.nourish(slot)
+    l.send_off(peer, torrent, held, homes, mut input, mut poller)
 }
 
 /// Writes and hashes the blocks in some bytes of a web seed's answers.
@@ -176,15 +177,15 @@ fn Conn.collect(mut c: Conn, input: [u8], home: Home, mut b: Bench) needs { std.
             .Payload { piece, start, from, to, done } => {
                 c.moved.payload_down += to - from
                 c.seed[0].counted += to - from
-                c.bring(content, home, piece, start, input[from..to], done, mut b)?
+                c.bring(content, home, piece, start, input[from..to], .Some(from.to_u32()), done, mut b)?
             },
             .Zeros { piece, start, length, done } => {
                 if zeros.len() < length { zeros = Vec.filled(length.to_u64(), 0u8) }
-                c.bring(content, home, piece, start, zeros[0..length.to_u64()], done, mut b)?
+                c.bring(content, home, piece, start, zeros[0..length.to_u64()], .None, done, mut b)?
             },
             .Kept { piece, start } => {
                 let kept = c.seed[0].web.kept().to_vec()
-                c.bring(content, home, piece, start, kept, false, mut b)?
+                c.bring(content, home, piece, start, kept, .None, false, mut b)?
             },
         }
         if busy {
@@ -194,9 +195,9 @@ fn Conn.collect(mut c: Conn, input: [u8], home: Home, mut b: Bench) needs { std.
     }
 }
 
-/// Takes a part of a block that starts at `start` in its piece. True when a job has the files: then the
-/// part waits in `stall`.
-priv fn Conn.bring(mut c: Conn, content: Content, home: Home, piece: u32, start: u32, bytes: [u8], done: bool, mut b: Bench) -> bool needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+/// Takes a part of a block that starts at `start` in its piece, and at `place` in what the lane read, if it came
+/// from there. True when a job has the files: then the part waits in `stall`.
+priv fn Conn.bring(mut c: Conn, content: Content, home: Home, piece: u32, start: u32, bytes: [u8], place: Option<u32>, done: bool, mut b: Bench) -> bool needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     let layout = content.store.layout()
     if done && c.seed[0].owed > 0 {
         c.seed[0].owed -= 1
@@ -212,7 +213,16 @@ priv fn Conn.bring(mut c: Conn, content: Content, home: Home, piece: u32, start:
         c.begin(btorrent.Request { piece, start, length: std.num.min(size - start, btorrent.BLOCK) }, .Yes, home, mut b)
     }
     let .Some(a) = c.regain(content, mut b) else { return false }
-    c.accept(a, content, home, start, bytes, done, mut b)?
+    if !a.away { return c.accept(a, content, home, start, bytes, done, mut b)? }
+    c.gather(a, bytes, start, place, done, mut b)
+    false
+}
+
+/// How many bytes to read, once `skip` more have been used, so that the read ends with a piece.
+fn Lane.read_end(l: Lane, slot: u64, skip: u64, most: u64, held: Vec<Held>) -> u64 {
+    if l.conns[slot].seed.is_empty() { return l.conns[slot].p.whole_pieces(skip, most) }
+    let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return most }
+    held.view_linear()[i].home.with({ home => if home.files() is .Some(c) { l.conns[slot].seed[0].web.whole_pieces(c.store.layout(), skip, most) } else { most } })
 }
 
 /// Goes on with a web seed after a stall, or closes it when it ended meanwhile.
@@ -249,7 +259,7 @@ fn Lane.nourish(mut l: Lane, slot: u64) {
 }
 
 /// Asks a web seed for blocks.
-fn Lane.order(mut l: Lane, slot: u64, leases: Vec<Lease>, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+fn Lane.order(mut l: Lane, slot: u64, leases: Vec<Lease>, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
     if l.conns[slot].phase != .Fetching { return }
     let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return }
     if l.conns[slot].seed[0].dry > 0 {
@@ -273,7 +283,11 @@ fn Lane.order(mut l: Lane, slot: u64, leases: Vec<Lease>, held: Vec<Held>, mut p
             return
         }
     } else { l.conns[slot].out.push_bytes(asks) }
-    if l.conns[slot].stall.len() == 0 { l.fetch(slot, held, [], mut poller) }
+    if l.conns[slot].stall.len() == 0 {
+        let nothing = std.bytes.Bytes.new()
+        l.fetch(slot, held, homes, mut nothing, mut poller)
+        if !l.conns[slot].live { return }
+    }
     l.push(slot, held, mut poller)
 }
 
