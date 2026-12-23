@@ -15,7 +15,7 @@ pub struct Ready {
 pub struct Resume {
     /// The pieces that resume data says are there. `None` when there is no resume data.
     pub have: Option<btorrent.Bitfield> = .None
-    /// Every piece is there because the user says so.
+    /// Every piece is there because the user says so. Without `have`, each still has to pass [[prove]].
     pub seed: bool = false
     /// For each file the path of an identical one to share by hard link, or empty.
     pub links: Vec<str> = []
@@ -92,10 +92,7 @@ pub fn Store.priorities(s: Store) -> Vec<btorrent.Priority> { s.place.with { mut
 
 /// The save folder, and the path of a file, which is absolute when the file was moved out of it.
 pub fn Store.folder(s: Store) -> str { s.place.with { mut p => p.base.clone() } }
-pub fn Store.path_of(s: Store, file: u32) -> str {
-    let (_, name) = place_of(s, file)
-    name
-}
+pub fn Store.path_of(s: Store, file: u32) -> str { s.place.with { mut p => p.renamed.get_cloned(file) ?? s.layout.files[file].path.clone() } }
 
 priv fn look_at(s: Store, file: u32) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Failure } {
     let (base, name) = place_of(s, file)
@@ -153,7 +150,7 @@ priv fn make_link(s: Store, file: u32, target: str) needs { std.sys.Fs } fails {
     let (base, name) = place_of(s, file)
     let d = io(try parent_of(base, name, true, s.links), .Mkdir, .Some(file))?
     defer Folder.close(move d)
-    let to = link_target(base, name, target)
+    let to = link_target(s, base, name, target)
     let made = try d.symlink(leaf_of(name), to)
     if made is .Err(e) {
         if e.kind is .Exists && (try d.read_link(leaf_of(name))).ok() == .Some(to) { return }
@@ -161,7 +158,8 @@ priv fn make_link(s: Store, file: u32, target: str) needs { std.sys.Fs } fails {
     }
 }
 
-priv fn link_target(base: str, name: str, target: str) -> str {
+priv fn link_target(s: Store, base: str, name: str, own: str) -> str {
+    let target = s.place.with { mut p => if p.names.ascii { p.names.ways.get_cloned(own) ?? ascii_path(own) } else { own.clone() } }
     if name.starts_with("/") { std.path.join(base, target) } else { way_to(above(name) ?? "", target) }
 }
 
@@ -277,11 +275,16 @@ pub fn Store.rename(s: Store, file: u32, name: str) needs { std.sys.Fs } fails {
     defer gate_reopen(s.gate)
     s.files.with { f => files_drop_where(f) { o => o.store == s.id && o.file == file } }
     let (base, old) = place_of(s, file)
-    if entry_at(s, base, old, file)? {
-        if entry_at(s, base, name, file)? { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileRename, .Some(file)) }
-        if move_entry(s, base, old, base, name, file)? is .Copied { let _ = remove_below(base, old, s.links, .Some(file))? }
+    let new = s.place.with { mut p => names_change(mut p.names, s.layout, name, file) }
+    let .Some(new) = new else { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileRename, .Some(file)) }
+    if new != old && entry_at(s, base, old, file)? {
+        if entry_at(s, base, new, file)? { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileRename, .Some(file)) }
+        if move_entry(s, base, old, base, new, file)? is .Copied { let _ = remove_below(base, old, s.links, .Some(file))? }
     }
-    s.place.with { mut p => p.renamed.insert(file, name.clone()) }
+    s.place.with { mut p => {
+        names_set(mut p.names, file, new)
+        p.renamed.insert(file, name.clone())
+    } }
 }
 
 /// Whether anything is there, a link that leads nowhere included.
@@ -317,7 +320,7 @@ priv fn move_entry(s: Store, base: str, name: str, new_base: str, new_name: str,
     let target = if file == PART_FILE { Option<str>.None } else { s.layout.files[file].symlink.clone() }
     if (st.kind is .Symlink) != target.is_some() { fail refused(.MismatchingFileType, .FileStat, what) }
     match target {
-        .Some(t) => io(try to.symlink(new, link_target(new_base, new_name, t)), .Symlink, what)?
+        .Some(t) => io(try to.symlink(new, link_target(s, new_base, new_name, t)), .Symlink, what)?
         .None => io(try from.duplicate(old, to, new), .FileCopy, what)?
     }
     .Copied
@@ -342,15 +345,16 @@ pub enum MoveMode {
 /// have to be checked again. On failure everything is back where it was.
 ///
 /// Files renamed to an absolute path stay where they are.
-pub fn Store.move_to(s: Store, folder: str, mode: MoveMode) -> bool needs { std.sys.Fs } fails { Failure } {
+pub fn Store.move_to(s: Store, to: str, mode: MoveMode) -> bool needs { std.sys.Fs } fails { Failure } {
     gate_shut(s.gate)?
     defer gate_reopen(s.gate)
     flush_slots(s)?
     s.files.with { f => files_drop_where(f) { o => o.store == s.id } }
-    let base = s.folder()
+    let folder = disk_folder(s, to)
+    let base = disk_folder(s, s.folder())
     if mode is .Refuse {
         for i in 0..s.layout.files.len() {
-            let name = s.path_of(i.to_u32())
+            let name = disk_name(s, i.to_u32())
             if s.layout.files[i].pad || name.starts_with("/") { continue }
             if entry_at(s, folder, name, i.to_u32())? { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileStat, .Some(i.to_u32())) }
         }
@@ -360,7 +364,7 @@ pub fn Store.move_to(s: Store, folder: str, mode: MoveMode) -> bool needs { std.
     if !(mode is .Reset || mode is .ResetUnchecked) { check = move_files(s, base, folder, mode is .Keep)? }
     for i in 0..s.layout.files.len() { clear_bit(s.sized, i.to_u32()) }
     let _ = s.slots.with { mut have => { have = .None } }
-    s.place.with { mut p => { p.base = folder.clone() } }
+    s.place.with { mut p => { p.base = to.clone() } }
     check
 }
 
@@ -370,7 +374,7 @@ priv fn move_files(s: Store, base: str, folder: str, keep: bool) -> bool needs {
     let done = try move_each(s, base, folder, keep, mut went, mut kept)
     if done is .Err(e) {
         for i in 0..went.len() {
-            let name = s.path_of(i.to_u32())
+            let name = disk_name(s, i.to_u32())
             match went[i] {
                 .Missing => ()
                 .Renamed => { let _ = try move_entry(s, folder, name, base, name, i.to_u32()) }
@@ -379,15 +383,15 @@ priv fn move_files(s: Store, base: str, folder: str, keep: bool) -> bool needs {
         }
         fail e.clone()
     }
-    for i in 0..went.len() { if went[i] is .Copied { let _ = try remove_below(base, s.path_of(i.to_u32()), s.links, .None) } }
-    if !is_same_folder(base, folder) { for i in 0..went.len() { remove_folders(s, base, s.path_of(i.to_u32())) } }
+    for i in 0..went.len() { if went[i] is .Copied { let _ = try remove_below(base, disk_name(s, i.to_u32()), s.links, .None) } }
+    if !is_same_folder(base, folder) { for i in 0..went.len() { remove_folders(s, base, disk_name(s, i.to_u32())) } }
     kept
 }
 
 priv fn move_each(s: Store, base: str, folder: str, keep: bool, mut went: Vec<Went>, mut kept: bool) needs { std.sys.Fs } fails { Failure } {
     for i in 0..s.layout.files.len() {
         let file = i.to_u32()
-        let name = s.path_of(file)
+        let name = disk_name(s, file)
         let how: Went = .Missing
         if !s.layout.files[i].pad && !name.starts_with("/") {
             if keep && entry_at(s, folder, name, file)? { kept = true } else { how = move_entry(s, base, name, folder, name, file)? }
@@ -428,7 +432,7 @@ priv fn remove_folder(s: Store, base: str, dir: str) needs { std.sys.Fs } fails 
 priv fn folders_of(s: Store) -> Vec<str> {
     let seen: Map<str, bool> = Map.new()
     for i in 0..s.layout.files.len() {
-        let name = s.path_of(i.to_u32())
+        let name = disk_name(s, i.to_u32())
         if s.layout.files[i].pad || name.starts_with("/") { continue }
         let at = above(name)
         while at is .Some(dir) && !seen.contains(dir) {
@@ -450,10 +454,10 @@ pub fn Store.delete(s: Store, files: bool) needs { std.sys.Fs } fails { Failure 
     s.files.with { f => files_drop_where(f) { o => o.store == s.id } }
     let first: Option<Failure> = .None
     if files {
-        let base = s.folder()
+        let base = disk_folder(s, s.folder())
         for i in 0..s.layout.files.len() {
             if s.layout.files[i].pad { continue }
-            let r = try remove_below(base, s.path_of(i.to_u32()), s.links, .Some(i.to_u32()))
+            let r = try remove_below(base, disk_name(s, i.to_u32()), s.links, .Some(i.to_u32()))
             if r is .Err(e) && first.is_none() { first = .Some(e.clone()) }
         }
         for dir in folders_of(s) {

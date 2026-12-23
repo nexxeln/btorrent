@@ -42,17 +42,29 @@ test "jobs run in the order they were sent, and each ends in a report" {
             jobs.serve(1, one, reports, waker)
             work.join_ok()
         }
-        assert reports.len() == 6
+        assert reports.len() == 7
+        let gone = std.sync.Channel.unbounded<Report>()
+        defer std.sync.Channel.release(move gone)
         jobs.count(mut c)
         assert c.get(.NumJobs) == 0 && c.get(.QueuedDiskJobs) == 0 && c.get(.NumFencedRenameFile) == 0 && c.get(.NumRunningThreads) == 0
-        assert reports.recv()?.done is .Loaded { pieces, checked, oversized } && pieces.is_full() && checked && oversized.is_empty()
-        assert reports.recv()?.done is .Piece { piece, bytes } && piece == 0 && bytes == data[0..40]
-        assert reports.recv()?.done is .Renamed { file, name, old } && file == 0 && name == "t/first" && old == "t/a"
-        assert reports.recv()?.done is .Moved { folder: f, old, check } && f == folder && old == dir.path() && !check
-        let r = reports.recv()?
+        assert next_of(reports, gone)?.done is .Loaded { pieces, checked, unproven, oversized } && pieces.is_full() && checked && !unproven && oversized.is_empty()
+        assert next_of(reports, gone)?.done is .Piece { piece, bytes } && piece == 0 && bytes == data[0..40]
+        assert next_of(reports, gone)?.done is .Renamed { file, name, old } && file == 0 && name == "t/first" && old == "t/a"
+        assert next_of(reports, gone)?.done is .Moved { folder: f, old, check } && f == folder && old == dir.path() && !check
+        let r = next_of(reports, gone)?
         assert r.kind == .Rename && r.done is .Failed { failure } && failure.file == .Some(1)
-        assert reports.recv()?.done is .Finished
+        assert next_of(reports, gone)?.done is .Finished
+        assert gone.recv()?.done is .Gone
         assert !std.sys.Fs.exists("$folder/t")?
+    }
+}
+
+/// The next report about torrent 1. Those about others go to `rest`.
+priv fn next_of(reports: std.sync.Channel<Report>, rest: std.sync.Channel<Report>) -> Report fails { std.sync.ChannelClosed } {
+    loop {
+        let r = reports.recv()?
+        if r.torrent.number == 1 { return r }
+        let _ = rest.send(move r)
     }
 }
 
@@ -62,3 +74,52 @@ priv fn drop_one(move o: One) needs { std.sys.Fs } {
 }
 
 priv fn shut_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }
+
+test "a torrent added as a seed gives no piece away before that piece passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let m = torrent_of(small_layout(), data)
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        write_all(r.s, data)?
+        r.s.write(2, 0, [data[80] ^ 1])?
+        r.s.release()?
+        let done = r.s.perform(.Load { resume: Resume { seed: true }, metainfo: m.clone(), tasks: 1 })
+        assert done is .Loaded { pieces, checked, unproven, .. } && pieces.count() == 0 && !checked && unproven
+        let got = std.bytes.Bytes.new()
+        assert (try r.s.read(0, 0, 40, mut got)).is_err()
+        assert prove(r.s, m, 0)?
+        r.s.read(0, 0, 40, mut got)?
+        assert got.view_of() == data[0..40]
+        assert !prove(r.s, m, 2)?
+        assert (try r.s.read(2, 0, 1, mut got)).is_err()
+        assert (try prove(r.s, m, 3)).is_err()
+    }
+}
+
+test "pieces from resume data can be read once their files are found, and only those" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let m = torrent_of(small_layout(), data)
+        let r = rig(btorrent.Settings {}, small_layout(), Options { passed: .Some(bits_of(3, [0, 1, 2])) })?
+        defer clean(move r)
+        write_new(r, data)?
+        let have = bits_of(3, [0, 2])
+        let done = r.s.perform(.Load { resume: Resume { have: .Some(have.clone()) }, metainfo: m.clone(), tasks: 1 })
+        assert done is .Loaded { pieces, checked, unproven, .. } && pieces == have && !checked && !unproven
+        let got = std.bytes.Bytes.new()
+        r.s.read(0, 0, 40, mut got)?
+        assert (try r.s.read(1, 0, 1, mut got)).is_err()
+        r.s.release()?
+        std.sys.Fs.remove(at(r, "t/a"))?
+        let again = r.s.perform(.Load { resume: Resume { have: .Some(have.clone()) }, metainfo: m.clone(), tasks: 1 })
+        assert again is .Loaded { pieces, checked, .. } && checked && pieces == bits_of(3, [1, 2])
+    }
+}
+
+/// Puts the files of `small_layout` in place without the store.
+priv fn write_new(r: Rig, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(r, "t/a", data[0..30])?
+    put(r, "t/sub/b", data[30..55])?
+    put(r, "t/c", data[80..90])?
+}
