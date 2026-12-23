@@ -1,0 +1,88 @@
+/// The extension protocol as the session speaks it: what our handshake says, and the search for metadata.
+namespace btorrent
+
+fn Session.hello(s: Session, i: u64) -> btorrent.wire.Hello {
+    let set = s.config.settings
+    let client = if set.anonymous_mode { "" } else if set.handshake_client_version.is_empty() { set.user_agent.clone() } else { set.handshake_client_version.clone() }
+    let size: u32 = 0
+    let private = false
+    if s.torrents[i].metainfo is .Some(m) {
+        size = m.info.len().to_u32()
+        private = m.private
+    }
+    btorrent.wire.Hello { client, queue: std.num.clamp(set.max_allowed_in_request_queue, 0, 2147483647).to_u32(), metadata_size: size, upload_only: s.torrents[i].is_finished(), share_mode: false, metadata: !private, pex: false }
+}
+
+/// Tells the lanes what the torrent's peers should know of us.
+fn Session.shape(mut s: Session, i: u64) {
+    let port = if s.config.settings.anonymous_mode { 0 } else { s.listen_port() }
+    let profile = btorrent.lane.Profile { hello: s.hello(i), port, upload_only: s.torrents[i].is_finished(), super_seeding: s.torrents[i].flags.super_seeding }
+    s.links.all(.Shape { torrent: s.torrents[i].id, profile })
+}
+
+fn Session.heard_hello(mut s: Session, peer: btorrent.lane.Peer, theirs: btorrent.wire.Extensions, now: u64) {
+    let .Some(k) = s.links.index(peer) else { return }
+    s.links.list[k].theirs = theirs.clone()
+    let .Some(i) = s.torrent_of(k) else { return }
+    if s.torrents[i].metainfo is .Some(_) || theirs.number(.Metadata) is .None { return }
+    s.torrents[i].search.joined(peer, theirs.metadata_size)
+    s.ask_metadata(i, now)
+}
+
+fn Session.heard_extended(mut s: Session, peer: btorrent.lane.Peer, extension: btorrent.wire.Extension, body: Vec<u8>, now: u64) needs { std.sys.Fs } {
+    let .Some(i) = s.peer_torrent(peer) else { return }
+    if extension != .Metadata || s.torrents[i].metainfo is .Some(_) { return }
+    match (try s.torrents[i].search.received(peer, body, now, now)) {
+        .Ok(.Done(info)) => {
+            s.found_metadata(i, info)
+            return
+        },
+        .Ok(.Failed) => s.alerts.post(.MetadataFailed { torrent: s.torrents[i].id, error: Fault.of(.MismatchingInfoHash) }),
+        .Ok(.More) => {},
+        .Err(fault) => {
+            s.links.send(peer, .Close { peer, fault, operation: .Bittorrent })
+            return
+        },
+    }
+    s.ask_metadata(i, now)
+}
+
+fn Session.ask_metadata(mut s: Session, i: u64, now: u64) {
+    if s.torrents[i].metainfo is .Some(_) || !s.torrents[i].attached { return }
+    let asks: Vec<btorrent.wire.MetadataAsk> = []
+    s.torrents[i].search.ask(now, mut asks)
+    for a in asks { s.links.send(a.peer, .Extend { peer: a.peer, extension: .Metadata, payload: a.payload.clone() }) }
+}
+
+/// The info dictionary is here and matches the hash. The lanes get the files and hashes, and answer
+/// with what each peer has.
+fn Session.found_metadata(mut s: Session, i: u64, info: Vec<u8>) needs { std.sys.Fs } {
+    let torrent = s.torrents[i].id
+    let limits = TorrentLimits { pieces: std.num.clamp(s.config.settings.max_piece_count, 0, 2147483647).to_u32() }
+    let m = match (try Metainfo.from_info(info, s.torrents[i].hash, limits)) {
+        .Ok(m) => m.clone(),
+        .Err(e) => {
+            s.alerts.post(.MetadataFailed { torrent, error: e.clone() })
+            s.fail_torrent(i, e, .None)
+            return
+        },
+    }
+    for t in s.torrents {
+        let v1 = m.info_hash.v1()
+        if t.id == torrent || !(t.hash.matches(m.info_hash.best()) || (v1 is .Some(h) && t.hash.matches(h))) { continue }
+        s.alerts.post(.TorrentConflict { torrent, other: t.id })
+        s.fail_torrent(i, Fault.of(.DuplicateTorrent), .None)
+        return
+    }
+    if (try m.layout.duplicates(limits.duplicates)) is .Ok(names) {
+        for n in names {
+            let given = false
+            for r in s.torrents[i].renamed { if r.0 == n.0 { given = true } }
+            if !given { s.torrents[i].renamed.push(n.clone()) }
+        }
+    }
+    s.torrents[i].set_metainfo(move m)
+    s.torrents[i].changed = true
+    s.alerts.post(.MetadataReceived { torrent })
+    s.start(i)
+}
