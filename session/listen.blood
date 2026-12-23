@@ -26,6 +26,13 @@ struct Listener {
     mapped_udp: [u16; 2] = [0; 2]
     /// What others say this address looks like from the internet.
     vote: btorrent.nat.AddressVote
+    /// The socket that keeps the port ours, see `Post.reserve`. -1 without one.
+    place: i32 = -1
+}
+
+fn Listener.leave(mut l: Listener) needs { std.sys.Net } {
+    if l.place >= 0 { std.sys.Net.close_quiet(std.os.from_raw(l.place)) }
+    l.place = -1
 }
 
 /// The port that others reach it on.
@@ -35,8 +42,9 @@ fn Listener.outer_port(l: Listener, udp: bool = false) -> u16 {
 }
 
 /// Closes every listener.
-fn Session.unlisten(mut s: Session) {
+fn Session.unlisten(mut s: Session) needs { std.sys.Net } {
     s.opening.clear()
+    for l in mut s.listeners { l.leave() }
     for l in std.mem.take(mut s.listeners) { s.shut(l.address, l.ssl) }
     s.trackers.set_outlets([], s.torrents, s.ticked)
 }
@@ -61,6 +69,8 @@ fn Session.listen(mut s: Session, again: bool = false) needs { std.sys.Net, btor
     let k: u64 = 0
     for l in std.mem.take(mut s.listeners) {
         if l.asked is .None || stays[k] { kept.push(l.clone()) } else {
+            let old = l.clone()
+            old.leave()
             s.shut(l.address, l.ssl)
             changed = true
         }
@@ -82,9 +92,10 @@ fn Session.open_listeners(mut s: Session) needs { std.sys.Net, btorrent.device.D
         let wanted = own_address(e)
         let post = btorrent.carrier.Post.of(e)
         match s.free_address(wanted, post, e.accepts) {
-            .Ok(address) => {
+            .Ok(found) => {
+                let (address, place) = found
                 s.listened += 1
-                s.listeners.push(Listener { id: s.listened, address, ssl: e.tls, asked: .Some(e.clone()), vote: btorrent.nat.AddressVote.new(s.ticked) })
+                s.listeners.push(Listener { id: s.listened, address, ssl: e.tls, asked: .Some(e.clone()), vote: btorrent.nat.AddressVote.new(s.ticked), place })
                 for transport in ways_of(e) { s.links.all(.Listen { address, transport, post: post.clone() }) }
             },
             .Err(x) => {
@@ -120,7 +131,7 @@ priv fn own_address(e: btorrent.nat.ListenEndpoint) -> std.sys.SocketAddr {
 priv fn Session.endpoints(mut s: Session, again: bool) -> Vec<btorrent.nat.ListenEndpoint> needs { btorrent.device.Device } {
     let bad: Vec<str> = []
     let wanted = btorrent.nat.parse_listen_interfaces(s.config.settings.listen_interfaces, mut bad)
-    if !again { for x in bad { s.cannot_listen(x, 0, .ParseAddress, std.sys.io_of(std.os.EINVAL, "")) } }
+    if !again { for x in bad { s.cannot_listen(x, 0, .ParseAddress, Fault.of(.InvalidPort)) } }
     let out: Vec<btorrent.nat.ListenEndpoint> = []
     match (try btorrent.device.Device.interfaces()) {
         .Ok(interfaces) => {
@@ -128,14 +139,14 @@ priv fn Session.endpoints(mut s: Session, again: bool) -> Vec<btorrent.nat.Liste
             out = btorrent.nat.listen_endpoints(wanted, interfaces, routes)
             for w in wanted {
                 if again || (try std.sys.IpAddr.parse(w.device)).is_ok() || !btorrent.nat.listen_endpoints([w.clone()], interfaces, routes).is_empty() { continue }
-                s.cannot_listen(w.device, w.port, .SockBindToDevice, std.sys.io_of(NO_DEVICE, ""))
+                s.cannot_listen(w.device, w.port, .SockBindToDevice, Fault.system(std.sys.io_of(NO_DEVICE, "")))
             }
         },
         // Then an address is all there is to go by.
         .Err(e) => for w in wanted {
             match (try std.sys.IpAddr.parse(w.device)) {
                 .Ok(ip) => out.push(btorrent.nat.ListenEndpoint { address: btorrent.nat.Scoped { ip }, port: w.port, tls: w.tls, local: w.local }),
-                .Err(_) => if !again { s.cannot_listen(w.device, w.port, .SockBindToDevice, e) },
+                .Err(_) => if !again { s.cannot_listen(w.device, w.port, .SockBindToDevice, Fault.system(e)) },
             }
         },
     }
@@ -150,18 +161,18 @@ priv fn Session.endpoints(mut s: Session, again: bool) -> Vec<btorrent.nat.Liste
     fine
 }
 
-priv fn Session.cannot_listen(mut s: Session, name: str, port: u16, operation: Operation, e: std.sys.IoError) {
-    s.alerts.post(.ListenFailed { interface: name.clone(), address: std.sys.SocketAddr.unspecified(port), transport: .Tcp, operation, error: Fault.system(e) })
+priv fn Session.cannot_listen(mut s: Session, name: str, port: u16, operation: Operation, move error: Fault) {
+    s.alerts.post(.ListenFailed { interface: name.clone(), address: std.sys.SocketAddr.unspecified(port), transport: .Tcp, operation, error })
 }
 
-/// The address with the first port that is free: the one asked for, the ones after it, or any. With `tcp`
-/// it is free for both TCP and UDP.
-priv fn Session.free_address(s: Session, wanted: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> Result<std.sys.SocketAddr, std.sys.IoError> needs { std.sys.Net, btorrent.device.Device } {
+/// The address with the first port that is free: the one asked for, the ones after it, or any. With it comes
+/// the socket that keeps the port.
+priv fn Session.free_address(s: Session, wanted: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> Result<(std.sys.SocketAddr, i32), std.sys.IoError> needs { std.sys.Net, btorrent.device.Device } {
     let tries = if wanted.port() == 0 { 0 } else { std.num.max(s.config.settings.max_retry_port_bind, 0).to_u64() }
     let address = wanted
     loop {
         match (try probe(address, post, tcp)) {
-            .Ok(port) => { return .Ok(wanted.with_port(port)) },
+            .Ok(found) => { return .Ok((wanted.with_port(found.0), found.1)) },
             .Err(e) => {
                 if e != std.sys.io_of(std.os.EADDRINUSE, "") && wanted.port() != 0 && !is_refused(e) { return .Err(e) }
                 if tries > 0 && address.port() < 65535 {
@@ -181,12 +192,12 @@ priv fn Session.free_address(s: Session, wanted: std.sys.SocketAddr, post: btorr
 /// Ports below 1024 are not for everyone.
 priv fn is_refused(e: std.sys.IoError) -> bool { e == std.sys.io_of(std.os.EACCES, "") }
 
-priv fn probe(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+priv fn probe(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> (u16, i32) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
     // The system picks a port that is free for TCP. Somebody may have it for UDP, so draw again.
     if address.port() == 0 {
         for _ in 1..DRAWS {
             match (try take_port(address, post, tcp)) {
-                .Ok(port) => { return port },
+                .Ok(found) => { return found },
                 .Err(e) => if e != std.sys.io_of(std.os.EADDRINUSE, "") { fail e },
             }
         }
@@ -196,14 +207,41 @@ priv fn probe(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: boo
 
 priv const DRAWS: u32 = 64
 
-priv fn take_port(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+/// Finds a port that is free for TCP and UDP. Where the system can't keep it for us, it is only free now.
+priv fn take_port(address: std.sys.SocketAddr, post: btorrent.carrier.Post, tcp: bool) -> (u16, i32) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
     if !tcp {
         let udp = post.udp(address, false)?
         defer std.sys.Net.close_quiet(move udp)
-        return std.sys.Net.local_port(udp)?
+        return (std.sys.Net.local_port(udp)?, -1)
     }
-    let fd = post.listen(address, false, 1)?
-    defer std.sys.Net.close_quiet(move fd)
+    let (keeps, raw) = (std.os.target() is .Linux, -1i32)
+    if keeps {
+        match move (try post.reserve(address)) {
+            .Ok(fd) => { raw = std.os.into_raw(move fd) },
+            .Err(e) => {
+                if e != std.sys.io_of(std.os.ENOTSUP, "") { fail e }
+                keeps = false
+            },
+        }
+    }
+    if !keeps { raw = std.os.into_raw(post.listen(address, false, 1)?) }
+    match (try free_for_udp(raw, address, post)) {
+        .Ok(port) => {
+            if keeps { return (port, raw) }
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            (port, -1)
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail e
+        },
+    }
+}
+
+/// The port of a TCP socket, if nobody has it for UDP.
+priv fn free_for_udp(raw: i32, address: std.sys.SocketAddr, post: btorrent.carrier.Post) -> u16 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
     let port = std.sys.Net.local_port(fd)?
     let udp = post.udp(address.with_port(port), false)?
     std.sys.Net.close_quiet(move udp)
