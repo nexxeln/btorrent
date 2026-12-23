@@ -1,0 +1,148 @@
+/// Whole swarms around a super seed.
+namespace btorrent
+
+/// What the members of a swarm tell each other: where the four that download listen, 16 bits each, where the
+/// seed does, how many know all others, and how many have the torrent.
+priv struct Board { ports: std.sync.Atomic<u64>, seed: std.sync.Atomic<u32>, met: std.sync.Atomic<u32>, whole: std.sync.Atomic<u32>, sent: std.sync.Atomic<u64> }
+
+/// Runs one session of the swarm until all five have the torrent, or for 30 seconds. `place` is 0 for the
+/// seed. The others connect to each other first, and then to the seed.
+priv fn take_part(move p: AddTorrent, place: u64, b: Board) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    let end = std.sys.Clock.now() + 30_000_000_000
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+        let port = s.listen_port()
+        if place > 0 {
+            let _ = b.ports.fetch_or(port.to_u64() << (16 * (place - 1)), .AcqRel)
+            let all: u64 = 0
+            while !(all & 65535 != 0 && all >> 16 & 65535 != 0 && all >> 32 & 65535 != 0 && all >> 48 != 0) && std.sys.Clock.now() < end {
+                let _ = s.wait_alerts(1_000_000)?
+                all = b.ports.load(.Acquire)
+            }
+            for i in 0..place - 1 { p.peers.push(std.sys.SocketAddr.localhost((all >> (16 * i) & 65535).to_u16())) }
+        }
+        let t = s.add(p)?.torrent
+        let (met, whole, called) = (false, false, false)
+        while b.whole.load(.Acquire) < 5 && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            let now = s.status(t)?
+            if place > 0 && !met && now.peers >= 3 {
+                met = true
+                let _ = b.met.fetch_add(1, .AcqRel)
+            }
+            if place > 0 && !called && b.met.load(.Acquire) == 4 && b.seed.load(.Acquire) != 0 {
+                called = true
+                s.connect_peer(t, std.sys.SocketAddr.localhost(b.seed.load(.Acquire).to_u16()))?
+            }
+            if whole || now.state != .Seeding { continue }
+            whole = true
+            if place == 0 { b.seed.store(port.to_u32(), .Release) }
+            let _ = b.whole.fetch_add(1, .AcqRel)
+        }
+        if place == 0 { b.sent.store(s.status(t)?.total_payload_upload, .Release) }
+    }
+}
+
+priv fn saved_to(p: AddTorrent, to: str) -> AddTorrent {
+    let q = p.clone()
+    q.save_path = to.clone()
+    q
+}
+
+/// Seeds the sample to four sessions. Answers how many got all of it, and how often the seed sent it.
+priv fn swarm_around(super_seeding: bool) -> (u32, f64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let whole = sample_torrent(from.path(), .V1)?
+    whole.flags.super_seeding = super_seeding
+    let b = Board { ports: std.sync.Atomic.new(0u64), seed: std.sync.Atomic.new(0u32), met: std.sync.Atomic.new(0u32), whole: std.sync.Atomic.new(0u32), sent: std.sync.Atomic.new(0u64) }
+    let bare = whole.clone()
+    bare.have_pieces = .None
+    bare.flags.super_seeding = false
+    let places: Vec<str> = []
+    for i in 0..4 { places.push(to.join("$i")?) }
+    let good: u32 = 0
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        all.push_linear(fork { let _: Option<()> = try take_part(whole.clone(), 0, b) })
+        for i in 0..4 { all.push_linear(fork { let _: Option<()> = try take_part(saved_to(bare, places[i]), i + 1, b) }) }
+        all.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+    for i in 0..4 {
+        let same = true
+        for f in 0..3 { if (try { std.sys.Fs.read(std.path.join(places[i], "t/$f"))? } catch { _ => [] }) != std.sys.Fs.read(from.join("t/$f")?)? { same = false } }
+        if same { good += 1 }
+    }
+    (good, b.sent.load(.Acquire).to_f64() / 4_520_001.0)
+}
+
+test "a super seed gives a swarm the torrent and sends little twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (all, once) = swarm_around(true)?
+        let (plain, often) = swarm_around(false)?
+        assert all == 4 && plain == 4
+        assert once < 2.0 && once < often
+    }
+}
+
+/// How many pieces a peer that wants nothing sees of a super seed: at first, once it had time to get bored,
+/// and after super seeding is turned off.
+priv fn seen_of_a_super_seed() -> (u64, u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let q = saved_to(p, dir.join("none")?)
+    q.have_pieces = .None
+    q.flags.upload_mode = true
+    p.flags.super_seeding = true
+    let seen: Vec<u64> = []
+    let (seed, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p)?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (other, more) = start(Config { settings: direct(), lanes: 1 })?
+        defer more.close()
+        scope {
+            let work = fork { more.run() }
+            defer work.join_ok()
+            defer other.stop()
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            let t = other.add(q)?.torrent
+            for time in [2_000_000_000u64, 11_000_000_000, 1_000_000_000] {
+                if seen.len() == 2 {
+                    let flags = seed.status(there)?.flags
+                    flags.super_seeding = false
+                    seed.set_flags(there, flags)?
+                }
+                let end = std.sys.Clock.now() + time
+                while std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(5_000_000)?
+                    let _ = other.wait_alerts(5_000_000)?
+                }
+                let now = other.peers(t)?
+                seen.push(if now.len() == 1 { now[0].pieces.count() } else { 0 })
+            }
+        }
+    }
+    (seen[0], seen[1], seen[2])
+}
+
+test "a super seed shows two pieces, others to a peer that wants neither, and all once it is no super seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (first, later, last) = seen_of_a_super_seed()?
+        assert first == 2 && later > 2 && later < 10 && last == 69
+    }
+}
