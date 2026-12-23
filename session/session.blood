@@ -42,6 +42,12 @@ pub linear struct Session {
     priv ticked: u64
     /// Spreads the attempts to connect over time.
     priv dialer: btorrent.policy.Dialer
+    /// The rate limits, when bytes were last shared out, and when packet headers were last charged.
+    priv classes: btorrent.policy.PeerClasses
+    priv shared: u64
+    priv charged: u64
+    /// Peers that wait for their torrent's files to be looked at.
+    priv early: Vec<btorrent.session.Early>
     /// Whether we connect with uTP. Only tests turn it on for now. The UDP port is open either way, for
     /// trackers and for peers that connect to us.
     priv utp: bool
@@ -124,9 +130,11 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     let s = Session {
         config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], listened: 0, trackers: move trackers, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()), utp: false, offline: false, here, counted: std.sys.Clock.now(),
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], listened: 0, trackers: move trackers, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
+        classes: btorrent.policy.PeerClasses.new(std.sys.Clock.now()), shared: 0, charged: 0, early: [], utp: false, offline: false, here, counted: std.sys.Clock.now(),
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
+    s.limit_session()
     s.listen()
     (move s, move shared)
 }
@@ -176,7 +184,7 @@ pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.
         f.jobs.stop()
         f.stop_names()
     })
-    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, listened: _, trackers, seed_names: _, ticked: _, dialer: _, utp: _, offline: _, here: _, counted: _ } = move s
+    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, listened: _, trackers, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, utp: _, offline: _, here: _, counted: _ } = move s
     trackers.close(mut poller)
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
     disk.close()
@@ -242,6 +250,7 @@ pub fn Session.add(mut s: Session, move params: AddTorrent) -> Added needs { std
     s.torrents.push(move t)
     s.dialer.add(torrent, s.config.settings)
     s.recall(s.torrents.len() - 1)
+    s.limit_torrent(s.torrents.len() - 1)
     s.alerts.answer(.AddTorrent { torrent, info_hash: hash, error: .None })
     Added { torrent, existed: false }
 }
@@ -281,6 +290,7 @@ priv fn Session.take_out(mut s: Session, id: TorrentId, what: Wipe) needs { std.
     let can = what != .Nothing && (s.torrents[i].home || s.torrents[i].loading || (s.torrents[i].metainfo is .Some(_) && s.open_files(i)))
     let held = s.withdraw(i, Leaving { torrent: id, name: name.clone(), hash, lanes: 0, removed: true, delete: if can { what } else { .Nothing }, quiet: false })
     s.trackers.remove(s.torrents[i], s.ticked)
+    s.classes.leave_all(mut s.torrents[i].classes)
     let _ = try s.torrents.remove(i)
     let _ = try s.pickers.remove(i)
     s.dialer.remove(id)
@@ -409,6 +419,7 @@ pub fn Session.set_limits(mut s: Session, id: TorrentId, download: u64, upload: 
     let i = s.index(id)?
     s.torrents[i].download_limit = download
     s.torrents[i].upload_limit = upload
+    s.limit_torrent(i)
     s.torrents[i].unsaved.config = true
 }
 
@@ -503,6 +514,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Ne
     s.links.all(.Configure { settings: std.Box.new(settings.clone()) })
     s.trackers.configure(settings)
     s.config.settings = move settings
+    s.limit_session()
     s.trackers.silence(s.offline, s.torrents, s.ticked, mut s.poller)
     if s.offline || moved { s.unlisten() }
     if s.offline { for i in 0..s.torrents.len() { let _ = s.detach(i, false) } }
@@ -532,6 +544,10 @@ pub fn Session.counters(s: Session) -> Counters {
         ending += p.end_game_peers().to_i64()
     }
     c.set(.NumPeersEndGame, ending)
+    c.set(.LimiterDownQueue, s.classes.down.asks_waiting().to_i64())
+    c.set(.LimiterDownBytes, s.classes.down.bytes_waiting().to_i64())
+    c.set(.LimiterUpQueue, s.classes.up.asks_waiting().to_i64())
+    c.set(.LimiterUpBytes, s.classes.up.bytes_waiting().to_i64())
     s.trackers.count(mut c)
     c
 }
@@ -547,6 +563,7 @@ pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Posted> needs { 
         if !s.alerts.is_empty() || now >= end { break }
         if s.waker.asked.with({ a => a.swap(false, .AcqRel) }) { break }
         let wait = std.num.min(end - now, s.tracker_wait(now))
+        if s.next_share() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }
         if s.next_dial() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }
         let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(wait))? } catch { e => fail Error.native(Fault.system(e)) }
     }

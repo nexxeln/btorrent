@@ -1,0 +1,138 @@
+/// Whole sessions under rate limits.
+namespace btorrent
+
+/// Limits in bytes per second. `up` counts for the seed and `down` for the leech.
+priv struct Caps {
+    session_up: i64 = 0
+    session_down: i64 = 0
+    torrent_up: u64 = 0
+    torrent_down: u64 = 0
+    /// Counts loopback as the internet, which the session's own limits are for.
+    outside: bool = false
+    /// Takes the leech's torrent limit away after a second.
+    lift: bool = false
+    /// Gives the limits before the torrent is added, with the torrent itself.
+    early: bool = false
+}
+
+/// Whether a download took as long as its limit says, with some time for packet headers and a busy machine.
+priv fn near(ms: u64, ideal: u64) -> bool { ms >= ideal - 100 && ms < ideal * 8 / 5 }
+
+/// Every IPv4 address in the class that the session's limits are for.
+priv fn everyone() -> btorrent.policy.IpFilter {
+    let f = btorrent.policy.IpFilter.new()
+    let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0 }), .V4(std.sys.Ipv4Addr { addr: 0xffffffff }), 1)
+    f
+}
+
+/// Downloads the sample, 4.5 MB, and answers how many milliseconds it took, at most 20 s.
+priv fn time_under(c: Caps) -> u64 needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let one = direct()
+    one.upload_rate_limit = c.session_up
+    let two = direct()
+    two.download_rate_limit = c.session_down
+    let (seed, lanes) = start(Config { settings: one, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        if c.outside { seed.set_peer_class_filter(everyone()) }
+        let q = p.clone()
+        if c.early { q.upload_limit = c.torrent_up.to_i32() }
+        let there = seed.add(q)?.torrent
+        if !c.early { seed.set_limits(there, 0, c.torrent_up)? }
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(Config { settings: two, lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            if c.outside { leech.set_peer_class_filter(everyone()) }
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            if c.early { q.download_limit = c.torrent_down.to_i32() }
+            let t = leech.add(q)?.torrent
+            if !c.early { leech.set_limits(t, c.torrent_down, 0)? }
+            let begun = std.sys.Clock.now()
+            let lifted = false
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() - begun < 20_000_000_000 {
+                let _ = seed.wait_alerts(1_000_000)?
+                let _ = leech.wait_alerts(1_000_000)?
+                if c.lift && !lifted && std.sys.Clock.now() - begun > 1_000_000_000 {
+                    lifted = true
+                    leech.set_limits(t, 0, 0)?
+                }
+            }
+            (std.sys.Clock.now() - begun) / 1_000_000
+        }
+    }
+}
+
+test "a torrent's download limit holds, for peers on a local network too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert near(time_under(Caps { torrent_down: 2_000_000 })?, 2260)
+        assert near(time_under(Caps { torrent_down: 4_000_000, early: true })?, 1130)
+    }
+}
+
+test "a torrent's upload limit holds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert near(time_under(Caps { torrent_up: 2_000_000 })?, 2260)
+        assert near(time_under(Caps { torrent_up: 4_000_000, early: true })?, 1130)
+    }
+}
+
+test "the session's limits leave local peers alone, unless the class filter says otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let free = time_under(Caps { session_up: 1_000_000, session_down: 1_000_000 })?
+        assert free < 1800
+        for c in [Caps { session_up: 2_000_000, outside: true }, Caps { session_down: 2_000_000, outside: true }] {
+            let ms = time_under(c)?
+                assert ms > 1800 && ms < 5000
+        }
+    }
+}
+
+test "a limit that is taken away stops holding at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ms = time_under(Caps { torrent_down: 200_000, lift: true })?
+        assert ms > 1000 && ms < 3000
+    }
+}
+
+test "a session keeps the peer classes and filters it is given" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        defer s.stop()
+        let class = s.create_peer_class("200.1.x.x IP range")
+        let f = btorrent.policy.IpFilter.new()
+        let bit = 1u32 << class.number
+        let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0xc8010100 }), .V4(std.sys.Ipv4Addr { addr: 0xc801ffff }), bit)
+        s.set_peer_class_filter(f.clone())
+        for (a, flags) in [(0xc80100ffu32, 0u32), (0xc8010100, bit), (0xc801ffff, bit), (0xc8020000, 0)] {
+            assert s.peer_class_filter().access(.V4(std.sys.Ipv4Addr { addr: a })) == flags
+        }
+        let types = btorrent.policy.ClassTypeFilter.new()
+        types.add(.Utp, class)
+        types.disallow(.Utp, btorrent.policy.GLOBAL_CLASS)
+        s.set_peer_class_type_filter(types)
+        assert s.peer_class_type_filter() == types
+        let info = s.peer_class(class) ?? btorrent.policy.PeerClass { label: "" }
+        assert info.label == "200.1.x.x IP range" && info.download_limit == 0
+        info.download_limit = 5000
+        assert s.set_peer_class(class, info.clone())
+        assert s.peer_class(class) == .Some(info)
+        s.delete_peer_class(class)
+        assert s.peer_class(class) is .None
+    }
+}
