@@ -19,8 +19,10 @@ Compiling alone is not enough for Windows. Blood accepts a call to a C function 
 
 ## What is different outside Linux
 
-- **On Windows a session cannot be tied to a network interface.** One that is told to use only certain interfaces fails rather than use another. macOS can do it.
-- **Joined sends and receives** are Linux only. Reading routes and watching for new addresses work on Linux and macOS.
+- **On Windows an interface is named as libtorrent names it,** `{GUID}`. `Device.interfaces` gives that name with the one people see, `friendly_name`. A session tied to an interface sets `IP_UNICAST_IF` or `IPV6_UNICAST_IF` and also binds each socket to an address there. `session/check/vpn_windows.ps1` is the check that nothing leaves by another one, and it passed four times on Windows Server 2025 on 23 December 2026. Wine can't show it, because Linux sends from an address through any interface.
+- **On Windows the session looks for new addresses and routes** every five seconds, because nothing tells it of them.
+- **On Windows no two programs can share the port for local discovery,** because std binds each port for one program alone.
+- **Joined sends and receives** are Linux only.
 - **Peers that connect in are all on one lane.** Windows gives an address to one socket, so only the first lane listens for TCP. macOS lets all lanes listen, but gives every connection to the one that listened last.
 - **All lanes share one UDP socket on macOS and Windows.** The first lane reads it and hands the others what is theirs.
 - **On Windows a lane without work wakes once a second,** because Blood can lose a wake-up there ([better](better.md), "Open").

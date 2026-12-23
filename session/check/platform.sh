@@ -24,7 +24,7 @@ done
 # Blood links for Microsoft's names. MinGW has the same libraries under its own.
 lib=$work/lib; mkdir "$lib"
 from=/usr/x86_64-w64-mingw32/lib
-for l in kernel32 advapi32 synchronization bcrypt ws2_32 ucrt; do ln -s "$from/lib$l.a" "$lib/$l.lib"; done
+for l in kernel32 advapi32 iphlpapi synchronization bcrypt ws2_32 ucrt; do ln -s "$from/lib$l.a" "$lib/$l.lib"; done
 ln -s "$from/libvcruntime140_app.a" "$lib/vcruntime.lib"
 for l in legacy_stdio_definitions oldnames; do printf '!<arch>\n' > "$lib/$l.lib"; done
 # What Microsoft's runtime has and MinGW's lacks: a check that the stack has room, and a few names.

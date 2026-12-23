@@ -1,0 +1,118 @@
+/// Windows' interfaces and routes, read out of the lists that its IP helper writes.
+namespace btorrent.device
+
+/// The places of what we read in C's `IP_ADAPTER_ADDRESSES`, `IP_ADAPTER_UNICAST_ADDRESS` and `MIB_IPFORWARD_ROW2`.
+priv const NEXT: u64 = 8
+priv const ADAPTER: u64 = 112
+priv const UNICAST: u64 = 57
+priv const WINDOWS_ROUTE: u64 = 104
+/// More than any machine has, so that a list that leads back to itself ends.
+priv const MOST_ENTRIES: u64 = 65536
+
+/// A list with addresses of memory in it, all of which lie inside it. `base` is its own.
+@derive(Copy)
+priv struct Memory { bytes: [u8], base: u64 }
+
+/// Where the address stored at `at` leads to, if `room` bytes are left there.
+priv fn Memory.follow(m: Memory, at: u64, room: u64) -> Option<u64> {
+    let to = std.bytes.load_u64_le(m.bytes, at)
+    if to < m.base || to - m.base > m.bytes.len() || m.bytes.len() - (to - m.base) < room { return .None }
+    .Some(to - m.base)
+}
+
+priv fn Memory.u32_at(m: Memory, at: u64) -> u32 { std.bytes.load_u32_le(m.bytes, at) }
+
+/// The text the address stored at `at` leads to, up to its closing zero.
+priv fn Memory.text(m: Memory, at: u64) -> str {
+    let .Some(from) = m.follow(at, 1) else { return "" }
+    let end = from
+    while end < m.bytes.len() && m.bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(m.bytes[from..end])
+}
+
+/// The same for text of 16-bit characters.
+priv fn Memory.wide_text(m: Memory, at: u64) -> str {
+    let .Some(from) = m.follow(at, 2) else { return "" }
+    let units: Vec<u16> = []
+    let i = from
+    while i + 2 <= m.bytes.len() {
+        let u = std.bytes.load_u16_le(m.bytes, i)
+        if u == 0 { break }
+        units.push(u)
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// The address in a C `struct sockaddr` of Windows, and the interface it belongs to when it is link-local.
+priv fn windows_address(b: [u8]) -> Option<(std.sys.IpAddr, u32)> {
+    if b.len() < 8 { return .None }
+    let family = std.bytes.load_u16_le(b, 0)
+    if family == 2 { return .Some((.V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 4))), 0)) }
+    if family != 23 || b.len() < 28 { return .None }
+    let ip: std.sys.IpAddr = .V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, 8), lo: std.bytes.load_u64_be(b, 16) })
+    .Some((ip, if is_link_local(ip) { std.bytes.load_u32_le(b, 24) } else { 0 }))
+}
+
+priv fn windows_state(n: u32) -> LinkState {
+    match n { 1 => .Up, 2 => .Down, 3 => .Testing, 5 => .Dormant, 6 => .NotPresent, 7 => .LowerLayerDown, _ => .Unknown }
+}
+
+/// The addresses of every adapter. Names are the ones libtorrent uses, `{GUID}`, and `friendly_name` is what people see.
+priv fn windows_interfaces(bytes: [u8], base: u64) -> Vec<Interface> {
+    let m = Memory { bytes, base }
+    let out: Vec<Interface> = []
+    if bytes.len() < ADAPTER { return out }
+    let adapter: Option<u64> = .Some(0)
+    for _ in 0..MOST_ENTRIES {
+        let .Some(a) = adapter else { break }
+        let state = windows_state(m.u32_at(a + 104))
+        let kind = m.u32_at(a + 100)
+        let unicast = m.follow(a + 24, UNICAST)
+        for _ in 0..MOST_ENTRIES {
+            let .Some(u) = unicast else { break }
+            let len = std.num.min(m.u32_at(u + 24), 128).to_u64()
+            if m.follow(u + 16, len) is .Some(at) && windows_address(bytes[at..at + len]) is .Some((address, scope)) {
+                // IPv6 may have a number of its own, and 0 says that it has not.
+                let six = if address is .V6(_) { m.u32_at(a + 108) } else { 0 }
+                let index = if six == 0 { m.u32_at(a + 4) } else { six }
+                out.push(Interface {
+                    name: m.text(a + 16)
+                    index
+                    address
+                    scope: if is_link_local(address) && scope == 0 { index } else { scope }
+                    netmask: netmask(bytes[u + 56], address.family())
+                    friendly_name: m.wide_text(a + 72)
+                    description: m.wide_text(a + 64)
+                    preferred: m.u32_at(u + 40) == 4
+                    up: !(state is .Down)
+                    loopback: kind == 24
+                    point_to_point: kind == 23
+                    multicast: m.u32_at(a + 92) & 0x10 == 0
+                    state
+                })
+            }
+            unicast = m.follow(u + NEXT, UNICAST)
+        }
+        adapter = m.follow(a + NEXT, ADAPTER)
+    }
+    out
+}
+
+/// The routes in rows of `MIB_IPFORWARD_ROW2`. `known` gives the interfaces their names.
+priv fn windows_routes(rows: [u8], known: Vec<Interface>) -> Vec<Route> {
+    let out: Vec<Route> = []
+    let at: u64 = 0
+    while at + WINDOWS_ROUTE <= rows.len() {
+        let row = rows[at..at + WINDOWS_ROUTE]
+        at += WINDOWS_ROUTE
+        let .Some((destination, _)) = windows_address(row[12..40]) else { continue }
+        let family = destination.family()
+        let any: std.sys.IpAddr = if family is .V6 { .V6(std.sys.Ipv6Addr.UNSPECIFIED) } else { .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+        let (gateway, scope) = windows_address(row[44..72]) ?? (any, 0u32)
+        let index = std.bytes.load_u32_le(row, 8)
+        let name = match known.find_index({ i => i.index == index && i.address.family() == family }) { .Some(i) => known[i].name.clone(), .None => "" }
+        out.push(Route { destination, netmask: netmask(row[40], family), gateway, gateway_scope: if is_link_local(gateway) && scope == 0 { index } else { scope }, source: any, name })
+    }
+    out
+}

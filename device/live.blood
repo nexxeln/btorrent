@@ -58,6 +58,19 @@ pub shareable extern service Sys {
     @target(os: "windows")
     fn name_of_socket(socket: u64, mut name: std.os.SockAddrIn, mut len: i32) -> i32 = "getsockname";
     @target(os: "windows")
+    fn listen_on_socket(socket: u64, backlog: i32) -> i32 = "listen";
+    @target(os: "windows")
+    fn option_of_socket(socket: u64, level: i32, name: i32, @ptr mut value: [u8], mut len: i32) -> i32 = "getsockopt";
+    @target(os: "windows")
+    fn adapters(family: u32, without: u32, reserved: u64, @ptr mut into: [u8], mut len: u32) -> u32 = "GetAdaptersAddresses";
+    /// Makes a table of its own, which `free_table` gives back.
+    @target(os: "windows")
+    fn route_table(family: u16, mut table: u64) -> u32 = "GetIpForwardTable2";
+    @target(os: "windows")
+    fn free_table(table: u64) = "FreeMibTable";
+    @target(os: "windows")
+    fn copy_from(@ptr mut into: [u8], from: u64, len: u64) -> u64 = "memcpy";
+    @target(os: "windows")
     fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
     @target(os: "windows")
     fn find_privilege(system: u64, @ptr name: [u8], mut id: u64) -> i32 = "LookupPrivilegeValueA";
@@ -124,6 +137,8 @@ priv const BOUND_V4: i32 = 25
 priv const BOUND_V6: i32 = 125
 /// What the system says of an interface that isn't there: `ENXIO` on macOS, `ENODEV` on Linux.
 pub const NO_DEVICE: i32 = if std.os.target() is .MacOs { 6 } else { 19 }
+/// Windows' `IP_UNICAST_IF` and `IPV6_UNICAST_IF`.
+priv const LEAVE_BY: i32 = 31
 /// `SO_ATTACH_REUSEPORT_CBPF`.
 priv const STEER: i32 = 51
 priv const LOAD_BYTE: u16 = 0x30
@@ -154,6 +169,9 @@ priv fn on_unix() fails { std.os.Errno } {
     if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOTSUP } }
 }
 
+/// One of two numbers: Linux's, or the one macOS and Windows have for the same.
+priv fn or_other(linux: i32, other: i32) -> i32 { if std.os.target() is .Linux { linux } else { other } }
+
 /// One of two numbers: Linux's, or the one macOS has for the same.
 priv fn or_mac(linux: i32, mac: i32) -> i32 { if std.os.target() is .MacOs { mac } else { linux } }
 
@@ -178,7 +196,46 @@ priv fn set_either(fd: std.os.Fd, v4: i32, v6: i32, value: i32) needs { Sys } fa
     try { set(fd, IP, v4, value)? } catch { e => if !first { fail e } }
 }
 
+/// Windows' interface numbers for IPv4 and IPv6, 0 where it has no address of that kind.
+priv fn numbers_of(interface: str) -> (u32, u32) needs { Sys } fails { std.os.Errno } {
+    let (v4, v6) = (0u32, 0u32)
+    for i in windows_list()? {
+        if i.name != interface { continue }
+        if i.address is .V4(_) { v4 = i.index } else { v6 = i.index }
+    }
+    (v4, v6)
+}
+
+/// Has packets leave by one interface alone. Windows has no option that also stops what comes in by another one, but
+/// takes only packets that arrive on the interface whose address the socket is bound to.
+priv fn leave_windows_by(fd: std.os.Fd, interface: str) needs { Sys } fails { std.os.Errno } {
+    let (v4, v6) = numbers_of(interface)?
+    if v4 == 0 && v6 == 0 { fail std.os.Errno { code: NO_DEVICE } }
+    // An IPv6 socket takes both, for it can send to IPv4 addresses too. The number for IPv4 has its first byte first.
+    let six = v6 != 0 && (try set(fd, IPV6, LEAVE_BY, v6.to_i32())).is_ok()
+    let four: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut four, 0, v4)
+    if v4 != 0 && (try put(fd, IP, LEAVE_BY, four)).is_ok() { return }
+    if !six { fail std.os.Errno { code: NO_DEVICE } }
+}
+
+/// The number that an option for an interface holds, 0 for none.
+priv fn windows_bound(fd: std.os.Fd, level: i32) -> u32 needs { Sys } {
+    let raw: [u8; 4] = [0; 4]
+    let len: i32 = 4
+    if std.os.target() is .Windows {
+        if std.os.with_win32_socket(fd.borrow(), |s| Sys.option_of_socket(s, level, LEAVE_BY, mut raw, mut len)) != .Some(0) { return 0 }
+    }
+    if level == IP { std.bytes.load_u32_be(raw, 0) } else { std.bytes.load_u32_le(raw, 0) }
+}
+
 priv fn bind_to_device(fd: std.os.Fd, interface: str) needs { Sys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if interface.len() == 0 || interface.contains("\0") { fail std.os.Errno { code: std.os.EINVAL } }
+        leave_windows_by(fd, interface)?
+        if bound_device(fd)? != interface { fail std.os.Errno { code: NO_DEVICE } }
+        return
+    }
     on_unix()?
     // Linux takes an empty name as "unbind" and cuts one at a zero byte.
     if interface.len() == 0 || interface.contains("\0") { fail std.os.Errno { code: std.os.EINVAL } }
@@ -196,6 +253,12 @@ priv fn bind_to_device(fd: std.os.Fd, interface: str) needs { Sys } fails { std.
 }
 
 priv fn bound_device(fd: std.os.Fd) -> str needs { Sys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let (v4, v6) = (windows_bound(fd, IP), windows_bound(fd, IPV6))
+        if v4 == 0 && v6 == 0 { return "" }
+        for i in windows_list()? { if i.index == (if i.address is .V4(_) { v4 } else { v6 }) { return i.name.clone() } }
+        fail std.os.Errno { code: NO_DEVICE }
+    }
     on_unix()?
     let raw = fd.borrow().raw_fd()
     let name: [u8; 16] = [0; 16]
@@ -341,13 +404,50 @@ priv fn list_of(kind: i32) -> std.bytes.Bytes needs { Sys } fails { std.os.Errno
     }
 }
 
+priv fn windows_list() -> Vec<Interface> needs { Sys } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let room: u64 = 16384
+        loop {
+            let into = std.bytes.Bytes.zeroed(room)
+            let len = room.to_u32()
+            // Any family, without multicast and anycast addresses and name servers.
+            let code = Sys.adapters(0, 14, 0, mut into.slice_mut(0, room), mut len)
+            let base = Sys.address_of_bytes(into.view_of(), 0, 0).raw()
+            if code == 0 { return windows_interfaces(into.view_of(), base) }
+            // ERROR_NO_DATA, and ERROR_BUFFER_OVERFLOW.
+            if code == 232 { return [] }
+            if code != 111 || room >= 1 << 26 { fail std.os.Errno { code: std.os.EIO } }
+            room = std.num.max(len.to_u64(), room) * 2
+        }
+    }
+    fail std.os.Errno { code: std.os.ENOTSUP }
+}
+
+priv fn windows_route_list() -> Vec<Route> needs { Sys } fails { std.os.Errno } {
+    let rows = std.bytes.Bytes.new()
+    if std.os.target() is .Windows {
+        let table: u64 = 0
+        if Sys.route_table(0, mut table) != 0 || table == 0 { fail std.os.Errno { code: std.os.EIO } }
+        let head: [u8; 8] = [0; 8]
+        let _ = Sys.copy_from(mut head, table, 8)
+        // How many there are, and then the rows.
+        let size = std.bytes.load_u32_le(head, 0).to_u64() * WINDOWS_ROUTE
+        rows = std.bytes.Bytes.zeroed(size)
+        if size > 0 { let _ = Sys.copy_from(mut rows.slice_mut(0, size), table + 8, size) }
+        Sys.free_table(table)
+    }
+    windows_routes(rows.view_of(), windows_list()?)
+}
+
 priv fn list_interfaces() -> Vec<Interface> needs { Sys, std.sys.Net } fails { std.os.Errno } {
+    if std.os.target() is .Windows { return windows_list()? }
     if std.os.target() is .MacOs { return interfaces_in(list_of(3)?.view_of()) }
     let (links, addresses) = with_links(GET_ADDRESS, 8)?
     read_interfaces(links.view_of(), addresses.view_of())
 }
 
 priv fn list_routes() -> Vec<Route> needs { Sys, std.sys.Net } fails { std.os.Errno } {
+    if std.os.target() is .Windows { return windows_route_list()? }
     if std.os.target() is .MacOs { return routes_in(list_of(3)?.view_of(), list_of(1)?.view_of()) }
     let (links, routes) = with_links(GET_ROUTE, 12)?
     read_routes(links.view_of(), routes.view_of())
@@ -384,7 +484,6 @@ priv fn drain(fd: std.os.Fd) -> bool needs { Sys } fails { std.os.Errno } {
 }
 
 priv fn join_group(fd: std.os.Fd, group: std.sys.IpAddr, address: std.sys.IpAddr, scope: u32, hops: u8) needs { Sys } fails { std.os.Errno } {
-    on_unix()?
     let raw = fd.borrow().raw_fd()
     match group {
         .V4(g) => {
@@ -392,20 +491,20 @@ priv fn join_group(fd: std.os.Fd, group: std.sys.IpAddr, address: std.sys.IpAddr
             let request: [u8; 8] = [0; 8]
             std.bytes.store_u32_be_slice(mut request, 0, g.bits())
             std.bytes.store_u32_be_slice(mut request, 4, a.bits())
-            put(fd, IP, or_mac(35, 12), request)?
-            put(fd, IP, or_mac(32, 9), request[4..8])?
-            set(fd, IP, or_mac(33, 10), hops.to_i32())?
-            set(fd, IP, or_mac(34, 11), 1)?
+            put(fd, IP, or_other(35, 12), request)?
+            put(fd, IP, or_other(32, 9), request[4..8])?
+            set(fd, IP, or_other(33, 10), hops.to_i32())?
+            set(fd, IP, or_other(34, 11), 1)?
         },
         .V6(g) => {
             let request: [u8; 20] = [0; 20]
             std.bytes.store_u64_be_slice(mut request, 0, g.hi)
             std.bytes.store_u64_be_slice(mut request, 8, g.lo)
             std.bytes.store_u32_le_slice(mut request, 16, scope)
-            put(fd, IPV6, or_mac(20, 12), request)?
-            set(fd, IPV6, or_mac(17, 9), scope.to_i32())?
-            set(fd, IPV6, or_mac(18, 10), hops.to_i32())?
-            set(fd, IPV6, or_mac(19, 11), 1)?
+            put(fd, IPV6, or_other(20, 12), request)?
+            set(fd, IPV6, or_other(17, 9), scope.to_i32())?
+            set(fd, IPV6, or_other(18, 10), hops.to_i32())?
+            set(fd, IPV6, or_other(19, 11), 1)?
         },
     }
 }
@@ -596,9 +695,17 @@ pub layer Device.Live: Device needs { Sys, std.os.Libc, std.sys.Net } {
         try { drain(watch)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     }
     fn listen(fd: std.os.Fd, backlog: u32) fails { std.sys.IoError } {
-        try { let _ = Sys.listen(fd.borrow().raw_fd(), std.num.min(backlog, 65535).to_i32())? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        let most = std.num.min(backlog, 65535).to_i32()
+        if std.os.target() is .Windows {
+            if std.os.with_win32_socket(fd.borrow(), |s| Sys.listen_on_socket(s, most)) != .Some(0) { fail std.sys.io_of(std.os.EINVAL, "") }
+            return
+        }
+        try { let _ = Sys.listen(fd.borrow().raw_fd(), most)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     }
     fn reuse_address(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        // Windows lets an address be used again by itself. There this option would let any program take our port, and
+        // std's `bind` refuses a socket that has it.
+        if std.os.target() is .Windows { return }
         try {
             set(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, flag(on))?
             // Linux lets UDP sockets share a port with that alone, and macOS only with this one too.
@@ -612,7 +719,7 @@ pub layer Device.Live: Device needs { Sys, std.os.Libc, std.sys.Net } {
         try { steer(fd, sockets)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     }
     fn only_v6(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
-        try { on_unix()?; set(fd, IPV6, or_mac(26, 27), flag(on))? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        try { set(fd, IPV6, or_other(26, 27), flag(on))? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     }
     fn join(fd: std.os.Fd, group: std.sys.IpAddr, address: std.sys.IpAddr, scope: u32, hops: u8) fails { std.sys.IoError } {
         try { join_group(fd, group, address, scope, hops)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
