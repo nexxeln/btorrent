@@ -14,13 +14,18 @@ pub struct Config {
 /// `Session.waker`. Calls return at once: results that take time arrive as alerts.
 pub linear struct Session {
     priv config: Config
-    priv torrents: Map<TorrentId, Held>
+    /// By id, which only counts up.
+    priv torrents: Vec<btorrent.session.Torrent>
     priv next: u32
-    priv alerts: Vec<Alert>
+    priv alerts: btorrent.session.AlertQueue
     priv counters: Counters
+    priv poller: std.sys.Poller
+    priv waker: std.sys.Waker
+    priv ready: Vec<std.sys.PollEvent>
 }
 
-priv struct Held { params: AddTorrent, hash: InfoHash }
+/// The poll token of `Session.waker`. Sockets use the tokens above it.
+priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
 
 /// When resume data is worth saving again.
 @derive(Copy, Eq, Show)
@@ -36,18 +41,42 @@ pub struct Added { pub torrent: TorrentId, pub existed: bool }
 
 /// Starts a session, gives it to `body`, and stops it when `body` returns. Torrents still in it say
 /// goodbye to their trackers first, for at most `Settings.stop_tracker_timeout` seconds.
-pub fn Session.run<R>(move config: Config, body: |mut Session| -> R from { body } fails E) -> R fails { Error, E } {
-    let s = Session { config: move config, torrents: Map.new(), next: 1, alerts: [], counters: Counters.new() }
+pub fn Session.run<R>(move config: Config, body: |mut Session| -> R from { body } fails E) -> R needs { std.sys.Poll } fails { Error, E } {
+    let poller = try { std.sys.Poll.open()? } catch { e => fail Error.native(Fault.system(e)) }
+    let waker = try { poller.waker(WAKE)? } catch { e => fail Error.native(Fault.system(e)) }
+    let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
+    let s = Session { config: move config, torrents: [], next: 1, alerts, counters: Counters.new(), poller: move poller, waker: move waker, ready: [] }
     defer Session.close(move s)
     body(mut s)?
 }
 
-priv fn Session.close(move s: Session) { let Session { config: _, torrents: _, next: _, alerts: _, counters: _ } = move s }
+priv fn Session.close(move s: Session) needs { std.sys.Poll } {
+    let Session { config: _, torrents: _, next: _, alerts: _, counters: _, poller, waker, ready: _ } = move s
+    std.sys.Waker.release(move waker)
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Wakes `Session.wait_alerts` from any task. The caller releases it.
+pub fn Session.waker(s: Session) -> std.sys.Waker { s.waker.share() }
 
 priv fn unbuilt<T>() -> T fails { Error } { fail Error.invalid("this call is not built yet") }
 
-priv fn Session.check(s: Session, id: TorrentId) fails { Error } {
-    if !s.torrents.contains(id) { fail Error.unknown_torrent() }
+priv fn Session.index(s: Session, id: TorrentId) -> u64 fails { Error } {
+    let low: u64 = 0
+    let high = s.torrents.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if s.torrents[mid].id.number < id.number { low = mid + 1 } else { high = mid }
+    }
+    if low == s.torrents.len() || s.torrents[low].id != id { fail Error.unknown_torrent() }
+    low
+}
+
+/// Where the torrent is, once its metadata is here.
+priv fn Session.known(s: Session, id: TorrentId) -> u64 fails { Error } {
+    let i = s.index(id)?
+    if s.torrents[i].metainfo is .None { fail Error.no_metadata() }
+    i
 }
 
 /// Adds a torrent, or answers with the one that is already here.
@@ -65,99 +94,186 @@ pub fn Session.add(mut s: Session, move params: AddTorrent) -> Added fails { Err
     }
     let torrent = TorrentId { number: s.next }
     s.next += 1
-    s.torrents.insert(torrent, Held { params: move params, hash })
-    s.alerts.push(.AddTorrent { torrent, info_hash: hash, error: .None })
+    s.torrents.push(btorrent.session.Torrent.new(torrent, hash, move params))
+    s.alerts.answer(.AddTorrent { torrent, info_hash: hash, error: .None })
     Added { torrent, existed: false }
 }
 
 /// The torrent that answers to a v1 hash or a truncated v2 hash.
 pub fn Session.find(s: Session, hash: Sha1Hash) -> Option<TorrentId> {
-    let found: Option<TorrentId> = .None
-    s.torrents.for_each(|id, t| { if t.hash.matches(hash) { found = .Some(id) } })
-    found
+    for t in s.torrents { if t.hash.matches(hash) { return .Some(t.id) } }
+    .None
 }
 
 pub fn Session.torrents(s: Session) -> Vec<TorrentId> {
     let out: Vec<TorrentId> = []
-    s.torrents.for_each(|id, _| { out.push(id) })
-    out.sort()
+    for t in s.torrents { out.push(t.id) }
     out
 }
 
 /// The torrent's current hashes. A v2-only magnet of a hybrid torrent gains its v1 hash with the metadata.
-pub fn Session.info_hash(s: Session, id: TorrentId) -> InfoHash fails { Error } {
-    
-    try { s.torrents.get(id)?.hash } catch { std.NotFound {} => fail Error.unknown_torrent() }
-
-}
+pub fn Session.info_hash(s: Session, id: TorrentId) -> InfoHash fails { Error } { s.torrents[s.index(id)?].hash }
 
 /// Removes the torrent. `delete_files` also deletes what it downloaded.
 pub fn Session.remove(mut s: Session, id: TorrentId, delete_files: bool) fails { Error } {
-    let hash = s.info_hash(id)?
-    let _ = s.torrents.remove(id)
-    s.alerts.push(.TorrentRemoved { torrent: id, info_hash: hash })
-    if delete_files { s.alerts.push(.TorrentDeleted { torrent: id, info_hash: hash }) }
+    let i = s.index(id)?
+    if delete_files { unbuilt<()>()? }
+    let hash = s.torrents[i].hash
+    let _ = try s.torrents.remove(i)
+    s.alerts.answer(.TorrentRemoved { torrent: id, info_hash: hash })
 }
 
 /// Stops the torrent. `Alert.TorrentPaused` comes once its files are written and closed.
-pub fn Session.pause(mut s: Session, id: TorrentId) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.resume(mut s: Session, id: TorrentId) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.recheck(mut s: Session, id: TorrentId) fails { Error } { s.check(id)?; unbuilt()? }
+pub fn Session.pause(mut s: Session, id: TorrentId) fails { Error } {
+    let i = s.index(id)?
+    let was = s.torrents[i].flags.paused
+    s.torrents[i].flags.paused = true
+    s.torrents[i].flags.auto_managed = false
+    s.torrents[i].changed = true
+    if !was { s.alerts.post(.TorrentPaused { torrent: id }) }
+}
+
+/// Starts the torrent, and forgets the error that stopped it.
+pub fn Session.resume(mut s: Session, id: TorrentId) fails { Error } {
+    let i = s.index(id)?
+    let was = s.torrents[i].flags.paused
+    s.torrents[i].flags.paused = false
+    s.torrents[i].flags.auto_managed = false
+    s.torrents[i].fault = .None
+    s.torrents[i].fault_file = .None
+    s.torrents[i].changed = true
+    if was { s.alerts.post(.TorrentResumed { torrent: id }) }
+}
+
+/// Replaces the torrent's switches. `paused` changes only through `pause` and `resume`.
+pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) fails { Error } {
+    let i = s.index(id)?
+    let paused = s.torrents[i].flags.paused
+    s.torrents[i].flags = flags
+    s.torrents[i].flags.paused = paused
+    s.torrents[i].changed = true
+}
+
+pub fn Session.recheck(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
 
 /// Announces now to every tracker, or to one.
-pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.add_web_seed(mut s: Session, id: TorrentId, url: str) fails { Error } { s.check(id)?; unbuilt()? }
-pub fn Session.add_tracker(mut s: Session, id: TorrentId, tracker: Tracker) fails { Error } { s.check(id)?; unbuilt()? }
+pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
+pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
+pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
+
+/// Does nothing when the torrent already has the web seed.
+pub fn Session.add_web_seed(mut s: Session, id: TorrentId, url: str) fails { Error } {
+    let i = s.index(id)?
+    for u in s.torrents[i].web_seeds { if u == url { return } }
+    s.torrents[i].web_seeds.push(url.clone())
+    s.torrents[i].changed = true
+}
+
+/// Does nothing when the torrent already has the tracker.
+pub fn Session.add_tracker(mut s: Session, id: TorrentId, tracker: Tracker) fails { Error } {
+    let i = s.index(id)?
+    for x in s.torrents[i].trackers { if x.url == tracker.url { return } }
+    s.torrents[i].trackers.push(tracker.clone())
+    s.torrents[i].changed = true
+}
 
 /// Sets the first priorities of the list, one for each file. `Alert.FilePrio` comes once they apply.
-pub fn Session.set_file_priorities(mut s: Session, id: TorrentId, priorities: Vec<Priority>) fails { Error } { s.check(id)?; unbuilt()? }
+pub fn Session.set_file_priorities(mut s: Session, id: TorrentId, priorities: Vec<Priority>) fails { Error } {
+    let i = s.index(id)?
+    s.torrents[i].set_priorities(priorities)
+    s.torrents[i].changed = true
+    s.alerts.post(.FilePrio { torrent: id, operation: .Unknown, error: .None })
+    s.settle(i)
+}
+
+/// Moves the torrent to the state its pieces call for and says so.
+priv fn Session.settle(mut s: Session, i: u64) {
+    let from = s.torrents[i].state
+    if from == .CheckingResumeData || from == .CheckingFiles { return }
+    let to = s.torrents[i].settled()
+    if from == to { return }
+    s.torrents[i].state = to
+    let torrent = s.torrents[i].id
+    s.alerts.post(.StateChanged { torrent, from, to })
+    if (to == .Finished || to == .Seeding) && (from == .Downloading || from == .DownloadingMetadata) { s.alerts.post(.TorrentFinished { torrent }) }
+}
 
 /// Bytes per second, 0 for no limit.
-pub fn Session.set_limits(mut s: Session, id: TorrentId, download: u64, upload: u64) fails { Error } { s.check(id)?; unbuilt()? }
+pub fn Session.set_limits(mut s: Session, id: TorrentId, download: u64, upload: u64) fails { Error } {
+    let i = s.index(id)?
+    s.torrents[i].download_limit = download
+    s.torrents[i].upload_limit = upload
+    s.torrents[i].changed = true
+}
 
 /// Asks for the torrent's resume data, which comes as `Alert.SaveResumeData`. When
 /// `save` says there is nothing new, `SaveResumeDataFailed` comes with `ResumeDataNotModified`.
-pub fn Session.save_resume_data(mut s: Session, id: TorrentId, save: SaveIf) fails { Error } { s.check(id)?; unbuilt()? }
+pub fn Session.save_resume_data(mut s: Session, id: TorrentId, save: SaveIf) fails { Error } {
+    let i = s.index(id)?
+    let progressed = s.torrents[i].progressed
+    let due = match save { .Always => true, .Progressed => progressed, .Changed => progressed || s.torrents[i].changed }
+    if !due {
+        s.alerts.answer(.SaveResumeDataFailed { torrent: id, error: Fault.of(.ResumeDataNotModified) })
+        return
+    }
+    unbuilt<()>()?
+}
 
 /// The torrent file. Fails with `NoMetadata` until every v2 piece layer is here too.
-pub fn Session.metainfo(s: Session, id: TorrentId) -> Vec<u8> fails { Error } { s.check(id)?; unbuilt<Vec<u8>>()? }
+pub fn Session.metainfo(s: Session, id: TorrentId) -> Vec<u8> fails { Error } { let _ = s.known(id)?; unbuilt<Vec<u8>>()? }
 
 /// The bencoded info dictionary, from the moment `Alert.MetadataReceived` arrives.
-pub fn Session.info_dictionary(s: Session, id: TorrentId) -> Vec<u8> fails { Error } { s.check(id)?; unbuilt<Vec<u8>>()? }
-pub fn Session.layout(s: Session, id: TorrentId) -> FileLayout fails { Error } { s.check(id)?; unbuilt<FileLayout>()? }
-pub fn Session.status(s: Session, id: TorrentId) -> TorrentStatus fails { Error } { s.check(id)?; unbuilt<TorrentStatus>()? }
-pub fn Session.peers(s: Session, id: TorrentId) -> Vec<PeerInfo> fails { Error } { s.check(id)?; unbuilt<Vec<PeerInfo>>()? }
-pub fn Session.trackers(s: Session, id: TorrentId) -> Vec<TrackerStatus> fails { Error } { s.check(id)?; unbuilt<Vec<TrackerStatus>>()? }
+pub fn Session.info_dictionary(s: Session, id: TorrentId) -> Vec<u8> fails { Error } {
+    let .Some(m) = s.torrents[s.index(id)?].metainfo else { fail Error.no_metadata() }
+    m.info.clone()
+}
+pub fn Session.layout(s: Session, id: TorrentId) -> FileLayout fails { Error } {
+    let .Some(m) = s.torrents[s.index(id)?].metainfo else { fail Error.no_metadata() }
+    m.layout.clone()
+}
+pub fn Session.status(s: Session, id: TorrentId) -> TorrentStatus fails { Error } { let _ = s.index(id)?; unbuilt<TorrentStatus>()? }
+pub fn Session.peers(s: Session, id: TorrentId) -> Vec<PeerInfo> fails { Error } { let _ = s.index(id)?; unbuilt<Vec<PeerInfo>>()? }
+pub fn Session.trackers(s: Session, id: TorrentId) -> Vec<TrackerStatus> fails { Error } { let _ = s.index(id)?; unbuilt<Vec<TrackerStatus>>()? }
 
 /// Streams a file: fetches `length` bytes at `offset` first, soonest first, and then goes on in
 /// order from there unless the range ends the file. Answers how many bytes from `offset` are already
 /// verified, written and safe to read.
-pub fn Session.want_range(mut s: Session, id: TorrentId, file: u32, offset: u64, length: u64) -> u64 fails { Error } { s.check(id)?; unbuilt<u64>()? }
+pub fn Session.want_range(mut s: Session, id: TorrentId, file: u32, offset: u64, length: u64) -> u64 fails { Error } { let _ = s.known(id)?; unbuilt<u64>()? }
 
 /// Cuts a range of a file into `runs` equal parts and counts the pieces of each.
-pub fn Session.written_pieces(s: Session, id: TorrentId, file: u32, offset: u64, length: u64, runs: u32) -> Vec<PieceCounts> fails { Error } { s.check(id)?; unbuilt<Vec<PieceCounts>>()? }
+pub fn Session.written_pieces(s: Session, id: TorrentId, file: u32, offset: u64, length: u64, runs: u32) -> Vec<PieceCounts> fails { Error } {
+    let i = s.index(id)?
+    let .Some(m) = s.torrents[i].metainfo else { fail Error.no_metadata() }
+    btorrent.session.written_pieces(m.layout, s.torrents[i].done, file, offset, length, runs)?
+}
 
 /// Cuts the torrent into `slices` equal parts and counts the pieces of each.
-pub fn Session.piece_slices(s: Session, id: TorrentId, slices: u32) -> Vec<PieceCounts> fails { Error } { s.check(id)?; unbuilt<Vec<PieceCounts>>()? }
-pub fn Session.missing_pieces(s: Session, id: TorrentId) -> MissingCounts fails { Error } { s.check(id)?; unbuilt<MissingCounts>()? }
+pub fn Session.piece_slices(s: Session, id: TorrentId, slices: u32) -> Vec<PieceCounts> fails { Error } {
+    let i = s.known(id)?
+    btorrent.session.piece_slices(s.torrents[i].selected, s.torrents[i].done, slices)
+}
+pub fn Session.missing_pieces(s: Session, id: TorrentId) -> MissingCounts fails { Error } {
+    let i = s.known(id)?
+    btorrent.session.missing_pieces(s.torrents[i].selected, s.torrents[i].done, [])
+}
 
 /// Asks for one verified piece, which comes as `Alert.ReadPiece`.
-pub fn Session.read_piece(mut s: Session, id: TorrentId, piece: u32) fails { Error } { s.check(id)?; unbuilt()? }
+pub fn Session.read_piece(mut s: Session, id: TorrentId, piece: u32) fails { Error } { let _ = s.known(id)?; unbuilt<()>()? }
 
 pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 
 /// Replaces the settings. Those that changed take effect at once.
-pub fn Session.apply(mut s: Session, move settings: Settings) { s.config.settings = move settings }
+pub fn Session.apply(mut s: Session, move settings: Settings) {
+    s.alerts.configure(settings.alert_mask, settings.alert_queue_size)
+    s.config.settings = move settings
+}
 
 /// The session's settings and DHT nodes, in libtorrent's format.
 pub fn Session.save_state(s: Session) -> Vec<u8> fails { Error } { unbuilt<Vec<u8>>()? }
 pub fn Session.dht_nodes(s: Session) -> u32 { 0 }
 
 /// Drops the DHT's nodes and starts from the bootstrap nodes again.
-pub fn Session.restart_dht(mut s: Session) fails { Error } { unbuilt()? }
+pub fn Session.restart_dht(mut s: Session) fails { Error } { unbuilt<()>()? }
 
 /// The port peers reach the session on, or 0 while it has no listening socket.
 pub fn Session.listen_port(s: Session) -> u16 { 0 }
@@ -167,14 +283,23 @@ pub fn Session.counters(s: Session) -> Counters { s.counters.clone() }
 /// then hands over the alerts in the order they happened. Torrents only move while a task is in here,
 /// so call it in a loop.
 pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let out: Vec<Alert> = []
-    std.mem.swap(mut out, mut s.alerts)
-    out
+    let end = std.sys.Clock.now() + timeout
+    loop {
+        if !s.alerts.is_empty() { break }
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(end - now))? } catch { e => fail Error.native(Fault.system(e)) }
+        let woken = false
+        for e in s.ready { if e.token == WAKE { woken = true } }
+        if woken { break }
+    }
+    s.alerts.take()
 }
 
 test "a torrent is found by its hash until it is removed" {
     let h: InfoHash = .V1(Sha1Hash { bytes: [7; 20] })
-    let r = try Session.run(Config {}, |mut s| {
+    provide { std.sys.Poll.Live } {
+    let left = Session.run(Config {}, |mut s| {
         let a = s.add(AddTorrent { info_hash: .Some(h), save_path: "/tmp" })?
         assert !a.existed
         assert s.add(AddTorrent { info_hash: .Some(h), save_path: "/tmp" })?.existed
@@ -182,6 +307,49 @@ test "a torrent is found by its hash until it is removed" {
         s.remove(a.torrent, false)?
         assert s.find(h.best()) == .None
         s.torrents().len()
-    })
-    assert r == .Ok(0)
+    })?
+    assert left == 0
+    }
+}
+
+test "calls that need metadata say so until it is here" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
+        Session.run(Config {}, |mut s| {
+            let a = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp" })?.torrent
+            assert match (try s.layout(a)) { .Err(e) => e.kind == .NoMetadata, .Ok(_) => false }
+            assert match (try s.layout(TorrentId { number: 9 })) { .Err(e) => e.kind == .UnknownTorrent, .Ok(_) => false }
+            let b = s.add(btorrent.session.sample_params())?.torrent
+            assert s.layout(b)?.pieces() == 3
+            assert s.missing_pieces(b)? == MissingCounts { missing: 3, unavailable: 3 }
+            s.set_file_priorities(b, [Priority.SKIP])?
+            assert s.missing_pieces(b)?.missing == 2
+        })?
+    }
+}
+
+test "pausing twice says so once" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
+        Session.run(Config { settings: Settings { alert_mask: -1 } }, |mut s| {
+            let t = s.add(btorrent.session.sample_params())?.torrent
+            s.resume(t)?
+            s.pause(t)?
+            s.pause(t)?
+            let got = s.wait_alerts(0)?
+            assert got.len() == 3
+            assert got[0].name() == "add_torrent" && got[1].name() == "torrent_resumed" && got[2].name() == "torrent_paused"
+        })?
+    }
+}
+
+test "a waker ends a wait early" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
+        Session.run(Config {}, |mut s| {
+            let w = s.waker()
+            defer std.sys.Waker.release(move w)
+            w.wake()
+            let t0 = std.sys.Clock.now()
+            assert s.wait_alerts(20000000000)?.is_empty()
+            assert std.sys.Clock.now() - t0 < 5000000000
+        })?
+    }
 }
