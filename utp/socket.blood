@@ -168,6 +168,11 @@ struct Socket {
     probe: u16 = 0
 
     timeout: u64
+    /// When to send the first missing packet again if nothing gets acked until then, 0 for never.
+    nudge_at: u64 = 0
+    nudged: bool = false
+    /// When the newest packet that arrived was sent.
+    newest: u64 = 0
     last_step: u64
     next_cut: u64 = 0
     /// The congestion window in 65,536ths of a byte.
@@ -267,6 +272,58 @@ fn Socket.patience(s: Socket, c: Shared) -> u64 {
     let ms = std.num.max(c.options.min_timeout.to_i64(), s.round_trip.mean().to_i64() + s.round_trip.deviation().to_i64() * 2)
     if s.timeouts > 0 { ms += (1i64 << (s.timeouts - 1).to_i64()) * 1000 }
     std.num.min(ms, 60_000).to_u64() * MS
+}
+
+/// When `tick` has something to do for this socket.
+@inline
+fn Socket.due(s: Socket) -> u64 { if s.nudge_at == 0 { s.timeout } else { std.num.min(s.timeout, s.nudge_at) } }
+
+/// Starts waiting anew for the peer to ack something.
+@inline
+fn Socket.expect_ack(mut s: Socket, c: Shared, now: u64) {
+    if !c.options.quick_recovery || s.nudged || s.timeouts > 0 || s.sent.held == 0 || !(s.state is .Connected | .Closing) {
+        s.nudge_at = 0
+        return
+    }
+    let ms = std.num.max(20, s.round_trip.mean().to_i64() * 2 + s.round_trip.deviation().to_i64() * 2)
+    s.nudge_at = now + ms.to_u64() * MS
+}
+
+/// Acks stopped. Sends the first missing packet again, once, so that its ack tells how things are.
+fn Socket.nudge(mut s: Socket, mut c: Shared, now: u64, mut out: Output) {
+    s.nudge_at = 0
+    if s.sent.held == 0 || s.lost > 0 { return }
+    // The size of the path was not what this packet asked about in the end.
+    if s.probe == s.sent.first { s.probe = 0 }
+    s.nudged = s.resend(mut c, s.sent.first, true, now, mut out)
+}
+
+/// Marks what was sent well before a packet that has arrived since: packets that went again before, and all
+/// of them after a nudge was answered. They go again as the window allows.
+fn Socket.find_lost(mut s: Socket, mut c: Shared, now: u64) {
+    let all = s.nudged
+    s.nudged = false
+    if s.sent.held == 0 || (!all && !before(s.sent.first, s.fast_resend)) { return }
+    let slack = std.num.max(MS, std.num.max(0i32, s.round_trip.mean()).to_u64() * MS / 4)
+    let seq = s.sent.first
+    let any = false
+    for _ in 0..s.sent.span() {
+        if !all && !before(seq, s.fast_resend) { break }
+        if s.sent.at(seq) is .Some(p) && !p.lost && (all || p.sends > 1) && p.time + slack < s.newest && !(p.kind is .Fin) {
+            if s.probe == seq { s.probe = 0 }
+            p.lost = true
+            p.probe = false
+            s.in_flight -= p.size.to_i64()
+            s.lost += 1
+            let _ = s.sent.insert(seq, p)
+            any = true
+        }
+        seq = plus(seq, 1)
+    }
+    if !any { return }
+    s.lost_from = s.sent.first
+    c.count(LOSS)
+    s.cut(c, now)
 }
 
 /// What the peer may still send ahead of the owner.
@@ -452,6 +509,7 @@ fn Socket.send(mut s: Socket, mut c: Shared, ack: bool, fin: bool, now: u64, mut
         s.in_flight += size.to_i64()
         s.unsent -= size
         s.held = if s.held > size { s.held - size } else { 0 }
+        s.expect_ack(c, now)
     } else if fin {
         let _ = s.sent.insert(s.seq, p)
     }
@@ -521,6 +579,8 @@ fn Socket.arrived(mut s: Socket, seq: u16, p: Sent, now: u64) -> u32 {
         s.search_mtu()
     }
     s.move_acked()
+    // An ack that comes at once after a packet went again is for the first time it went.
+    if p.sends == 1 || now >= p.time + std.num.max(0i32, s.round_trip.mean()).to_u64() * MS / 2 { s.newest = std.num.max(s.newest, p.time) }
     let took: u32 = if now < p.time { 100_000 } else { std.num.min((now - p.time) / 1000, std.u32.MAX.to_u64()).to_u32() }
     s.round_trip.add((took / 1000).to_i32())
     took
@@ -610,7 +670,11 @@ fn Socket.read_sack(mut s: Socket, mut c: Shared, ack: u16, bits: [u8], now: u64
 /// Cuts the window for a lost packet, at most once for all that were out at the time.
 fn Socket.lose(mut s: Socket, mut c: Shared, seq: u16, now: u64) {
     c.count(LOSS)
-    if before(seq, plus(s.loss, 1)) || s.next_cut >= now { return }
+    if !before(seq, plus(s.loss, 1)) { s.cut(c, now) }
+}
+
+fn Socket.cut(mut s: Socket, c: Shared, now: u64) {
+    if s.next_cut >= now { return }
     s.next_cut = now + c.options.cut_interval * MS
     s.window = std.num.max(s.window * c.options.loss_multiplier / 100, s.mtu.to_i64() << 16)
     s.loss = s.seq
@@ -764,6 +828,7 @@ fn Socket.receive(mut s: Socket, mut c: Shared, h: Header, b: [u8], random: u16,
         if s.sent.held == 0 { s.duplicates = 0 }
     }
 
+    let progress = bytes > 0
     let at = HEADER
     let extension = h.extension
     while extension != 0 {
@@ -776,6 +841,8 @@ fn Socket.receive(mut s: Socket, mut c: Shared, h: Header, b: [u8], random: u16,
         if extension == SACK {
             let (took, more) = s.read_sack(mut c, h.ack, body, now, mut out)
             shortest = std.num.min(shortest, took)
+            // libtorrent counts only these when there is a selective ack.
+            progress = progress || more > 0
             bytes = more
         } else if extension == CLOSE_REASON && body.len() == 4 {
             s.peer_reason = std.bytes.load_u16_be(body, 2)
@@ -786,6 +853,10 @@ fn Socket.receive(mut s: Socket, mut c: Shared, h: Header, b: [u8], random: u16,
     let payload = b[at..]
     s.timeouts = 0
     s.timeout = now + s.patience(c)
+    if progress && c.options.quick_recovery {
+        s.find_lost(mut c, now)
+        s.expect_ack(c, now)
+    }
 
     if s.duplicates >= DUPLICATES && plus(s.acked, 1) == s.fast_resend {
         let lost = s.fast_resend
@@ -901,7 +972,11 @@ fn Socket.tell_end(mut s: Socket, mut out: Output) {
 // Time
 
 fn Socket.tick(mut s: Socket, mut c: Shared, now: u64, mut out: Output) {
-    if s.over() || s.state is .Idle || now <= s.timeout { return }
+    if s.over() || s.state is .Idle { return }
+    if s.nudge_at != 0 && now > s.nudge_at { s.nudge(mut c, now, mut out) }
+    if now <= s.timeout { return }
+    s.nudge_at = 0
+    s.nudged = false
     let next = plus(s.acked, 1)
     // Only the probe was out: it was too large, and nothing says the network is full.
     let too_large = s.probe != 0 && next == s.probe && minus(s.seq, 1) == s.probe
