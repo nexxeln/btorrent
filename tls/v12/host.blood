@@ -1,0 +1,189 @@
+/// The server's messages, for a peer of an SSL torrent that has no TLS 1.3. This side always asks for a
+/// certificate and takes no connection without one.
+namespace btorrent.tls.v12
+
+/// What a ClientHello settles, besides the suite.
+@derive(Copy)
+priv struct Greeting { random: [u8; 32], group: tls.Group, renegotiates: bool, names_points: bool }
+
+/// ClientCertificateType: rsa_sign and ecdsa_sign, which is Ed25519's too (RFC 8422 §5.5).
+priv const RSA_SIGN: u8 = 1
+priv const ECDSA_SIGN: u8 = 64
+
+/// Answers ClientHello with everything the server says before the client proves itself: ServerHello,
+/// Certificate, ServerKeyExchange, CertificateRequest and ServerHelloDone.
+priv fn welcome(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) fails { Broken } {
+    let hello: Greeting = read_client_hello(mut hs, msg)?
+    let scheme: tls.SigScheme = match hs.own {
+        .Some(own) => own.scheme(hs.schemes) ?? fail Broken { rule: Rule.NoCommonSignature }
+        .None => fail Broken { rule: Rule.NoCommonSignature }
+    }
+    hs.client_random = hello.random
+    hs.group = hello.group
+    hs.extended = true
+    let flight: u64 = hs.transcript.len()
+    push_server_hello(hs.server_random, hs.suite, hello, mut hs.transcript)
+    push_certificate(hs.own, mut hs.transcript)
+    push_server_key(mut hs, scheme)?
+    push_request(mut hs.transcript)
+    hs.transcript.push_bytes([SERVER_HELLO_DONE, 0, 0, 0])
+    push_flight(hs.transcript.view_range(flight, hs.transcript.len()), mut tx)
+}
+
+/// Reads a ClientHello (§7.4.1.2) and picks the suite, the curve and the signatures from it.
+priv fn read_client_hello(mut hs: Handshake, msg: Vec<u8>) -> Greeting fails { Broken } {
+    let f = fields_of(msg)
+    // Newer versions than this one are named in an extension, which `btorrent.tls` has read.
+    if fields_u16(msg, mut f)? < TLS12 { fail Broken { rule: Rule.BadVersion } }
+    let random: [u8; 32] = tls.array32(fields_bytes(msg, fields_take(mut f, 32)?))
+    if fields_len(fields_vec(msg, mut f, 1)?) > 32 { fail Broken { rule: Rule.Decode } }
+    let suites: Vec<u16> = codes_of(msg, fields_vec(msg, mut f, 2)?)?
+    if !lists(fields_bytes(msg, fields_vec(msg, mut f, 1)?), 0) { fail Broken { rule: Rule.Compression } }
+    if fields_len(f) == 0 { fail Broken { rule: Rule.NoExtendedSecret } }
+    let exts: Fields = fields_vec(msg, mut f, 2)?
+    fields_done(f)?
+    // A client that only asks for this version because a newer one failed (RFC 7507 §3).
+    if suites.contains(FALLBACK_SCSV) { fail Broken { rule: Rule.Downgrade } }
+    let extended: bool = false
+    let renegotiates: bool = suites.contains(RENEGOTIATION_SCSV)
+    let names_points: bool = false
+    let groups: Vec<u16> = [tls.Group.Secp256r1.code()]
+    let schemes: Vec<u16> = []
+    let seen: Vec<u16> = []
+    while fields_len(exts) > 0 {
+        let ext: u16 = fields_u16(msg, mut exts)?
+        let body: Fields = fields_vec(msg, mut exts, 2)?
+        if seen.contains(ext) || seen.len() == MAX_EXTENSIONS { fail Broken { rule: Rule.BadExtension } }
+        seen.push(ext)
+        match ext {
+            EXT_EXTENDED_MASTER_SECRET => {
+                fields_done(body)?
+                extended = true
+            }
+            EXT_RENEGOTIATION => {
+                if !std.slice.eq(fields_bytes(msg, body), [0]) { fail Broken { rule: Rule.BadExtension } }
+                renegotiates = true
+            }
+            EXT_POINT_FORMATS => {
+                if !lists_uncompressed(fields_bytes(msg, body)) { fail Broken { rule: Rule.BadExtension } }
+                names_points = true
+            }
+            EXT_GROUPS => { groups = list_of(msg, body)? }
+            EXT_SCHEMES => { schemes = list_of(msg, body)? }
+            _ => {}
+        }
+    }
+    // Both ends prove themselves here, so the keys have to be bound to the handshake (RFC 7627 §5.4).
+    if !extended { fail Broken { rule: Rule.NoExtendedSecret } }
+    let auth: Auth = if hs.own is .Some(own) && own.is_rsa() { .Rsa } else { .Ecdsa }
+    let suite: Option<Suite> = .None
+    for row in SUITE_ROWS { if suite is .None && row.auth == auth && suites.contains(row.code) { suite = .Some(row.suite) } }
+    let group: Option<tls.Group> = .None
+    for g in GROUPS { if group is .None && groups.contains(g.code()) { group = .Some(g) } }
+    hs.suite = suite ?? fail Broken { rule: Rule.NoCommonSuite }
+    hs.schemes = schemes
+    Greeting { random, group: group ?? fail Broken { rule: Rule.NoCommonGroup }, renegotiates, names_points }
+}
+
+priv fn lists(all: [u8], one: u8) -> bool {
+    for x in all { if x == one { return true } }
+    false
+}
+
+/// The 16-bit codes in `f`.
+priv fn codes_of(msg: [u8], f: Fields) -> Vec<u16> fails { Broken } {
+    let c: Fields = f
+    if fields_len(c) == 0 || fields_len(c) % 2 != 0 { fail Broken { rule: Rule.Decode } }
+    let out: Vec<u16> = []
+    while fields_len(c) > 0 { out.push(fields_u16(msg, mut c)?) }
+    out
+}
+
+/// The codes of an extension that is one list of them.
+priv fn list_of(msg: [u8], body: Fields) -> Vec<u16> fails { Broken } {
+    let f: Fields = body
+    let list: Fields = fields_vec(msg, mut f, 2)?
+    fields_done(f)?
+    codes_of(msg, list)?
+}
+
+/// Appends ServerHello (§7.4.1.3). It answers only what the client brought up, and gives the session no
+/// number, since none is ever resumed.
+priv fn push_server_hello(random: [u8; 32], suite: Suite, hello: Greeting, mut out: std.bytes.Bytes) {
+    out.push_byte(SERVER_HELLO)
+    let body: u64 = open_len(mut out, 3)
+    out.push_u16_be(TLS12)
+    out.push_bytes(random)
+    out.push_byte(0)
+    out.push_u16_be(suite.code())
+    out.push_byte(0)
+    let exts: u64 = open_len(mut out, 2)
+    let secret: u64 = open_ext(mut out, EXT_EXTENDED_MASTER_SECRET)
+    close_len(mut out, secret, 2)
+    if hello.renegotiates {
+        let ext: u64 = open_ext(mut out, EXT_RENEGOTIATION)
+        out.push_byte(0)
+        close_len(mut out, ext, 2)
+    }
+    if hello.names_points {
+        let ext: u64 = open_ext(mut out, EXT_POINT_FORMATS)
+        out.push_bytes([1, 0])
+        close_len(mut out, ext, 2)
+    }
+    close_len(mut out, exts, 2)
+    close_len(mut out, body, 3)
+}
+
+/// Appends ServerKeyExchange (RFC 8422 §5.4): this side's public value, signed together with both
+/// random values.
+priv fn push_server_key(mut hs: Handshake, scheme: tls.SigScheme) fails { Broken } {
+    let params = std.bytes.Bytes.new()
+    params.push_byte(3)
+    params.push_u16_be(hs.group.code())
+    let point: u64 = open_len(mut params, 1)
+    push_share(hs.seed, "", hs.group, mut params)
+    close_len(mut params, point, 1)
+    let signed: Vec<u8> = []
+    signed.push_bytes(hs.client_random)
+    signed.push_bytes(hs.server_random)
+    signed.push_bytes(params)
+    hs.transcript.push_byte(SERVER_KEY_EXCHANGE)
+    let body: u64 = open_len(mut hs.transcript, 3)
+    hs.transcript.push_bytes(params)
+    push_signed(hs.own, scheme, signed, draw(hs.seed, "signature"), mut hs.transcript)?
+    close_len(mut hs.transcript, body, 3)
+}
+
+/// Appends CertificateRequest (§7.4.4), for a certificate of any kind and issuer.
+priv fn push_request(mut out: std.bytes.Bytes) {
+    out.push_byte(CERTIFICATE_REQUEST)
+    let body: u64 = open_len(mut out, 3)
+    out.push_bytes([2, ECDSA_SIGN, RSA_SIGN])
+    let schemes: u64 = open_len(mut out, 2)
+    for code in scheme_codes() { out.push_u16_be(code) }
+    close_len(mut out, schemes, 2)
+    out.push_u16_be(0)
+    close_len(mut out, body, 3)
+}
+
+/// Takes the client's public value, which settles the keys.
+priv fn take_share(mut hs: Handshake, msg: Vec<u8>) fails { Broken } {
+    let f = fields_of(msg)
+    let point: Fields = fields_vec(msg, mut f, 1)?
+    fields_done(f)?
+    hs.point = fields_bytes(msg, point).to_vec()
+    make_keys(mut hs)?
+}
+
+/// Checks that the client holds the key of the certificate it showed (§7.4.8). It signs every message
+/// before this one, which is the last in the transcript.
+priv fn take_verify(mut hs: Handshake, msg: Vec<u8>) fails { Broken } {
+    let f = fields_of(msg)
+    let scheme: u16 = fields_u16(msg, mut f)?
+    let sig: Fields = fields_vec(msg, mut f, 2)?
+    fields_done(f)?
+    let .Some(leaf) = hs.leaf else { fail Broken { rule: Rule.UnexpectedMessage } }
+    let before: u64 = hs.transcript.len() - msg.len() - 4
+    verify_signed(scheme, leaf.key, leaf.der, hs.transcript.view_range(0, before), fields_bytes(msg, sig))?
+    hs.scheme = scheme
+}

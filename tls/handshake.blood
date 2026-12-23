@@ -1,8 +1,8 @@
 /// The TLS 1.3 handshake (RFC 8446 §4), with a web server or between the peers of an SSL torrent.
 /// Peers both show a certificate. Nobody gets any data before the other side has been checked.
 ///
-/// With a web server it goes on in `btorrent.tls.v12` when the server takes no more than TLS 1.2. One
-/// hello offers both, so nobody on the way can talk a server that has 1.3 down unseen.
+/// It goes on in `btorrent.tls.v12` when the other side takes no more than TLS 1.2. One hello offers
+/// both, so nobody on the way can talk a side that has 1.3 down unseen.
 ///
 /// Like every module here it does no IO: `step` takes the bytes that arrived and appends the bytes
 /// to send.
@@ -41,8 +41,10 @@ pub struct Handshake {
     /// The web server's Certificate message, until `check` has judged it.
     priv chain: Vec<u8>
     priv verdict: Option<Reason>
-    /// The rest of the handshake, with a web server that chose TLS 1.2.
+    /// The rest of the handshake, with another side that has no TLS 1.3.
     priv old: Option<btorrent.tls.v12.Handshake>
+    /// Whether a client asked for TLS 1.2, before the torrent is known.
+    priv older: bool
     /// The torrent. A server learns which from the client.
     priv club: Option<Club>
     /// What this side shows.
@@ -92,7 +94,7 @@ pub enum Progress {
 
 priv fn handshake_new(client: bool, wait: Wait, sni: str, seed: [u8; 32], now: i64) -> Handshake {
     Handshake {
-        guard: tls.WipeGuard.new(), client, web: .None, chain: [], verdict: .None, old: .None, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
+        guard: tls.WipeGuard.new(), client, web: .None, chain: [], verdict: .None, old: .None, older: false, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
         suite: .Aes128GcmSha256, group: .X25519, retried: false, cookie: []
         messages: std.bytes.Bytes.new(), secrets: no_secrets()
         read: blank_half(), write: blank_half(), protected: false, sealing: false
@@ -105,7 +107,7 @@ priv fn handshake_new(client: bool, wait: Wait, sni: str, seed: [u8; 32], now: i
 /// finds the torrent. `own` is what this side shows; without it, no peer lets this side in. `seed` must be 32 fresh random bytes and `now` is in Unix seconds.
 pub fn Handshake.connect(club: Club, move own: Option<Identity>, sni: str, seed: [u8; 32], now: i64) -> Handshake {
     let hs = handshake_new(true, .Start, sni, seed, now)
-    hs.session = btorrent.tls.v12.draw(seed, "session").to_vec()
+    hs.session = btorrent.tls.v12.draw(seed, "session id").to_vec()
     hs.admit(club, move own)
     hs
 }
@@ -125,8 +127,7 @@ pub fn Handshake.web(host: str, seed: [u8; 32], now: i64) -> Handshake fails { b
     hs
 }
 
-/// Shows a web server `own` if it asks for a certificate. Call it before the first `step`. A server that
-/// chose TLS 1.2 is told that there is none.
+/// Shows a web server `own` if it asks for a certificate. Call it before the first `step`.
 pub fn Handshake.show(mut hs: Handshake, move own: Identity) { wipe_identity(std.mem.replace<Option<Identity>>(mut hs.own, .Some(own))) }
 
 /// Answers `Progress.Check`: the server's certificates have to lead to one of `roots`, be valid now and
@@ -212,16 +213,44 @@ priv fn put_old(mut hs: Handshake, move next: btorrent.tls.v12.Handshake) {
     if std.mem.replace<Option<btorrent.tls.v12.Handshake>>(mut hs.old, .Some(next)) is .Some(last) { let _ = last.abort() }
 }
 
-/// `step` for a server that chose TLS 1.2.
+/// `step` with another side that has no TLS 1.3.
 priv fn step_old(move hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Broken } {
     let .Some(old) = std.mem.replace<Option<btorrent.tls.v12.Handshake>>(mut hs.old, .None) else { hs.abort(); fail unexpected() }
     let went: Result<btorrent.tls.v12.Progress, btorrent.tls.v12.Error> = try { old.step(mut rx, mut tx)? }
     match went {
         .Ok(btorrent.tls.v12.Progress.NeedMore { hs: next }) => { put_old(mut hs, move next); Progress.More { hs } }
-        .Ok(btorrent.tls.v12.Progress.Trust { hs: next }) => { put_old(mut hs, move next); Progress.Check { hs } }
+        .Ok(btorrent.tls.v12.Progress.Trust { hs: next }) => {
+            if hs.web is .Some(_) {
+                put_old(mut hs, move next)
+                return Progress.Check { hs }
+            }
+            next.settle(judge_old(hs, next.shown()))
+            put_old(mut hs, move next)
+            step_old(move hs, mut rx, mut tx)?
+        }
         .Ok(btorrent.tls.v12.Progress.Established { session, .. }) => { hs.abort(); Progress.Done { conn: conn_old(move session) } }
         .Err(error) => { hs.abort(); fail Broken { reason: reason_of(error) } }
     }
+}
+
+/// Whether a peer's certificates let it into the torrent.
+priv fn judge_old(hs: Handshake, certs: Vec<Vec<u8>>) -> Result<(Vec<u8>, tls.PublicKey), btorrent.tls.v12.Error> {
+    let .Some(club) = hs.club else { return .Err(btorrent.tls.v12.Error.NoCertificate) }
+    let went: Result<Member, Broken> = try { club_admit(club, certs, if hs.client { .Server } else { .Client }, hs.now)? }
+    match went {
+        .Ok(Member { der, key }) => .Ok((der.clone(), key))
+        .Err(Broken { reason: .Cert { fault, depth } }) => .Err(btorrent.tls.v12.Error.Cert { fault, depth })
+        .Err(_) => .Err(btorrent.tls.v12.Error.NoCertificate)
+    }
+}
+
+priv fn unix_time(seconds: i64) -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1000000000 } }
+
+/// Goes on in TLS 1.2, as the server of a peer that has nothing newer.
+priv fn host_old(mut hs: Handshake) fails { Broken } {
+    // Every suite of TLS 1.2 needs a certificate, so without one there is no suite.
+    let .Some(own) = std.mem.replace<Option<Identity>>(mut hs.own, .None) else { fail Broken.rule(.NoCommonSuite) }
+    put_old(mut hs, btorrent.tls.v12.Handshake.host(move own, hs.seed, unix_time(hs.now), hs.messages))
 }
 
 priv fn answer(mut hs: Handshake, why: Reason, mut tx: std.bytes.Bytes) {
@@ -249,6 +278,10 @@ priv fn drive(mut hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Byte
     }
     if hs.wait == .Choice {
         if hs.club is .None { return .Asked }
+        if hs.older {
+            host_old(mut hs)?
+            return .Older
+        }
         host_flight(mut hs, mut tx)?
     }
     if hs.wait == .Trust {
@@ -336,12 +369,12 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
     match hs.wait {
         .ServerHello => {
             if kind != SERVER_HELLO { fail unexpected() }
-            if hs.web is .Some(name) && !hs.retried && !names_version(msg, body)? {
-                let config = btorrent.tls.v12.Config { server_name: name.clone() }
+            if !hs.retried && !names_version(msg, body)? {
+                let config = btorrent.tls.v12.Config { server_name: asked_name(hs) }
                 let arrived: Vec<u8> = msg.clone()
                 arrived.push_bytes(hs.inbox)
                 hs.inbox.clear()
-                put_old(mut hs, btorrent.tls.v12.Handshake.follow(config, hs.seed, std.time.Timestamp { ns: hs.now * 1000000000 }, hs.messages, arrived))
+                put_old(mut hs, btorrent.tls.v12.Handshake.follow(config, std.mem.replace<Option<Identity>>(mut hs.own, .None), hs.web is .None, hs.seed, unix_time(hs.now), hs.messages, arrived))
                 return .Some(.Older)
             }
             take_server_hello(mut hs, msg, body, mut tx)?
@@ -383,6 +416,10 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
             if take_client_hello(mut hs, msg, body, mut tx)? {
                 hs.wait = .Choice
                 if hs.club is .None { return .Some(.Asked) }
+                if hs.older {
+                    host_old(mut hs)?
+                    return .Some(.Older)
+                }
                 host_flight(mut hs, mut tx)?
             }
         }
@@ -418,54 +455,19 @@ priv fn push_messages(mut hs: Handshake, messages: [u8], version: u16, mut tx: s
     }
 }
 
+/// The name a client's hello has: the web server's, or the hash of the torrent in hex.
+priv fn asked_name(hs: Handshake) -> tls.ServerName {
+    if hs.web is .Some(name) { return name.clone() }
+    // No address is ever sent, so this one stands for no name.
+    if hs.sni.is_empty() { tls.ServerName.Ip4 { addr: 0 } } else { tls.ServerName.Dns { name: hs.sni.clone() } }
+}
+
 priv fn push_client_hello(mut hs: Handshake, mut tx: std.bytes.Bytes) {
     let out = std.bytes.Bytes.new()
     // The first record names the version old equipment expects (§5.1).
     let version: u16 = if hs.retried { TLS12 } else { 0x0301 }
-    if hs.web is .Some(name) {
-        let config = btorrent.tls.v12.Config { server_name: name.clone() }
-        btorrent.tls.v12.push_hello(config, btorrent.tls.v12.draw(hs.seed, "client random"), tls.array32(hs.session), hs.seed, hs.group, hs.cookie, mut out)
-        return push_messages(mut hs, out, version, mut tx)
-    }
-    out.push_byte(CLIENT_HELLO)
-    let body: u64 = open_len(mut out, 3)
-    out.push_u16_be(TLS12)
-    out.push_bytes(btorrent.tls.v12.draw(hs.seed, "client random"))
-    out.push_byte(32)
-    out.push_bytes(hs.session)
-    let suites: u64 = open_len(mut out, 2)
-    for s in tls.SUITES { out.push_u16_be(s.code()) }
-    close_len(mut out, suites, 2)
-    out.push_byte(1)
-    out.push_byte(0)
-    let exts: u64 = open_len(mut out, 2)
-    if !hs.sni.is_empty() {
-        let name: u64 = open_ext(mut out, EXT_SERVER_NAME)
-        let names: u64 = open_len(mut out, 2)
-        out.push_byte(0)
-        let host: u64 = open_len(mut out, 2)
-        out.push_str(hs.sni)
-        close_len(mut out, host, 2)
-        close_len(mut out, names, 2)
-        close_len(mut out, name, 2)
-    }
-    push_codes(mut out, EXT_GROUPS, 2, [g.code() for g in GROUPS])
-    push_codes(mut out, EXT_SCHEMES, 2, offered_schemes())
-    push_codes(mut out, EXT_VERSIONS, 1, [TLS13])
-    if !hs.cookie.is_empty() {
-        let ext: u64 = open_ext(mut out, EXT_COOKIE)
-        let cookie: u64 = open_len(mut out, 2)
-        out.push_bytes(hs.cookie)
-        close_len(mut out, cookie, 2)
-        close_len(mut out, ext, 2)
-    }
-    let shares: u64 = open_ext(mut out, EXT_KEY_SHARE)
-    let entries: u64 = open_len(mut out, 2)
-    push_share_entry(hs.seed, hs.group, mut out)
-    close_len(mut out, entries, 2)
-    close_len(mut out, shares, 2)
-    close_len(mut out, exts, 2)
-    close_len(mut out, body, 3)
+    let config = btorrent.tls.v12.Config { server_name: asked_name(hs) }
+    btorrent.tls.v12.push_hello(config, btorrent.tls.v12.draw(hs.seed, "client random"), tls.array32(hs.session), hs.seed, hs.group, hs.cookie, mut out)
     push_messages(mut hs, out, version, mut tx)
 }
 
@@ -689,28 +691,14 @@ priv fn push_certificate(own: Option<Identity>, mut out: std.bytes.Bytes) {
     close_len(mut out, body, 3)
 }
 
-/// The scheme `key` signs with, among those the other side can check.
-priv fn choose_scheme(key: tls.ServerKey, theirs: Vec<u16>) -> tls.SigScheme fails { Broken } {
-    let own: Vec<tls.SigScheme> = match key.kind() {
-        tls.ServerKeyKind.Rsa => [.RsaPssRsaeSha256, .RsaPssRsaeSha384, .RsaPssRsaeSha512]
-        tls.ServerKeyKind.P256 => [.EcdsaP256Sha256]
-        tls.ServerKeyKind.P384 => [.EcdsaP384Sha384]
-        tls.ServerKeyKind.Ed25519 => [.Ed25519]
-    }
-    for s in own { if theirs.contains(s.code()) { return s } }
-    fail Broken.rule(.NoCommonSignature)
-}
-
 /// Appends a CertificateVerify over every message before it.
 priv fn push_verify(hs: Handshake, signer: End, mut out: std.bytes.Bytes) fails { Broken } {
     let hash: tls.HashAlg = hs.suite.hash()
     let .Some(own) = hs.own else { fail Broken { reason: .NoCertificate } }
     let signed: Result<Vec<u8>, Broken> = try {
-        let scheme: tls.SigScheme = choose_scheme(own.key, hs.schemes)?
+        let scheme: tls.SigScheme = own.scheme(hs.schemes) ?? fail Broken.rule(.NoCommonSignature)
         let digest: [u8; 48] = digest_of(hash, hs.messages)
-        let sig: Vec<u8> = try { own.key.sign_scheme(scheme, verify_input(signer, digest[0..hash.len()]), btorrent.tls.v12.draw(hs.seed, "signature"))? } catch {
-            tls.BadSignature {} => fail Broken.rule(.InternalError)
-        }
+        let sig: Vec<u8> = own.sign(scheme, verify_input(signer, digest[0..hash.len()]), btorrent.tls.v12.draw(hs.seed, "signature")) ?? fail Broken.rule(.InternalError)
         let body = std.bytes.Bytes.new()
         body.push_u16_be(scheme.code())
         body.push_u16_be(sig.len().to_u16())
@@ -756,7 +744,7 @@ priv fn member_flight(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken
     tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut tx)
     if hs.asked {
         // A web server that can't check our key gets no certificate, and may do without.
-        let checks: bool = if hs.own is .Some(own) { (try choose_scheme(own.key, hs.schemes)) is .Ok(_) } else { true }
+        let checks: bool = if hs.own is .Some(own) { own.scheme(hs.schemes) is .Some(_) } else { true }
         if hs.web is .Some(_) && !checks { wipe_identity(std.mem.replace<Option<Identity>>(mut hs.own, .None)) }
         push_proof(mut hs, .Client, hs.secrets.client, mut tx)?
     } else {
@@ -765,22 +753,35 @@ priv fn member_flight(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken
 }
 
 /// Reads a ClientHello. `false` means the client was asked for another key share and will send a
-/// second one.
+/// second one. Of a hello without TLS 1.3 only the name is read here, and the rest by
+/// `btorrent.tls.v12`.
 priv fn take_client_hello(mut hs: Handshake, msg: Vec<u8>, body: Cut, mut tx: std.bytes.Bytes) -> bool fails { Broken } {
     let c: Cut = body
-    let _ = c.u16(msg)?
+    let version: u16 = c.u16(msg)?
     let _ = c.take(32)?
     let session: [u8] = c.vec(msg, 1)?.bytes(msg)
     if session.len > 32 { fail decode() }
     let suites: Cut = c.vec(msg, 2)?
     let compression: Cut = c.vec(msg, 1)?
     if compression.len() == 0 { fail decode() }
-    // A client without extensions speaks TLS 1.2 at most.
+    // A client without extensions can't name the torrent, nor speak anything newer than TLS 1.2.
     if c.len() == 0 { fail Broken.rule(.VersionDowngrade) }
     let exts: Vec<Extension> = read_extensions(msg, mut c)?
     c.finish()?
-    let .Some(versions) = find_extension(exts, EXT_VERSIONS) else { fail Broken.rule(.VersionDowngrade) }
-    if !read_codes(msg, versions, 1)?.contains(TLS13) { fail Broken.rule(.VersionDowngrade) }
+    hs.sni = match find_extension(exts, EXT_SERVER_NAME) {
+        .Some(ext) => read_host(msg, ext)?
+        .None => ""
+    }
+    let versions: Vec<u16> = match find_extension(exts, EXT_VERSIONS) {
+        .Some(ext) => read_codes(msg, ext, 1)?
+        .None => if version >= TLS12 { [TLS12] } else { [] }
+    }
+    if !versions.contains(TLS13) {
+        if hs.retried || !versions.contains(TLS12) { fail Broken.rule(.VersionDowngrade) }
+        hs.older = true
+        hs.messages.push_bytes(msg)
+        return true
+    }
     let suite: Option<tls.CipherSuite> = .None
     if suites.len() % 2 != 0 { fail decode() }
     while suites.len() > 0 {
@@ -792,10 +793,6 @@ priv fn take_client_hello(mut hs: Handshake, msg: Vec<u8>, body: Cut, mut tx: st
     hs.suite = chosen
     hs.schemes = read_codes(msg, find_extension(exts, EXT_SCHEMES) ?? fail Broken.rule(.MissingExtension), 2)?
     hs.session = session.to_vec()
-    hs.sni = match find_extension(exts, EXT_SERVER_NAME) {
-        .Some(ext) => read_host(msg, ext)?
-        .None => ""
-    }
     let groups: Vec<u16> = read_codes(msg, find_extension(exts, EXT_GROUPS) ?? fail Broken.rule(.MissingExtension), 2)?
     let shares: Cut = find_extension(exts, EXT_KEY_SHARE) ?? fail Broken.rule(.MissingExtension)
     let entries: Cut = shares.vec(msg, 2)?

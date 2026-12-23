@@ -18,9 +18,9 @@ pub struct Peer {
     pub scheme: u16
     /// The protocol the server chose among `Config.alpn`, when it chose one.
     pub alpn: Option<str>
-    /// Whether the keys are bound to the whole handshake (RFC 7627). A server without it is let in:
-    /// what the binding prevents needs resumption, renegotiation or a client certificate, and this
-    /// client has none of them.
+    /// Whether the keys are bound to the whole handshake (RFC 7627). A web server without it is let
+    /// in, but shown no certificate: what the binding prevents needs one, resumption or renegotiation.
+    /// Peers have to have it.
     pub extended_master_secret: bool
     /// Certificates in the validated path, the server's own to the one an anchor signed.
     pub chain_len: u8
@@ -30,27 +30,35 @@ pub struct Peer {
 
 /// The message a handshake waits for.
 @derive(Eq, Copy)
-priv enum Wait { ServerHello, Certificate, Trust, ServerKeyExchange, RequestOrDone, Done, ChangeCipherSpec, Finished, Over }
+priv enum Wait { ClientHello, ServerHello, Certificate, Trust, ServerKeyExchange, RequestOrDone, Done, ClientKeyExchange, CertificateVerify, ChangeCipherSpec, Finished, Over }
 
 priv fn Wait.phase(w: Wait) -> Phase {
     match w {
+        .ClientHello => Phase.ClientHello
         .ServerHello => Phase.ServerHello
         .Certificate | .Trust => Phase.Certificate
         .ServerKeyExchange => Phase.ServerKeyExchange
         .RequestOrDone | .Done => Phase.ServerHelloDone
+        .ClientKeyExchange => Phase.ClientKeyExchange
+        .CertificateVerify => Phase.CertificateVerify
         .ChangeCipherSpec => Phase.ChangeCipherSpec
         .Finished => Phase.Finished
         .Over => Phase.Connected
     }
 }
 
-/// The server's certificate, once its path has verified: what is left of it is its key.
+/// The other side's certificate, once its path has verified: what is left of it is its key.
 priv struct Leaf { priv der: Vec<u8>, priv key: tls.PublicKey, priv not_after: i64, priv chain_len: u8 }
 
 /// A handshake in progress. It ends in `step` answering `Established`, in a `step` that fails, or in
 /// `abort`. Linear through its guard, so its secrets cannot be left behind.
 pub struct Handshake {
     priv guard: tls.WipeGuard
+    priv client: bool
+    /// Whether both ends are peers of an SSL torrent, who both have to show a certificate.
+    priv peers: bool
+    /// What this side shows, if the other asks.
+    priv own: Option<btorrent.tls.Identity>
     priv cfg: Config
     /// The time certificates are judged at.
     priv now: std.time.Timestamp
@@ -65,25 +73,27 @@ pub struct Handshake {
     priv extended: bool
     /// Index into `cfg.alpn`.
     priv alpn: Option<u64>
-    /// The certificates the server showed, until `check` has judged them.
+    /// The certificates the other side showed, until `check` or `settle` has judged them.
     priv chain: Vec<u8>
-    /// Why `check` refused them.
+    /// Why they were refused.
     priv refused: Option<Error>
     priv leaf: Option<Leaf>
     priv group: tls.Group
     priv scheme: u16
-    /// The server's public value, which its certificate's key signed.
+    /// The other side's public value.
     priv point: Vec<u8>
-    /// Whether the server asked for a certificate, which gets it an empty list.
+    /// Whether the server asked for a certificate.
     priv asked: bool
+    /// The schemes the other side can check, for this side's signature.
+    priv schemes: Vec<u16>
     /// Every handshake message so far, both ways, as sent.
     priv transcript: std.bytes.Bytes
     priv master: [u8; 48]
     /// Blank, and so of no use, until `keyed`.
     priv keys: Keys
-    /// Whether the client has changed to its keys.
+    /// Whether this side has changed to its keys.
     priv keyed: bool
-    /// Whether the server has changed to its keys.
+    /// Whether the other side has changed to its keys.
     priv protected: bool
     /// Handshake content that is not yet a whole message.
     priv inbox: std.bytes.Bytes
@@ -95,9 +105,10 @@ pub struct Handshake {
 pub enum Progress {
     /// Send what `step` appended to `tx`, read more into `rx`, and step again.
     NeedMore { hs: Handshake }
-    /// The server showed its certificates. Judge them with `check`, and step again right after.
+    /// The other side showed its certificates. Judge them with `check` or `settle`, and step again
+    /// right after.
     Trust { hs: Handshake }
-    /// Both sides finished, and the server proved to be `Config.server_name`.
+    /// Both sides finished, and the other one proved to hold the certificate that was let in.
     Established { session: Session, peer: Peer }
 }
 
@@ -114,18 +125,44 @@ priv const UNRECOGNIZED_NAME: u8 = 112
 /// Goes on with a handshake whose ClientHello is sent, once the server chose this version. `hello` is
 /// that message as sent, and `arrived` the handshake messages that came since, ServerHello first.
 /// `seed` is what the hello's random bytes were drawn from, and `now` the time certificates are judged
-/// at. Step right after.
-pub fn Handshake.follow(config: Config, seed: [u8; 32], now: std.time.Timestamp, hello: [u8], arrived: [u8]) -> Handshake
-    requires hello.len >= 71 {
-    let hs = Handshake {
+/// at. `own` is shown to a server that asks for a certificate, and `peers` says that both ends are
+/// peers of an SSL torrent. Step right after.
+pub fn Handshake.follow(config: Config, move own: Option<btorrent.tls.Identity>, peers: bool, seed: [u8; 32], now: std.time.Timestamp, hello: [u8], arrived: [u8]) -> Handshake {
+    let hs = fresh(true, peers, config, move own, seed, now)
+    if hello.len >= 71 {
+        hs.client_random = tls.array32(hello[6..38])
+        hs.session = tls.array32(hello[39..71])
+    }
+    hs.transcript.push_bytes(hello)
+    hs.inbox.push_bytes(arrived)
+    hs
+}
+
+/// Answers a peer of an SSL torrent whose `hello`, the whole message, offers nothing newer than this
+/// version. The rest is as for `follow`.
+pub fn Handshake.host(move own: btorrent.tls.Identity, seed: [u8; 32], now: std.time.Timestamp, hello: [u8]) -> Handshake {
+    let hs = fresh(false, true, Config { server_name: tls.ServerName.Dns { name: "" } }, .Some(own), seed, now)
+    hs.server_random = draw(seed, "server random")
+    // This side has TLS 1.3, and says so to a client that was made to ask for less (RFC 8446 §4.1.3).
+    let _ = std.slice.copy_bytes(mut hs.server_random[24..31], DOWNGRADE)
+    hs.server_random[31] = 1
+    hs.inbox.push_bytes(hello)
+    hs
+}
+
+priv fn fresh(client: bool, peers: bool, config: Config, move own: Option<btorrent.tls.Identity>, seed: [u8; 32], now: std.time.Timestamp) -> Handshake {
+    Handshake {
         guard: tls.WipeGuard.new()
+        client
+        peers
+        own
         cfg: config.clone()
         now
         seed
-        wait: .ServerHello
-        client_random: tls.array32(hello[6..38])
+        wait: if client { .ServerHello } else { .ClientHello }
+        client_random: [0; 32]
         server_random: [0; 32]
-        session: tls.array32(hello[39..71])
+        session: [0; 32]
         suite: .EcdsaAes128Gcm
         extended: false
         alpn: .None
@@ -136,6 +173,7 @@ pub fn Handshake.follow(config: Config, seed: [u8; 32], now: std.time.Timestamp,
         scheme: 0
         point: []
         asked: false
+        schemes: []
         transcript: std.bytes.Bytes.new()
         master: [0; 48]
         keys: keys_blank()
@@ -144,9 +182,6 @@ pub fn Handshake.follow(config: Config, seed: [u8; 32], now: std.time.Timestamp,
         inbox: std.bytes.Bytes.new()
         warnings: 0
     }
-    hs.transcript.push_bytes(hello)
-    hs.inbox.push_bytes(arrived)
-    hs
 }
 
 /// Answers `Progress.Trust`: the server's certificates have to lead to one of `roots`, be valid now and
@@ -158,6 +193,26 @@ pub fn Handshake.check(mut hs: Handshake, roots: tls.TrustStore) {
         .Ok(leaf) => { hs.leaf = .Some(leaf.clone()) }
         .Err(Stop.Broke { rule }) => { hs.refused = .Some(Error.Protocol { rule, at: .Certificate }) }
         .Err(Stop.Failed { error }) => { hs.refused = .Some(error) }
+    }
+}
+
+/// The certificates the other side showed, its own first, for a caller that judges them itself.
+pub fn Handshake.shown(hs: Handshake) -> Vec<Vec<u8>> {
+    let spans: Vec<std.bytes.Span> = read_certificates(hs.chain) ?? []
+    [hs.chain.view_of()[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec() for s in spans]
+}
+
+/// Answers `Progress.Trust` with the caller's judgement: the other side's certificate and its key, or
+/// why it is refused. Step again right after.
+pub fn Handshake.settle(mut hs: Handshake, judged: Result<(Vec<u8>, tls.PublicKey), Error>) {
+    if hs.wait != .Trust { return }
+    match judged {
+        .Ok((der, key)) => {
+            if hs.client && !auth_takes(hs.suite.auth(), key) {
+                hs.refused = .Some(Error.Protocol { rule: Rule.BadCertificateKey, at: .Certificate })
+            } else { hs.leaf = .Some(Leaf { der: der.clone(), key, not_after: 0, chain_len: 0 }) }
+        }
+        .Err(error) => { hs.refused = .Some(error) }
     }
 }
 
@@ -179,7 +234,8 @@ pub fn Handshake.abort(move hs: Handshake) -> Phase {
 }
 
 priv fn Handshake.disarm(move hs: Handshake) {
-    let Handshake { guard, keys, .. } = hs
+    let Handshake { guard, keys, own, .. } = hs
+    btorrent.tls.wipe_identity(move own)
     keys_wipe(move keys)
     tls.internal.disarm_wipe_guard(move guard)
 }
@@ -188,14 +244,13 @@ priv fn Handshake.disarm(move hs: Handshake) {
 @derive(Copy)
 priv enum Drove { More, Trust, Finished }
 
-/// Takes the handshake as far as `rx` allows, consuming every whole record. What the client must
+/// Takes the handshake as far as `rx` allows, consuming every whole record. What this side must
 /// send is appended to `tx`: send it after every call, also a failed one, whose last record is the
 /// alert that says why.
 ///
-/// No message is taken out of order, and each is checked before the next is read: the certificate path
-/// and the server's name when the certificates arrive (`Progress.Trust`), the
-/// signature over the key exchange before the client answers it, and Finished before the session
-/// exists.
+/// No message is taken out of order, and each is checked before the next is read: the certificates when
+/// they arrive (`Progress.Trust`), the signature of their owner right after the message that has it,
+/// and Finished before the session exists.
 pub fn Handshake.step(move hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
     let drove: Result<Drove, Error> = try { drive(mut hs, mut rx, mut tx)? }
     match drove {
@@ -210,7 +265,7 @@ pub fn Handshake.step(move hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.b
     }
 }
 
-/// Appends the alert `error` is answered with, under the client's key once it is in use.
+/// Appends the alert `error` is answered with, under this side's key once it is in use.
 priv fn answer(mut hs: Handshake, error: Error, mut tx: std.bytes.Bytes) {
     let .Some(alert) = error.alert() else { return }
     let content: [u8; 2] = [FATAL, alert.code()]
@@ -245,7 +300,7 @@ priv fn drive(mut hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Byte
         if hs.refused is .Some(error) { fail error }
         if hs.leaf is .None { return .Trust }
         hs.chain = []
-        hs.wait = .ServerKeyExchange
+        hs.wait = if hs.client { .ServerKeyExchange } else { .ClientKeyExchange }
     }
     // Messages may have come before the certificates were judged, or before this version was chosen.
     let waiting: bool = true
@@ -329,7 +384,7 @@ priv fn take_messages(mut hs: Handshake, mut tx: std.bytes.Bytes) -> Option<Drov
         if hs.inbox.len() < 4 + len { return .None }
         let msg: Vec<u8> = hs.inbox.view_range(4, 4 + len).to_vec()
         if kind == FINISHED {
-            orbreak(try { take_finished(mut hs, msg)? })?
+            orbreak(try { take_finished(mut hs, msg, mut tx)? })?
             return .Some(Drove.Finished)
         }
         hs.transcript.push_bytes(hs.inbox.view_range(0, 4 + len))
@@ -341,6 +396,9 @@ priv fn take_messages(mut hs: Handshake, mut tx: std.bytes.Bytes) -> Option<Drov
 
 priv fn take_message(mut hs: Handshake, kind: u8, msg: Vec<u8>, mut tx: std.bytes.Bytes) -> Option<Drove> fails { Stop } {
     let waited: bool = match hs.wait {
+        .ClientHello => kind == CLIENT_HELLO
+        .ClientKeyExchange => kind == CLIENT_KEY_EXCHANGE
+        .CertificateVerify => kind == CERTIFICATE_VERIFY
         .ServerHello => kind == SERVER_HELLO
         .Certificate => kind == CERTIFICATE
         .ServerKeyExchange => kind == SERVER_KEY_EXCHANGE
@@ -350,8 +408,14 @@ priv fn take_message(mut hs: Handshake, kind: u8, msg: Vec<u8>, mut tx: std.byte
     }
     if !waited { fail Stop.Broke { rule: Rule.UnexpectedMessage } }
     match hs.wait {
+        .ClientHello => {
+            orbreak(try { welcome(mut hs, msg, mut tx)? })?
+            hs.wait = .Certificate
+        }
         .ServerHello => {
             let hello: Hello = orbreak(try { read_hello(msg, hs.cfg, hs.session)? })?
+            // Without it, whoever is asked to prove itself could be led to do it for a stranger.
+            if hs.peers && !hello.extended { fail Stop.Broke { rule: Rule.NoExtendedSecret } }
             hs.server_random = hello.random
             hs.suite = hello.suite
             hs.extended = hello.extended
@@ -359,6 +423,7 @@ priv fn take_message(mut hs: Handshake, kind: u8, msg: Vec<u8>, mut tx: std.byte
             hs.wait = .Certificate
         }
         .Certificate => {
+            if !hs.client && std.slice.eq(msg, [0, 0, 0]) { fail Stop.Failed { error: Error.NoCertificate } }
             let _ = orbreak(try { read_certificates(msg)? })?
             hs.chain = msg.clone()
             hs.wait = .Trust
@@ -368,8 +433,16 @@ priv fn take_message(mut hs: Handshake, kind: u8, msg: Vec<u8>, mut tx: std.byte
             orbreak(try { take_key_exchange(mut hs, msg)? })?
             hs.wait = .RequestOrDone
         }
+        .ClientKeyExchange => {
+            orbreak(try { take_share(mut hs, msg)? })?
+            hs.wait = .CertificateVerify
+        }
+        .CertificateVerify => {
+            orbreak(try { take_verify(mut hs, msg)? })?
+            hs.wait = .ChangeCipherSpec
+        }
         _ => if kind == CERTIFICATE_REQUEST {
-            orbreak(try { check_certificate_request(msg)? })?
+            hs.schemes = orbreak(try { read_certificate_request(msg)? })?
             hs.asked = true
             hs.wait = .Done
         } else {
@@ -405,19 +478,83 @@ priv fn take_key_exchange(mut hs: Handshake, msg: Vec<u8>) fails { Broken } {
     hs.point = msg.view_of()[kx.point.off.to_u64()..kx.point.off.to_u64() + kx.point.len.to_u64()].to_vec()
 }
 
-/// Answers the server's flight: ClientKeyExchange, then change_cipher_spec and Finished under the
-/// new keys.
+/// Answers the server's flight: the certificate if one was asked for, ClientKeyExchange, the proof that
+/// the certificate is ours, then change_cipher_spec and Finished under the new keys.
 priv fn respond(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken } {
     let flight: u64 = hs.transcript.len()
+    let scheme: Option<tls.SigScheme> = .None
     if hs.asked {
-        // No certificate: an empty list (§7.4.6).
-        hs.transcript.push_bytes([CERTIFICATE, 0, 0, 3, 0, 0, 0])
+        if hs.own is .Some(own) { if hs.extended { scheme = own.scheme(hs.schemes) } }
+        if hs.peers && hs.own is .Some(_) && scheme is .None { fail Broken { rule: Rule.NoCommonSignature } }
+        // A web server that can't check ours gets an empty list, and may do without (§7.4.6).
+        if scheme is .None { btorrent.tls.wipe_identity(std.mem.replace<Option<btorrent.tls.Identity>>(mut hs.own, .None)) }
+        push_certificate(hs.own, mut hs.transcript)
     }
+    push_client_key(hs.seed, hs.group, mut hs.transcript)
+    let signature: [u8; 32] = draw(hs.seed, "signature")
+    make_keys(mut hs)?
+    if scheme is .Some(s) {
+        let signed: Vec<u8> = hs.transcript.view_of().to_vec()
+        hs.transcript.push_byte(CERTIFICATE_VERIFY)
+        let body: u64 = open_len(mut hs.transcript, 3)
+        push_signed(hs.own, s, signed, signature, mut hs.transcript)?
+        close_len(mut hs.transcript, body, 3)
+    }
+    push_flight(hs.transcript.view_range(flight, hs.transcript.len()), mut tx)
+    push_finished(mut hs, mut tx)?
+}
+
+/// Appends the messages of a flight, in as many records as they take.
+priv fn push_flight(messages: [u8], mut tx: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < messages.len {
+        let to: u64 = std.num.min<u64>(messages.len, at + MAX_PLAIN)
+        tls.push_plain_record(.Handshake, TLS12, messages[at..to], mut tx)
+        at = to
+    }
+}
+
+/// Appends a Certificate message (§7.4.2) with the certificate of `own`, or with none.
+priv fn push_certificate(own: Option<btorrent.tls.Identity>, mut out: std.bytes.Bytes) {
+    out.push_byte(CERTIFICATE)
+    let body: u64 = open_len(mut out, 3)
+    let list: u64 = open_len(mut out, 3)
+    if own is .Some(id) {
+        let one: u64 = open_len(mut out, 3)
+        out.push_bytes(id.certificate())
+        close_len(mut out, one, 3)
+    }
+    close_len(mut out, list, 3)
+    close_len(mut out, body, 3)
+}
+
+/// Appends a scheme and the signature under it.
+priv fn push_signed(own: Option<btorrent.tls.Identity>, scheme: tls.SigScheme, signed: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { Broken } {
+    let .Some(id) = own else { fail Broken { rule: Rule.NoCommonSignature } }
+    let sig: Vec<u8> = id.sign(scheme, signed, seed) ?? fail Broken { rule: Rule.NoCommonSignature }
+    out.push_u16_be(scheme.code())
+    out.push_u16_be(sig.len().to_u16())
+    out.push_bytes(sig)
+}
+
+/// Appends ClientKeyExchange (RFC 8422 §5.7).
+priv fn push_client_key(seed: [u8; 32], group: tls.Group, mut out: std.bytes.Bytes) {
+    out.push_byte(CLIENT_KEY_EXCHANGE)
+    let body: u64 = open_len(mut out, 3)
+    let len: u64 = open_len(mut out, 1)
+    push_share(seed, "", group, mut out)
+    close_len(mut out, len, 1)
+    close_len(mut out, body, 3)
+}
+
+/// Makes the keys of both sides, once ClientKeyExchange is the last message in the transcript. The
+/// handshake's randomness is not needed after this. A leading zero byte of the shared secret stays
+/// (RFC 8422 §5.10).
+priv fn make_keys(mut hs: Handshake) fails { Broken } {
     let premaster: [u8; 48] = [0; 48]
     defer std.mem.volatile_zero(mut premaster)
-    let secret: u64 = exchange(hs.seed, hs.group, hs.point, mut hs.transcript, mut premaster)?
+    let secret: u64 = agree(hs.seed, "", hs.group, hs.point, mut premaster)?
     std.mem.volatile_zero(mut hs.seed)
-    tls.push_plain_record(.Handshake, TLS12, hs.transcript.view_range(flight, hs.transcript.len()), mut tx)
     let hash = hs.suite.hash()
     if hs.extended {
         let digest: [u8; 48] = [0; 48]
@@ -426,40 +563,38 @@ priv fn respond(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken } {
     } else {
         master_secret_into(hash, premaster[0..secret], hs.client_random, hs.server_random, mut hs.master)
     }
+    let Keys { write: clients, read: servers } = keys_of(hs.suite, hs.master, hs.client_random, hs.server_random)
+    let keys: Keys = if hs.client { Keys { write: clients, read: servers } } else { Keys { write: servers, read: clients } }
+    let blank: Keys = std.mem.replace<Keys>(mut hs.keys, move keys)
+    keys_wipe(move blank)
+}
+
+/// Changes to this side's keys, and says Finished under them.
+priv fn push_finished(mut hs: Handshake, mut tx: std.bytes.Bytes) fails { Broken } {
     tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut tx)
     let finished: [u8; 16] = [0; 16]
     finished[0] = FINISHED
     finished[3] = VERIFY_LEN.to_u8()
-    verify_data(hs.suite, hs.master, "client finished", hs.transcript.view_of(), mut finished[4..16])
-    let keys = keys_of(hs.suite, hs.master, hs.client_random, hs.server_random)
-    let blank: Keys = std.mem.replace<Keys>(mut hs.keys, move keys)
-    keys_wipe(move blank)
+    verify_data(hs.suite, hs.master, if hs.client { "client finished" } else { "server finished" }, hs.transcript.view_of(), mut finished[4..16])
     hs.keyed = true
     half_seal(mut hs.keys.write, .Handshake, finished, mut tx)?
     hs.transcript.push_bytes(finished)
 }
 
-/// Appends ClientKeyExchange (RFC 8422 §5.7), and writes the secret shared with `point` to `premaster`.
-/// Answers the secret's length: a leading zero byte stays (§5.10).
-priv fn exchange(seed: [u8; 32], group: tls.Group, point: Vec<u8>, mut out: std.bytes.Bytes, mut premaster: [u8; 48]) -> u64 fails { Broken } {
-    out.push_byte(CLIENT_KEY_EXCHANGE)
-    let body: u64 = open_len(mut out, 3)
-    let len: u64 = open_len(mut out, 1)
-    push_share(seed, "", group, mut out)
-    close_len(mut out, len, 1)
-    close_len(mut out, body, 3)
-    agree(seed, "", group, point, mut premaster)?
-}
-
-/// Checks the server's Finished (§7.4.9), the first record under its keys and the only message in
-/// it. From here on the whole handshake is known to be the one the server saw.
-priv fn take_finished(mut hs: Handshake, msg: Vec<u8>) fails { Broken } {
+/// Checks the other side's Finished (§7.4.9), the first record under its keys and the only message in
+/// it, and answers a client's. From here on the whole handshake is known to be the one the other side
+/// saw.
+priv fn take_finished(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) fails { Broken } {
     if hs.wait != .Finished { fail Broken { rule: Rule.UnexpectedMessage } }
     if msg.len() != VERIFY_LEN { fail Broken { rule: Rule.Decode } }
     if hs.inbox.len() != 4 + VERIFY_LEN { fail Broken { rule: Rule.KeyBoundary } }
     let expected: [u8; 12] = [0; 12]
-    verify_data(hs.suite, hs.master, "server finished", hs.transcript.view_of(), mut expected)
+    verify_data(hs.suite, hs.master, if hs.client { "server finished" } else { "client finished" }, hs.transcript.view_of(), mut expected)
     let same: bool = std.crypto.ct_eq(expected, msg)
     std.mem.volatile_zero(mut expected)
     if !same { fail Broken { rule: Rule.BadFinished } }
+    if !hs.client {
+        hs.transcript.push_bytes(hs.inbox.view_of())
+        push_finished(mut hs, mut tx)?
+    }
 }
