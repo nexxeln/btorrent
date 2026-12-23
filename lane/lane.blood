@@ -42,8 +42,6 @@ pub struct Lane {
     settings: btorrent.Settings
     /// The settings came. Until then no socket opens, since they may ask for a proxy.
     configured: bool
-    /// The settings ask for a way to the network that isn't built, and another one could give the user away.
-    barred: bool
     /// The part of the settings that connections follow.
     rules: btorrent.wire.PeerSettings
     /// The most to read from a peer at once, `max_peer_recv_buffer_size`.
@@ -56,6 +54,10 @@ pub struct Lane {
     ports: Vec<Port>
     /// Where the proxy is, once the session knows.
     proxy: Option<std.sys.SocketAddr>
+    /// The way to I2P, and when lane 0 waits for the next peer there after it failed, and after how long.
+    router: Option<(std.sys.SocketAddr, str)>
+    knock_at: Option<u64>
+    knock_pause: u64
     /// Space to receive into, used again and again.
     datagrams: std.bytes.Bytes
     stream: std.bytes.Bytes
@@ -95,7 +97,7 @@ pub struct Lane {
 fn Lane.new(index: u32, lanes: u32, start: u64) -> Lane {
     let settings = btorrent.Settings {}
     Lane {
-        index, lanes, rules: btorrent.wire.PeerSettings.from(settings), settings, configured: false, barred: false, conns: [], free: [], slots: Map.new(), listeners: [], exits: btorrent.carrier.Exits {}, ports: [], proxy: .None, datagrams: std.bytes.Bytes.new(), stream: std.bytes.Bytes.new(), incoming: 0, busy: []
+        index, lanes, rules: btorrent.wire.PeerSettings.from(settings), settings, configured: false, conns: [], free: [], slots: Map.new(), listeners: [], exits: btorrent.carrier.Exits {}, ports: [], proxy: .None, router: .None, knock_at: .None, knock_pause: TICK, datagrams: std.bytes.Bytes.new(), stream: std.bytes.Bytes.new(), incoming: 0, busy: []
         reported: start, ticked: start, races: [], stalled: [], retry: 0, pause: SOON, idle: true, errands: Errands.new(), web: Vec.new_linear<Web>()
         shields: btorrent.http.Shields.new([0; 32], std.sync.Shared.new(tls.TrustStore.new())), plain: std.bytes.Bytes.new(), armed: false, veils: Vec.new_linear<Veil>(), veiled: std.bytes.Bytes.new(), badges: std.sync.Shared.new(btorrent.tls.Badges.new()), unix: 0
         listening: false, ears: Map.new()
@@ -152,6 +154,7 @@ pub fn run(mut poller: std.sys.Poller, index: u32, lanes: u32, commands: std.syn
         l.again(held, homes, mut poller)
         l.run_races(mut poller)
         l.listen_again(mut poller)
+        l.knock_again(mut poller)
         l.run_ports(held, homes, mut poller)
         l.report(held)
         l.deliver(events, session)
@@ -212,6 +215,7 @@ fn Lane.patience(l: Lane) -> Option<u64> {
     if !l.busy.is_empty() { due = .Some(l.b.now + REPORT) } else if !l.idle { due = .Some(l.ticked + TICK) }
     if (!l.stalled.is_empty() || !l.b.owed.is_empty() || !l.errands.late.is_empty_linear()) && l.retry < (due ?? std.u64.MAX) { due = .Some(l.retry) }
     for x in l.listeners { if x.rests is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) } }
+    if l.knock_at is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) }
     if l.next_race() is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) }
     for p in l.ports {
         // While the socket is full, only the poller knows when to go on.
@@ -293,7 +297,7 @@ fn Lane.tick(mut l: Lane, mut held: Vec<Held>, homes: Homes, mut poller: std.sys
                 .None
             } catch { f => .Some(f) }
             if l.b.warns && failed is .None && held.view_linear()[i].swarm.ready && l.conns[slot].phase == .Open && l.conns[slot].p.wants_most(held.view_linear()[i].swarm) { l.warn(slot, .OutstandingRequestLimitReached) }
-        } else if l.b.now - l.conns[slot].opened > l.rules.handshake_timeout { failed = .Some(btorrent.Fault.of(.TimedOutNoHandshake)) }
+        } else if l.awaits_i2p(slot) { continue } else if l.b.now - l.conns[slot].opened > l.rules.handshake_timeout * (if l.conns[slot].transport == .I2p { 4 } else { 1 }) { failed = .Some(btorrent.Fault.of(.TimedOutNoHandshake)) }
         if failed is .Some(f) {
             l.close(slot, f, .Bittorrent, held, mut poller)
             continue
@@ -413,6 +417,7 @@ pub fn Lane.place(mut l: Lane, peer: Peer, address: std.sys.SocketAddr, transpor
     } else {
         l.conns.push(Conn.new(peer, 0, address, transport, outgoing, l.rules, l.b.now))
     }
+    l.conns[slot].p.over_i2p = transport == .I2p
     l.slots.insert(peer, slot)
     l.idle = false
     slot
@@ -444,8 +449,6 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
             l.listen_in(settings)
             l.exits = btorrent.carrier.Exits.of(settings, l.index, l.lanes)
             l.configured = true
-            // Peers do go through a proxy, or nowhere. The rest is not built for them either.
-            l.barred = btorrent.Settings { proxy_type: .None, ..settings.clone() }.missing_route() is .Some(_)
             l.b.warns = settings.alert_mask & WARNINGS != 0
             l.b.most_queued = std.num.max(settings.max_queued_disk_bytes, 0).to_u64()
             l.b.tells = settings.alert_mask & UPLOADS != 0 || settings.suggest_mode == .ReadCache
@@ -457,6 +460,7 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
             for i in 0..held.len_linear() { held[i].swarm.settings = l.rules }
             l.configure_web(held, mut poller)
             let offline = l.offline() is .Some(_)
+            if offline { l.join_i2p(.None, held, mut poller) }
             if offline { for p in 0..l.ports.len() { l.close_port(p, held, homes, mut poller) } }
             if offline || !btorrent.carrier.accepts_directly(settings) { for i in 0..l.listeners.len() { l.unlisten(i, mut poller) } }
         },
@@ -483,6 +487,11 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
         .Connect { peer, torrent, address, transport, encrypt, fallback, patience, v2 } => {
             l.hold(torrent, mut held, homes)
             l.connect(peer, torrent, address, transport, encrypt, fallback, patience, v2, mut poller)
+        },
+        .I2p { router } => l.join_i2p(router, held, mut poller),
+        .ConnectI2p { peer, torrent, destination, encrypt, patience, v2 } => {
+            l.hold(torrent, mut held, homes)
+            l.connect_i2p(peer, torrent, destination, encrypt, patience, v2, mut poller)
         },
         .ConnectSeed { peer, torrent, dial, source } => {
             l.hold(torrent, mut held, homes)
@@ -576,7 +585,7 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
 
 /// Why the lane may not open sockets, if it may not.
 pub fn Lane.offline(l: Lane) -> Option<btorrent.Fault> {
-    if l.configured && !l.barred { .None } else { .Some(btorrent.Fault.system(std.sys.io_of(std.os.EACCES, ""))) }
+    if l.configured { .None } else { .Some(btorrent.Fault.system(std.sys.io_of(std.os.EACCES, ""))) }
 }
 
 fn Lane.unlisten(mut l: Lane, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
@@ -732,9 +741,11 @@ pub fn Lane.forget(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: bto
     let id = l.id_of(slot)
     // Nobody knows of a peer that came in and got through no TLS, and libtorrent counts none.
     let unproven = !outgoing && is_tls(l.conns[slot].transport) && l.conns[slot].standing is .None
+    // Nor of the place kept free for the next peer on I2P.
+    let vacant = !outgoing && l.conns[slot].sam.len() > 0
     // TLS is part of connecting, as in libtorrent.
     let operation: btorrent.Operation = if outgoing && veiled && (operation is .SockRead | .SockWrite | .SslHandshake) { .Connect } else { operation }
-    if !unproven { l.parted(slot, fault, operation) }
+    if !unproven && !vacant { l.parted(slot, fault, operation) }
     l.conns[slot].p.close(mut l.b.desk)
     l.conns[slot].fd = -1
     l.conns[slot].live = false
@@ -745,6 +756,7 @@ pub fn Lane.forget(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: bto
     l.conns[slot].sent = 0
     l.conns[slot].coded = 0
     l.conns[slot].tunnel.clear()
+    l.conns[slot].sam.clear()
     l.conns[slot].seal.clear()
     l.conns[slot].cipher.clear()
     l.drop_veil(slot)
@@ -755,7 +767,7 @@ pub fn Lane.forget(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: bto
     if l.conns[slot].seed.try_pop() is .Some(s) {
         l.shields.drop(slot)
         l.b.events.push(.SeedClosed { peer, fault: fault.clone(), operation, report: std.Box.new(s.web.report()) })
-    } else if unproven {
+    } else if vacant { l.knock_later(fault) } else if unproven {
         if fault != btorrent.Fault.of(.SessionIsClosing) { l.b.events.push(.Unproven { address: l.conns[slot].address, fault: fault.clone() }) }
     } else { l.b.events.push(.Closed { peer, id, address: l.conns[slot].address, transport: l.conns[slot].transport, fault: fault.clone(), operation, reason }) }
 }

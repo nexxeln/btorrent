@@ -23,6 +23,9 @@ pub enum TrackerNews {
     Answer(btorrent.Alert)
     /// `v2` says that they are from the swarm of the v2 hash.
     Peers { torrent: btorrent.TorrentId, peers: Vec<std.sys.SocketAddr>, v2: bool }
+    /// Peers of a torrent that are on I2P: the hashes of their destinations, or one by its name or destination.
+    I2pPeers { torrent: btorrent.TorrentId, peers: Vec<[u8; 32]>, v2: bool }
+    I2pNamed { torrent: btorrent.TorrentId, host: str, v2: bool }
     /// A tracker at `from` sees our socket at `local` as `address`.
     External { local: std.sys.SocketAddr, address: std.sys.IpAddr, from: std.sys.IpAddr }
     /// The most seeds, downloaders and downloads that any of the torrent's trackers counted.
@@ -96,6 +99,8 @@ pub struct Trackers {
     priv outlets: Vec<Outlet> = []
     /// `outgoing_interfaces` is set, so nothing may leave without an outlet.
     priv bound: bool = false
+    /// The I2P bridge is on this machine, so the way to it is no way out.
+    priv near: bool = false
     priv rules: btorrent.tracker.Rules
     /// Keeps trackers at these addresses from being contacted.
     pub filter: btorrent.policy.IpFilter = btorrent.policy.IpFilter.new()
@@ -110,6 +115,10 @@ pub struct Trackers {
     priv hides: bool = false
     /// A proxy is set, and WebRTC can't go through one.
     priv behind: bool = false
+    /// When trackers on I2P last heard of a new destination of ours, or will.
+    priv moved: Option<u64> = .None
+    /// We had a destination before.
+    priv known: bool = false
     priv turns: btorrent.tracker.ScrapeTurns = btorrent.tracker.ScrapeTurns.new()
     priv scraped: u64 = 0
     /// What calls left to do.
@@ -143,6 +152,30 @@ pub fn Trackers.configure(mut t: Trackers, settings: btorrent.Settings) {
     t.hides = hides_names(settings)
     t.behind = settings.proxy_type != .None
 }
+
+/// The least time between two destinations that trackers on I2P hear of.
+priv const MOVE_PAUSE: u64 = 60_000_000_000
+
+/// Takes the way to trackers on I2P, and our destination there. Trackers hear of a new one at once, but not more
+/// than once a minute, should the bridge come and go.
+pub fn Trackers.join_i2p(mut t: Trackers, router: Option<(std.sys.SocketAddr, str)>, own: str, torrents: [Torrent], now: u64) {
+    t.near = router is .Some(r) && btorrent.carrier.is_here(r.0.ip())
+    t.fetches.i2p = if router is .Some(r) { .Some(btorrent.http.I2pRouter { address: r.0, session: r.1.clone() }) } else { .None }
+    t.manager.set_i2p_name(if own.is_empty() { "" } else { "$own.i2p" })
+    if own.is_empty() { return }
+    let at = if t.moved is .Some(last) { std.num.max(now, last + MOVE_PAUSE) } else { now }
+    // Nobody was told of anything before the first one.
+    if t.known { t.moved = .Some(at) }
+    t.known = true
+    let w = std.mem.replace(mut t.work, Work {})
+    for i in 0..t.all.len() { t.with_moment(i, torrents, now, mut w, |mut a, m, mut _es| a.moved_on_i2p(at, m)) }
+    t.work = move w
+}
+
+/// Whether the torrent has a tracker on I2P.
+pub fn Trackers.has_i2p(t: Trackers, torrent: btorrent.TorrentId) -> bool { t.at(torrent) is .Some(i) && t.all[i].a.has_i2p() }
+
+priv fn names_i2p(url: str) -> bool { (try btorrent.http.Url.parse(url)) is .Ok(u) && btorrent.carrier.is_i2p(u.host) }
 
 /// Finds the certificates of SSL torrents here.
 pub fn Trackers.set_badges(mut t: Trackers, move badges: std.sync.Shared<btorrent.tls.Badges>) { t.fetches.set_badges(move badges) }
@@ -276,14 +309,19 @@ priv fn Trackers.event(mut t: Trackers, torrent: btorrent.TorrentId, move e: bto
         .Peers { peers, v2 } => out.push(.Peers { torrent, peers: move peers, v2 }),
         .Named { peer, v2 } => {
             if t.silent { return }
+            // Nobody else may hear that we ask for such a name.
+            if btorrent.carrier.is_i2p(peer.host) {
+                out.push(.I2pNamed { torrent, host: peer.host.clone(), v2 })
+                return
+            }
             match t.fetches.look_for(peer.host, false, now, mut w.fetched) {
                 .Known(all) => out.push(.Peers { torrent, peers: with_port(all, peer.port), v2 }),
                 .Ask | .Wait => t.waiting.push((peer.host.clone(), .Peer { torrent, port: peer.port, v2 })),
                 .Failed(_) | .Unknown => {},
             }
         },
-        // Sessions have no way to I2P peers yet, so there is nobody to give these to.
-        .I2pPeers { .. } | .I2pNamed { .. } => {},
+        .I2pPeers { peers, v2 } => out.push(.I2pPeers { torrent, peers: move peers, v2 }),
+        .I2pNamed { peer, v2 } => out.push(.I2pNamed { torrent, host: peer.host.clone(), v2 }),
         .External { local, address, from } => out.push(.External { local, address, from }),
         .Counts { complete, incomplete, downloaded } => out.push(.Counts { torrent, complete, incomplete, downloaded }),
     }
@@ -325,7 +363,7 @@ priv fn Trackers.act(mut t: Trackers, move a: btorrent.tracker.Action, torrents:
             if f.socket is .Some(s) {
                 if !is_any(s.local.ip()) { way.from = .Some(s.local.ip()) }
                 for o in t.outlets { if o.socket.id == s.id { way.interface = o.device.clone() } }
-            } else if t.bound {
+            } else if t.bound && !(f.request.proxy.i2p && names_i2p(f.request.url) && t.near) {
                 t.manager.fetch_failed(f.job, no_contact(), now, mut w.actions)
                 return
             }

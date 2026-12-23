@@ -261,7 +261,7 @@ def _peer(p):
         "total_download": p.total_download, "total_upload": p.total_upload, "pid": sha1_hash(p.id), "pieces": p.pieces,
         "num_hashfails": p.hash_failures, "download_queue_length": p.requests_out, "upload_queue_length": p.requests_in,
         "failcount": p.failures, "client": p.client, "rtt": p.round_trip_ms, "num_pieces": have, "progress": ppm / 1000000,
-        "progress_ppm": ppm, "connection_type": 1 << p.kind,
+        "progress_ppm": ppm, "connection_type": 1 << p.kind, "i2p": p.i2p_destination or bytes(32),
         "last_request": p.asked_ago // 10**9, "last_active": p.active_ago // 10**9, "download_queue_time": p.time_out // 10**9,
         "queue_bytes": p.bytes_out, "request_timeout": -1 if p.late_in is None else p.late_in // 10**9,
         "read_state": _WAITING[p.reading], "write_state": _WAITING[p.writing], "receive_quota": p.read_quota or 0, "send_quota": p.write_quota or 0,

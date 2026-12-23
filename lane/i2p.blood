@@ -1,0 +1,109 @@
+/// Connections over I2P. A SAM bridge carries each over a TCP connection to itself: a lane says which session of
+/// ours it is for, and then either names the peer or waits for one. Lane 0 always has one that waits.
+namespace btorrent.lane
+
+/// The longest pause before lane 0 waits for a peer again.
+priv const KNOCK_MOST: u64 = 60_000_000_000
+
+/// What a connection over I2P has for an address.
+fn nowhere() -> std.sys.SocketAddr { std.sys.SocketAddr.unspecified(0) }
+
+/// Takes another way to I2P. Peers know us by our destination there, so whoever knows the old one has to go.
+fn Lane.join_i2p(mut l: Lane, router: Option<(std.sys.SocketAddr, str)>, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    l.router = .None
+    for slot in 0..l.conns.len() { if l.conns[slot].live && l.conns[slot].transport == .I2p { l.close(slot, btorrent.Fault.of(.NoI2pRouter), .Bittorrent, held, mut poller) } }
+    l.knock_at = .None
+    l.knock_pause = TICK
+    if l.offline() is .Some(_) { return }
+    l.router = router.clone()
+    l.await_i2p(mut poller)
+}
+
+/// Asks the bridge for the next peer that connects to us.
+fn Lane.await_i2p(mut l: Lane, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    l.knock_at = .None
+    if l.index != 0 { return }
+    let .Some((at, session)) = l.router.clone() else { return }
+    let slot = l.place(l.next_incoming(), nowhere(), .I2p, false)
+    l.conns[slot].phase = .Connecting
+    l.conns[slot].sam.push(btorrent.carrier.Sam.accept(session, mut l.conns[slot].out))
+    l.dial(slot, at, mut poller)
+}
+
+/// Waits for peers again, once a pause is over.
+fn Lane.knock_again(mut l: Lane, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } { if l.knock_at is .Some(at) && l.b.now >= at { l.await_i2p(mut poller) } }
+
+/// No peer came, and none can until lane 0 asks again. That is never at once, or a bridge that refuses would
+/// be asked all the time.
+fn Lane.knock_later(mut l: Lane, fault: btorrent.Fault) {
+    // The way was taken from us.
+    if l.router is .None || fault == btorrent.Fault.of(.SessionIsClosing) { return }
+    l.b.events.push(.ListenFailed { address: nowhere(), transport: .I2p, operation: .SockAccept, fault: fault.clone() })
+    l.knock_at = .Some(l.b.now + l.knock_pause)
+    l.knock_pause = std.num.min(l.knock_pause * 2, KNOCK_MOST)
+}
+
+/// Whether the bridge has only to name a peer, which may take for ever.
+fn Lane.awaits_i2p(l: Lane, slot: u64) -> bool { l.conns[slot].sam.len() > 0 && l.conns[slot].sam[0].is_waiting() }
+
+fn Lane.connect_i2p(mut l: Lane, peer: Peer, torrent: btorrent.TorrentId, destination: str, encrypt: bool, patience: u64, v2: bool, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let slot = l.place(peer, nowhere(), .I2p, true)
+    l.conns[slot].torrent = .Some(torrent)
+    l.conns[slot].encrypt = encrypt
+    l.conns[slot].v2 = v2
+    l.conns[slot].patience = patience
+    l.conns[slot].destination = destination.clone()
+    let .Some((at, session)) = l.router.clone() else {
+        l.forget(slot, btorrent.Fault.of(.NoI2pRouter), .SockOpen)
+        return
+    }
+    match (try btorrent.carrier.Sam.connect(session, destination, mut l.conns[slot].out)) {
+        .Ok(sam) => l.conns[slot].sam.push(sam),
+        .Err(f) => {
+            l.forget(slot, f, .Connect)
+            return
+        },
+    }
+    l.dial(slot, at, mut poller)
+}
+
+/// The bridge took the connection, and hears what we want of it.
+fn Lane.ask_i2p(mut l: Lane, slot: u64) -> bool needs { btorrent.device.Device } {
+    l.conns[slot].phase = .Tunneling
+    if !l.conns[slot].p.outgoing {
+        // Nothing is said until a peer comes, so this is how the end of the bridge is noticed.
+        let own = std.os.from_raw(l.conns[slot].fd)
+        let _ = try btorrent.device.Device.keep_alive(own, 30, 1)
+        let _ = std.os.into_raw(move own)
+    }
+    true
+}
+
+/// Takes what the bridge says, until the peer is at the other end. From then on it is a connection like others.
+fn Lane.dig_i2p(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let plain = std.bytes.Bytes.new()
+    let step = try { l.conns[slot].sam[0].feed(input, mut l.conns[slot].out, mut plain)? }
+    match step {
+        .Err(f) => {
+            l.close(slot, f, if l.conns[slot].p.outgoing { .Connect } else { .SockAccept }, held, mut poller)
+            return
+        },
+        .Ok(.Done) => {},
+        .Ok(_) => return,
+    }
+    if l.conns[slot].p.outgoing {
+        l.conns[slot].sam.clear()
+        if !l.greet(slot, held, mut poller) || plain.len() == 0 { return }
+    } else {
+        l.conns[slot].destination = l.conns[slot].sam[0].peer()
+        l.conns[slot].sam.clear()
+        l.conns[slot].phase = .Shaking
+        l.conns[slot].opened = l.b.now
+        l.b.desk.counters.add(.OnAcceptCounter, 1)
+        l.arrived(slot)
+        l.knock_pause = TICK
+        l.await_i2p(mut poller)
+        if plain.len() == 0 { return }
+    }
+    if l.conns[slot].phase == .Sealing { l.unseal(slot, held, homes, plain, mut poller) } else { l.shake(slot, held, homes, plain, mut poller) }
+}

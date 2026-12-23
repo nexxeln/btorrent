@@ -1,0 +1,402 @@
+/// Whole sessions that reach each other over I2P alone. The bridge here stands for the routers of all of them, and
+/// knows one web server, a tracker.
+namespace btorrent
+
+/// What a program that talks to the bridge is there for.
+@derive(Copy, Eq)
+priv enum SamUse {
+    Talks
+    /// The connection that keeps a session, by its place in `names`.
+    Keeps(u64)
+    /// Waits for whoever connects to this session.
+    Waits(u64)
+    /// Everything goes to this other one from here on.
+    Joined(u64)
+    Tracker
+}
+
+priv struct SamEnd { fd: i32, use: SamUse, input: std.bytes.Bytes, out: std.bytes.Bytes, sent: u64, dripped: u64 = 0, ending: bool }
+
+/// How many bytes drip: all that the bridge says, and what follows of a peer.
+priv const DRIPS: u64 = 1500
+
+/// How the bridge behaves.
+@derive(Copy)
+priv struct SamWays {
+    /// It refuses so many calls to wait for a peer first.
+    refusals: u32 = 0
+    /// The tracker names only the first that asked it.
+    names_first: bool = false
+    /// It hangs up on everyone once, when this many bytes went between peers.
+    breaks_after: u64 = 0
+    /// The first bytes to everyone go out one by one.
+    drips: bool = false
+}
+
+priv struct SamBridge {
+    ways: SamWays
+    ends: Vec<SamEnd> = []
+    /// The id of each session and its destination.
+    names: Vec<(str, str)> = []
+    /// Who asked the tracker.
+    asked: Vec<Sha256Hash> = []
+    carried: u64 = 0
+    /// What went wrong.
+    wrong: Vec<str> = []
+    waits: u32 = 0
+}
+
+/// Which destination the tracker has.
+priv const TRACKER_PLACE: u64 = 1_000_000
+
+/// A destination that no other session has: 391 bytes in I2P's base64.
+priv fn made_up(n: u64) -> str {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~"
+    let s = ""
+    let digest = std.crypto.sha256("destination $n")
+    for i in 0u64..520 { s.push_byte(alphabet[((digest[i % 32].to_u64() + i / 32 * 7) & 63)]) }
+    s
+}
+
+priv fn SamEnd.say(mut e: SamEnd, s: str) { e.out.push_bytes(s) }
+
+/// The value of a word like `ID=x`.
+priv fn field(line: str, name: str) -> str {
+    for w in line.split(" ") { if w.starts_with("$name=") { return w[name.len() + 1..].clone() } }
+    ""
+}
+
+priv fn SamBridge.whose(b: SamBridge, destination: str) -> Option<u64> {
+    for i in 0..b.names.len() {
+        if b.names[i].1 == destination { return .Some(i) }
+        if btorrent.carrier.i2p_hash(b.names[i].1) is .Some(h) && btorrent.carrier.i2p_name(h) == destination { return .Some(i) }
+    }
+    .None
+}
+
+priv fn SamBridge.line(mut b: SamBridge, i: u64, line: str) {
+    if line.starts_with("HELLO VERSION") { b.ends[i].say("HELLO REPLY RESULT=OK VERSION=3.1\n") }
+    else if line.starts_with("SESSION CREATE") {
+        let id = field(line, "ID")
+        if b.names.any({ n => n.0 == id }) { b.ends[i].say("SESSION STATUS RESULT=DUPLICATED_ID\n") } else {
+            b.names.push((id, made_up(b.names.len())))
+            b.ends[i].use = .Keeps(b.names.len() - 1)
+            b.ends[i].say("SESSION STATUS RESULT=OK DESTINATION=private\n")
+        }
+    } else if line.starts_with("NAMING LOOKUP") {
+        let name = field(line, "NAME")
+        if name == "tracker.i2p" {
+            b.ends[i].say("NAMING REPLY RESULT=OK NAME=$name VALUE=${made_up(TRACKER_PLACE)}\n")
+            return
+        }
+        let whose: Option<u64> = if name == "ME" { if b.ends[i].use is .Keeps(n) { .Some(n) } else { .None } } else { b.whose(name) }
+        if whose is .Some(n) { b.ends[i].say("NAMING REPLY RESULT=OK NAME=$name VALUE=${b.names[n].1}\n") } else { b.ends[i].say("NAMING REPLY RESULT=KEY_NOT_FOUND NAME=$name\n") }
+    } else if line.starts_with("STREAM ACCEPT") {
+        let id = field(line, "ID")
+        b.waits += 1
+        if b.waits <= b.ways.refusals {
+            b.ends[i].say("STREAM STATUS RESULT=I2P_ERROR MESSAGE=\"not now\"\n")
+            b.ends[i].ending = true
+        } else if b.names.find_index({ n => n.0 == id }) is .Some(n) {
+            b.ends[i].use = .Waits(n)
+            b.ends[i].say("STREAM STATUS RESULT=OK\n")
+        } else {
+            b.ends[i].say("STREAM STATUS RESULT=INVALID_ID\n")
+            b.ends[i].ending = true
+        }
+    } else if line.starts_with("STREAM CONNECT") {
+        let (id, to) = (field(line, "ID"), field(line, "DESTINATION"))
+        let from = b.names.find_index({ n => n.0 == id })
+        if to == made_up(TRACKER_PLACE) {
+            b.ends[i].use = .Tracker
+            b.ends[i].say("STREAM STATUS RESULT=OK\n")
+            return
+        }
+        let other: Option<u64> = .None
+        if b.whose(to) is .Some(n) { other = b.ends.find_index({ e => e.fd >= 0 && e.use == .Waits(n) }) }
+        if from is .Some(f) && other is .Some(o) {
+            b.ends[i].use = .Joined(o)
+            b.ends[o].use = .Joined(i)
+            b.ends[i].say("STREAM STATUS RESULT=OK\n")
+            b.ends[o].say("${b.names[f].1} FROM_PORT=0 TO_PORT=0\n")
+        } else {
+            b.ends[i].say("STREAM STATUS RESULT=CANT_REACH_PEER\n")
+            b.ends[i].ending = true
+        }
+    } else { b.wrong.push("asked the bridge: $line") }
+}
+
+/// Answers an announce like a tracker on I2P: 32 bytes for each peer.
+priv fn SamBridge.answer(mut b: SamBridge, i: u64) {
+    let text = std.text.from_utf8_lossy(b.ends[i].input)
+    if !text.contains("\r\n\r\n") { return }
+    let own = ""
+    let parts = text.split(" ")[1].split("&")
+    for part in parts { if part.starts_with("ip=") { own = part[3..].clone() } }
+    own = own.replace("%7E", "~").clone()
+    if !own.ends_with(".i2p") { b.wrong.push("announced as '$own'") } else if btorrent.carrier.i2p_hash(own[..own.len() - 4]) is .Some(h) && !b.asked.contains(h) { b.asked.push(h) }
+    let peers = std.bytes.Bytes.new()
+    for n in 0..b.asked.len() { if n == 0 || !b.ways.names_first { peers.push_bytes(b.asked[n].bytes) } }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes("d8:intervali1800e5:peers${peers.len()}:")
+    body.push_bytes(peers)
+    body.push_bytes("e")
+    b.ends[i].say("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    b.ends[i].out.push_bytes(body)
+    b.ends[i].ending = true
+}
+
+priv fn SamBridge.hear(mut b: SamBridge, i: u64) {
+    loop {
+        if b.ends[i].use is .Joined(o) {
+            b.carried += b.ends[i].input.len()
+            if b.ends[o].fd >= 0 { b.ends[o].out.push_bytes(b.ends[i].input) }
+            b.ends[i].input.clear()
+            return
+        }
+        if b.ends[i].use == .Tracker { return b.answer(i) }
+        let .Some(end) = std.bytes.find_byte_opt(b.ends[i].input, 10) else { return }
+        let line = std.text.from_utf8_lossy(b.ends[i].input.view_range(0, end))
+        let rest = b.ends[i].input.view_range(end + 1, b.ends[i].input.len()).to_vec()
+        b.ends[i].input.clear()
+        b.ends[i].input.push_bytes(rest)
+        b.line(i, line)
+    }
+}
+
+priv fn SamBridge.hang_up(mut b: SamBridge, i: u64) needs { std.sys.Net } {
+    if b.ends[i].fd < 0 { return }
+    std.sys.Net.close_quiet(std.os.from_raw(b.ends[i].fd))
+    b.ends[i].fd = -1
+    if b.ends[i].use is .Joined(o) { b.ends[o].ending = true }
+}
+
+/// Moves bytes once. False when there was nothing to do.
+priv fn SamBridge.turn(mut b: SamBridge, door: std.os.Fd) -> bool needs { std.sys.Net } {
+    let any = false
+    while move (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        b.ends.push(SamEnd { fd: std.os.into_raw(move fd), use: .Talks, input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), sent: 0, ending: false })
+        any = true
+    }
+    for i in 0..b.ends.len() {
+        if b.ends[i].fd < 0 { continue }
+        let fd = std.os.from_raw(b.ends[i].fd)
+        // One that takes nothing any more slows down whoever sends to it.
+        let full = b.ends[i].use is .Joined(o) && b.ends[o].out.len() - b.ends[o].sent > 1_000_000
+        let over = false
+        if !full {
+            match (try std.sys.Net.recv_upto(fd, mut b.ends[i].input, 262144)) {
+                .Ok(n) => if n == 0 { over = true } else { any = true },
+                .Err(e) => if !(e.kind is .WouldBlock) { over = true },
+            }
+        }
+        if b.ends[i].input.len() > 0 { b.hear(i) }
+        if b.ends[i].sent < b.ends[i].out.len() {
+            let drip = b.ways.drips && b.ends[i].dripped < DRIPS
+            let at = b.ends[i].sent
+            let went: Result<u64, std.sys.IoError> = if drip { try { std.sys.Net.send(fd, b.ends[i].out.view_range(at, at + 1))?; 1u64 } } else { try std.sys.Net.send_from(fd, b.ends[i].out, at) }
+            if went is .Ok(n) {
+                b.ends[i].dripped += n
+                b.ends[i].sent += n
+                any = true
+            }
+            if b.ends[i].sent == b.ends[i].out.len() {
+                b.ends[i].out.clear()
+                b.ends[i].sent = 0
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if over || (b.ends[i].ending && b.ends[i].out.len() == 0) { b.hang_up(i) }
+    }
+    if b.ways.breaks_after > 0 && b.carried >= b.ways.breaks_after {
+        b.ways.breaks_after = 0
+        for i in 0..b.ends.len() { b.hang_up(i) }
+        b.asked.clear()
+    }
+    any
+}
+
+/// Runs a bridge until `over`, and answers what it heard that it should not.
+priv fn keep_bridge(ways: SamWays, over: std.sync.Atomic<bool>, port: std.sync.Channel<u16>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(listening) = move (try door()) else { return ["no port for the bridge"] }
+    defer std.sys.Net.close_quiet(move listening)
+    let _ = port.send((try std.sys.Net.local_port(listening)).ok() ?? 0)
+    let b = SamBridge { ways }
+    while !over.load(.Acquire) { if !b.turn(listening) { std.sys.Clock.sleep(std.time.millis(1)) } }
+    for i in 0..b.ends.len() { b.hang_up(i) }
+    b.wrong
+}
+
+priv fn i2p_config(port: u16) -> Config {
+    let c = quiet()
+    c.settings.i2p_hostname = "127.0.0.1"
+    c.settings.i2p_port = port.to_i64()
+    c.settings.min_reconnect_time = 1
+    // Seeds would leave each other before they have named anybody.
+    c.settings.close_redundant_connections = false
+    c
+}
+
+/// What a session on I2P saw. `peers` is from when it had the most.
+priv struct Trip { said: Vec<Alert> = [], peers: Vec<PeerInfo> = [], own: str = "", known: Vec<KnownPeer> = [], gauge: i64 = 0, fault: str = "" }
+
+/// Runs a session until every one of `all` has the whole torrent and `mates` peers, and has counted them.
+/// Two that connect to each other at once have to settle on one connection.
+priv fn ride(port: u16, params: AddTorrent, mates: u64, all: u32, ready: std.sync.Atomic<u32>) -> Trip needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    let trip = Trip {}
+    try {
+        let (s, lanes) = start(i2p_config(port))?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(params.clone())?.torrent
+            let told = false
+            let end = std.sys.Clock.now() + 40_000_000_000
+            while ready.load(.Acquire) < all && std.sys.Clock.now() < end {
+                for a in s.wait_alerts(20_000_000)? { trip.said.push(a.alert.clone()) }
+                let here = s.peers(t)?.filter({ x => !x.handshaking && !x.connecting })
+                let now = here.len()
+                if now > trip.peers.len() { trip.peers = move here }
+                trip.gauge = std.num.max(trip.gauge, s.counters().get(.NumI2pPeers))
+                if !told && now == mates && trip.gauge > 0 && s.status(t)?.state == .Seeding {
+                    told = true
+                    trip.own = s.i2p_destination()
+                    trip.known = s.known_peers(t)?
+                    let _ = ready.fetch_add(1, .AcqRel)
+                }
+            }
+        }
+    } catch { e => { trip.fault = e.message.clone() } }
+    trip
+}
+
+/// Seeds the sample over I2P in one session and downloads it in `leeches` others, which know nothing but the
+/// tracker. Each has to meet `mates` peers. Answers what each saw, the seed first, and what went wrong.
+priv fn over_i2p(ways: SamWays, leeches: u64, mates: u64) -> (Vec<Trip>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-i2p-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-i2p-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    p.trackers = [Tracker { url: "http://tracker.i2p/announce" }]
+    p.flags.i2p_torrent = true
+    let wanted: Vec<AddTorrent> = []
+    for n in 0..leeches {
+        let own = p.clone()
+        own.save_path = "${to.path()}/$n"
+        own.have_pieces = .None
+        wanted.push(move own)
+    }
+    let trips: Vec<Trip> = []
+    let wrong: Vec<str> = []
+    let over = std.sync.Atomic.new(false)
+    let ready = std.sync.Atomic.new(0u32)
+    let port = std.sync.Channel.unbounded<u16>()
+    defer std.sync.Channel.release(move port)
+    scope {
+        let bridge = fork { keep_bridge(ways, over, port) }
+        let at = port.recv_timeout(10_000_000_000).ok() ?? 0
+        scope {
+            let all = leeches.to_u32() + 1
+            let seed = fork { ride(at, p, mates, all, ready) }
+            // The tracker hears of the seed first.
+            std.sys.Clock.sleep(std.time.millis(1500))
+            let tasks = Vec.new_linear<std.tasks.Task<Trip, std.tasks.NoError>>()
+            for n in 0..leeches {
+                tasks.push_linear(fork { ride(at, wanted[n], mates, all, ready) })
+            }
+            trips.push(seed.join_ok())
+            for t in move tasks { trips.push(t.join_ok()) }
+        }
+        over.store(true, .Release)
+        for w in bridge.join_ok() { wrong.push(w.clone()) }
+    }
+    if ready.load(.Acquire) != leeches.to_u32() + 1 { wrong.push("only ${ready.load(.Acquire)} were ready in time") }
+    for t in trips { if !t.fault.is_empty() { wrong.push(t.fault.clone()) } }
+    for n in 0..leeches {
+        for i in 0u64..3 { if (try std.sys.Fs.read("${to.path()}/$n/t/$i")).ok() != .Some(std.sys.Fs.read(from.join("t/$i")?)?) { wrong.push("file $i of $n differs") } }
+    }
+    if !wrong.is_empty() {
+        std.sys.Stdio.eprintln("wrong: $wrong")
+        for n in 0..trips.len() {
+            std.sys.Stdio.eprintln("session $n met ${trips[n].peers.len()}")
+            for a in trips[n].said {
+                match a {
+                    .PeerDisconnected { error, .. } | .PeerError { error, .. } | .I2p { error } | .TrackerError { error, .. } => std.sys.Stdio.eprintln("  ${a.name()}: ${error.message}"),
+                    .TrackerReply { peers, .. } => std.sys.Stdio.eprintln("  ${a.name()}: $peers"),
+                    .BlockFinished { .. } | .BlockDownloading { .. } | .BlockUploaded { .. } | .PieceFinished { .. } | .PeerLog { .. } | .PickerLog { .. } | .Log { .. } | .TorrentLog { .. } | .Stats { .. } | .IncomingRequest { .. } => {},
+                    _ => std.sys.Stdio.eprintln("  ${a.name()}"),
+                }
+            }
+        }
+    }
+    (move trips, move wrong)
+}
+
+test "sessions find each other through a tracker on I2P, and download over I2P alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (trips, wrong) = over_i2p(SamWays { names_first: true }, 1, 1)?
+        assert wrong == []
+        for n in 0u64..2 {
+            let t = trips[n]
+            assert (t.peers.len(), t.gauge) == (1, 1)
+            let p = t.peers[0].clone()
+            assert p.transport == .I2p && p.i2p_destination == btorrent.carrier.i2p_hash(made_up(1 - n))
+            assert t.own == made_up(n) && t.known.any({ k => k.i2p_destination == made_up(1 - n) })
+            assert p.address == std.sys.SocketAddr.unspecified(0) && p.local == std.sys.SocketAddr.unspecified(0)
+            assert !t.said.any({ a => a is .ExternalIp { .. } })
+        }
+        assert trips[1].peers[0].outgoing && trips[1].peers[0].source.tracker && !trips[0].peers[0].outgoing
+        assert trips[0].said.any({ a => a is .IncomingConnection { transport: .I2p, .. } })
+    }
+}
+
+test "a peer that gets a destination is one on I2P" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (trips, wrong) = over_i2p(SamWays { names_first: true, drips: true }, 1, 1)?
+        assert wrong == []
+        let p = trips[0].peers[0].clone()
+        p.transport = .Tcp
+        p.i2p_destination = .None
+        let hash = Sha256Hash { bytes: ['.'; 32] }
+        p.set_i2p_destination(hash)
+        assert p.i2p_destination == .Some(hash) && p.transport == .I2p
+    }
+}
+
+test "peers on I2P hear of each other from a peer that both know" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (trips, wrong) = over_i2p(SamWays { names_first: true }, 2, 2)?
+        assert wrong == []
+        assert trips[1].peers.any({ p => p.source.pex }) || trips[2].peers.any({ p => p.source.pex })
+    }
+}
+
+test "a bridge that refuses to wait for a peer is asked again, and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (trips, wrong) = over_i2p(SamWays { refusals: 1 }, 1, 1)?
+        assert wrong == []
+        let failed = trips[0].said.filter({ a => a is .ListenFailed { transport: .I2p, .. } })
+        assert failed.len() == 1
+        assert failed[0] is .ListenFailed { interface, operation: .SockAccept, error, .. } && interface == "i2p" && error == btorrent.carrier.I2pError.I2pError.fault()
+    }
+}
+
+test "a bridge that goes away is found again, and the download goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (trips, wrong) = over_i2p(SamWays { breaks_after: 1_000_000 }, 1, 1)?
+        assert wrong == []
+        for t in trips { assert t.said.any({ a => a is .I2p { .. } }) }
+    }
+}
+
+test "two sessions on I2P that connect to each other at once keep one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (trips, wrong) = over_i2p(SamWays {}, 1, 1)?
+        assert wrong == []
+        for t in trips { assert t.peers.all({ p => p.i2p_destination.is_some() }) }
+    }
+}

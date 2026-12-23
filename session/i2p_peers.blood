@@ -1,0 +1,142 @@
+/// Torrents on I2P: the way there, the peers that others name, and peer exchange among them.
+namespace btorrent
+
+/// A name on I2P whose destination a torrent waits for.
+struct I2pName { name: str, torrent: TorrentId, source: PeerSource, v2: bool, asked: bool = false }
+
+/// Names that may wait at once.
+priv const MOST_I2P_NAMES: u64 = 1000
+
+/// Takes the way to I2P that the settings name. There is none while the session is offline.
+fn Session.follow_i2p(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    // The bridge refuses an id it has seen.
+    let input = s.secret.clone()
+    input.push_bytes(std.bytes.of_str("i2p $now"))
+    let news: Vec<btorrent.session.I2pNews> = []
+    s.i2p.configure(if s.offline { Settings {} } else { s.config.settings.clone() }, std.crypto.sha1(input), now, mut s.poller, mut news)
+    s.heed_i2p(move news)
+}
+
+/// Our destination on I2P, which peers there connect to: about 520 characters. Empty while there is no way to I2P. It is
+/// another one each time the session finds its way there.
+pub fn Session.i2p_destination(s: Session) -> str { s.i2p.own() }
+
+/// Hands on what is new about the way to I2P.
+fn Session.heed_i2p(mut s: Session, move news: Vec<btorrent.session.I2pNews>) {
+    for n in move news {
+        match move n {
+            .LookUp(host) => s.fabric.with({ f => f.ask_name(host) }),
+            .Router(router) => {
+                s.links.all(.I2p { router: router.clone() })
+                s.trackers.join_i2p(router, s.i2p.own(), s.torrents, s.ticked)
+                if router is .None { s.i2p_names.clear() }
+            },
+            .Found { name, destination } => {
+                let waiting = std.mem.take(mut s.i2p_names)
+                for w in move waiting { if w.name != name { s.i2p_names.push(move w) } else if s.spot(w.torrent) is .Some(i) { s.meet_i2p(i, destination, w.source, w.v2) } }
+            },
+            .Post(a) => s.alerts.post(move a),
+        }
+    }
+}
+
+/// Has the bridge look up the names that wait.
+fn Session.ask_i2p_names(mut s: Session, now: u64, mut news: Vec<btorrent.session.I2pNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    for n in 0..s.i2p_names.len() {
+        if s.i2p_names[n].asked { continue }
+        s.i2p_names[n].asked = true
+        let name = s.i2p_names[n].name.clone()
+        s.i2p.look_up(name, now, mut s.poller, mut news)
+    }
+}
+
+/// Whether the torrent may have peers on I2P. In one that never was there, they could only find out that whoever
+/// has this destination has the torrent too, and so our address.
+fn Session.is_on_i2p(s: Session, i: u64) -> bool { s.torrents[i].flags.i2p_torrent || s.config.settings.allow_i2p_mixed || s.trackers.has_i2p(s.torrents[i].id) }
+
+/// Someone named a peer on I2P: by a destination, or by a name that the bridge has to look up.
+fn Session.seek_i2p(mut s: Session, i: u64, host: str, source: PeerSource, v2: bool) {
+    if !s.i2p.is_up() || !s.is_on_i2p(i) { return }
+    if !btorrent.carrier.is_i2p(host) {
+        s.meet_i2p(i, host, source, v2)
+        return
+    }
+    // We tell trackers our whole destination with this end, and so do others.
+    let whole = host[..host.len() - 4].clone()
+    if whole.len() >= btorrent.carrier.LEAST_DESTINATION && btorrent.carrier.i2p_hash(whole) is .Some(_) {
+        s.meet_i2p(i, whole, source, v2)
+        return
+    }
+    let torrent = s.torrents[i].id
+    if s.i2p_names.len() >= MOST_I2P_NAMES || s.i2p_names.any({ n => n.torrent == torrent && n.name == host }) { return }
+    s.i2p_names.push(I2pName { name: host.clone(), torrent, source, v2 })
+}
+
+priv const MOST_DESTINATION: u64 = 900
+
+fn Session.meet_i2p(mut s: Session, i: u64, destination: str, source: PeerSource, v2: bool) {
+    if destination.len() < btorrent.carrier.LEAST_DESTINATION || destination.len() > MOST_DESTINATION || destination == s.i2p.own() || btorrent.carrier.i2p_hash(destination) is .None { return }
+    let rules = s.peer_rules(i)
+    let erased: Vec<btorrent.policy.Known> = []
+    if s.torrents[i].peers.add_i2p(destination, source, btorrent.policy.Hints { v2 }, rules, mut erased) is .Some(a) && a.fresh { s.boost(s.torrents[i].id, s.ticked) }
+}
+
+/// Closes the connections that a torrent for I2P alone must not have.
+fn Session.keep_to_i2p(mut s: Session, i: u64, now: u64) {
+    if !s.config.settings.bars(s.torrents[i].flags) { return }
+    let id = s.torrents[i].id
+    let out: Vec<btorrent.lane.Peer> = []
+    for l in s.links.list { if l.torrent == .Some(id) && !l.web && l.transport != .I2p && l.parted is .None { out.push(l.peer) } }
+    for peer in out { s.part(peer, Fault.of(.PeerBanned), false, now) }
+}
+
+/// Whether the torrent's peers on I2P may hear of each other. Those of a private one come from its trackers alone.
+priv fn Session.may_exchange_i2p(s: Session, i: u64) -> bool {
+    if s.torrents[i].metainfo is .Some(m) && m.private { return false }
+    s.torrents[i].flags.i2p_torrent && !s.torrents[i].flags.disable_pex
+}
+
+/// What the others may hear of a peer: only one we connected to, or that told a port, can be reached.
+priv fn passed_on_i2p(l: btorrent.session.Link) -> Option<Sha256Hash> {
+    if l.transport != .I2p || l.id is .None || l.parted is .Some(_) || (!l.outgoing && (l.theirs.port ?? 0) == 0) { return .None }
+    l.i2p
+}
+
+/// Tells every peer on I2P whose minute is up who came and went there.
+fn Session.exchange_i2p(mut s: Session, now: u64) {
+    if s.offline || !s.i2p.is_up() { return }
+    for i in 0..s.torrents.len() {
+        if !s.may_exchange_i2p(i) { continue }
+        let id = s.torrents[i].id
+        let due: Vec<u64> = []
+        let named: Vec<Sha256Hash> = []
+        let connected: u64 = 0
+        for k in 0..s.links.list.len() {
+            let l = s.links.list[k]
+            if l.torrent != .Some(id) || l.transport != .I2p { continue }
+            connected += 1
+            if passed_on_i2p(l) is .Some(h) { named.push(h) }
+            if l.theirs.number(.I2pPex) is .Some(_) && l.i2p_pex.is_due(now) { due.push(k) }
+        }
+        if due.is_empty() { continue }
+        s.torrents[i].i2p_round.tick(named, now)
+        for k in due {
+            let peer = s.links.list[k].peer
+            if s.links.list[k].i2p_pex.due(s.torrents[i].i2p_round, named, connected, now) is .Some(payload) { s.links.send(peer, .Extend { peer, extension: .I2pPex, payload }) }
+        }
+    }
+}
+
+/// A peer named others on I2P.
+fn Session.heard_i2p_pex(mut s: Session, k: u64, i: u64, body: Vec<u8>, now: u64) {
+    if !s.may_exchange_i2p(i) { return }
+    let peer = s.links.list[k].peer
+    let most = std.num.max(s.config.settings.max_pex_peers, 0).to_u64()
+    match (try s.links.list[k].i2p_pex.read(body, most, now)) {
+        .Err(fault) => s.links.end(peer, fault),
+        .Ok(named) => {
+            s.counters.add(.NumIncomingPex, 1)
+            for h in named { s.seek_i2p(i, btorrent.carrier.i2p_name(h), PeerSource { pex: true }, false) }
+        },
+    }
+}

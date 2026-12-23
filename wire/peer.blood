@@ -205,6 +205,8 @@ pub struct Peer {
     priv wanted_hashes: u64
 
     priv address: Option<std.sys.IpAddr>
+    /// The connection goes over I2P. Everything takes longer there, and nothing may tell the peer who we are elsewhere.
+    pub over_i2p: bool
     /// How long the next block may take.
     priv timeout: u64
     priv last_in: u64
@@ -226,6 +228,10 @@ pub struct Peer {
     priv ticked: u64
 }
 
+/// Peers over I2P that connected to somebody are named to others only when they told a port, which nobody there
+/// uses. It is always this one, because our own could show who we are outside of I2P.
+priv const I2P_PORT: u16 = 6881
+
 pub fn Peer.new(outgoing: bool, settings: PeerSettings, now: u64) -> Peer {
     Peer {
         outgoing, features: Features { bits: 0 }, id: btorrent.PeerId { bytes: [0; 20] }, hash: btorrent.Sha1Hash.zero()
@@ -236,7 +242,7 @@ pub fn Peer.new(outgoing: bool, settings: PeerSettings, now: u64) -> Peer {
         hashes_at: 0, hashless: false, held: .None, wanted_hashes: 0
         asks: Fifo.new(), urgent: Fifo.new(), leases: Fifo.new(), leased: 0, weaves: false, strand: 0, target: if settings.quick { FIRST_TARGET } else { SLOW_FIRST_TARGET }, max_out: settings.max_out
         allowed: [], suggested: [], requests: Fifo.new(), offers: [], super_seeded: (.None, .None)
-        metadata_asks: Fifo.new(), metadata_out: 0, hashes: [], address: .None, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_ask: now, last_piece: now, last_request: now
+        metadata_asks: Fifo.new(), metadata_out: 0, hashes: [], address: .None, over_i2p: false, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_ask: now, last_piece: now, last_request: now
         last_payload_out: now, choked_at: 0, early: 0, hoped: 0, unchoked_at: now, lost_interest: now, left_us: now, ticked: now
     }
 }
@@ -305,7 +311,7 @@ pub fn Peer.begin(mut p: Peer, t: Swarm, your_ip: Option<std.sys.IpAddr>, now: u
     p.lost_interest = now
     p.left_us = now
     if p.features.extended() {
-        write_hello(mut out, t.hello, if p.outgoing { t.port } else { 0 }, your_ip, now)
+        write_hello(mut out, t.hello, if !p.outgoing { 0 } else if p.over_i2p { I2P_PORT } else { t.port }, your_ip, now)
         desk.counters.add(.NumOutgoingExtHandshake, 1)
     }
     p.set_rules(t)
@@ -339,7 +345,7 @@ priv fn Peer.introduce(mut p: Peer, t: Swarm, mut out: std.bytes.Bytes, mut desk
             desk.counters.add(.NumOutgoingHaveNone, 1)
         }
     } else { p.write_pieces(t, mut out, mut desk) }
-    if p.features.dht() && t.dht_port != 0 {
+    if p.features.dht() && t.dht_port != 0 && !p.over_i2p {
         write_port(mut out, t.dht_port)
         desk.counters.add(.NumOutgoingDhtPort, 1)
     }
@@ -1252,6 +1258,12 @@ priv fn Peer.extended(mut p: Peer, t: Swarm, number: u8, input: [u8], mut out: s
             }
             .None
         },
+        .Known(e) if !fits(e, p.over_i2p) => fail btorrent.Fault.of(.InvalidMessage),
+        .Known(.I2pPex) => {
+            if p.extensions.number(.I2pPex).is_none() { fail btorrent.Fault.of(.InvalidMessage) }
+            desk.counters.add(.NumIncomingPex, 1)
+            .Some(.Extended(.I2pPex))
+        },
         .Known(.Pex) => {
             if p.extensions.number(.Pex).is_none() { fail btorrent.Fault.of(.InvalidMessage) }
             desk.counters.add(.NumIncomingPex, 1)
@@ -1282,7 +1294,7 @@ pub fn Peer.extend(mut p: Peer, e: Extension, payload: [u8], now: u64, mut out: 
     let .Some(n) = p.extensions.number(e) else { return false }
     write_extended(mut out, n, payload)
     desk.counters.add(.NumOutgoingExtended, 1)
-    if e == .Pex { desk.counters.add(.NumOutgoingPex, 1) }
+    if e is .Pex | .I2pPex { desk.counters.add(.NumOutgoingPex, 1) }
     if e == .Metadata {
         desk.counters.add(.NumOutgoingMetadata, 1)
         p.metadata_out += 1
@@ -1341,9 +1353,10 @@ pub fn Peer.request_timeout(p: Peer) -> u64 { p.timeout }
 pub fn Peer.tick(mut p: Peer, t: Swarm, load: Load, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) fails { btorrent.Fault } {
     let s = t.settings
     let quiet = now - p.last_in
-    if load.reading && quiet > s.peer_timeout && load.queued == 0 && !p.is_spared(t, .TimedOutInactivity) { fail btorrent.Fault.of(.TimedOutInactivity) }
+    let slow: u64 = if p.over_i2p { 4 } else { 1 }
+    if load.reading && quiet > s.peer_timeout * slow && load.queued == 0 && !p.is_spared(t, .TimedOutInactivity) { fail btorrent.Fault.of(.TimedOutInactivity) }
     if !p.open {
-        if load.reading && quiet > s.handshake_timeout { fail btorrent.Fault.of(if p.outgoing || p.named { .TimedOutNoHandshake } else { .TimedOut }) }
+        if load.reading && quiet > s.handshake_timeout * slow { fail btorrent.Fault.of(if p.outgoing || p.named { .TimedOutNoHandshake } else { .TimedOut }) }
         return
     }
     let busy = latest(latest(p.unchoked_at, p.last_request), p.last_payload_out)
@@ -1366,7 +1379,7 @@ pub fn Peer.tick(mut p: Peer, t: Swarm, load: Load, now: u64, mut out: std.bytes
     }
     p.timeout = p.work_out_timeout(s)
     if load.reading && !p.asks.is_empty() && now > p.asked_at + p.timeout { p.snub(mut desk) }
-    if load.queued == 0 && now - p.last_out >= s.peer_timeout / 2 {
+    if load.queued == 0 && now - p.last_out >= s.peer_timeout * slow / 2 {
         write_keep_alive(mut out)
         p.last_out = now
     }

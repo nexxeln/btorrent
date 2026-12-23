@@ -170,6 +170,9 @@ fn Session.fallback(s: Session, way: Transport) -> Option<u64> {
     .Some(if set.utp_fallback_delay > 0 { std.num.min(set.utp_fallback_delay, 3_600_000).to_u64() * 1_000_000 } else { std.u64.MAX })
 }
 
+/// How much longer a peer on I2P may take.
+priv const I2P_PATIENCE: u64 = 20_000_000_000
+
 /// How long a peer may take to accept a connection. One that failed before gets three seconds more each time.
 priv fn Session.patience(s: Session, ssl: bool, failures: u32) -> u64 {
     let slow: u64 = if ssl { 10 } else { 0 }
@@ -214,6 +217,8 @@ fn Session.dial(mut s: Session, now: u64) {
     let way = (set.enable_outgoing_tcp || (s.speaks_utp() && set.enable_outgoing_utp)) && !(s.proxied(.Peers) && !s.proxy.is_ready(now))
     for i in 0..s.torrents.len() {
         let due = s.torrents[i].peers.next_deadline() is .Some(at) && at <= now && (set.seeding_outgoing_connections || !s.torrents[i].wants_nothing())
+        // Without a bridge in the settings, a try ends with the alert that says so.
+        let way = if set.bars(s.torrents[i].flags) { s.i2p.is_up() || !s.i2p.is_set() } else { way }
         if way && due && s.torrents[i].attached && !s.torrents[i].graceful { s.dialer.want(s.torrents[i].id, s.torrents[i].wants_nothing()) } else { s.dialer.rest(s.torrents[i].id) }
         if s.dialer.race_is_due(s.torrents[i].id, now) { s.dialer.race(s.torrents[i].id, s.is_needy(i), s.race_delay(), now) }
     }
@@ -242,29 +247,26 @@ fn Session.dial(mut s: Session, now: u64) {
 /// `punch` says that the peer connects to us at the same time. That takes uTP, so TCP is not tried beside it. Answers
 /// false when there is no way to reach the peer.
 fn Session.connect_to(mut s: Session, i: u64, p: btorrent.policy.PeerEntry, punch: bool, now: u64) -> bool {
-    let address = match p.address {
-        .Ip(a) => a,
-        .I2p(_) => {
-            s.torrents[i].peers.failed(p.known)
-            return false
-        },
-    }
-    let .Some(way) = s.way_to(p, s.is_ssl(i)) else {
+    let ssl = s.is_ssl(i)
+    let (address, destination) = match p.address { .Ip(a) => (a, ""), .I2p(d) => (std.sys.SocketAddr.unspecified(0), d.clone()) }
+    let over_i2p = !destination.is_empty()
+    if over_i2p && !s.i2p.is_set() { s.alerts.post(.I2p { error: Fault.of(.NoI2pRouter) }) }
+    let way: Option<Transport> = if over_i2p { if s.i2p.is_up() && !ssl { .Some(.I2p) } else { .None } } else if s.config.settings.bars(s.torrents[i].flags) { .None } else { s.way_to(p, ssl) }
+    let .Some(way) = way else {
         s.torrents[i].peers.failed(p.known)
         return false
     }
     let patient = false
     let waiting = std.mem.take(mut s.torrents[i].patient)
     for x in waiting { if x == p.known { patient = true } else { s.torrents[i].patient.push(x) } }
-    let ssl = s.is_ssl(i)
     let opening = btorrent.carrier.Opening.plan(if ssl { .Disabled } else { s.config.settings.out_enc_policy }, p.encryption, false)
     if !ssl { s.torrents[i].peers.set_encryption(p.known, opening.supports) }
-    let peer = s.links.connect(s.torrents[i].id, address, way, opening.encrypt, if punch { .None } else if patient && s.fallback(way) is .Some(_) { .Some(std.u64.MAX) } else { s.fallback(way) }, s.patience(ssl, p.failures), p.v2)
-    let proxy: ProxyType = if s.proxied(.Peers) { s.config.settings.proxy_type } else { .None }
+    let peer = if over_i2p { s.links.connect_i2p(s.torrents[i].id, destination, opening.encrypt, s.patience(false, p.failures) + I2P_PATIENCE, p.v2) } else { s.links.connect(s.torrents[i].id, address, way, opening.encrypt, if punch { .None } else if patient && s.fallback(way) is .Some(_) { .Some(std.u64.MAX) } else { s.fallback(way) }, s.patience(ssl, p.failures), p.v2) }
+    let proxy: ProxyType = if s.proxied(.Peers) && !over_i2p { s.config.settings.proxy_type } else { .None }
     if s.links.index(peer) is .Some(k) { s.links.list[k].proxy = proxy }
     s.log_connection(peer)
     s.alerts.post(.PeerConnect { torrent: s.torrents[i].id, peer: address, peer_id: PeerId { bytes: [0; 20] }, outgoing: true, transport: btorrent.lane.over_proxy(way, proxy) })
-    let link = btorrent.policy.Link { peer, remote: p.address.clone(), local: .Ip(std.sys.SocketAddr.unspecified(0)), outgoing: true }
+    let link = btorrent.policy.Link { peer, remote: p.address.clone(), local: if over_i2p { btorrent.policy.Address.I2p(s.i2p.own()) } else { btorrent.policy.Address.Ip(std.sys.SocketAddr.unspecified(0)) }, outgoing: true }
     let before = s.torrents[i].peers.linked(p.known, move link, now)
     s.adopt(peer, p.known, before ?? (0, 0))
     if s.links.index(peer) is .Some(k) {
@@ -296,35 +298,44 @@ fn Session.gets_ready(s: Session, i: u64) -> bool {
 /// Lets the peers in that came before their torrent was ready, once it is, or turns them away when it won't be.
 fn Session.let_in(mut s: Session, now: u64) needs { std.sys.Fs } {
     if s.early.is_empty() { return }
-    for e in std.mem.take(mut s.early) { s.came_in(e.peer, e.address, e.socket, e.transport, e.hash, now) }
+    for e in std.mem.take(mut s.early) { s.came_in(e.peer, e.address, e.socket, e.transport, e.hash, e.destination, now) }
 }
 
 /// Decides about a peer that connected to us and named a torrent. One that comes while the torrent's files
 /// are still looked at waits, until the lane loses patience. libtorrent turns it away, and it would only
 /// come back after a minute. We do so when too many wait.
-fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.SocketAddr, socket: Option<std.sys.SocketAddr>, transport: Transport, hash: Sha1Hash, now: u64) needs { std.sys.Fs } {
+fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.SocketAddr, socket: Option<std.sys.SocketAddr>, transport: Transport, hash: Sha1Hash, destination: str, now: u64) needs { std.sys.Fs } {
     let torrent = s.find(hash)
     if s.config.settings.incoming_starts_queued_torrents && !s.offline && !s.paused && torrent is .Some(t) && s.spot(t) is .Some(x) && s.is_managed(x) && s.torrents[x].flags.paused { s.unrest(x) }
     if !s.offline && torrent is .Some(t) && s.spot(t) is .Some(x) && s.gets_ready(x) {
         if s.early.len() < MOST_EARLY && s.early.len() + s.links.sockets() < s.most_connections().to_u64() {
-            s.early.push(btorrent.session.Early { peer, address, socket, transport, hash })
+            s.early.push(btorrent.session.Early { peer, address, socket, transport, hash, destination: destination.clone() })
             return
         }
         s.links.open(peer, torrent, address, transport, false)
         s.links.end(peer, Fault.of(.TorrentNotReady))
         return
     }
-    if torrent is .None && !s.offline && s.doubts.shelter(btorrent.session.Early { peer, address, socket, transport, hash }) { return }
+    if torrent is .None && !s.offline && s.doubts.shelter(btorrent.session.Early { peer, address, socket, transport, hash, destination: destination.clone() }) { return }
     if s.offline || (torrent is .Some(t) && s.spot(t) is .Some(x) && (!s.torrents[x].attached || s.torrents[x].graceful)) { torrent = .None }
     s.links.open(peer, torrent, address, transport, false)
-    if s.links.index(peer) is .Some(k) { s.links.list[k].local = socket }
+    let over_i2p = transport == .I2p
+    if s.links.index(peer) is .Some(k) {
+        s.links.list[k].local = socket
+        if over_i2p { s.links.name(k, destination) }
+    }
     let .Some(id) = torrent else {
-        if !s.offline && s.find(hash) is .None && s.dht.node.made_up(hash) { s.ban_ip(address.ip()) }
+        if !s.offline && !over_i2p && s.find(hash) is .None && s.dht.node.made_up(hash) { s.ban_ip(address.ip()) }
         s.links.send(peer, .Accept { peer, torrent })
         return
     }
     let .Some(i) = s.spot(id) else { return }
-    if s.shuns(i, address) {
+    // Whoever is on both networks could tie our two addresses together.
+    if if over_i2p { !s.is_on_i2p(i) } else { s.config.settings.bars(s.torrents[i].flags) } {
+        s.turn_away(peer, Fault.of(.PeerBanned), now)
+        return
+    }
+    if !over_i2p && s.shuns(i, address) {
         s.say_blocked(i, address, .IpFilter)
         s.turn_away(peer, Fault.of(.BannedByIpFilter), now)
         return
@@ -349,6 +360,10 @@ fn Session.came_in(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.So
     let rules = s.peer_rules(i)
     let erased: Vec<btorrent.policy.Known> = []
     let link = btorrent.policy.Link { peer, remote: .Ip(address), local: .Ip(local), outgoing: false }
+    if over_i2p {
+        link.remote = .I2p(destination.clone())
+        link.local = .I2p(s.i2p.own())
+    }
     let entry = s.room_for(i, peer, address, transport, rules.us)
     match s.torrents[i].peers.arrived(move link, rules, now, mut erased) {
         .Keep { known, replaces, down, up } => {

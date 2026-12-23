@@ -26,6 +26,9 @@ if [ "${1:-}" = --inside ]; then
     wall="ip netns exec wall$n iptables"
     $wall -A INPUT -i lo -j ACCEPT && $wall -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT && $wall -P INPUT DROP
   done
+  names=$(mktemp)
+  { cat /etc/hosts; echo "5.6.7.9 server.test"; } > "$names"
+  mount --bind "$names" /etc/hosts && rm "$names"
   exec python3 harness/check/beside.py "$@"
 fi
 there=$(realpath -m "${LIBTORRENT:-.blood/libtorrent-2.1.2}")
