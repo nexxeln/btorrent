@@ -33,7 +33,8 @@ priv struct Held {
     used: u64
 }
 
-priv struct Listener { address: std.sys.SocketAddr, transport: btorrent.Transport, fd: i32 }
+/// `rests` says until when it takes nobody in.
+priv struct Listener { address: std.sys.SocketAddr, transport: btorrent.Transport, fd: i32, rests: Option<u64> = .None }
 
 pub struct Lane {
     index: u32
@@ -150,6 +151,7 @@ pub fn run(mut poller: std.sys.Poller, index: u32, lanes: u32, commands: std.syn
         if l.ticked != ticked && l.b.now - l.errands.said > TICK { rx = std.bytes.Bytes.new() }
         l.again(held, homes, mut poller)
         l.run_races(mut poller)
+        l.listen_again(mut poller)
         l.run_ports(held, homes, mut poller)
         l.report(held)
         l.deliver(events, session)
@@ -204,11 +206,12 @@ priv fn find(held: [Held], torrent: Option<btorrent.TorrentId>) -> Option<u64> {
 }
 
 /// How long the lane may sleep.
-priv fn Lane.patience(l: Lane) -> Option<u64> {
+fn Lane.patience(l: Lane) -> Option<u64> {
     if l.errands.asked { return .Some(0) }
     let due: Option<u64> = .None
     if !l.busy.is_empty() { due = .Some(l.b.now + REPORT) } else if !l.idle { due = .Some(l.ticked + TICK) }
     if (!l.stalled.is_empty() || !l.b.owed.is_empty() || !l.errands.late.is_empty_linear()) && l.retry < (due ?? std.u64.MAX) { due = .Some(l.retry) }
+    for x in l.listeners { if x.rests is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) } }
     if l.next_race() is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) }
     for p in l.ports {
         // While the socket is full, only the poller knows when to go on.
@@ -286,6 +289,7 @@ fn Lane.tick(mut l: Lane, mut held: Vec<Held>, homes: Homes, mut poller: std.sys
                 l.conns[slot].p.tick(held.view_linear()[i].swarm, load, l.b.now, mut l.conns[slot].out, mut l.b.desk)?
                 .None
             } catch { f => .Some(f) }
+            if l.b.warns && failed is .None && held.view_linear()[i].swarm.ready && l.conns[slot].phase == .Open && l.conns[slot].p.wants_most(held.view_linear()[i].swarm) { l.warn(slot, .OutstandingRequestLimitReached) }
         } else if l.b.now - l.conns[slot].opened > l.rules.handshake_timeout { failed = .Some(btorrent.Fault.of(.TimedOutNoHandshake)) }
         if failed is .Some(f) {
             l.close(slot, f, .Bittorrent, held, mut poller)
@@ -304,6 +308,8 @@ fn Lane.tick(mut l: Lane, mut held: Vec<Held>, homes: Homes, mut poller: std.sys
     l.idle = open == 0
 }
 
+fn Lane.warn(mut l: Lane, slot: u64, warning: btorrent.PerformanceWarning) { if l.conns[slot].torrent is .Some(torrent) { l.b.events.push(.Warned { torrent, warning }) } }
+
 /// Has a connection tried again soon.
 fn Lane.stall(mut l: Lane, slot: u64) {
     if l.stalled.contains(slot) { return }
@@ -312,7 +318,7 @@ fn Lane.stall(mut l: Lane, slot: u64) {
 }
 
 /// Goes on with what had to wait for a job in a torrent's files.
-priv fn Lane.again(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+fn Lane.again(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
     if (l.stalled.is_empty() && l.b.owed.is_empty() && l.errands.late.is_empty_linear()) || l.b.now < l.retry { return }
     l.pause = std.num.min(l.pause * 2, LATER)
     l.retry = l.b.now + l.pause
@@ -405,6 +411,8 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
             l.configured = true
             // Peers do go through a proxy, or nowhere. The rest is not built for them either.
             l.barred = btorrent.Settings { proxy_type: .None, ..settings.clone() }.missing_route() is .Some(_)
+            l.b.warns = settings.alert_mask & WARNINGS != 0
+            l.b.most_queued = std.num.max(settings.max_queued_disk_bytes, 0).to_u64()
             l.b.tells = settings.alert_mask & UPLOADS != 0 || settings.suggest_mode == .ReadCache
             for p in 0..l.ports.len() {
                 l.ports[p].u.set_options(l.utp_options())
@@ -787,6 +795,7 @@ fn Lane.count_in(mut l: Lane, slot: u64, n: u64) {
 pub fn Lane.digest(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut rx: std.bytes.Bytes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
     let n = rx.len()
     let veiled = l.conns[slot].veil is .Some(_) && l.conns[slot].phase != .Tunneling
+    if l.b.warns { l.b.queued = homes.crew.queued.load(.Relaxed) }
     if !veiled { l.count_in(slot, n) }
     if l.conns[slot].down_left is .Some(left) { l.conns[slot].down_left = .Some(left - n.to_i64()) }
     l.mark(slot)
@@ -835,6 +844,7 @@ priv fn receive_from(fd: i32, mut rx: std.bytes.Bytes, most: u64) -> Result<u64,
 
 /// The alert category `upload`.
 priv const UPLOADS: i64 = 8388608
+priv const WARNINGS: i64 = 512
 
 /// Serves what the peer asked for, and sends.
 pub fn Lane.push(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
@@ -855,7 +865,13 @@ pub fn Lane.push(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Po
             }
             l.conns[slot].settle(mut l.b.desk, mut l.b.events)
         }
-        if l.conns[slot].unread is .Some(_) { l.stall(slot) }
+        if l.conns[slot].unread is .Some(r) {
+            l.stall(slot)
+            if l.b.warns && !l.conns[slot].warned && l.conns[slot].queued() == 0 && l.conns[slot].may_send() && find(held.view_linear(), l.conns[slot].torrent) is .Some(i) && l.conns[slot].p.outruns_disk(held.view_linear()[i].swarm, r.length) {
+                l.conns[slot].warned = true
+                l.warn(slot, .SendBufferWatermarkTooLow)
+            }
+        } else { l.conns[slot].warned = false }
         if l.conns[slot].queued() == 0 || !l.conns[slot].may_send() { break }
         if l.listening { l.hear_us(slot, held) }
         if l.encode(slot) is .Err(f) {

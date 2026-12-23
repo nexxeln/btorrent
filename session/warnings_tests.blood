@@ -1,0 +1,139 @@
+/// Performance warnings as the user of a session gets them.
+namespace btorrent
+
+priv fn warnings_in(alerts: [Posted], t: TorrentId, mut out: Vec<PerformanceWarning>) {
+    for a in alerts { if a.alert is .Performance { torrent, warning } && torrent == t && !out.contains(warning) { out.push(warning) } }
+}
+
+/// Downloads the sample at 2 MB a second under these settings, and answers the warnings.
+priv fn warned_while_fetching(settings: Settings) -> Vec<PerformanceWarning> needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let (seed, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(Config { settings: settings.clone(), lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            let t = leech.add(q)?.torrent
+            leech.set_limits(t, 2_000_000, 0)?
+            let out: Vec<PerformanceWarning> = []
+            let end = std.sys.Clock.now() + PATIENCE
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(1_000_000)?
+                warnings_in(leech.wait_alerts(1_000_000)?, t, mut out)
+            }
+            out
+        }
+    }
+}
+
+test "a request queue and a disk queue at their limits are warned of, if the mask asks for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let tight = direct()
+        tight.max_out_request_queue = 2
+        tight.max_queued_disk_bytes = 1
+        let got = warned_while_fetching(tight)?
+        assert got.contains(.OutstandingRequestLimitReached) && got.contains(.TooHighDiskQueueLimit)
+        assert !warned_while_fetching(direct())?.contains(.TooHighDiskQueueLimit)
+        tight.alert_mask = -1 & ~512
+        assert warned_while_fetching(tight)?.is_empty()
+    }
+}
+
+test "a connection that finds its one outgoing port taken gives a warning, also when TCP is tried after uTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for utp in [false, true] { assert warned_of_ports(utp)? == [.TooFewOutgoingPorts] }
+    }
+}
+
+/// Calls a peer from a port that someone else has, and answers the warnings.
+priv fn warned_of_ports(utp: bool) -> Vec<PerformanceWarning> needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let taken = door()?
+    defer std.sys.Net.close_quiet(move taken)
+    let peer = door()?
+    defer std.sys.Net.close_quiet(move peer)
+    let set = direct()
+    set.enable_outgoing_utp = utp
+    set.outgoing_port = std.sys.Net.local_port(taken)?.to_i64()
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [6; 20] })), save_path: "/tmp", peers: [std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)] })?.torrent
+        let got: Vec<PerformanceWarning> = []
+        let end = std.sys.Clock.now() + PATIENCE
+        while got.is_empty() && std.sys.Clock.now() < end { warnings_in(s.wait_alerts(20_000_000)?, t, mut got) }
+        got
+    }
+}
+
+/// Nobody can be accepted while there is no room.
+priv layer Crowded(room: std.sync.Shared<Atomic<bool>>): std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if !room.with({ r => r.load(.Acquire) }) { fail std.sys.io_of(std.os.EMFILE, "") }
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    ..
+}
+
+test "without a file descriptor for a peer, a session warns, gives up another peer and takes the new one later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let one = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move two)
+        let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(one)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(two)?)]
+        let room = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move room)
+        provide { Crowded(room) } {
+            let set = direct()
+            set.min_reconnect_time = 1000
+            set.allow_multiple_connections_per_ip = true
+            let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [5; 20] })), save_path: "/tmp", peers })?.torrent
+                let end = std.sys.Clock.now() + PATIENCE
+                while (s.listen_port() == 0 || s.peers(t)?.len() < 2) && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+                let far = std.sys.Net.connect(.localhost(s.listen_port()), .None)?
+                defer std.sys.Net.close_quiet(move far)
+                let (warned, failed, dropped, came) = (false, false, false, false)
+                while !(warned && failed && dropped && came) && std.sys.Clock.now() < end {
+                    for a in s.wait_alerts(5_000_000)? {
+                        match a.alert {
+                            .Performance { torrent, warning } => { warned = warned || (torrent.number == 0 && warning == .TooFewFileDescriptors) },
+                            .ListenFailed { operation, error, .. } => { failed = failed || (operation == .SockAccept && error.code == std.os.EMFILE) },
+                            .PeerDisconnected { torrent, error, .. } => { dropped = dropped || (torrent == t && error.code == std.os.EMFILE) },
+                            .IncomingConnection { .. } => { came = true },
+                            _ => {},
+                        }
+                    }
+                    if dropped { room.with({ r => r.store(true, .Release) }) }
+                }
+                assert "$warned $failed $dropped $came ${s.peers(t)?.len()}" == "true true true true 1"
+                assert s.settings().connections_limit == 10
+            }
+        }
+    }
+}
