@@ -95,7 +95,7 @@ priv struct Held { stream: u16, kind: u32, flags: u8, data: Vec<u8> }
 priv struct Note { tag: u32, alone: bool, chunk: Vec<u8> }
 
 @derive(Copy)
-priv struct Greeting { tag: u32, tsn: u32, window: u32 }
+priv struct Greeting { tag: u32, tsn: u32, window: u32, unsummed: bool }
 
 pub struct Sctp {
     priv stage: Stage = .Greeting
@@ -136,6 +136,8 @@ pub struct Sctp {
     /// No piece before this one is lost.
     priv lost_from: u32
     priv peer_window: u64 = 0
+    /// Whether the peer does without checksums, which prove nothing inside DTLS (RFC 9653).
+    priv unsummed: bool = false
     priv window: u64 = 11600
     priv threshold: u64 = 4611686018427387904
     priv grown: u64 = 0
@@ -172,6 +174,8 @@ pub struct Sctp {
     priv reset_seq: u32
     priv reset_at: Option<u64> = .None
     priv reset_done: bool = false
+    /// Whether the peer closed its side.
+    priv peer_done: bool = false
     /// The last number the peer asked for a reset with, and the answer.
     priv peer_reset: Option<(u32, u32)> = .None
 }
@@ -218,8 +222,10 @@ pub fn Sctp.new(opens: bool, client: bool, own_port: u16, peer_port: u16, longes
 pub fn Sctp.is_open(s: Sctp) -> bool { s.is_open && s.stage == .Open && s.end is .None }
 /// Why the channel ended, if it did. What came before may still wait in `receive`.
 pub fn Sctp.ended(s: Sctp) -> Option<ChannelEnd> { s.end }
-/// Whether everything is said, so that the connection below can be closed.
-pub fn Sctp.is_over(s: Sctp) -> bool { s.stage == .Over || s.reset_done }
+/// Whether nothing is left to say or hear. The channel is closed when both sides have reset it (RFC 8831
+/// §6.7). The peer does so once it has read everything, and some lose what they have not read when DTLS
+/// ends before.
+pub fn Sctp.is_over(s: Sctp) -> bool { s.stage == .Over || (s.reset_done && s.peer_done) }
 
 /// How many bytes `send` takes now.
 pub fn Sctp.space(s: Sctp) -> u64 {
@@ -305,7 +311,8 @@ priv fn Sctp.hello(mut s: Sctp, answer: bool, tag: u32) {
         out.push_u16_be(20)
         out.push_bytes(s.cookie)
     }
-    // This side knows RE-CONFIG (RFC 6525 §3).
+    // This side needs no checksum inside DTLS (RFC 9653 §4), and knows RE-CONFIG (RFC 6525 §3).
+    out.push_bytes([0x80, 0x01, 0, 8, 0, 0, 0, 1])
     out.push_bytes([0x80, 0x08, 0, 5, CHUNK_RECONFIG])
     seal_chunk(mut out, from)
     // The padding of the last parameter counts as the chunk's (§3.2).
@@ -373,7 +380,14 @@ pub fn Sctp.packet(mut s: Sctp, p: [u8], now: u64) {
 
 priv fn read_greeting(body: [u8]) -> Option<Greeting> {
     if body.len < 16 { return .None }
-    let g = Greeting { tag: std.bytes.load_u32_be(body, 0), window: std.bytes.load_u32_be(body, 4), tsn: std.bytes.load_u32_be(body, 12) }
+    let g = Greeting { tag: std.bytes.load_u32_be(body, 0), window: std.bytes.load_u32_be(body, 4), tsn: std.bytes.load_u32_be(body, 12), unsummed: false }
+    let at: u64 = 16
+    while body.len - at >= 4 {
+        let len: u64 = std.bytes.load_u16_be(body, at + 2).to_u64()
+        if len < 4 || len > body.len - at { break }
+        if len == 8 && std.bytes.load_u32_be(body, at) == 0x80010008 && std.bytes.load_u32_be(body, at + 4) == 1 { g.unsummed = true }
+        at += std.num.min<u64>((len + 3) / 4 * 4, body.len - at)
+    }
     if g.tag == 0 || std.bytes.load_u16_be(body, 8) == 0 || std.bytes.load_u16_be(body, 10) == 0 { .None } else { .Some(g) }
 }
 
@@ -392,6 +406,7 @@ priv fn Sctp.meet(mut s: Sctp, g: Greeting) {
     s.got = ahead(1, g.tsn)
     s.highest = s.got
     s.peer_window = g.window.to_u64()
+    s.unsummed = g.unsummed
 }
 
 priv fn Sctp.init_ack(mut s: Sctp, body: [u8], now: u64) {
@@ -747,6 +762,7 @@ priv fn Sctp.answer_reset(mut s: Sctp, kind: u16, seq: u32, p: [u8]) {
             if ours {
                 s.finish(.Closed)
                 s.closing = true
+                s.peer_done = true
             }
         }
     }
@@ -786,6 +802,8 @@ pub fn Sctp.next_packet(mut s: Sctp, now: u64, mut out: std.bytes.Bytes) -> bool
         out.push_bytes(n.chunk)
         if alone { return finish_packet(mut out, start) }
     }
+    // What makes the connection always has one (RFC 9653 §5.2).
+    let bare: bool = s.unsummed && s.stage == .Open && out.len() == start + HEAD
     if s.met {
         if s.sack_now { s.push_sack(mut out) }
         if s.stage == .Open {
@@ -804,9 +822,10 @@ pub fn Sctp.next_packet(mut s: Sctp, now: u64, mut out: std.bytes.Bytes) -> bool
         s.burst = BURST * SCTP_PACKET
         return false
     }
-    finish_packet(mut out, start)
+    if bare { true } else { finish_packet(mut out, start) }
 }
 
+/// Writes the checksum.
 priv fn finish_packet(mut out: std.bytes.Bytes, start: u64) -> bool {
     let sum: u32 = std.hash.crc32c(out.view_range(start, out.len()))
     out.put_u32_le(start + 8, sum)
