@@ -1466,6 +1466,11 @@ def _plain(name):
     return lambda a: getattr(a._f, name)
 
 
+def _moved(a):
+    f = a._f
+    return [f.sent_data, f.sent_protocol, f.received_data, f.received_protocol, f.sent_headers, 0, 0, f.received_headers, 0, 0]
+
+
 def _said(name):
     return lambda a: getattr(a._f, name).decode()
 
@@ -1622,7 +1627,7 @@ _READ = {
     "socks5_alert": {"error": _fault(), "ip": _plain("address"), "op": _op},
     "state_changed_alert": {"prev_state": lambda a: _state(getattr(a._f, "from")), "state": lambda a: _state(a._f.to)},
     "state_update_alert": {"status": lambda a: [_status(a._core, s) for s in a._f.status]},
-    "stats_alert": {"interval": _plain("interval"), "transferred": _plain("transferred")},
+    "stats_alert": {"interval": _plain("interval"), "transferred": _moved},
     "storage_moved_alert": {"old_path": _said("old"), "storage_path": _said("path")},
     "storage_moved_failed_alert": {"error": _fault(), "file_path": _said("path"), "op": _op}, "torrent_checked_alert": {},
     "torrent_conflict_alert": {"conflicting_torrent": lambda a: _of(a, a._f.other), "metadata": lambda a: _info_from(a._f.metainfo)},

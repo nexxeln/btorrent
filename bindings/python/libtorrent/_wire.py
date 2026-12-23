@@ -109,7 +109,7 @@ ALERTS = {
     62: ("DhtBootstrap", []),
     64: ("TorrentError", [["torrent", "TorrentId"], ["path", "Option<str>"], ["error", "Fault"]]),
     65: ("TorrentNeedCert", [["torrent", "TorrentId"]]),
-    57: ("Stats", [["torrent", "TorrentId"], ["interval", "u32"], ["transferred", "Vec<i64>"]]),
+    57: ("Stats", [["torrent", "TorrentId"], ["interval", "u32"], ["sent_data", "i64"], ["sent_protocol", "i64"], ["received_data", "i64"], ["received_protocol", "i64"], ["sent_headers", "i64"], ["received_headers", "i64"]]),
     66: ("IncomingConnection", [["address", "std.sys.SocketAddr"], ["transport", "Transport"]]),
     67: ("AddTorrent", [["torrent", "Option<TorrentId>"], ["info_hash", "Option<InfoHash>"], ["error", "Option<Fault>"]]),
     68: ("StateUpdate", [["status", "Vec<TorrentStatus>"]]),
