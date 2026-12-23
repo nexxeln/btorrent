@@ -1,0 +1,215 @@
+/// What the connections of one torrent share.
+namespace btorrent.wire
+
+/// The settings a connection follows, with times in nanoseconds.
+@derive(Copy)
+pub struct PeerSettings {
+    pub queue_time: u64
+    pub max_out: u32
+    pub max_in: u32
+    pub request_timeout: u64
+    pub piece_timeout: u64
+    pub peer_timeout: u64
+    pub handshake_timeout: u64
+    pub inactivity_timeout: u64
+    pub allowed_fast: u32
+    pub max_suggest: u32
+    pub max_pieces: u32
+    pub low_watermark: u64
+    pub high_watermark: u64
+    pub watermark_factor: u64
+    pub close_redundant: bool
+    pub redundant_have: bool
+}
+
+priv fn whole(n: i64) -> u64 { if n < 0 { 0 } else { n.to_u64() } }
+priv fn small(n: i64) -> u32 { if n < 0 { 0 } else if n > 4294967295 { 4294967295 } else { n.to_u32() } }
+priv fn seconds(n: i64) -> u64 { if n > 1_000_000_000 { 1_000_000_000 * SECOND } else { whole(n) * SECOND } }
+
+pub fn PeerSettings.from(s: btorrent.Settings) -> PeerSettings {
+    PeerSettings {
+        queue_time: whole(s.request_queue_time)
+        max_out: small(s.max_out_request_queue)
+        max_in: small(s.max_allowed_in_request_queue)
+        request_timeout: seconds(s.request_timeout)
+        piece_timeout: seconds(s.piece_timeout)
+        peer_timeout: seconds(s.peer_timeout)
+        handshake_timeout: seconds(s.handshake_timeout)
+        inactivity_timeout: seconds(s.inactivity_timeout)
+        allowed_fast: small(s.allowed_fast_set_size)
+        max_suggest: small(s.max_suggest_pieces)
+        max_pieces: small(s.max_piece_count)
+        low_watermark: whole(s.send_buffer_low_watermark)
+        high_watermark: whole(s.send_buffer_watermark)
+        watermark_factor: whole(s.send_buffer_watermark_factor)
+        close_redundant: s.close_redundant_connections
+        redundant_have: s.send_redundant_have
+    }
+}
+
+/// A torrent as its connections see it. Each lane keeps one and hands it to every call on a `Peer`.
+pub struct Swarm {
+    pub hash: btorrent.InfoHash
+    pub ours: btorrent.PeerId
+    pub settings: PeerSettings
+    /// What our extension handshake says.
+    pub hello: Hello
+    /// Our listening port, and the one of our DHT node. 0 for none.
+    pub port: u16
+    pub dht_port: u16
+    /// True once the metadata is here and the files are checked. The fields up to `have` count only then.
+    pub ready: bool
+    pub pieces: u32
+    pub piece_length: u32
+    priv last: u32
+    /// Pieces cut short by the end of a file, in a torrent without v1. In order.
+    priv short: Vec<(u32, u32)>
+    /// Pieces peers may ask for.
+    pub have: btorrent.Bitfield
+    pub have_count: u32
+    /// Pieces that peers were told of before they passed. Requests for them wait.
+    pub soon: Vec<u32>
+    /// Nothing is left to download.
+    pub upload_only: bool
+    pub super_seeding: bool
+    pub sharing: bool
+}
+
+pub fn Swarm.new(hash: btorrent.InfoHash, ours: btorrent.PeerId, settings: PeerSettings, move hello: Hello) -> Swarm {
+    Swarm {
+        hash, ours, settings, hello, port: 0, dht_port: 0, ready: false, pieces: 0, piece_length: 0, last: 0, short: []
+        have: btorrent.Bitfield.new(0), have_count: 0, soon: [], upload_only: false, super_seeding: false, sharing: false
+    }
+}
+
+/// Sets the layout and what we have, which makes the torrent ready. Call `Peer.learned` on each of its
+/// connections after.
+pub fn Swarm.set_layout(mut t: Swarm, layout: btorrent.FileLayout, move have: btorrent.Bitfield) {
+    t.pieces = layout.pieces()
+    t.piece_length = layout.piece_length
+    t.last = if t.pieces == 0 { 0 } else { layout.piece_size(t.pieces - 1) }
+    t.short.clear()
+    if t.hash.v1().is_none() && t.piece_length > 0 {
+        for f in layout.files {
+            let end = f.offset + f.size
+            let over = end % t.piece_length.to_u64()
+            if !f.pad && over != 0 { t.short.push(((end / t.piece_length.to_u64()).to_u32(), over.to_u32())) }
+        }
+    }
+    t.have_count = have.count().to_u32()
+    t.have = have
+    t.ready = true
+}
+
+pub fn Swarm.is_seed(t: Swarm) -> bool { t.ready && t.have_count == t.pieces }
+
+/// Notes a piece that peers may ask for from now on.
+pub fn Swarm.got(mut t: Swarm, piece: u32) {
+    if piece >= t.pieces || t.have.has(piece.to_u64()) { return }
+    t.have.insert(piece.to_u64())
+    t.have_count += 1
+}
+
+/// Bytes a peer can ask for in a piece. 0 for a piece that does not exist.
+pub fn Swarm.piece_size(t: Swarm, piece: u32) -> u32 {
+    if piece >= t.pieces { return 0 }
+    if !t.short.is_empty() {
+        let low: u64 = 0
+        let high = t.short.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if t.short[mid].0 < piece { low = mid + 1 } else { high = mid }
+        }
+        if low < t.short.len() && t.short[low].0 == piece { return t.short[low].1 }
+    }
+    if piece == t.pieces - 1 { t.last } else { t.piece_length }
+}
+
+pub fn Swarm.blocks(t: Swarm, piece: u32) -> u32 { (t.piece_size(piece) + btorrent.BLOCK - 1) / btorrent.BLOCK }
+
+/// The request for block `n` of a piece, which has to have one.
+pub fn Swarm.block(t: Swarm, piece: u32, n: u32) -> btorrent.Request {
+    let start = n * btorrent.BLOCK
+    let left = t.piece_size(piece) - start
+    btorrent.Request { piece, start, length: if left < btorrent.BLOCK { left } else { btorrent.BLOCK } }
+}
+
+/// Whether this is exactly one of the torrent's blocks.
+pub fn Swarm.is_block(t: Swarm, r: btorrent.Request) -> bool {
+    let size = t.piece_size(r.piece)
+    r.start < size && r.start % btorrent.BLOCK == 0 && r == t.block(r.piece, r.start / btorrent.BLOCK)
+}
+
+/// Joins leases that follow each other in the torrent into runs of bytes, for a source that takes
+/// requests longer than a block. A run may cross into the next piece, but never past a short one.
+pub fn Swarm.join(t: Swarm, leases: [btorrent.lane.Lease], mut out: Vec<btorrent.Request>) {
+    let end: u64 = 0
+    for l in leases {
+        let size = t.piece_size(l.piece).to_u64()
+        let from = l.first.to_u64() * btorrent.BLOCK.to_u64()
+        if from >= size || l.count == 0 { continue }
+        let stop = from + l.count.to_u64() * btorrent.BLOCK.to_u64()
+        let length = (if stop < size { stop } else { size }) - from
+        let at = l.piece.to_u64() * t.piece_length.to_u64() + from
+        let n = out.len()
+        if n > 0 && at == end && out[n - 1].length.to_u64() + length <= 4294967295 { out[n - 1].length += length.to_u32() } else {
+            out.push(btorrent.Request { piece: l.piece, start: from.to_u32(), length: length.to_u32() })
+        }
+        end = at + length
+    }
+}
+
+/// The pieces a peer has. One with all or none of them takes no memory for it.
+pub struct Pieces { pub all: bool, pub count: u32, priv bits: btorrent.Bitfield }
+
+pub fn Pieces.none() -> Pieces { Pieces { all: false, count: 0, bits: btorrent.Bitfield.new(0) } }
+/// `pieces` is 0 while the torrent's piece count is unknown.
+pub fn Pieces.every(pieces: u32) -> Pieces { Pieces { all: true, count: pieces, bits: btorrent.Bitfield.new(0) } }
+
+/// The pieces of a bitfield message. `pieces` is 0 while the torrent's piece count is unknown.
+pub fn Pieces.read(b: [u8], pieces: u32) -> Pieces { Pieces.of(btorrent.Bitfield.load(b, if pieces == 0 { b.len() * 8 } else { pieces.to_u64() }), pieces) }
+
+priv fn Pieces.of(bits: btorrent.Bitfield, pieces: u32) -> Pieces {
+    let count = bits.count().to_u32()
+    if count == 0 { return Pieces.none() }
+    if count == pieces { return Pieces.every(pieces) }
+    Pieces { all: false, count, bits: bits.clone() }
+}
+
+@inline(always)
+pub fn Pieces.has(p: Pieces, i: u32) -> bool { p.all || p.bits.has(i.to_u64()) }
+
+/// Adds a piece that `has` denies.
+pub fn Pieces.insert(mut p: Pieces, i: u32, pieces: u32) {
+    p.count += 1
+    if p.count == pieces {
+        p = Pieces.every(pieces)
+        return
+    }
+    let size = if pieces == 0 { i.to_u64() + 1 } else { pieces.to_u64() }
+    if p.bits.len() < size { p.bits.resize(size, false) }
+    p.bits.insert(i.to_u64())
+}
+
+/// Removes a piece that `has` confirms.
+pub fn Pieces.remove(mut p: Pieces, i: u32) {
+    if p.all { p.bits = btorrent.Bitfield.full(p.count.to_u64()) }
+    p.all = false
+    p.count -= 1
+    p.bits.remove(i.to_u64())
+}
+
+/// Fits what a peer said before to the piece count that is known now.
+pub fn Pieces.fit(mut p: Pieces, pieces: u32) {
+    if p.all { p.count = pieces } else {
+        p.bits.resize(pieces.to_u64(), false)
+        p = Pieces.of(p.bits.clone(), pieces)
+    }
+}
+
+pub fn Pieces.bitfield(p: Pieces, pieces: u32) -> btorrent.Bitfield {
+    if p.all { return btorrent.Bitfield.full(pieces.to_u64()) }
+    let b = p.bits.clone()
+    b.resize(pieces.to_u64(), false)
+    b
+}

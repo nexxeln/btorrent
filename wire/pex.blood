@@ -1,0 +1,178 @@
+/// Peer exchange (BEP 11): once a minute, peers tell each other who joined and who left.
+namespace btorrent.wire
+
+priv const MINUTE: u64 = 60_000_000_000
+/// The most new peers in one message.
+priv const MAX_ADDED: u64 = 100
+/// The longest message a peer may send.
+pub const MAX_PEX: u64 = 512_000
+/// How many messages a peer may send in a minute.
+priv const MAX_A_MINUTE: u64 = 6
+
+/// What is known of a peer that is passed on.
+@derive(Copy, Eq, Show)
+pub struct PexFlags { pub bits: u8 }
+
+pub const PexFlags.NONE: PexFlags = PexFlags { bits: 0 }
+pub const PexFlags.ENCRYPTION: PexFlags = PexFlags { bits: 1 }
+pub const PexFlags.SEED: PexFlags = PexFlags { bits: 2 }
+pub const PexFlags.UTP: PexFlags = PexFlags { bits: 4 }
+pub const PexFlags.HOLEPUNCH: PexFlags = PexFlags { bits: 8 }
+
+pub fn PexFlags.with(f: PexFlags, more: PexFlags) -> PexFlags { PexFlags { bits: f.bits | more.bits } }
+pub fn PexFlags.has(f: PexFlags, one: PexFlags) -> bool { f.bits & one.bits == one.bits }
+
+@derive(Copy, Eq)
+pub struct PexPeer { pub address: std.sys.SocketAddr, pub flags: PexFlags = PexFlags.NONE }
+
+/// The message every peer of a torrent gets this minute.
+pub struct PexRound {
+    /// Whom the last messages named, sorted.
+    priv told: Vec<std.sys.SocketAddr>
+    priv diff: Vec<u8>
+    priv changes: u64
+    priv built: Option<u64>
+}
+
+pub fn PexRound.new() -> PexRound { PexRound { told: [], diff: [], changes: 0, built: .None } }
+
+priv fn write_pex(added: [PexPeer], dropped: [std.sys.SocketAddr]) -> Vec<u8> {
+    let v4 = std.bytes.Bytes.new()
+    let v6 = std.bytes.Bytes.new()
+    let f4 = std.bytes.Bytes.new()
+    let f6 = std.bytes.Bytes.new()
+    for p in added {
+        if p.address.is_v4() {
+            write_endpoint(mut v4, p.address)
+            f4.push_byte(p.flags.bits)
+        } else {
+            write_endpoint(mut v6, p.address)
+            f6.push_byte(p.flags.bits)
+        }
+    }
+    let d4 = std.bytes.Bytes.new()
+    let d6 = std.bytes.Bytes.new()
+    for a in dropped { if a.is_v4() { write_endpoint(mut d4, a) } else { write_endpoint(mut d6, a) } }
+    let w = btorrent.codec.Writer.new()
+    w.begin_dict()
+    w.key_text(b"added", v4)
+    w.key_text(b"added.f", f4)
+    w.key_text(b"added6", v6)
+    w.key_text(b"added6.f", f6)
+    w.key_text(b"dropped", d4)
+    w.key_text(b"dropped6", d6)
+    w.end()
+    w.into_vec()
+}
+
+/// Works out this minute's changes. `peers` are the ones to pass on: past the handshake, and either
+/// connected to by us or known to listen on the port in their address.
+pub fn PexRound.tick(mut r: PexRound, peers: [PexPeer], now: u64) {
+    if r.built is .Some(at) && now < at + MINUTE { return }
+    r.built = .Some(now)
+    let current: Vec<PexPeer> = []
+    for p in peers { current.push(p) }
+    current.sort_by { a, b => a.address.cmp(b.address) }
+    current.dedup_by { a, b => a.address == b.address }
+    let added: Vec<PexPeer> = []
+    let dropped: Vec<std.sys.SocketAddr> = []
+    let told: Vec<std.sys.SocketAddr> = []
+    let i: u64 = 0
+    for p in current {
+        while i < r.told.len() && r.told[i] < p.address {
+            dropped.push(r.told[i])
+            i += 1
+        }
+        if i < r.told.len() && r.told[i] == p.address { i += 1 } else if added.len() < MAX_ADDED { added.push(p) } else { continue }
+        told.push(p.address)
+    }
+    while i < r.told.len() {
+        dropped.push(r.told[i])
+        i += 1
+    }
+    r.changes = added.len() + dropped.len()
+    r.diff = write_pex(added, dropped)
+    r.told = told
+}
+
+/// One connection's side of the exchange.
+pub struct Pex {
+    /// When the last messages came in, the oldest first.
+    priv came: Vec<u64>
+    priv sent: Option<u64>
+    priv first: bool
+    /// Whom the peer named and has not dropped, sorted, for each address family.
+    priv v4: Vec<std.sys.SocketAddr>
+    priv v6: Vec<std.sys.SocketAddr>
+}
+
+pub fn Pex.new() -> Pex { Pex { came: [], sent: .None, first: true, v4: [], v6: [] } }
+
+/// The body to send this peer now, at most one a minute: everyone at first, then what changed. Call
+/// `PexRound.tick` with the same peers before. `connected` counts the torrent's peers.
+pub fn Pex.due(mut x: Pex, round: PexRound, peers: [PexPeer], connected: u64, now: u64) -> Option<Vec<u8>> {
+    if x.sent is .Some(at) && now < at + MINUTE { return .None }
+    if connected <= 1 { return .None }
+    x.sent = .Some(now)
+    if x.first {
+        x.first = false
+        let n = if peers.len() < MAX_ADDED { peers.len() } else { MAX_ADDED }
+        return .Some(write_pex(peers[..n], []))
+    }
+    if round.changes == 0 { .None } else { .Some(round.diff.clone()) }
+}
+
+priv fn drop_all(mut known: Vec<std.sys.SocketAddr>, list: [u8], step: u64) {
+    let at: u64 = 0
+    while at + step <= list.len() && !known.is_empty() {
+        if read_endpoint(list[at..at + step]) is .Some(a) {
+            let (i, there) = place_of(known, a)
+            if there { let _ = try known.remove(i) }
+        }
+        at += step
+    }
+}
+
+/// Where the address is in the sorted list, or where it would go.
+priv fn place_of(known: Vec<std.sys.SocketAddr>, a: std.sys.SocketAddr) -> (u64, bool) {
+    let low: u64 = 0
+    let high = known.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if known[mid] < a { low = mid + 1 } else { high = mid }
+    }
+    (low, low < known.len() && known[low] == a)
+}
+
+priv fn add_all(mut known: Vec<std.sys.SocketAddr>, d: btorrent.codec.Doc, key: [u8], flags_key: [u8], step: u64, local: bool, most: u64, mut out: Vec<PexPeer>) {
+    let .Some(list) = d.get_text(key) else { return }
+    let .Some(flags) = d.get_text(flags_key) else { return }
+    if flags.len() != list.len() / step { return }
+    for i in 0..flags.len() {
+        if known.len() >= most { return }
+        let .Some(a) = read_endpoint(list[i * step..(i + 1) * step]) else { continue }
+        if is_local(a.ip()) && !local { continue }
+        let (at, there) = place_of(known, a)
+        if there { continue }
+        let _ = try known.insert(at, a)
+        out.push(PexPeer { address: a, flags: PexFlags { bits: flags[i] & 127 } })
+    }
+}
+
+/// Takes a message and adds the peers it names to `out`. `from` is the address it came from: only a
+/// peer on the local network may name others there. `most` is the setting `max_pex_peers`.
+pub fn Pex.read(mut x: Pex, body: [u8], from: std.sys.IpAddr, most: u64, now: u64, mut out: Vec<PexPeer>) fails { btorrent.Fault } {
+    if body.len() > MAX_PEX { fail btorrent.Fault.of(.PexMessageTooLarge) }
+    if x.came.len() == MAX_A_MINUTE {
+        if now < x.came[0] + MINUTE { fail btorrent.Fault.of(.TooFrequentPex) }
+        x.came.drop_front(1)
+    }
+    x.came.push(now)
+    let (d, stop) = btorrent.codec.Node.parse_partly(body, btorrent.codec.Limits {})
+    if stop.is_some() || d.kind() != .Some(.Dict) { fail btorrent.Fault.of(.InvalidPexMessage) }
+    let local = is_local(from)
+    if d.get_text(b"dropped") is .Some(list) { drop_all(mut x.v4, list, 6) }
+    add_all(mut x.v4, d, b"added", b"added.f", 6, local, most, mut out)
+    if d.get_text(b"dropped6") is .Some(list) { drop_all(mut x.v6, list, 18) }
+    add_all(mut x.v6, d, b"added6", b"added6.f", 18, local, most, mut out)
+}

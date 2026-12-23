@@ -1,0 +1,795 @@
+/// libtorrent's own tests of its peer connection, run against `Peer` with a scripted other side.
+namespace btorrent.wire
+
+priv const SEC: u64 = 1_000_000_000
+
+/// Our side of one connection, and the clock.
+priv struct Rig {
+    t: Swarm
+    p: Peer
+    desk: Desk
+    out: std.bytes.Bytes
+    now: u64
+}
+
+/// A torrent of `pieces` whole pieces of `blocks` blocks. `seed` says whether we have them all.
+priv fn swarm(pieces: u32, blocks: u32, seed: bool) -> Swarm {
+    let hash = btorrent.InfoHash.V1(btorrent.Sha1Hash { bytes: [7; 20] })
+    let t = Swarm.new(hash, btorrent.PeerId { bytes: ['o'; 20] }, PeerSettings.from(btorrent.Settings {}), Hello {})
+    let l = btorrent.FileLayout.new("t", blocks * btorrent.BLOCK)
+    l.push(btorrent.FileEntry { path: "t", size: pieces.to_u64() * blocks.to_u64() * btorrent.BLOCK.to_u64(), offset: 0 })
+    let have = if seed { btorrent.Bitfield.full(pieces.to_u64()) } else { btorrent.Bitfield.new(pieces.to_u64()) }
+    t.upload_only = seed
+    t.set_layout(l, have)
+    t
+}
+
+/// What a fast peer with extensions and DHT sets, as libtorrent's tests do.
+priv const FAST: Features = Features { bits: 0x100005 }
+
+priv fn rig_with(move t: Swarm, features: Features, outgoing: bool) -> Rig fails { btorrent.Fault } {
+    let now = 1000 * SEC
+    let r = Rig { p: Peer.new(outgoing, t.settings, now), t, desk: Desk.new(), out: std.bytes.Bytes.new(), now }
+    if outgoing { r.p.greet(r.t, r.t.hash.best(), now, mut r.out) }
+    let hello = std.bytes.Bytes.new()
+    write_handshake(mut hello, features, r.t.hash.best(), btorrent.PeerId { bytes: ['a'; 20] })
+    let at: u64 = 0
+    while true {
+        match r.p.shake(hello, mut at, now) {
+            .Named(h) => if !outgoing { r.p.greet(r.t, h, now, mut r.out) },
+            .Done => break,
+            _ => fail btorrent.Fault.of(.InvalidMessage),
+        }
+    }
+    r.out.clear()
+    r.p.begin(r.t, .Some(.V4(std.sys.Ipv4Addr.from_octets([60, 0, 0, 1]))), now, mut r.out, mut r.desk)?
+    r
+}
+
+priv fn rig(move t: Swarm) -> Rig fails { btorrent.Fault } { rig_with(move t, FAST, false)? }
+
+/// Hands the bytes to our side and lists what it tells, by name.
+priv fn Rig.hear(mut r: Rig, bytes: [u8]) -> Vec<str> fails { btorrent.Fault } {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while r.p.next(r.t, bytes, mut at, r.now, mut r.out, mut r.desk)? is .Some(e) { names.push(event_name(e)) }
+    names
+}
+
+priv fn event_name(e: PeerEvent) -> str {
+    match e {
+        .Block { request, asked } => "block ${request.piece}:${request.start} $asked",
+        .Payload { from, to, done, .. } => "payload ${to - from} $done",
+        .Choked => "choked",
+        .Unchoked => "unchoked",
+        .Interested => "interested",
+        .NotInterested => "not interested",
+        .Has(i) => "has $i",
+        .Pieces => "pieces",
+        .Lost(i) => "lost $i",
+        .AllowedFast(i) => "allowed $i",
+        .Suggested(i) => "suggested $i",
+        .Requested(q) => "requested ${q.piece}:${q.start}",
+        .BadRequest { request, interested, .. } => "bad ${request.piece}:${request.start} $interested",
+        .Hello => "hello",
+        .UploadOnly(on) => "upload only $on",
+        .Extended(x) => "extended $x",
+        .Own(i) => "own $i",
+        .Port(n) => "port $n",
+        .HashRequest(_) => "hash request",
+        .Hashes(_) => "hashes",
+        .HashReject(_) => "hash reject",
+        .Unknown(n) => "unknown $n",
+    }
+}
+
+/// Everything our side wrote since the last call.
+priv fn Rig.said(mut r: Rig) -> Vec<Message> fails { btorrent.Fault } {
+    let reader = Reader.new(Rules { fast: true, v2: true, pieces: .None })
+    let list: Vec<Message> = []
+    let at: u64 = 0
+    while reader.next(r.out, mut at)? is .Some(m) { list.push(m) }
+    r.out.clear()
+    list
+}
+
+priv fn said_requests(list: Vec<Message>) -> Vec<btorrent.Request> {
+    let out: Vec<btorrent.Request> = []
+    for m in list { if m is .Request(q) { out.push(q) } }
+    out
+}
+
+/// Runs the clock second by second and answers the error the connection ends with, and when.
+priv fn Rig.wait(mut r: Rig, seconds: u64, load: Load) -> Option<(u64, i32)> {
+    let start = r.now
+    for _ in 0..seconds {
+        r.now += SEC
+        let end = try { r.p.tick(r.t, load, r.now, mut r.out, mut r.desk)?; 0 } catch { btorrent.Fault { code, .. } => code }
+        if end != 0 { return .Some(((r.now - start) / SEC, end)) }
+    }
+    .None
+}
+
+priv fn block(piece: u32, n: u32) -> btorrent.Request { btorrent.Request { piece, start: n * btorrent.BLOCK, length: btorrent.BLOCK } }
+
+priv fn say(f: |mut std.bytes.Bytes| -> ()) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    f(mut b)
+    b
+}
+
+/// The error a message ends the connection with, or 0.
+priv fn Rig.error(mut r: Rig, bytes: [u8]) -> i32 { try { let _ = r.hear(bytes)?; 0 } catch { btorrent.Fault { code, .. } => code } }
+
+priv fn send_block(q: btorrent.Request) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    write_piece(mut b, q)
+    b.resize(b.len() + q.length.to_u64(), 0)
+    b
+}
+
+test "a rejected allowed fast piece is not asked for again" {
+    let r = rig(swarm(4, 1, false))?
+    let hello = say { mut b =>
+        write_have_all(mut b)
+        for i in 0u32..4 { write_allowed_fast(mut b, i) }
+    }
+    assert r.hear(hello)? == ["pieces", "allowed 0", "allowed 1", "allowed 2", "allowed 3"]
+    r.p.interest(r.t, true, r.now, mut r.out, mut r.desk)?
+    for i in 0u32..4 { r.p.lease(btorrent.lane.Lease { piece: i, first: 0, count: 1 }, false, mut r.desk) }
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    assert said_requests(r.said()?) == [block(0, 0), block(1, 0), block(2, 0), block(3, 0)]
+    assert r.hear(say { mut b => for i in 0u32..4 { write_reject(mut b, block(i, 0)) } })?.is_empty()
+    assert r.desk.returned.len() == 4
+    r.desk.returned.clear()
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 1 }, false, mut r.desk)
+    assert r.desk.returned == [btorrent.lane.Lease { piece: 0, first: 0, count: 1 }]
+}
+
+test "allowed fast and suggested pieces survive the metadata" {
+    let full = swarm(4, 1, false)
+    let t = Swarm.new(full.hash, full.ours, full.settings, Hello {})
+    let r = rig(t)?
+    let first = say { mut b =>
+        write_bitfield(mut b, btorrent.Bitfield.read([0x90], 4) ?? btorrent.Bitfield.new(4))
+        write_allowed_fast(mut b, 3)
+        write_allowed_fast(mut b, 9)
+        write_suggest(mut b, 3)
+        write_suggest(mut b, 9)
+        write_choke(mut b)
+    }
+    assert r.hear(first)? == ["pieces", "allowed 3", "allowed 9", "suggested 3", "suggested 9", "choked"]
+    r.t = full
+    r.p.learned(r.t, r.now, mut r.out, mut r.desk)?
+    assert r.p.pieces.count == 2
+    assert r.p.pieces.has(0) && r.p.pieces.has(3) && !r.p.pieces.has(1)
+    assert r.p.suggested == [3]
+    r.p.interest(r.t, true, r.now, mut r.out, mut r.desk)?
+    r.p.lease(btorrent.lane.Lease { piece: 3, first: 0, count: 1 }, false, mut r.desk)
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 1 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    assert said_requests(r.said()?) == [block(3, 0)]
+    assert r.desk.returned == [btorrent.lane.Lease { piece: 0, first: 0, count: 1 }]
+}
+
+test "an invalid suggestion is ignored and later ones come first" {
+    let r = rig(swarm(4, 1, false))?
+    let _ = r.hear(say { mut b => write_have_all(mut b) })?
+    assert r.hear(say { mut b => write_suggest(mut b, 4294967062) })?.is_empty()
+    let _ = r.hear(say { mut b => for i in 0u32..4 { write_suggest(mut b, i) } })?
+    assert r.p.suggested == [3, 2, 1, 0]
+    let _ = r.hear(say { mut b => write_unchoke(mut b) })?
+    r.p.interest(r.t, true, r.now, mut r.out, mut r.desk)?
+    r.p.lease(btorrent.lane.Lease { piece: 3, first: 0, count: 1 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    let _ = r.hear(say { mut b => write_reject(mut b, block(3, 0)) })?
+    assert r.p.suggested == [2, 1, 0]
+}
+
+test "a peer may send its pieces again and again" {
+    let r = rig(swarm(4, 1, false))?
+    for bits in [0u8, 0x80, 0xc0, 0xe0] {
+        assert r.hear(say { mut b => write_bitfield(mut b, btorrent.Bitfield.load([bits], 4)) })? == ["pieces"]
+    }
+    assert r.p.pieces.count == 3
+    let all = say { mut b =>
+        write_have_all(mut b)
+        write_have_all(mut b)
+        write_have_none(mut b)
+        write_have_all(mut b)
+    }
+    assert r.hear(all)?.len() == 4
+    assert r.p.is_seed()
+    let end = r.wait(200, Load {})
+    assert end == .Some((121, btorrent.Code.TimedOutInactivity.number()))
+}
+
+test "a seed that sends lt_donthave is no seed any more" {
+    let r = rig(swarm(4, 1, false))?
+    let _ = r.hear(say { mut b => write_have_all(mut b) })?
+    assert r.p.is_seed()
+    let lost = say { mut b => write_extended(mut b, Extension.DontHave.number(), [0, 0, 0, 3]) }
+    assert r.hear(lost)? == ["lost 3"]
+    assert !r.p.is_seed()
+    assert r.p.pieces.count == 3
+    assert !r.p.pieces.has(3)
+    assert r.p.pieces.has(2) && r.p.pieces.has(1) && r.p.pieces.has(0)
+}
+
+test "our extension handshake names every built-in extension" {
+    let r = rig(swarm(4, 1, false))?
+    let reader = Reader.new(Rules { fast: true })
+    let at: u64 = 0
+    assert reader.next(r.out, mut at)? == .Some(.Extended(0))
+    let theirs = Extensions.new()
+    assert theirs.read(reader.body(r.out), Hello {})
+    for e in [Extension.DontHave, .ShareMode, .UploadOnly, .Holepunch, .Metadata, .Pex] { assert theirs.number(e) == .Some(e.number()) }
+    assert theirs.queue == .Some(2000)
+    assert theirs.our_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([60, 0, 0, 1])))
+}
+
+test "a request for metadata past the end is answered with dont-have and the next one is served" {
+    let r = rig(swarm(4, 1, false))?
+    let ask = say { mut b =>
+        write_extended(mut b, 0, b"d1:md11:ut_metadatai1eee")
+        write_extended(mut b, 2, b"d8:msg_typei0e5:piecei1ee")
+        write_extended(mut b, 2, b"d8:msg_typei0e5:piecei0ee")
+    }
+    assert r.hear(ask)? == ["hello"]
+    r.out.clear()
+    let info = b"d4:name4:teste"
+    r.p.serve_metadata(info, 0, r.now, mut r.out, mut r.desk)
+    let reader = Reader.new(Rules {})
+    let at: u64 = 0
+    assert reader.next(r.out, mut at)? == .Some(.Extended(1))
+    assert MetadataMessage.read(reader.body(r.out))? == .Missing(1)
+    assert reader.next(r.out, mut at)? == .Some(.Extended(1))
+    let body = reader.body(r.out)
+    let .Data { block, total, at: from } = MetadataMessage.read(body)? else { fail btorrent.Fault.of(.InvalidMessage) }
+    assert block == 0 && total == 14
+    assert body[from..].eq(info)
+}
+
+test "a request far out of range is refused and the peer stays" {
+    let r = rig(swarm(4, 1, false))?
+    r.out.clear()
+    let q = btorrent.Request { piece: 124134235, start: 0, length: 0x4000 }
+    let e = r.hear(say { mut b =>
+        write_have_none(mut b)
+        write_request(mut b, q)
+    })?
+    assert e == ["pieces", "bad 124134235:0 false", "interested"]
+    assert r.said()? == [.Reject(q)]
+}
+
+test "a fast peer hears have all from a seed, whoever connected" {
+    for outgoing in [true, false] {
+        let r = rig_with(swarm(4, 1, true), FAST, outgoing)?
+        let list = r.said()?
+        assert list.contains(.HaveAll)
+        assert !list.contains(.Bitfield)
+        let slow = rig_with(swarm(4, 1, true), Features { bits: 0 }, outgoing)?
+        assert slow.said()? == [.Bitfield]
+    }
+}
+
+test "a DHT port from a peer without the DHT bit is taken and answered" {
+    let t = swarm(4, 1, false)
+    t.dht_port = 7000
+    let r = rig_with(move t, Features { bits: 0x100004 }, false)?
+    r.out.clear()
+    assert r.hear(say { mut b => write_port(mut b, 6881) })? == ["port 6881"]
+    assert r.said()? == [.Port(7000)]
+}
+
+test "requests for a piece announced early wait, and are refused when it fails" {
+    let t = swarm(4, 2, false)
+    t.soon.push(0)
+    let r = rig(move t)?
+    let _ = r.hear(say { mut b => write_interested(mut b) })?
+    r.p.choke(r.t, false, r.now, mut r.out, mut r.desk)
+    r.out.clear()
+    let twice = say { mut b =>
+        write_request(mut b, block(0, 0))
+        write_request(mut b, block(0, 0))
+    }
+    assert r.hear(twice)? == ["requested 0:0", "requested 0:0"]
+    assert r.desk.counters.get(.PieceRequests) == 2
+    assert r.p.upload(r.t, 0, mut r.out, mut r.desk) == .None
+    assert r.p.uploads_waiting() == 2
+    r.t.soon.clear()
+    assert r.p.upload(r.t, 0, mut r.out, mut r.desk) == .None
+    assert r.said()? == [.Reject(block(0, 0)), .Reject(block(0, 0))]
+    assert r.desk.counters.get(.PieceRejects) == 2
+    assert r.desk.counters.get(.NumPeersUpRequests) == 0
+}
+
+// simulation/test_peer_connection.cpp
+
+test "alternating have all and have none only times out" {
+    let r = rig(swarm(4, 1, false))?
+    let bytes = say { mut b =>
+        write_have_all(mut b)
+        write_have_none(mut b)
+        write_have_all(mut b)
+        write_have_none(mut b)
+    }
+    let _ = r.hear(bytes)?
+    assert r.wait(200, Load {}) == .Some((121, btorrent.Code.TimedOutInactivity.number()))
+}
+
+test "two seeds part at once" {
+    let r = rig(swarm(4, 1, true))?
+    assert r.error(say { mut b => write_have_all(mut b) }) == btorrent.Code.UploadUploadConnection.number()
+}
+
+test "a request for a piece we lack is reported with its fields" {
+    let r = rig(swarm(4, 1, false))?
+    let bytes = say { mut b =>
+        write_interested(mut b)
+        write_request(mut b, block(1, 0))
+    }
+    assert r.hear(bytes)? == ["interested", "bad 1:0 true"]
+}
+
+test "broken messages end the connection with libtorrent's error" {
+    let big = rig(swarm(4, 1, false))?
+    assert big.error([0, 16, 0, 1, 20]) == btorrent.Code.PacketTooLarge.number()
+    let unknown = rig(swarm(4, 1, false))?
+    let _ = unknown.hear(say { mut b => write_have_all(mut b) })?
+    assert unknown.error([0, 0, 0, 1, 99]) == btorrent.Code.InvalidMessage.number()
+    let short = rig(swarm(9, 1, false))?
+    assert short.error(say { mut b => write_bitfield(mut b, btorrent.Bitfield.full(8)) }) == btorrent.Code.InvalidBitfieldSize.number()
+    let long = rig(swarm(4, 1, false))?
+    assert long.error(say { mut b => write_bitfield(mut b, btorrent.Bitfield.full(13)) }) == btorrent.Code.InvalidBitfieldSize.number()
+    let out = rig(swarm(4, 1, false))?
+    assert out.error(say { mut b => write_have(mut b, 4) }) == btorrent.Code.InvalidHave.number()
+}
+
+test "a v2 claim on a magnet is dropped when the metadata has no v2" {
+    for claim in [0x100010u64, 0x100000] {
+        for id in [21u8, 22, 23] {
+            let full = swarm(1, 1, false)
+            let r = rig_with(Swarm.new(full.hash, full.ours, full.settings, Hello {}), Features { bits: claim }, false)?
+            r.t = full
+            r.p.learned(r.t, r.now, mut r.out, mut r.desk)?
+            let body: Vec<u8> = Vec.filled(53, 0)
+            body[3] = 49
+            body[4] = id
+            assert r.error(body) == btorrent.Code.InvalidMessage.number()
+        }
+    }
+}
+
+test "a v2 peer of a hybrid torrent may ask for hashes" {
+    let full = swarm(1, 1, false)
+    full.hash = .Hybrid { v1: btorrent.Sha1Hash { bytes: [7; 20] }, v2: btorrent.Sha256Hash { bytes: [9; 32] } }
+    let r = rig_with(Swarm.new(full.hash, full.ours, full.settings, Hello {}), Features { bits: 0x100010 }, false)?
+    r.t = full
+    r.p.learned(r.t, r.now, mut r.out, mut r.desk)?
+    let ask = HashRequest { root: btorrent.Sha256Hash.zero(), base: 0, index: 0, count: 0, proof_layers: 0 }
+    assert r.hear(say { mut b => write_hash_request(mut b, ask) })? == ["hash request"]
+}
+
+// simulation/test_timeout.cpp
+
+test "a peer that asks for nothing for 60 seconds is dropped by a seed" {
+    let r = rig(swarm(4, 1, true))?
+    let _ = r.hear(say { mut b => write_interested(mut b) })?
+    r.p.choke(r.t, false, r.now, mut r.out, mut r.desk)
+    let _ = r.hear(say { mut b => write_request(mut b, block(0, 0)) })?
+    assert r.p.upload(r.t, 0, mut r.out, mut r.desk) == .Some(block(0, 0))
+    r.p.sent(btorrent.BLOCK.to_u64(), r.now)
+    let slow = rig(swarm(4, 1, true))?
+    let _ = slow.hear(say { mut b => write_interested(mut b) })?
+    slow.p.choke(slow.t, false, slow.now, mut slow.out, mut slow.desk)
+    assert r.wait(100, Load {}) == .Some((61, btorrent.Code.TimedOutNoRequest.number()))
+    assert slow.wait(80, Load { queued: 16384 }) == .None
+}
+
+priv fn idle(settings: btorrent.Settings, crowded: bool, message: [u8]) -> Option<(u64, i32)> fails { btorrent.Fault } {
+    let t = swarm(4, 1, false)
+    t.settings = PeerSettings.from(settings)
+    let r = rig(move t)?
+    let _ = r.hear(say { mut b => write_have_none(mut b) })?
+    for step in 0u64..7 {
+        if r.wait(100, Load { crowded }) is .Some((at, code)) { return .Some((step * 100 + at, code)) }
+        let _ = r.hear(message)?
+    }
+    .None
+}
+
+test "peers without interest leave when connections run out" {
+    let code = btorrent.Code.TimedOutNoInterest.number()
+    assert idle(btorrent.Settings {}, true, [0, 0, 0, 0])? == .Some((601, code))
+    assert idle(btorrent.Settings {}, true, [0, 0, 0, 1, 3])? == .Some((601, code))
+    assert idle(btorrent.Settings { inactivity_timeout: 0 }, true, [0, 0, 0, 0])? == .Some((1, code))
+    assert idle(btorrent.Settings {}, false, [0, 0, 0, 0])? == .None
+}
+
+// simulation/test_fast_extensions.cpp
+
+test "the allowed fast set is the same whatever the peer has" {
+    let union: Vec<u32> = []
+    for have in 0u32..51 {
+        let t = swarm(50, 1, false)
+        t.settings.allowed_fast = 13
+        let r = rig(move t)?
+        r.out.clear()
+        let bits = btorrent.Bitfield.new(50)
+        for i in 0..have { bits.insert(i.to_u64()) }
+        let _ = r.hear(say { mut b =>
+            write_bitfield(mut b, bits)
+            write_interested(mut b)
+        })?
+        let mine: Vec<u32> = []
+        for m in r.said()? {
+            if m is .AllowedFast(i) {
+                assert i < 50 && !mine.contains(i) && !bits.has(i.to_u64())
+                mine.push(i)
+                if !union.contains(i) { union.push(i) }
+            }
+        }
+    }
+    assert union.len() == 13
+}
+
+test "a huge allowed fast set stops early" {
+    let ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([60, 0, 0, 1]))
+    let set = allowed_fast(ip, btorrent.Sha1Hash { bytes: [7; 20] }, 50000, 49999)
+    assert set.len() < 50000 / 80
+}
+
+test "a silent peer times out in its handshake and after it" {
+    let r = Peer.new(true, PeerSettings.from(btorrent.Settings {}), 0)
+    let t = swarm(5, 1, false)
+    let out = std.bytes.Bytes.new()
+    let desk = Desk.new()
+    for s in 1u64..11 { r.tick(t, Load {}, s * SEC, mut out, mut desk)? }
+    let code = try { r.tick(t, Load {}, 11 * SEC, mut out, mut desk)?; 0 } catch { btorrent.Fault { code, .. } => code }
+    assert code == btorrent.Code.TimedOutNoHandshake.number()
+    let idle = rig_with(move t, Features { bits: 0 }, true)?
+    assert idle.wait(200, Load {}) == .Some((121, btorrent.Code.TimedOutInactivity.number()))
+}
+
+// Asking for blocks
+
+/// A peer that has everything, unchoked us, and that we are interested in.
+priv fn giving(features: Features, pieces: u32, blocks: u32) -> Rig fails { btorrent.Fault } {
+    let r = rig_with(swarm(pieces, blocks, false), features, true)?
+    let _ = r.hear(say { mut b =>
+        write_bitfield(mut b, btorrent.Bitfield.full(pieces.to_u64()))
+        write_unchoke(mut b)
+    })?
+    r.p.interest(r.t, true, r.now, mut r.out, mut r.desk)?
+    r.out.clear()
+    r
+}
+
+test "requests go out in batches and a block is matched when it starts" {
+    let r = giving(FAST, 8, 16)?
+    let .Some(h) = r.p.hunger() else { return }
+    assert h == Hunger { queued: 0, want: 32, rate: 0, round_trip: 0 }
+    assert r.p.hunger().is_none()
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 16 }, false, mut r.desk)
+    r.p.lease(btorrent.lane.Lease { piece: 1, first: 0, count: 16 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    assert said_requests(r.said()?).len() == 16
+    assert r.p.asked() == 16 && r.p.leased() == 16
+    for i in 0u32..3 {
+        assert r.hear(send_block(block(0, i)))? == ["block 0:${i * 16384} Asked.Yes", "payload 16384 true"]
+    }
+    assert r.p.target() == 19
+    let sent = said_requests(r.said()?).len()
+    assert sent == 4
+    assert r.p.asked() == 17
+    assert r.hear(send_block(block(0, 9)))? == ["block 0:147456 Asked.Yes", "payload 16384 true"]
+    assert r.hear(send_block(block(0, 9)))? == ["block 0:147456 Asked.Never", "payload 16384 true"]
+    assert r.p.down.total == 5 * 16384
+    assert r.desk.returned.is_empty()
+}
+
+test "a choke gives back what will not come" {
+    let slow = giving(Features { bits: 0x100000 }, 2, 32)?
+    slow.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 32 }, false, mut slow.desk)
+    slow.p.refill(slow.t, slow.now, mut slow.out, mut slow.desk)
+    let _ = slow.hear(say { mut b => write_choke(mut b) })?
+    assert slow.desk.returned == [btorrent.lane.Lease { piece: 0, first: 16, count: 16 }, btorrent.lane.Lease { piece: 0, first: 0, count: 16 }]
+    assert slow.p.asked() == 0
+    let fast = giving(FAST, 2, 32)?
+    fast.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 32 }, false, mut fast.desk)
+    fast.p.refill(fast.t, fast.now, mut fast.out, mut fast.desk)
+    let _ = fast.hear(say { mut b => write_choke(mut b) })?
+    assert fast.desk.returned == [btorrent.lane.Lease { piece: 0, first: 16, count: 16 }]
+    assert fast.p.asked() == 16
+}
+
+test "an urgent lease goes first and past the target" {
+    let r = giving(FAST, 4, 32)?
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 32 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    r.out.clear()
+    r.p.lease(btorrent.lane.Lease { piece: 3, first: 1, count: 2 }, true, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    assert said_requests(r.said()?) == [block(3, 1), block(3, 2)]
+}
+
+test "a cancelled block is taken out wherever it is" {
+    for features in [FAST, Features { bits: 0x100000 }] {
+        let r = giving(features, 2, 32)?
+        r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 32 }, false, mut r.desk)
+        r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+        r.out.clear()
+        r.p.cancel(r.t, btorrent.lane.Lease { piece: 0, first: 15, count: 3 }, r.now, mut r.out, mut r.desk)
+        assert r.said()? == [.Cancel(block(0, 15))]
+        assert r.p.leased() == 14
+        assert r.desk.returned.is_empty()
+        let kind = if features.fast() { "Asked.Cancelled" } else { "Asked.Never" }
+        assert r.hear(send_block(block(0, 15)))?[0] == "block 0:245760 $kind"
+    }
+}
+
+test "a stalled peer is asked for one block at a time until it sends again" {
+    let r = giving(FAST, 4, 32)?
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 32 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    assert r.wait(20, Load {}).is_none()
+    assert !r.p.snubbed
+    assert r.wait(1, Load {}).is_none()
+    assert r.p.snubbed && r.p.target() == 1
+    assert r.desk.returned == [btorrent.lane.Lease { piece: 0, first: 16, count: 16 }, btorrent.lane.Lease { piece: 0, first: 15, count: 1 }]
+    let _ = r.hear(send_block(block(0, 0)))?
+    assert !r.p.snubbed
+    assert r.hear(send_block(block(0, 15)))?[0] == "block 0:245760 Asked.TimedOut"
+}
+
+test "a zero-length block counts as a refusal" {
+    let r = giving(FAST, 4, 2)?
+    r.p.lease(btorrent.lane.Lease { piece: 1, first: 0, count: 2 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    assert r.hear(send_block(btorrent.Request { piece: 1, start: 16384, length: 0 }))?.is_empty()
+    assert r.desk.returned == [btorrent.lane.Lease { piece: 1, first: 1, count: 1 }]
+    assert r.p.asked() == 1
+}
+
+test "the peer's reqq replaces the queue limit, and BitComet's is 50" {
+    let r = giving(FAST, 4, 2)?
+    let _ = r.hear(say { mut b => write_extended(mut b, 0, b"d4:reqqi3ee") })?
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 2 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    let _ = r.hear(send_block(block(0, 0)))?
+    assert r.p.target() == 3
+}
+
+// Serving blocks
+
+test "a choked peer gets only its allowed pieces, and is dropped when it insists" {
+    let t = swarm(20, 1, true)
+    t.upload_only = false
+    let r = rig(move t)?
+    r.out.clear()
+    let _ = r.hear(say { mut b => write_interested(mut b) })?
+    let mine: Vec<u32> = []
+    for m in r.said()? { if m is .AllowedFast(i) { mine.push(i) } }
+    assert mine.len() == 5
+    for _ in 0..3 { assert r.hear(say { mut b => write_request(mut b, block(mine[0], 0)) })? == ["requested ${mine[0]}:0"] }
+    let other: u32 = 0
+    while mine.contains(other) { other += 1 }
+    assert r.hear(say { mut b => write_request(mut b, block(other, 0)) })?.is_empty()
+    assert r.said()? == [.Reject(block(other, 0))]
+    let again = rig(swarm(20, 1, false))?
+    again.t.have = btorrent.Bitfield.full(20)
+    let _ = again.hear(say { mut b => write_interested(mut b) })?
+    again.now += 3 * SEC
+    assert again.error(say { mut b => write_request(mut b, block(other, 0)) }) == btorrent.Code.TooManyRequestsWhenChoked.number()
+    assert r.error(say { mut b => write_request(mut b, block(mine[0], 0)) }) == btorrent.Code.TooManyRequestsWhenChoked.number()
+}
+
+test "choking refuses what waits, a cancel takes one back, and a full queue refuses more" {
+    let t = swarm(20, 1, true)
+    t.settings.allowed_fast = 0
+    t.settings.max_in = 2
+    let r = rig(move t)?
+    let _ = r.hear(say { mut b => write_interested(mut b) })?
+    r.p.choke(r.t, false, r.now, mut r.out, mut r.desk)
+    r.out.clear()
+    let _ = r.hear(say { mut b =>
+        for i in 0u32..4 { write_request(mut b, block(i, 0)) }
+        write_cancel(mut b, block(1, 0))
+    })?
+    assert r.said()? == [.Reject(block(3, 0)), .Reject(block(1, 0))]
+    assert r.desk.counters.get(.MaxPieceRequests) == 1 && r.desk.counters.get(.CancelledPieceRequests) == 1
+    r.p.choke(r.t, true, r.now, mut r.out, mut r.desk)
+    assert r.said()? == [.Choke, .Reject(block(0, 0)), .Reject(block(2, 0))]
+    assert r.p.uploads_waiting() == 0
+}
+
+test "blocks are handed out only while the send queue is short" {
+    let r = rig(swarm(20, 1, true))?
+    let _ = r.hear(say { mut b => write_interested(mut b) })?
+    r.p.choke(r.t, false, r.now, mut r.out, mut r.desk)
+    let _ = r.hear(say { mut b => for i in 0u32..4 { write_request(mut b, block(i, 0)) } })?
+    assert r.p.upload(r.t, 10240, mut r.out, mut r.desk) == .None
+    assert r.p.upload(r.t, 10239, mut r.out, mut r.desk) == .Some(block(0, 0))
+    r.p.sent(600_000, r.now)
+    assert r.wait(1, Load { queued: 1 }).is_none()
+    assert r.p.upload(r.t, 299_999, mut r.out, mut r.desk) == .Some(block(1, 0))
+    assert r.p.upload(r.t, 300_000, mut r.out, mut r.desk) == .None
+}
+
+test "super seeding shows two pieces at a time and refuses the rest" {
+    let t = swarm(8, 1, true)
+    t.super_seeding = true
+    let r = rig(move t)?
+    r.out.clear()
+    r.p.super_seed(r.t, .None, .Some(1), r.now, mut r.out, mut r.desk)
+    r.p.super_seed(r.t, .None, .Some(2), r.now, mut r.out, mut r.desk)
+    assert r.p.super_seeds(1) && r.p.super_seeds(2) && !r.p.super_seeds(3)
+    assert r.hear(say { mut b => write_request(mut b, block(3, 0)) })? == ["bad 3:0 false"]
+    let _ = r.hear(say { mut b => write_have(mut b, 1) })?
+    r.p.super_seed(r.t, .Some(1), .Some(3), r.now, mut r.out, mut r.desk)
+    assert !r.p.super_seeds(1) && r.p.super_seeds(2) && r.p.super_seeds(3)
+    r.p.super_seed(r.t, .Some(3), .None, r.now, mut r.out, mut r.desk)
+    assert r.said()? == [.Have(1), .Have(2), .Reject(block(3, 0)), .Have(3), .HaveAll]
+}
+
+test "a connection to ourselves and the wrong torrent are refused" {
+    let t = swarm(4, 1, false)
+    t.ours = btorrent.PeerId { bytes: ['a'; 20] }
+    let e = try { let _ = rig(move t)?; 0 } catch { btorrent.Fault { code, .. } => code }
+    assert e == btorrent.Code.SelfConnection.number()
+}
+
+test "both sides close the same one of two connections" {
+    let low = btorrent.PeerId { bytes: ['a'; 20] }
+    let high = btorrent.PeerId { bytes: ['b'; 20] }
+    let s = PeerSettings.from(btorrent.Settings {})
+    let at_low = Peer.new(true, s, 0)
+    at_low.id = high
+    let at_high = Peer.new(false, s, 0)
+    at_high.id = low
+    assert at_low.yields(low) == at_high.yields(high)
+    at_low.outgoing = false
+    at_high.outgoing = true
+    assert at_low.yields(low) == at_high.yields(high)
+}
+
+test "gauges are back at zero when connections end" {
+    let r = giving(FAST, 4, 2)?
+    r.p.lease(btorrent.lane.Lease { piece: 0, first: 0, count: 2 }, false, mut r.desk)
+    r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+    let _ = r.hear(say { mut b => write_interested(mut b) })?
+    r.p.choke(r.t, false, r.now, mut r.out, mut r.desk)
+    let gauges = [btorrent.Metric.NumPeersUpInterested, .NumPeersDownInterested, .NumPeersUpUnchokedAll, .NumPeersDownUnchoked, .NumPeersDownRequests]
+    for g in gauges { assert r.desk.counters.get(g) == 1 }
+    r.p.close(mut r.desk)
+    for g in gauges { assert r.desk.counters.get(g) == 0 }
+}
+
+// test/test_merge_block_requests.cpp
+
+priv fn l(piece: u32, first: u32, count: u32) -> btorrent.lane.Lease { btorrent.lane.Lease { piece, first, count } }
+
+priv fn joined(t: Swarm, list: [btorrent.lane.Lease]) -> Vec<btorrent.Request> {
+    let out: Vec<btorrent.Request> = []
+    t.join(list, mut out)
+    out
+}
+
+test "leases join into runs across whole pieces and never past a short one" {
+    let t = swarm(4, 4, false)
+    let b = btorrent.BLOCK
+    assert joined(t, [l(0, 0, 1), l(0, 1, 1)]) == [btorrent.Request { piece: 0, start: 0, length: 2 * b }]
+    assert joined(t, [l(0, 3, 1), l(1, 0, 1)]) == [btorrent.Request { piece: 0, start: 3 * b, length: 2 * b }]
+    assert joined(t, [l(0, 0, 1), l(0, 1, 1), l(0, 2, 1), l(0, 3, 1), l(1, 0, 1)]) == [btorrent.Request { piece: 0, start: 0, length: 5 * b }]
+    assert joined(t, [l(0, 0, 1), l(0, 2, 1)]).len() == 2
+    assert joined(t, [l(0, 3, 1), l(2, 0, 1)]).len() == 2
+    let files = btorrent.FileLayout.new("t", 4 * b)
+    files.push(btorrent.FileEntry { path: "a", size: 48, offset: 0 })
+    files.push(btorrent.FileEntry { path: "p", size: 4 * b.to_u64() - 48, offset: 0, pad: true })
+    files.push(btorrent.FileEntry { path: "c", size: 24576, offset: 0 })
+    let v2 = Swarm.new(.V2(btorrent.Sha256Hash.zero()), t.ours, t.settings, Hello {})
+    v2.set_layout(files, btorrent.Bitfield.new(2))
+    assert v2.piece_size(0) == 48 && v2.piece_size(1) == 24576
+    assert joined(v2, [l(0, 0, 1), l(1, 0, 1)]) == [btorrent.Request { piece: 0, start: 0, length: 48 }, btorrent.Request { piece: 1, start: 0, length: b }]
+    assert joined(v2, [l(1, 0, 1), l(1, 1, 1)]) == [btorrent.Request { piece: 1, start: 0, length: b + b / 2 }]
+}
+
+// Hostile input
+
+/// Changes some bytes of a stream of real messages, or makes the bytes up.
+priv fn noise(mut t: Dice) -> Vec<u8> {
+    if t.pick(4) == 0 { return t.bytes(400) }
+    let b = std.bytes.Bytes.new()
+    for _ in 0..t.pick(12) {
+        let n = t.uint_span(0, 9).to_u32()
+        let q = btorrent.Request { piece: n, start: t.pick(5).to_u32() * 16384, length: 16384 }
+        match t.pick(22) {
+            0 => write_have_all(mut b),
+            1 => write_have_none(mut b),
+            2 => write_bitfield(mut b, btorrent.Bitfield.load(t.bytes(1), 8)),
+            3 => write_have(mut b, n),
+            4 => write_choke(mut b),
+            5 => write_unchoke(mut b),
+            6 => write_interested(mut b),
+            7 => write_not_interested(mut b),
+            8 => write_request(mut b, q),
+            9 => write_cancel(mut b, q),
+            10 => write_reject(mut b, q),
+            11 => write_suggest(mut b, n),
+            12 => write_allowed_fast(mut b, n),
+            13 => b.push_bytes(send_block(q)),
+            14 => write_port(mut b, n.to_u16()),
+            15 => write_extended(mut b, 0, b"d1:md11:ut_metadatai2e6:ut_pexi1e11:upload_onlyi3ee4:reqqi500e1:v6:fuzzere"),
+            16 => write_extended(mut b, n.to_u8(), t.bytes(60)),
+            17 => write_extended(mut b, 2, b"d8:msg_typei0e5:piecei0ee"),
+            18 => write_extended(mut b, 7, [0, 0, 0, n.to_u8()]),
+            19 => write_hash_request(mut b, HashRequest { root: btorrent.Sha256Hash.zero(), base: n, index: n, count: n, proof_layers: n }),
+            20 => write_hashes(mut b, HashRequest { root: btorrent.Sha256Hash.zero(), base: n, index: n, count: 2, proof_layers: n }, [btorrent.Sha256Hash.zero(); 2]),
+            _ => write_keep_alive(mut b),
+        }
+    }
+    let v = b.into_vec()
+    if !v.is_empty() {
+        for _ in 0..t.pick(4) {
+            let i = t.pick(v.len())
+            v[i] = t.pick(256).to_u8()
+        }
+    }
+    v
+}
+
+test "no peer can break the connection's bookkeeping" (seed: u64) {
+    let t = Dice.new(seed)
+    let ready = swarm(8, 4, false)
+    if t.bool() { ready.hash = .Hybrid { v1: btorrent.Sha1Hash { bytes: [7; 20] }, v2: btorrent.Sha256Hash { bytes: [9; 32] } } }
+    for i in 0u32..8 { if t.bool() { ready.got(i) } }
+    ready.super_seeding = t.pick(5) == 0
+    let bits = if t.bool() { 0x100015u64 } else { t.uint_span(0, 0x1fffff) }
+    let early = t.bool()
+    let begins = if early { Swarm.new(ready.hash, ready.ours, ready.settings, Hello {}) } else { ready }
+    let started = try rig_with(move begins, Features { bits }, t.bool())
+    let .Ok(r) = move started else { return }
+    let given: u32 = 0
+    let back: u32 = 0
+    let came: u32 = 0
+    for _ in 0..t.uint_span(1, 12) {
+        let ended = try {
+            let input = noise(mut t)
+            let at: u64 = 0
+            while r.p.next(r.t, input, mut at, r.now, mut r.out, mut r.desk)? is .Some(e) {
+                if e is .Block { asked: .Yes, .. } { came += 1 }
+                if e is .Payload { from, to, .. } { assert from <= to && to.to_u64() <= input.len() }
+            }
+            assert at == input.len()
+            match t.pick(7) {
+                0 => r.p.interest(r.t, t.bool(), r.now, mut r.out, mut r.desk)?,
+                1 => r.p.choke(r.t, t.bool(), r.now, mut r.out, mut r.desk),
+                2 => {
+                    let x = l(t.pick(8).to_u32(), t.pick(4).to_u32(), t.pick(3).to_u32())
+                    if x.first + x.count <= 4 && r.t.ready {
+                        given += x.count
+                        r.p.lease(x, t.bool(), mut r.desk)
+                        r.p.refill(r.t, r.now, mut r.out, mut r.desk)
+                    }
+                },
+                3 => while r.p.upload(r.t, 0, mut r.out, mut r.desk) is .Some(q) { assert r.t.have.has(q.piece.to_u64()) },
+                4 => {
+                    r.now += t.uint_span(0, 70) * SEC
+                    r.p.tick(r.t, Load {}, r.now, mut r.out, mut r.desk)?
+                },
+                5 => r.p.serve_metadata(b"d4:name1:xe", 0, r.now, mut r.out, mut r.desk),
+                _ => {},
+            }
+            for x in r.desk.returned { back += x.count }
+            r.desk.returned.clear()
+        }
+        assert back + came <= given
+        assert r.p.pieces.count == r.p.pieces.bitfield(if r.t.ready { 8 } else { r.p.pieces.count + 4096 }).count().to_u32() || !r.t.ready
+        if ended is .Err(_) { break }
+    }
+    r.p.close(mut r.desk)
+    for g in [btorrent.Metric.NumPeersUpInterested, .NumPeersDownInterested, .NumPeersUpUnchokedAll, .NumPeersDownUnchoked, .NumPeersUpRequests, .NumPeersDownRequests] {
+        assert r.desk.counters.get(g) == 0
+    }
+}

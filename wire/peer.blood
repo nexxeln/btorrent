@@ -1,0 +1,1136 @@
+/// One connection's side of the peer protocol, without IO: who chokes whom, what is asked for, and
+/// when to give up. The rules are libtorrent's.
+///
+/// A connection starts with `greet` and `shake`, goes on with `begin`, and then lives in `next`. The
+/// caller sends whatever the calls add to `out`.
+namespace btorrent.wire
+
+/// Blocks asked for at once when nothing is known about the peer's speed. libtorrent starts with 4.
+priv const FIRST_TARGET: u32 = 16
+priv const MIN_TARGET: u32 = 2
+priv const MAX_HASHES_OUT: u64 = 2
+priv const MAX_ALLOWED: u64 = 1024
+priv const MAX_METADATA_ASKS: u64 = 1024
+/// Metadata is sent only while less than this waits to go out.
+priv const METADATA_QUEUE: u64 = 163_840
+
+/// What the connections of a lane share.
+pub struct Desk {
+    /// Blocks that will not come from the peer of the last call. The caller empties it after each peer.
+    pub returned: Vec<btorrent.lane.Lease>
+    pub counters: btorrent.Counters
+}
+
+pub fn Desk.new() -> Desk { Desk { returned: [], counters: btorrent.Counters.new() } }
+
+/// Whether we asked for a block that starts to come in.
+@derive(Copy, Eq, Show)
+pub enum Asked {
+    Yes
+    /// It took too long and was given back.
+    TimedOut
+    Cancelled
+    Never
+}
+
+pub enum PeerEvent {
+    /// A block starts. Decide here whether to keep it; its `Payload` follows either way.
+    Block { request: btorrent.Request, asked: Asked }
+    /// Bytes `from` to `to` of the input belong at `start` in the piece.
+    Payload { piece: u32, start: u32, from: u32, to: u32, done: bool }
+    Choked
+    Unchoked
+    Interested
+    NotInterested
+    Has(u32)
+    /// `Peer.pieces` was replaced as a whole.
+    Pieces
+    /// The peer lost a piece it had.
+    Lost(u32)
+    /// It serves this piece even while it chokes us.
+    AllowedFast(u32)
+    Suggested(u32)
+    /// A request was taken. `Peer.upload` hands it out when its turn comes.
+    Requested(btorrent.Request)
+    /// A request was refused, or came from a peer that never said it is interested.
+    BadRequest { request: btorrent.Request, interested: bool, super_seeding: bool }
+    /// An extension handshake is in `Peer.extensions`.
+    Hello
+    UploadOnly(bool)
+    /// The body goes to `Metadata.received`, `Pex.read` or `Holepunch.read`.
+    Extended(Extension)
+    /// One of the session's own extensions, by its place in `Hello.own`.
+    Own(u64)
+    /// The peer's DHT node listens here.
+    Port(u16)
+    /// Answer with `write_hashes` or `write_hash_reject`.
+    HashRequest(HashRequest)
+    /// Hashes we asked for. They follow the first 48 bytes of the body.
+    Hashes(HashRequest)
+    HashReject(HashRequest)
+    Unknown(u8)
+}
+
+pub enum Shake {
+    More
+    /// See `Handshake.Foreign`.
+    Foreign
+    /// The torrent the peer names. An incoming connection answers with `greet` now.
+    Named(btorrent.Sha1Hash)
+    Done
+}
+
+/// What a call to `tick` needs to know about the socket.
+@derive(Copy)
+pub struct Load {
+    /// Bytes that wait to be sent, or are being read from disk for this peer.
+    pub queued: u64 = 0
+    /// False while a rate limit keeps us from reading.
+    pub reading: bool = true
+    /// The session or torrent is within 5 of its connection limit.
+    pub crowded: bool = false
+}
+
+/// How much more a peer could be asked for.
+@derive(Copy, Eq, Show)
+pub struct Hunger {
+    /// Blocks it has to send or that wait to be asked for.
+    pub queued: u32
+    /// Blocks to lease now.
+    pub want: u32
+    /// Bytes per second.
+    pub rate: u64
+    /// Nanoseconds from one block to the next.
+    pub round_trip: u64
+}
+
+@derive(Copy)
+priv struct Ask { piece: u32, start: u32, length: u32, state: Asked }
+
+@derive(Copy)
+priv struct Offer { piece: u32, served: u32 }
+
+pub struct Peer {
+    pub outgoing: bool
+    pub features: Features
+    pub id: btorrent.PeerId
+    /// The 20 bytes of info hash in the peer's handshake.
+    pub hash: btorrent.Sha1Hash
+    pub extensions: Extensions
+    /// True from `begin` on.
+    pub open: bool
+    /// The peer chokes us, we choke it, and who is interested in whom.
+    pub chokes_us: bool
+    pub we_choke: bool
+    pub interested_in_us: bool
+    pub we_are_interested: bool
+    pub pieces: Pieces
+    pub snubbed: bool
+    pub down: Rate
+    pub up: Rate
+    /// Milliseconds between blocks.
+    pub answer_time: Average
+    pub reader: Reader
+
+    priv named: bool
+    priv v2: bool
+    priv knows_pieces: bool
+    priv has_metadata: bool
+    /// The session decided on our interest since the peer's pieces last changed.
+    priv judged: bool
+    priv introduced: bool
+    priv offered: bool
+    priv hungry: bool
+    priv slow_start: bool
+    priv wanted: bool
+    priv later: Option<PeerEvent>
+
+    priv asks: Fifo<Ask>
+    priv urgent: Fifo<btorrent.lane.Lease>
+    priv leases: Fifo<btorrent.lane.Lease>
+    /// Blocks in `urgent` and `leases`.
+    priv leased: u32
+    /// Blocks to keep asked for.
+    priv target: u32
+    priv max_out: u32
+    priv allowed: Vec<u32>
+    pub suggested: Vec<u32>
+
+    priv requests: Fifo<btorrent.Request>
+    priv offers: Vec<Offer>
+    priv invalid: u32
+    priv super_seeded: (Option<u32>, Option<u32>)
+    priv metadata_asks: Fifo<i64>
+    priv hashes: Vec<HashRequest>
+
+    priv address: Option<std.sys.IpAddr>
+    /// How long the next block may take.
+    priv timeout: u64
+    priv last_in: u64
+    priv last_out: u64
+    priv asked_at: u64
+    priv last_piece: u64
+    priv last_request: u64
+    priv last_payload_out: u64
+    priv choked_at: u64
+    priv unchoked_at: u64
+    priv lost_interest: u64
+    priv left_us: u64
+    priv ticked: u64
+}
+
+pub fn Peer.new(outgoing: bool, settings: PeerSettings, now: u64) -> Peer {
+    Peer {
+        outgoing, features: Features { bits: 0 }, id: btorrent.PeerId { bytes: [0; 20] }, hash: btorrent.Sha1Hash.zero()
+        extensions: Extensions.new(), open: false, chokes_us: true, we_choke: true, interested_in_us: false, we_are_interested: false
+        pieces: Pieces.none(), snubbed: false, down: Rate.ZERO, up: Rate.ZERO, answer_time: Average.NONE
+        reader: Reader.new(Rules {}), named: false, v2: false, knows_pieces: false, has_metadata: true, judged: false
+        introduced: false, offered: false, hungry: false, slow_start: true, wanted: false, later: .None
+        asks: Fifo.new(), urgent: Fifo.new(), leases: Fifo.new(), leased: 0, target: FIRST_TARGET, max_out: settings.max_out
+        allowed: [], suggested: [], requests: Fifo.new(), offers: [], invalid: 0, super_seeded: (.None, .None)
+        metadata_asks: Fifo.new(), hashes: [], address: .None, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_piece: now, last_request: now
+        last_payload_out: now, choked_at: now, unchoked_at: now, lost_interest: now, left_us: now, ticked: now
+    }
+}
+
+/// Writes our handshake: first on an outgoing connection, and after `Shake.Named` on an incoming one.
+/// `hash` is what the peer goes by, which for a hybrid torrent is the v1 hash, or the one it named.
+pub fn Peer.greet(mut p: Peer, t: Swarm, hash: btorrent.Sha1Hash, now: u64, mut out: std.bytes.Bytes) {
+    let hybrid = t.hash.v1() == .Some(hash) && t.hash.v2().is_some()
+    write_handshake(mut out, Features.ours(hybrid), hash, t.ours)
+    p.last_out = now
+}
+
+/// Reads the peer's handshake. Call it until it answers `More`, which asks for more input, or `Done`.
+pub fn Peer.shake(mut p: Peer, input: [u8], mut at: u64, now: u64) -> Shake {
+    if at < input.len() { p.last_in = now }
+    let h = if p.open { return .Done } else { p.reader.handshake(input, mut at) }
+    match h {
+        .Partial => .More,
+        .Foreign => .Foreign,
+        .Named { features, hash } => {
+            if p.named { return .More }
+            p.named = true
+            p.features = features
+            p.hash = hash
+            .Named(hash)
+        },
+        .Whole { features, hash, id } => {
+            p.features = features
+            p.hash = hash
+            p.id = id
+            .Done
+        },
+    }
+}
+
+/// Whether this connection is the one to close when the same peer is on another one. Both sides come
+/// to the same answer: the larger id keeps the connection it made.
+pub fn Peer.yields(p: Peer, ours: btorrent.PeerId) -> bool {
+    let order = std.slice.cmp(p.id.bytes, ours.bytes)
+    (order == .Less) != p.outgoing
+}
+
+/// Starts the connection after `Shake.Done` and writes what goes first. `your_ip` is the peer's address.
+pub fn Peer.begin(mut p: Peer, t: Swarm, your_ip: Option<std.sys.IpAddr>, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) fails { btorrent.Fault } {
+    if !t.hash.matches(p.hash) { fail btorrent.Fault.of(.InvalidInfoHash) }
+    if !p.outgoing && p.features.v2() && t.ready && t.hash.v2().is_none() { fail btorrent.Fault.of(.InvalidInfoHash) }
+    if p.id == t.ours { fail btorrent.Fault.of(.SelfConnection) }
+    let id = p.id.bytes
+    if id[0] == '-' && id[1] == 'B' && id[2] == 'C' && id[7] == '-' && p.max_out > 50 { p.max_out = 50 }
+    p.open = true
+    p.address = your_ip
+    p.ticked = now
+    p.lost_interest = now
+    p.left_us = now
+    if p.features.extended() {
+        write_hello(mut out, t.hello, if p.outgoing { t.port } else { 0 }, your_ip)
+        desk.counters.add(.NumOutgoingExtHandshake, 1)
+    }
+    p.set_rules(t)
+    p.introduce(t, mut out, mut desk)
+    p.last_out = now
+    if id[0] == '-' && id[1] == 'W' && (id[2] == 'W' || id[2] == 'D') {
+        p.interested_in_us = true
+        desk.counters.add(.NumPeersUpInterested, 1)
+        p.later = .Some(.Interested)
+    }
+}
+
+priv fn Peer.set_rules(mut p: Peer, t: Swarm) {
+    let both = if t.hash.v2() is .Some(h) { p.features.v2() || p.hash == h.truncated() } else { false }
+    p.v2 = both && t.ready
+    p.reader.rules = Rules { fast: p.features.fast(), v2: p.v2, pieces: if t.ready { .Some(t.pieces) } else { .None }, unknown: p.reader.rules.unknown }
+}
+
+priv fn Peer.introduce(mut p: Peer, t: Swarm, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if !t.ready || p.introduced { return }
+    p.introduced = true
+    let fast = p.features.fast()
+    if t.super_seeding || t.have_count == 0 {
+        if fast {
+            write_have_none(mut out)
+            desk.counters.add(.NumOutgoingHaveNone, 1)
+        }
+    } else { p.write_pieces(t, mut out, mut desk) }
+    if p.features.dht() && t.dht_port != 0 {
+        write_port(mut out, t.dht_port)
+        desk.counters.add(.NumOutgoingDhtPort, 1)
+    }
+}
+
+priv fn Peer.write_pieces(p: Peer, t: Swarm, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if p.features.fast() && t.is_seed() {
+        write_have_all(mut out)
+        desk.counters.add(.NumOutgoingHaveAll, 1)
+    } else {
+        write_bitfield(mut out, t.have)
+        desk.counters.add(.NumOutgoingBitfield, 1)
+    }
+}
+
+/// The torrent became ready. Checks what the peer said before against it and says what we have.
+pub fn Peer.learned(mut p: Peer, t: Swarm, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) fails { btorrent.Fault } {
+    if !p.open { return }
+    p.set_rules(t)
+    p.pieces.fit(t.pieces)
+    p.judged = false
+    p.allowed = p.allowed.filter { i => i < t.pieces }
+    p.suggested = p.suggested.filter { i => i < t.pieces }
+    if !t.sharing { let _ = write_switch(mut out, p.extensions, .UploadOnly, t.upload_only && !t.super_seeding) }
+    p.introduce(t, mut out, mut desk)
+    p.last_out = now
+    p.check_use(t)?
+}
+
+pub fn Peer.is_seed(p: Peer) -> bool { p.pieces.all }
+pub fn Peer.upload_only(p: Peer) -> bool { p.extensions.upload_only || p.is_seed() }
+
+/// Fails when neither side can have anything for the other.
+priv fn Peer.check_use(p: Peer, t: Swarm) fails { btorrent.Fault } {
+    if !t.settings.close_redundant || !t.ready || !p.has_metadata || t.sharing || !p.upload_only() { return }
+    if t.upload_only { fail btorrent.Fault.of(.UploadUploadConnection) }
+    if p.judged && !p.we_are_interested && p.knows_pieces { fail btorrent.Fault.of(.UninterestingUploadPeer) }
+}
+
+/// The body of the last message `next` told about.
+pub fn Peer.body(p: Peer, input: [u8]) -> [u8] from { p, input } { p.reader.body(input) }
+
+/// Takes in what the peer sent, up to the next thing the caller has to know. `None` means all of the
+/// input is used. A `Fault` ends the connection.
+pub fn Peer.next(mut p: Peer, t: Swarm, input: [u8], mut at: u64, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<PeerEvent> fails { btorrent.Fault } {
+    if p.later.is_some() { return std.mem.replace(mut p.later, .None) }
+    if at < input.len() { p.last_in = now }
+    while true {
+        let .Some(m) = p.reader.next(input, mut at)? else {
+            p.refill(t, now, mut out, mut desk)
+            return .None
+        }
+        if m is .Payload { piece, start, from, to, done } {
+            p.arrived(to - from, done, now, mut desk)
+            return .Some(.Payload { piece, start, from, to, done })
+        }
+        if p.take(t, m, input, now, mut out, mut desk)? is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+@inline(always)
+priv fn Peer.arrived(mut p: Peer, bytes: u32, done: bool, now: u64, mut desk: Desk) {
+    p.down.add(bytes.to_u64())
+    p.last_piece = now
+    if done { p.finished_block(now, mut desk) }
+}
+
+priv fn Peer.finished_block(mut p: Peer, now: u64, mut desk: Desk) {
+    if p.slow_start { p.target += 1 }
+    p.bound_target()
+    if !p.wanted { return }
+    let took = now - p.asked_at
+    if p.snubbed && took < p.request_timeout() { p.snubbed = false }
+    p.answer_time.add(took / 1_000_000)
+    p.asked_at = now
+    if p.asks.is_empty() { desk.counters.add(.NumPeersDownRequests, -1) }
+}
+
+priv fn Peer.bound_target(mut p: Peer) {
+    if p.snubbed {
+        p.target = 1
+        return
+    }
+    if p.target > p.max_out { p.target = p.max_out }
+    if p.target < MIN_TARGET { p.target = MIN_TARGET }
+}
+
+priv fn Peer.take(mut p: Peer, t: Swarm, m: Message, input: [u8], now: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<PeerEvent> fails { btorrent.Fault } {
+    match m {
+        .KeepAlive => .None,
+        .Payload { .. } => .None,
+        .Piece(r) => {
+            desk.counters.add(.NumIncomingPiece, 1)
+            p.start_block(t, r, now, mut desk)?
+        },
+        .Have(i) => {
+            desk.counters.add(.NumIncomingHave, 1)
+            p.has(t, i)?
+        },
+        .Choke => {
+            desk.counters.add(.NumIncomingChoke, 1)
+            if !p.chokes_us { desk.counters.add(.NumPeersDownUnchoked, -1) }
+            p.chokes_us = true
+            p.return_leases(mut desk)
+            if !p.features.fast() { p.return_asks(mut desk) }
+            .Some(.Choked)
+        },
+        .Unchoke => {
+            desk.counters.add(.NumIncomingUnchoke, 1)
+            if p.chokes_us { desk.counters.add(.NumPeersDownUnchoked, 1) }
+            p.chokes_us = false
+            p.hungry = false
+            .Some(.Unchoked)
+        },
+        .Interested => {
+            desk.counters.add(.NumIncomingInterested, 1)
+            p.send_allowed(t, mut out, mut desk)
+            p.interest_came(t, mut out, mut desk)?
+        },
+        .NotInterested => {
+            desk.counters.add(.NumIncomingNotInterested, 1)
+            if !p.interested_in_us { return .None }
+            desk.counters.add(.NumPeersUpInterested, -1)
+            p.interested_in_us = false
+            p.left_us = now
+            .Some(.NotInterested)
+        },
+        .Bitfield => {
+            desk.counters.add(.NumIncomingBitfield, 1)
+            p.set_pieces(t, p.reader.body(input))?
+            .Some(.Pieces)
+        },
+        .HaveAll => {
+            desk.counters.add(.NumIncomingHaveAll, 1)
+            p.pieces = Pieces.every(t.pieces)
+            p.knows_pieces = true
+            p.judged = false
+            p.check_use(t)?
+            .Some(.Pieces)
+        },
+        .HaveNone => {
+            desk.counters.add(.NumIncomingHaveNone, 1)
+            p.has_nothing()
+            .Some(.Pieces)
+        },
+        .Request(r) => {
+            desk.counters.add(.NumIncomingRequest, 1)
+            p.requested(t, r, now, mut out, mut desk)?
+        },
+        .Cancel(r) => {
+            desk.counters.add(.NumIncomingCancel, 1)
+            for i in 0..p.requests.len() {
+                if p.requests.at(i) != r { continue }
+                desk.counters.add(.CancelledPieceRequests, 1)
+                p.drop_request(i, mut out, mut desk)
+                break
+            }
+            .None
+        },
+        .Reject(r) => {
+            desk.counters.add(.NumIncomingReject, 1)
+            p.rejected(t, r, mut desk)
+            .None
+        },
+        .Suggest(i) => {
+            desk.counters.add(.NumIncomingSuggest, 1)
+            p.suggest(t, i)
+        },
+        .AllowedFast(i) => {
+            desk.counters.add(.NumIncomingAllowedFast, 1)
+            if t.ready && (i >= t.pieces || t.have.has(i.to_u64())) { return .None }
+            if i > 2147483647 || p.allowed.len() >= MAX_ALLOWED || p.allowed.contains(i) { return .None }
+            p.allowed.push(i)
+            p.hungry = false
+            .Some(.AllowedFast(i))
+        },
+        .Port(n) => {
+            desk.counters.add(.NumIncomingDhtPort, 1)
+            if !p.features.dht() {
+                p.features.bits |= 1
+                if t.dht_port != 0 {
+                    write_port(mut out, t.dht_port)
+                    desk.counters.add(.NumOutgoingDhtPort, 1)
+                }
+            }
+            if n == 0 { .None } else { .Some(.Port(n)) }
+        },
+        .Extended(n) => {
+            desk.counters.add(.NumIncomingExtended, 1)
+            p.extended(t, n, input, mut out, mut desk)?
+        },
+        .HashRequest => if HashRequest.read(p.reader.body(input)) is .Some(r) { .Some(.HashRequest(r)) } else { .None },
+        .Hashes => p.hashes_came(p.reader.body(input))?,
+        .HashReject => {
+            let .Some(r) = HashRequest.read(p.reader.body(input)) else { return .None }
+            if p.asked_hashes(r) { .Some(.HashReject(r)) } else { .None }
+        },
+        .Unknown(n) => .Some(.Unknown(n)),
+    }
+}
+
+// Their pieces
+
+priv fn Peer.has_nothing(mut p: Peer) {
+    p.pieces = Pieces.none()
+    p.knows_pieces = true
+    p.has_metadata = true
+    p.judged = false
+}
+
+priv fn Peer.set_pieces(mut p: Peer, t: Swarm, bits: [u8]) fails { btorrent.Fault } {
+    p.pieces = Pieces.read(bits, if t.ready { t.pieces } else { 0 })
+    p.knows_pieces = true
+    p.judged = false
+    p.check_use(t)?
+}
+
+priv fn Peer.has(mut p: Peer, t: Swarm, i: u32) -> Option<PeerEvent> fails { btorrent.Fault } {
+    if !p.knows_pieces { p.has_nothing() }
+    if !t.ready && i > t.settings.max_pieces { return .None }
+    if t.ready && i >= t.pieces { fail btorrent.Fault.of(.InvalidHave) }
+    p.has_metadata = true
+    if p.pieces.has(i) { return .None }
+    p.judged = false
+    p.pieces.insert(i, if t.ready { t.pieces } else { 0 })
+    p.check_use(t)?
+    .Some(.Has(i))
+}
+
+priv fn Peer.lost(mut p: Peer, t: Swarm, i: u32) -> Option<PeerEvent> {
+    if !t.ready || i >= t.pieces || !p.pieces.has(i) { return .None }
+    p.judged = false
+    p.pieces.remove(i)
+    .Some(.Lost(i))
+}
+
+priv fn Peer.suggest(mut p: Peer, t: Swarm, i: u32) -> Option<PeerEvent> {
+    if i > 2147483647 || (t.ready && (i >= t.pieces || t.have.has(i.to_u64()))) { return .None }
+    if t.settings.max_suggest == 0 { return .None }
+    if p.suggested.contains(i) { let _ = try p.suggested.remove(p.suggested.find_index { x => x == i } ?? 0) }
+    while p.suggested.len() >= t.settings.max_suggest.to_u64() { let _ = try p.suggested.pop() }
+    let _ = try p.suggested.insert(0, i)
+    .Some(.Suggested(i))
+}
+
+// What we ask for
+
+/// Takes a lease from the session. An urgent one goes before all that are not.
+pub fn Peer.lease(mut p: Peer, l: btorrent.lane.Lease, urgent: bool, mut desk: Desk) {
+    p.hungry = false
+    if l.count == 0 { return }
+    if p.chokes_us && !p.allowed.contains(l.piece) {
+        desk.returned.push(l)
+        return
+    }
+    if urgent { p.urgent.push(l) } else { p.leases.push(l) }
+    p.leased += l.count
+}
+
+/// Whether to ask the session for more leases, and for how many. Answers once until a lease comes or
+/// something changes. Call it after `next` answered `None`.
+pub fn Peer.hunger(mut p: Peer) -> Option<Hunger> {
+    if p.hungry || !p.open || !p.we_are_interested || (p.chokes_us && p.allowed.is_empty()) { return .None }
+    if p.leased > p.target / 2 { return .None }
+    p.hungry = true
+    let live = p.asks.len().to_u32()
+    let free = if live < p.target { p.target - live } else { 0 }
+    let want = free + p.target
+    if want <= p.leased { return .None }
+    .Some(Hunger { queued: live + p.leased, want: want - p.leased, rate: p.down.speed, round_trip: p.answer_time.mean() * 1_000_000 })
+}
+
+/// The session has new pieces for this peer, so `hunger` may answer again.
+pub fn Peer.wake(mut p: Peer) { p.hungry = false }
+
+/// Blocks asked for and not here, and blocks leased and not asked for.
+pub fn Peer.asked(p: Peer) -> u32 { p.asks.len().to_u32() }
+pub fn Peer.leased(p: Peer) -> u32 { p.leased }
+pub fn Peer.target(p: Peer) -> u32 { p.target }
+
+/// Turns leases into requests once a quarter of the target is free, so that they go out together.
+/// `next` does this at the end of the input. Call it after `lease`.
+pub fn Peer.refill(mut p: Peer, t: Swarm, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if p.leased == 0 { return }
+    let live = p.asks.len().to_u32()
+    let gap = if p.target < 8 { 1 } else { p.target / 4 }
+    if live + gap > p.target && p.urgent.is_empty() { return }
+    let before = live
+    while !p.urgent.is_empty() { p.ask_next(t, true, mut out, mut live) }
+    while live < p.target && !p.leases.is_empty() { p.ask_next(t, false, mut out, mut live) }
+    if live == before { return }
+    desk.counters.add(.NumOutgoingRequest, (live - before).to_i64())
+    p.last_out = now
+    p.last_piece = now
+    if before == 0 {
+        p.asked_at = now
+        desk.counters.add(.NumPeersDownRequests, 1)
+    }
+}
+
+/// Asks for the first block of the first lease.
+priv fn Peer.ask_next(mut p: Peer, t: Swarm, urgent: bool, mut out: std.bytes.Bytes, mut live: u32) {
+    let l = if urgent { p.urgent.at(0) } else { p.leases.at(0) }
+    let there = l.first < t.blocks(l.piece)
+    if there {
+        let r = t.block(l.piece, l.first)
+        write_request(mut out, r)
+        p.asks.push(Ask { piece: r.piece, start: r.start, length: r.length, state: .Yes })
+        live += 1
+    }
+    let used = if there { 1 } else { l.count }
+    p.leased -= used
+    let rest = btorrent.lane.Lease { piece: l.piece, first: l.first + used, count: l.count - used }
+    if urgent {
+        if rest.count == 0 { let _ = p.urgent.take(0) } else { p.urgent.put(0, rest) }
+    } else {
+        if rest.count == 0 { let _ = p.leases.take(0) } else { p.leases.put(0, rest) }
+    }
+}
+
+priv fn Peer.find_ask(p: Peer, piece: u32, start: u32) -> Option<u64> {
+    for i in 0..p.asks.len() {
+        let a = p.asks.at(i)
+        if a.piece == piece && a.start == start { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Peer.start_block(mut p: Peer, t: Swarm, r: btorrent.Request, now: u64, mut desk: Desk) -> Option<PeerEvent> fails { btorrent.Fault } {
+    if !p.knows_pieces { p.has_nothing() }
+    if r.length == 0 {
+        if t.is_block(btorrent.Request { piece: r.piece, start: r.start, length: Peer.block_length(t, r) }) {
+            p.rejected(t, btorrent.Request { piece: r.piece, start: r.start, length: Peer.block_length(t, r) }, mut desk)
+        }
+        return .None
+    }
+    if !t.is_block(r) { fail btorrent.Fault.of(.InvalidPiece) }
+    p.last_piece = now
+    let .Some(i) = p.find_ask(r.piece, r.start) else {
+        p.wanted = false
+        return .Some(.Block { request: r, asked: .Never })
+    }
+    p.wanted = true
+    let a = p.asks.take(i)
+    .Some(.Block { request: r, asked: a.state })
+}
+
+/// The length of the block that starts where `r` does, or 0.
+priv fn Peer.block_length(t: Swarm, r: btorrent.Request) -> u32 {
+    let size = t.piece_size(r.piece)
+    if r.start >= size { return 0 }
+    if size - r.start < btorrent.BLOCK { size - r.start } else { btorrent.BLOCK }
+}
+
+/// Adds a block to the returned ones, joined to the last lease if it follows it.
+priv fn give_back(mut desk: Desk, piece: u32, block: u32) {
+    let n = desk.returned.len()
+    if n > 0 {
+        let l = desk.returned[n - 1]
+        if l.piece == piece && l.first + l.count == block {
+            desk.returned[n - 1].count += 1
+            return
+        }
+    }
+    desk.returned.push(btorrent.lane.Lease { piece, first: block, count: 1 })
+}
+
+priv fn Peer.return_leases(mut p: Peer, mut desk: Desk) {
+    for i in 0..p.urgent.len() { desk.returned.push(p.urgent.at(i)) }
+    for i in 0..p.leases.len() { desk.returned.push(p.leases.at(i)) }
+    p.urgent.clear()
+    p.leases.clear()
+    p.leased = 0
+}
+
+priv fn Peer.return_asks(mut p: Peer, mut desk: Desk) {
+    if p.asks.is_empty() { return }
+    for i in 0..p.asks.len() {
+        let a = p.asks.at(i)
+        if a.state == .Yes { give_back(mut desk, a.piece, a.start / btorrent.BLOCK) }
+    }
+    p.asks.clear()
+    desk.counters.add(.NumPeersDownRequests, -1)
+}
+
+priv fn Peer.rejected(mut p: Peer, t: Swarm, r: btorrent.Request, mut desk: Desk) {
+    if !t.is_block(r) { return }
+    if p.find_ask(r.piece, r.start) is .Some(i) {
+        let a = p.asks.take(i)
+        if a.state == .Yes { give_back(mut desk, a.piece, a.start / btorrent.BLOCK) }
+        if p.asks.is_empty() { desk.counters.add(.NumPeersDownRequests, -1) }
+    }
+    if p.chokes_us { p.allowed = p.allowed.filter { i => i != r.piece } } else { p.suggested = p.suggested.filter { i => i != r.piece } }
+}
+
+/// Takes blocks back, because the session does not want them from this peer any more.
+pub fn Peer.cancel(mut p: Peer, t: Swarm, l: btorrent.lane.Lease, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    p.leased -= cut(mut p.urgent, l) + cut(mut p.leases, l)
+    let i: u64 = 0
+    while i < p.asks.len() {
+        let a = p.asks.at(i)
+        let block = a.start / btorrent.BLOCK
+        if a.piece != l.piece || block < l.first || block - l.first >= l.count || a.state == .Cancelled {
+            i += 1
+            continue
+        }
+        write_cancel(mut out, btorrent.Request { piece: a.piece, start: a.start, length: a.length })
+        desk.counters.add(.NumOutgoingCancel, 1)
+        p.last_out = now
+        if p.features.fast() {
+            p.asks.put(i, Ask { piece: a.piece, start: a.start, length: a.length, state: .Cancelled })
+            i += 1
+        } else {
+            let _ = p.asks.take(i)
+            if p.asks.is_empty() { desk.counters.add(.NumPeersDownRequests, -1) }
+        }
+    }
+}
+
+/// Removes the blocks of `l` from the leases in `q` and answers how many there were.
+priv fn cut(mut q: Fifo<btorrent.lane.Lease>, l: btorrent.lane.Lease) -> u32 {
+    let hit = false
+    for i in 0..q.len() { if q.at(i).piece == l.piece { hit = true } }
+    if !hit { return 0 }
+    let kept: Fifo<btorrent.lane.Lease> = Fifo.new()
+    let gone: u32 = 0
+    for i in 0..q.len() {
+        let x = q.at(i)
+        let from = if x.first > l.first { x.first } else { l.first }
+        let to = if x.first + x.count < l.first + l.count { x.first + x.count } else { l.first + l.count }
+        if x.piece != l.piece || from >= to {
+            kept.push(x)
+            continue
+        }
+        gone += to - from
+        if from > x.first { kept.push(btorrent.lane.Lease { piece: x.piece, first: x.first, count: from - x.first }) }
+        if to < x.first + x.count { kept.push(btorrent.lane.Lease { piece: x.piece, first: to, count: x.first + x.count - to }) }
+    }
+    q = kept
+    gone
+}
+
+/// The session decided whether this peer has anything we want.
+pub fn Peer.interest(mut p: Peer, t: Swarm, on: bool, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) fails { btorrent.Fault } {
+    p.judged = true
+    if p.we_are_interested != on {
+        p.we_are_interested = on
+        p.last_out = now
+        if on {
+            p.hungry = false
+            write_interested(mut out)
+            desk.counters.add(.NumOutgoingInterested, 1)
+            desk.counters.add(.NumPeersDownInterested, 1)
+        } else {
+            p.slow_start = false
+            p.lost_interest = now
+            write_not_interested(mut out)
+            desk.counters.add(.NumOutgoingNotInterested, 1)
+            desk.counters.add(.NumPeersDownInterested, -1)
+        }
+    }
+    p.check_use(t)?
+}
+
+// What they ask for
+
+priv fn Peer.interest_came(mut p: Peer, t: Swarm, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<PeerEvent> fails { btorrent.Fault } {
+    let new = !p.interested_in_us
+    if new { desk.counters.add(.NumPeersUpInterested, 1) }
+    p.interested_in_us = true
+    p.has_metadata = true
+    p.check_use(t)?
+    if !p.we_choke {
+        write_unchoke(mut out)
+        desk.counters.add(.NumOutgoingUnchoke, 1)
+    }
+    if new { .Some(.Interested) } else { .None }
+}
+
+/// Offers the pieces of BEP 6's allowed fast set that the peer lacks, the first time it is interested.
+priv fn Peer.send_allowed(mut p: Peer, t: Swarm, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if p.offered || !p.features.fast() { return }
+    p.offered = true
+    if !t.ready || t.super_seeding || p.upload_only() || t.settings.allowed_fast == 0 || t.pieces == 0 { return }
+    let picks: Vec<u32> = []
+    if t.settings.allowed_fast >= t.pieces { for i in 0..t.pieces { picks.push(i) } } else if p.address is .Some(ip) {
+        picks = allowed_fast(ip, p.hash, t.pieces, t.settings.allowed_fast)
+    }
+    for i in picks {
+        if p.pieces.has(i) { continue }
+        write_allowed_fast(mut out, i)
+        desk.counters.add(.NumOutgoingAllowedFast, 1)
+        p.offers.push(Offer { piece: i, served: 0 })
+    }
+}
+
+/// The pieces a peer at `ip` may have while choked, the same ones each time it connects. libtorrent
+/// hashes the whole address where BEP 6 clears its last byte.
+pub fn allowed_fast(ip: std.sys.IpAddr, hash: btorrent.Sha1Hash, pieces: u32, count: u32) -> Vec<u32> {
+    let seed = std.bytes.Bytes.new()
+    write_address(mut seed, ip)
+    seed.push_bytes(hash.bytes)
+    let h = std.crypto.sha1(seed)
+    let out: Vec<u32> = []
+    let tries: u32 = 0
+    while true {
+        for i in 0u64..5 {
+            tries += 1
+            let piece = std.bytes.load_u32_be(h, i * 4) % pieces
+            if out.contains(piece) {
+                if tries > 500 { return out }
+                continue
+            }
+            out.push(piece)
+            if out.len() >= count.to_u64() { return out }
+        }
+        h = std.crypto.sha1(h)
+    }
+    out
+}
+
+priv fn Peer.refuse(mut p: Peer, r: btorrent.Request, mut out: std.bytes.Bytes, mut desk: Desk) {
+    desk.counters.add(.PieceRejects, 1)
+    if !p.features.fast() { return }
+    write_reject(mut out, r)
+    desk.counters.add(.NumOutgoingReject, 1)
+}
+
+priv fn Peer.drop_request(mut p: Peer, i: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    let r = p.requests.take(i)
+    if p.requests.is_empty() { desk.counters.add(.NumPeersUpRequests, -1) }
+    p.refuse(r, mut out, mut desk)
+}
+
+priv fn Peer.requested(mut p: Peer, t: Swarm, r: btorrent.Request, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<PeerEvent> fails { btorrent.Fault } {
+    desk.counters.add(.PieceRequests, 1)
+    if t.super_seeding && !p.super_seeds(r.piece) {
+        desk.counters.add(.InvalidPieceRequests, 1)
+        p.invalid += 1
+        p.refuse(r, mut out, mut desk)
+        return .Some(.BadRequest { request: r, interested: p.interested_in_us, super_seeding: true })
+    }
+    if !p.knows_pieces { p.has_nothing() }
+    if !t.ready {
+        desk.counters.add(.InvalidPieceRequests, 1)
+        p.refuse(r, mut out, mut desk)
+        return .None
+    }
+    if p.requests.len() > t.settings.max_in.to_u64() {
+        desk.counters.add(.MaxPieceRequests, 1)
+        p.refuse(r, mut out, mut desk)
+        return .None
+    }
+    let meant = p.interested_in_us
+    if !meant { p.later = p.interest_came(t, mut out, mut desk)? }
+    let size = t.piece_size(r.piece)
+    let serves = t.have.has(r.piece.to_u64()) || t.soon.contains(r.piece)
+    if !serves || r.start >= size || r.length == 0 || r.length > btorrent.BLOCK || r.length > size - r.start {
+        desk.counters.add(.InvalidPieceRequests, 1)
+        p.refuse(r, mut out, mut desk)
+        p.invalid += 1
+        return .Some(.BadRequest { request: r, interested: meant, super_seeding: false })
+    }
+    let offer: Option<u64> = if p.we_choke { p.offers.find_index { o => o.piece == r.piece } } else { .None }
+    if p.we_choke {
+        let .Some(i) = offer else {
+            desk.counters.add(.ChokedPieceRequests, 1)
+            p.refuse(r, mut out, mut desk)
+            if now > p.choked_at + 2 * SECOND { fail btorrent.Fault.of(.TooManyRequestsWhenChoked) }
+            return .None
+        }
+        if p.offers[i].served >= 3 * ((t.piece_length + btorrent.BLOCK - 1) / btorrent.BLOCK) { fail btorrent.Fault.of(.TooManyRequestsWhenChoked) }
+        p.offers[i].served += 1
+    }
+    if p.requests.is_empty() { desk.counters.add(.NumPeersUpRequests, 1) }
+    p.requests.push(r)
+    p.last_request = now
+    if meant { .Some(.Requested(r)) } else { .Some(.BadRequest { request: r, interested: false, super_seeding: false }) }
+}
+
+/// The next block to send, while less than the send watermark is queued. Send it after `write_piece`
+/// and say so with `sent`. Requests for pieces that failed after all are refused here.
+pub fn Peer.upload(mut p: Peer, t: Swarm, queued: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<btorrent.Request> {
+    if p.requests.is_empty() { return .None }
+    let mark = p.up.last * t.settings.watermark_factor / 100
+    if mark < t.settings.low_watermark { mark = t.settings.low_watermark } else if mark > t.settings.high_watermark { mark = t.settings.high_watermark }
+    if queued >= mark { return .None }
+    let i: u64 = 0
+    while i < p.requests.len() {
+        let r = p.requests.at(i)
+        if t.have.has(r.piece.to_u64()) {
+            let _ = p.requests.take(i)
+            if p.requests.is_empty() { desk.counters.add(.NumPeersUpRequests, -1) }
+            desk.counters.add(.NumOutgoingPiece, 1)
+            return .Some(r)
+        }
+        if t.soon.contains(r.piece) { i += 1 } else { p.drop_request(i, mut out, mut desk) }
+    }
+    .None
+}
+
+pub fn Peer.uploads_waiting(p: Peer) -> u32 { p.requests.len().to_u32() }
+
+/// Notes that the socket took bytes, of which `payload` were blocks.
+pub fn Peer.sent(mut p: Peer, payload: u64, now: u64) {
+    p.last_out = now
+    if payload > 0 {
+        p.up.add(payload)
+        p.last_payload_out = now
+    }
+}
+
+pub fn Peer.choke(mut p: Peer, t: Swarm, on: bool, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if p.we_choke == on || (!on && !t.ready) { return }
+    p.we_choke = on
+    p.last_out = now
+    if !on {
+        p.unchoked_at = now
+        write_unchoke(mut out)
+        desk.counters.add(.NumOutgoingUnchoke, 1)
+        desk.counters.add(.NumPeersUpUnchokedAll, 1)
+        return
+    }
+    p.choked_at = now
+    p.invalid = 0
+    write_choke(mut out)
+    desk.counters.add(.NumOutgoingChoke, 1)
+    desk.counters.add(.NumPeersUpUnchokedAll, -1)
+    let i: u64 = 0
+    while i < p.requests.len() {
+        let piece = p.requests.at(i).piece
+        if p.offers.find_index({ o => o.piece == piece }).is_some() { i += 1 } else {
+            desk.counters.add(.ChokedPieceRequests, 1)
+            p.drop_request(i, mut out, mut desk)
+        }
+    }
+}
+
+/// Tells the peer about a piece of ours, unless it has it and redundant messages are off.
+pub fn Peer.have(mut p: Peer, t: Swarm, piece: u32, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if !p.introduced || t.super_seeding || (!t.settings.redundant_have && p.pieces.has(piece)) { return }
+    write_have(mut out, piece)
+    desk.counters.add(.NumOutgoingHave, 1)
+    p.last_out = now
+}
+
+pub fn Peer.suggest_piece(mut p: Peer, piece: u32, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if !p.open || !p.features.fast() || p.pieces.has(piece) { return }
+    write_suggest(mut out, piece)
+    desk.counters.add(.NumOutgoingSuggest, 1)
+    p.last_out = now
+}
+
+/// Whether super seeding shows this piece to the peer.
+pub fn Peer.super_seeds(p: Peer, piece: u32) -> bool { p.super_seeded.0 == .Some(piece) || p.super_seeded.1 == .Some(piece) }
+
+/// Shows the peer one more piece while super seeding, in place of `done` if it has that now. Two are
+/// shown at a time. `None` for `piece` ends super seeding for this peer: it is told everything.
+pub fn Peer.super_seed(mut p: Peer, t: Swarm, done: Option<u32>, piece: Option<u32>, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if !p.open { return }
+    p.last_out = now
+    let .Some(i) = piece else {
+        if p.super_seeded.0.is_some() {
+            p.super_seeded = (.None, .None)
+            p.write_pieces(t, mut out, mut desk)
+        }
+        return
+    }
+    write_have(mut out, i)
+    desk.counters.add(.NumOutgoingHave, 1)
+    let stays = if done.is_some() && p.super_seeded.0 == done { p.super_seeded.1 } else { p.super_seeded.0 }
+    p.super_seeded = (.Some(i), stays)
+}
+
+// Extensions
+
+priv fn Peer.extended(mut p: Peer, t: Swarm, number: u8, input: [u8], mut out: std.bytes.Bytes, mut desk: Desk) -> Option<PeerEvent> fails { btorrent.Fault } {
+    let body = p.reader.body(input)
+    if number == 0 {
+        if !p.extensions.read(body, t.hello) { return .None }
+        desk.counters.add(.NumIncomingExtHandshake, 1)
+        if p.extensions.queue is .Some(n) { p.max_out = if n > 65535 { 65535 } else { n } }
+        if p.extensions.number(.Metadata).is_some() && p.extensions.metadata_size.is_none() { p.has_metadata = false }
+        p.check_use(t)?
+        return .Some(.Hello)
+    }
+    match t.hello.incoming(number) {
+        .Known(.UploadOnly) => {
+            if body.len() != 1 { return .None }
+            p.extensions.upload_only = body[0] != 0
+            p.check_use(t)?
+            .Some(.UploadOnly(body[0] != 0))
+        },
+        .Known(.ShareMode) => {
+            if body.len() == 1 && !p.is_seed() { p.extensions.share_mode = body[0] != 0 }
+            .None
+        },
+        .Known(.DontHave) => if body.len() == 4 { p.lost(t, std.bytes.load_u32_be(body, 0)) } else { .None },
+        .Known(.Holepunch) => if p.extensions.number(.Holepunch).is_some() { .Some(.Extended(.Holepunch)) } else { .None },
+        .Known(.Metadata) => {
+            let .Some(id) = p.extensions.number(.Metadata) else { fail btorrent.Fault.of(.InvalidMessage) }
+            desk.counters.add(.NumIncomingMetadata, 1)
+            let .Ask(block) = MetadataMessage.read(body)? else { return .Some(.Extended(.Metadata)) }
+            if p.metadata_asks.len() < MAX_METADATA_ASKS { p.metadata_asks.push(block) } else {
+                write_metadata(mut out, id, [], block, true)
+                desk.counters.add(.NumOutgoingMetadata, 1)
+            }
+            .None
+        },
+        .Known(.Pex) => {
+            if p.extensions.number(.Pex).is_none() { fail btorrent.Fault.of(.InvalidMessage) }
+            desk.counters.add(.NumIncomingPex, 1)
+            .Some(.Extended(.Pex))
+        },
+        .Own(i) => .Some(.Own(i)),
+        .Unknown => fail btorrent.Fault.of(.InvalidMessage),
+    }
+}
+
+/// Answers the peer's requests for the info dictionary while little else waits to be sent. `info` is
+/// empty until we have it. Call it after `next` and after each `tick`.
+pub fn Peer.serve_metadata(mut p: Peer, info: [u8], queued: u64, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    let .Some(id) = p.extensions.number(.Metadata) else { return }
+    let start = out.len()
+    while !p.metadata_asks.is_empty() && queued + (out.len() - start) < METADATA_QUEUE {
+        write_metadata(mut out, id, info, p.metadata_asks.take(0), false)
+        desk.counters.add(.NumOutgoingMetadata, 1)
+        desk.counters.add(.NumOutgoingExtended, 1)
+        p.last_out = now
+    }
+}
+
+pub fn Peer.metadata_waiting(p: Peer) -> bool { !p.metadata_asks.is_empty() }
+
+/// Sends one of the session's extension messages. False when the peer does not know the extension.
+pub fn Peer.extend(mut p: Peer, e: Extension, payload: [u8], now: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> bool {
+    let .Some(n) = p.extensions.number(e) else { return false }
+    write_extended(mut out, n, payload)
+    desk.counters.add(.NumOutgoingExtended, 1)
+    if e == .Pex { desk.counters.add(.NumOutgoingPex, 1) }
+    if e == .Metadata { desk.counters.add(.NumOutgoingMetadata, 1) }
+    p.last_out = now
+    true
+}
+
+// Hashes
+
+/// Asks for hashes. False when the peer does not speak v2 or has two requests to answer.
+pub fn Peer.ask_hashes(mut p: Peer, r: HashRequest, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> bool {
+    if !p.v2 || p.hashes.len() >= MAX_HASHES_OUT { return false }
+    p.hashes.push(r)
+    write_hash_request(mut out, r)
+    desk.counters.add(.NumOutgoingHashRequest, 1)
+    p.last_out = now
+    true
+}
+
+priv fn Peer.asked_hashes(mut p: Peer, r: HashRequest) -> bool {
+    let .Some(i) = p.hashes.find_index { h => h == r } else { return false }
+    let _ = try p.hashes.remove(i)
+    true
+}
+
+priv fn Peer.hashes_came(mut p: Peer, body: [u8]) -> Option<PeerEvent> fails { btorrent.Fault } {
+    let bad = btorrent.Fault.of(.InvalidHashes)
+    let .Some(r) = HashRequest.read(body) else { fail bad }
+    if r.count == 0 || r.count > 8192 || r.proof_layers > 64 { fail bad }
+    let layers: u32 = 0
+    while (1u32 << layers) < r.count { layers += 1 }
+    let uncles = if r.proof_layers + 1 > layers { r.proof_layers + 1 - layers } else { 0 }
+    if body.len() != 48 + (r.count + uncles).to_u64() * 32 { fail bad }
+    if p.asked_hashes(r) { .Some(.Hashes(r)) } else { .None }
+}
+
+// Time
+
+/// How long the next block may take.
+pub fn Peer.request_timeout(p: Peer) -> u64 { p.timeout }
+
+/// Runs the timeouts. Call it about once a second. A `Fault` ends the connection.
+pub fn Peer.tick(mut p: Peer, t: Swarm, load: Load, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) fails { btorrent.Fault } {
+    let s = t.settings
+    let quiet = now - p.last_in
+    if load.reading && quiet > s.peer_timeout && load.queued == 0 { fail btorrent.Fault.of(.TimedOutInactivity) }
+    if !p.open {
+        if load.reading && quiet > s.handshake_timeout { fail btorrent.Fault.of(.TimedOutNoHandshake) }
+        return
+    }
+    let busy = latest(latest(p.unchoked_at, p.last_request), p.last_payload_out)
+    if load.reading && p.requests.is_empty() && load.queued == 0 && !p.we_choke && p.interested_in_us && t.upload_only && now - busy > 60 * SECOND {
+        fail btorrent.Fault.of(.TimedOutNoRequest)
+    }
+    if load.reading && load.crowded && !p.we_are_interested && !p.interested_in_us && now - p.left_us > s.inactivity_timeout && now - p.lost_interest > s.inactivity_timeout {
+        fail btorrent.Fault.of(.TimedOutNoInterest)
+    }
+    p.timeout = p.work_out_timeout(s)
+    if load.reading && !p.asks.is_empty() && now > p.asked_at + p.timeout { p.snub(mut desk) }
+    if load.queued == 0 && now - p.last_out >= s.peer_timeout / 2 {
+        write_keep_alive(mut out)
+        p.last_out = now
+    }
+    let before = p.down.last
+    let passed = now - p.ticked
+    p.ticked = now
+    p.down.tick(passed)
+    p.up.tick(passed)
+    if p.slow_start && !p.chokes_us && before > 0 && before + 5000 >= p.down.last { p.slow_start = false }
+    if !p.slow_start && !p.snubbed {
+        let blocks = s.queue_time * p.down.speed / btorrent.BLOCK.to_u64()
+        p.target = if blocks > 65535 { 65535 } else { blocks.to_u32() }
+    }
+    p.bound_target()
+    if load.reading && !p.asks.is_empty() && now - p.last_piece > s.piece_timeout { p.snub(mut desk) }
+    p.refill(t, now, mut out, mut desk)
+    p.asks.release()
+    p.leases.release()
+    p.urgent.release()
+    p.requests.release()
+    p.metadata_asks.release()
+}
+
+priv fn latest(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn Peer.work_out_timeout(p: Peer, s: PeerSettings) -> u64 {
+    let a = p.answer_time
+    if a.samples == 0 { return s.request_timeout }
+    let ms = if a.samples == 1 { a.mean() + a.mean() / 5 } else { a.mean() + a.deviation() * 4 }
+    let whole = (ms + 999) / 1000 * SECOND
+    let most = if whole < s.request_timeout { whole } else { s.request_timeout }
+    latest(most, 2 * SECOND)
+}
+
+/// The peer stalls. Gives back what it was not asked for yet and the last block it was, and asks it
+/// for one block at a time until it sends again.
+priv fn Peer.snub(mut p: Peer, mut desk: Desk) {
+    p.snubbed = true
+    p.slow_start = false
+    p.target = 1
+    p.return_leases(mut desk)
+    let i = p.asks.len()
+    while i > 0 {
+        i -= 1
+        let a = p.asks.at(i)
+        if a.state != .Yes { continue }
+        p.asks.put(i, Ask { piece: a.piece, start: a.start, length: a.length, state: .TimedOut })
+        give_back(mut desk, a.piece, a.start / btorrent.BLOCK)
+        return
+    }
+}
+
+/// Takes the peer out of the gauges when its connection ends.
+pub fn Peer.close(p: Peer, mut desk: Desk) {
+    if p.interested_in_us { desk.counters.add(.NumPeersUpInterested, -1) }
+    if p.we_are_interested { desk.counters.add(.NumPeersDownInterested, -1) }
+    if !p.we_choke { desk.counters.add(.NumPeersUpUnchokedAll, -1) }
+    if !p.chokes_us { desk.counters.add(.NumPeersDownUnchoked, -1) }
+    if !p.requests.is_empty() { desk.counters.add(.NumPeersUpRequests, -1) }
+    if !p.asks.is_empty() { desk.counters.add(.NumPeersDownRequests, -1) }
+}

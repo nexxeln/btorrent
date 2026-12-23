@@ -1,0 +1,261 @@
+/// Fetching and serving the info dictionary (BEP 9).
+namespace btorrent.wire
+
+/// The longest metadata message a peer may send.
+pub const MAX_METADATA_MESSAGE: u64 = 17_408
+/// Metadata travels in blocks of this size.
+priv const PART: u32 = 16_384
+/// The largest size a peer's extension handshake may announce.
+priv const MAX_ANNOUNCED: u32 = 4_194_304
+/// How many peers are asked for the same block at once before any time has passed.
+priv const COPIES: u32 = 2
+/// How long to wait before asking one more peer for a block.
+priv const HEDGE: u64 = 500_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// A metadata message, without the data that follows a `Data`.
+@derive(Copy, Eq, Show)
+pub enum MetadataMessage {
+    Ask(i64)
+    /// `at` is where the data starts in the body.
+    Data { block: i64, total: i64, at: u64 }
+    Missing(i64)
+    Other
+}
+
+pub fn MetadataMessage.read(body: [u8]) -> MetadataMessage fails { btorrent.Fault } {
+    let bad = btorrent.Fault.of(.InvalidMetadataMessage)
+    if body.len() > MAX_METADATA_MESSAGE { fail bad }
+    let (d, _) = btorrent.codec.Node.parse_partly(body, btorrent.codec.Limits { depth: 16, tokens: 1000 })
+    if d.kind() != .Some(.Dict) { fail bad }
+    let .Some(kind) = d.get_int(b"msg_type") else { fail bad }
+    let .Some(block) = d.get_int(b"piece") else { fail bad }
+    match kind {
+        0 => .Ask(block),
+        1 => .Data { block, total: d.get_int(b"total_size") ?? 0, at: d.raw().len() },
+        2 => .Missing(block),
+        _ => .Other,
+    }
+}
+
+priv fn put_metadata_head(mut w: btorrent.codec.Writer, kind: i64, block: i64, total: u64) {
+    w.begin_dict()
+    w.key_int(b"msg_type", kind)
+    w.key_int(b"piece", block)
+    if total > 0 { w.key_int(b"total_size", total.to_i64()) }
+    w.end()
+}
+
+/// Whether the info dictionary has this block.
+pub fn has_metadata_block(info: [u8], block: i64) -> bool { block >= 0 && block.to_u64() < (info.len() + PART.to_u64() - 1) / PART.to_u64() }
+
+/// The body that answers a peer's `Ask`, under its number `id`: the block, or that we lack it. `info`
+/// is empty until we have the metadata.
+pub fn write_metadata(mut out: std.bytes.Bytes, id: u8, info: [u8], block: i64, refuse: bool) {
+    let give = !refuse && has_metadata_block(info, block)
+    let w = btorrent.codec.Writer.new()
+    put_metadata_head(mut w, if give { 1 } else { 2 }, block, info.len())
+    let from = if give { block.to_u64() * PART.to_u64() } else { 0 }
+    let left = info.len() - from
+    let size: u64 = if !give { 0 } else if left < PART.to_u64() { left } else { PART.to_u64() }
+    put_head(mut out, (w.out.len() + size).to_u32() + 2, 20)
+    out.push_byte(id)
+    out.push_bytes(w.out)
+    if give { out.push_bytes(info[from..from + size]) }
+}
+
+@derive(Copy)
+priv struct Part {
+    done: bool
+    /// Open requests to peers that said they have the metadata.
+    open: u32
+    /// How often it was asked for.
+    asked: u32
+    last: u64
+    from: Option<btorrent.lane.Peer>
+}
+
+priv struct Source {
+    peer: btorrent.lane.Peer
+    /// The size it announced. `None` when it did not say it has the metadata.
+    size: Option<u32>
+    not_before: u64
+    /// Blocks it was asked for and has not answered, at most 2.
+    sent: Vec<u32>
+}
+
+/// Fetches one torrent's info dictionary from every peer that may have it at once.
+pub struct Metadata {
+    priv hash: btorrent.InfoHash
+    priv most: u32
+    priv bytes: Vec<u8>
+    priv parts: Vec<Part>
+    priv sources: Vec<Source>
+}
+
+/// A message for a peer's extension `ut_metadata`.
+pub struct MetadataAsk { pub peer: btorrent.lane.Peer, pub payload: Vec<u8> }
+
+pub enum MetadataResult {
+    More
+    /// The whole info dictionary. It matches the torrent's hash.
+    Done(Vec<u8>)
+    /// It did not match, and the fetch starts over.
+    Failed
+}
+
+/// `most` is the setting `max_metadata_size`.
+pub fn Metadata.new(hash: btorrent.InfoHash, most: u32) -> Metadata {
+    Metadata { hash, most, bytes: [], parts: [], sources: [] }
+}
+
+/// Adds a peer whose extension handshake has a number for `ut_metadata`, or notes a later handshake.
+/// `size` is the metadata size it announced.
+pub fn Metadata.joined(mut m: Metadata, peer: btorrent.lane.Peer, size: Option<u32>) {
+    let n = size ?? 0
+    let said: Option<u32> = if n > 0 && n <= MAX_ANNOUNCED { size } else { .None }
+    if m.find(peer) is .Some(i) { m.sources[i].size = said } else { m.sources.push(Source { peer, size: said, not_before: 0, sent: [] }) }
+    m.settle()
+}
+
+pub fn Metadata.left(mut m: Metadata, peer: btorrent.lane.Peer) {
+    if m.find(peer) is .Some(i) {
+        let _ = try m.sources.remove(i)
+        m.settle()
+    }
+}
+
+priv fn Metadata.find(m: Metadata, peer: btorrent.lane.Peer) -> Option<u64> { m.sources.find_index { s => s.peer == peer } }
+
+priv fn Metadata.resize(mut m: Metadata, size: u32) {
+    m.bytes = Vec.filled(size.to_u64(), 0)
+    m.parts = Vec.filled(((size + PART - 1) / PART).to_u64(), Part { done: false, open: 0, asked: 0, last: 0, from: .None })
+}
+
+/// Goes with the size most peers announced, unless blocks for another one are in already and a peer
+/// still stands by that size.
+priv fn Metadata.settle(mut m: Metadata) {
+    let best: (u32, u32) = (0, 0)
+    let backed = false
+    for s in m.sources {
+        let .Some(size) = s.size else { continue }
+        if size.to_u64() == m.bytes.len() { backed = true }
+        if size == best.0 { continue }
+        let votes: u32 = 0
+        for o in m.sources { if o.size == .Some(size) { votes += 1 } }
+        if votes > best.1 || (votes == best.1 && size.to_u64() == m.bytes.len()) { best = (size, votes) }
+    }
+    if best.1 == 0 || best.0.to_u64() == m.bytes.len() { return }
+    let started = false
+    for p in m.parts { if p.done { started = true } }
+    if started && backed { return }
+    m.resize(best.0)
+}
+
+/// Writes the requests to send now. Call it when a peer joined or answered, and once a second.
+pub fn Metadata.ask(mut m: Metadata, now: u64, mut out: Vec<MetadataAsk>) {
+    for i in 0..m.parts.len() { m.parts[i].open = 0 }
+    for s in m.sources {
+        if s.size.is_none() { continue }
+        for b in s.sent { if b.to_u64() < m.parts.len() { m.parts[b.to_u64()].open += 1 } }
+    }
+    for round in 0u64..2 {
+        for i in 0..m.sources.len() {
+            if m.sources[i].sent.len() != round || now < m.sources[i].not_before { continue }
+            let .Some(block) = m.pick(i, now) else { continue }
+            m.sources[i].sent.push(block)
+            let w = btorrent.codec.Writer.new()
+            put_metadata_head(mut w, 0, block.to_i64(), 0)
+            out.push(MetadataAsk { peer: m.sources[i].peer, payload: w.into_vec() })
+        }
+    }
+}
+
+/// The missing block asked for least that this source is not asked for yet.
+priv fn Metadata.pick(mut m: Metadata, source: u64, now: u64) -> Option<u32> {
+    if m.parts.is_empty() { return if m.sources[source].sent.is_empty() { .Some(0) } else { .None } }
+    let best: Option<u64> = .None
+    for i in 0..m.parts.len() {
+        let p = m.parts[i]
+        if p.done || m.sources[source].sent.contains(i.to_u32()) { continue }
+        if p.open >= COPIES && now < p.last + HEDGE { continue }
+        if best is .Some(b) && m.parts[b].asked <= p.asked { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    m.parts[i].asked += 1
+    if m.sources[source].size.is_some() {
+        m.parts[i].open += 1
+        m.parts[i].last = now
+    }
+    .Some(i.to_u32())
+}
+
+/// Takes the body of a peer's metadata message. `random` spreads the pauses after a failed check.
+/// Requests from the peer are not for here: the connection answers them.
+pub fn Metadata.received(mut m: Metadata, peer: btorrent.lane.Peer, body: [u8], now: u64, random: u64) -> MetadataResult fails { btorrent.Fault } {
+    let message = MetadataMessage.read(body)?
+    let .Some(source) = m.find(peer) else { return .More }
+    match message {
+        .Data { block, total, at } => if m.answered(source, block) { m.keep(peer, block, total, body[at..], now, random) } else { .More },
+        .Missing(block) => {
+            let _ = m.answered(source, block)
+            if m.sources[source].not_before < now + 60 * SECOND { m.sources[source].not_before = now + 60 * SECOND }
+            .More
+        },
+        _ => .More,
+    }
+}
+
+/// Takes the block off the source's open requests. False when it was not asked for it.
+priv fn Metadata.answered(mut m: Metadata, source: u64, block: i64) -> bool {
+    for i in 0..m.sources[source].sent.len() {
+        if m.sources[source].sent[i].to_i64() != block { continue }
+        let _ = try m.sources[source].sent.remove(i)
+        return true
+    }
+    false
+}
+
+priv fn Metadata.keep(mut m: Metadata, peer: btorrent.lane.Peer, block: i64, total: i64, data: [u8], now: u64, random: u64) -> MetadataResult {
+    if m.parts.is_empty() {
+        if total <= 0 || total > m.most.to_i64() { return .More }
+        m.resize(total.to_u32())
+    }
+    let i = block.to_u64()
+    if i >= m.parts.len() || total != m.bytes.len().to_i64() || m.parts[i].done { return .More }
+    let from = i * PART.to_u64()
+    let left = m.bytes.len() - from
+    let size = if left < PART.to_u64() { left } else { PART.to_u64() }
+    if data.len() != size { return .More }
+    m.bytes.copy_from_slice(from, data, 0, size)
+    m.parts[i].done = true
+    m.parts[i].from = .Some(peer)
+    for p in m.parts { if !p.done { return .More } }
+    if m.matches() {
+        m.parts.clear()
+        return .Done(std.mem.take(mut m.bytes))
+    }
+    m.start_over(now, random)
+    .Failed
+}
+
+priv fn Metadata.matches(m: Metadata) -> bool {
+    if m.hash.v1() is .Some(h) && std.crypto.sha1(m.bytes) != h.bytes { return false }
+    if m.hash.v2() is .Some(h) && std.crypto.sha256(m.bytes) != h.bytes { return false }
+    true
+}
+
+/// Pauses everyone who sent a block, takes back their word on the size, and begins again.
+priv fn Metadata.start_over(mut m: Metadata, now: u64, random: u64) {
+    let alone: u64 = if m.parts.len() == 1 { 300 * SECOND } else { 0 }
+    for p in m.parts {
+        let .Some(peer) = p.from else { continue }
+        let .Some(i) = m.find(peer) else { continue }
+        m.sources[i].not_before = now + alone + (20 + (random ^ peer.number.to_u64()) % 50) * SECOND
+        m.sources[i].size = .None
+    }
+    m.bytes = []
+    m.parts = []
+    m.settle()
+}
