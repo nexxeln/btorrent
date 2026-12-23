@@ -1,0 +1,229 @@
+/// libtorrent's simulations of auto-managed torrents, from `test_auto_manage.cpp`, and those of a torrent's
+/// times in `test_torrent_status.cpp`. Minutes pass in a moment, because the clock is put forward.
+namespace btorrent
+
+/// A clock that can be put forward.
+priv layer Ahead(by: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + by.with({ a => a.load(.Acquire) }) }
+    ..
+}
+
+priv const SEC: u64 = 1_000_000_000
+
+/// What the torrents said, with the second and the time each alert is from, and how they stood in the end.
+priv struct Shelf { said: Vec<(u64, u64, Alert)> = [], status: Vec<TorrentStatus> = [] }
+
+priv fn Shelf.count(w: Shelf, which: |Alert| -> bool) -> u64 {
+    let n: u64 = 0
+    for x in w.said { if which(x.2) { n += 1 } }
+    n
+}
+
+priv fn Shelf.running(w: Shelf) -> u64 { w.status.filter({ x => !x.paused }).len() }
+
+/// Lets a second pass, and waits for the disk and the lanes, which take no time in the simulation.
+priv fn pass(mut s: Session, by: std.sync.Shared<std.sync.Atomic<u64>>, second: u64, mut said: Vec<(u64, u64, Alert)>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let _ = by.with({ a => a.fetch_add(SEC, .AcqRel) })
+    let turns: u32 = 0
+    loop {
+        let news = s.wait_alerts(1_000_000)?
+        for a in news { said.push((second, a.at, a.alert.clone())) }
+        turns += 1
+        if turns > 5_000 || (news.is_empty() && s.leaving.is_empty() && !s.torrents.any({ t => t.loading })) { break }
+    }
+}
+
+/// Adds `n` torrents of nine pieces, whose files are here when `seeds`, and lets `seconds` pass. `then` is called at
+/// the start of each second.
+priv fn shelve(settings: Settings, n: u64, seeds: bool, flags: TorrentFlags, seconds: u64, then: |mut Session, u64| -> ()) -> Shelf needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-shelf")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let by = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move by)
+    let out = Shelf {}
+    provide { Ahead(by) } {
+        let set = settings.clone()
+        set.alert_queue_size = 100_000
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            for i in 0..n {
+                let p = torrent_of("${dir.path()}/$i", [("t$i", 9 * 16384 - i)], CreateOptions { format: .V1, piece_length: 16384 })?
+                p.have_pieces = .None
+                p.flags = flags
+                if !seeds { p.save_path = "${dir.path()}/none" }
+                let _ = s.add(p)?
+            }
+            for second in 0..seconds {
+                then(mut s, second)
+                pass(mut s, by, second, mut out.said)?
+            }
+            for id in s.torrents() { out.status.push(s.status(id)?) }
+        }
+    }
+    out
+}
+
+/// The settings all of these simulations share.
+priv fn plain_queue(slow: bool) -> Settings {
+    let s = direct()
+    s.dont_count_slow_torrents = slow
+    s.active_downloads = 1
+    s.active_seeds = 1
+    s
+}
+
+priv const MANAGED: TorrentFlags = TorrentFlags { paused: true, auto_managed: true }
+
+test "slow torrents make way for the next one, a minute apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let w = shelve(plain_queue(true), 10, false, MANAGED, 660, |mut _s, _t| {})?
+        let last: Option<u64> = .None
+        let started: u64 = 0
+        for x in w.said {
+            if !(x.2 is .TorrentResumed { .. }) { continue }
+            if last is .Some(at) { assert (x.1 - at) / SEC / 2 == 30 }
+            last = .Some(x.1)
+            started += 1
+        }
+        assert started == 10 && w.running() == 10
+        for x in w.status { assert x.flags.auto_managed }
+    }
+}
+
+test "slow torrents keep the others waiting when they count" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let w = shelve(plain_queue(false), 10, false, MANAGED, 660, |mut _s, _t| {})?
+        assert w.count({ a => a is .TorrentResumed { .. } }) == 1 && w.running() == 1
+        for x in w.status { assert x.flags.auto_managed }
+    }
+}
+
+test "torrents that are not auto-managed are neither started nor stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for paused in [true, false] {
+            let set = plain_queue(paused)
+            if paused { set.active_downloads = 10; set.active_seeds = 10 }
+            let w = shelve(set, 10, false, TorrentFlags { paused, auto_managed: false }, 660, |mut _s, _t| {})?
+            assert w.count({ a => a is .TorrentResumed { .. } || a is .TorrentPaused { .. } }) == 0
+            assert w.running() == (if paused { 0u64 } else { 10 })
+            for x in w.status { assert !x.flags.auto_managed }
+        }
+    }
+}
+
+/// Goes through what ten torrents said, and answers how many run in the end. While one is checked, one more than
+/// three may run, and only the first may run before any is at `goal`.
+priv fn three_and_one(w: Shelf, goal: State) -> i64 {
+    let started: i64 = 0
+    let there: i64 = 0
+    for x in w.said {
+        match x.2 {
+            .TorrentResumed { .. } => { started += 1 },
+            .TorrentPaused { .. } => {
+                assert started > 0
+                started -= 1
+            },
+            .StateChanged { from, to, .. } => {
+                if from == goal { there -= 1 }
+                if to == goal { there += 1 }
+                assert started <= 4
+                assert started <= 1 || there > 0
+            },
+            _ => {},
+        }
+    }
+    started
+}
+
+test "ten seeds are checked one by one, and three of them seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = plain_queue(false)
+        set.active_checking = 1
+        set.active_seeds = 3
+        let w = shelve(set, 10, true, MANAGED, 660, |mut _s, _t| {})?
+        assert three_and_one(w, .Seeding) == 3 && w.running() == 3
+        for x in w.status { assert x.flags.auto_managed && x.state == .Seeding }
+    }
+}
+
+test "ten torrents are checked one by one, and three of them download" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = plain_queue(false)
+        set.active_checking = 1
+        set.active_downloads = 3
+        let w = shelve(set, 10, false, MANAGED, 660, |mut _s, _t| {})?
+        assert three_and_one(w, .Downloading) == 3 && w.running() == 3
+        for x in w.status { assert x.flags.auto_managed && x.state == .Downloading }
+    }
+}
+
+test "a paused torrent has its resume data looked at, and its files left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let w = shelve(direct(), 1, true, TorrentFlags { paused: true, auto_managed: false }, 60, |mut _s, _t| {})?
+        assert w.count({ a => a is .PieceFinished { .. } }) == 0 && w.count({ a => a is .FastresumeRejected { .. } }) == 0
+        assert w.count({ a => a is .StateChanged { .. } }) == 1 && w.count({ a => a is .StateChanged { to, .. } && to == .CheckingFiles }) == 1
+        let x = w.status[0]
+        assert x.paused && !x.flags.auto_managed && x.state == .CheckingFiles
+    }
+}
+
+test "a running torrent without resume data is checked piece by piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let w = shelve(direct(), 1, true, TorrentFlags { paused: false, auto_managed: false }, 60, |mut _s, _t| {})?
+        assert w.count({ a => a is .PieceFinished { .. } }) == 9
+        assert w.count({ a => a is .StateChanged { to, .. } && to == .CheckingFiles }) == 1
+    }
+}
+
+test "a torrent stops as soon as it is whole when none may seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = plain_queue(true)
+        set.active_seeds = 0
+        let w = shelve(set, 1, true, MANAGED, 660, |mut _s, _t| {})?
+        assert w.count({ a => a is .TorrentResumed { .. } }) == 1 && w.count({ a => a is .TorrentFinished { .. } }) == 1 && w.count({ a => a is .TorrentPaused { .. } }) == 1
+        let (finished, paused): (u64, u64) = (0, 0)
+        for x in w.said {
+            if x.2 is .TorrentFinished { .. } { finished = x.1 }
+            if x.2 is .TorrentPaused { .. } { paused = x.1 }
+        }
+        // The simulation's disk takes no time, and ours a little.
+        assert paused >= finished && paused - finished < SEC / 2
+        assert w.running() == 0 && w.status[0].flags.auto_managed
+    }
+}
+
+test "a slow torrent takes its place back the moment it is no longer slow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = plain_queue(true)
+        set.auto_manage_startup = 20
+        set.inactive_down_rate = 1
+        let later = set.clone()
+        later.alert_queue_size = 100_000
+        later.inactive_down_rate = -1
+        let w = shelve(set, 2, false, MANAGED, 45, |mut s, t| { if t == 30 { let _ = try s.apply(later.clone()) } })?
+        let stops: Vec<u64> = []
+        for x in w.said { if x.2 is .TorrentPaused { torrent } && torrent == w.status[1].torrent { stops.push(x.0) } }
+        assert stops.len() == 1 && stops[0] >= 30 && stops[0] < 40
+        assert !w.status[0].paused && w.status[1].paused
+    }
+}
+
+test "a torrent that is checked again keeps the time it seeded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let before: u64 = 0
+        let w = shelve(direct(), 1, true, TorrentFlags { paused: false, auto_managed: false }, 5_010, |mut s, t| {
+            if t == 5_000 {
+                let id = s.torrents()[0]
+                before = if (try s.status(id)) is .Ok(x) { x.seeding_seconds } else { 0 }
+                let _ = try s.recheck(id)
+            }
+        })?
+        assert before >= 4_990 && w.count({ a => a is .StateChanged { to, .. } && to == .CheckingFiles }) == 2
+        let x = w.status[0]
+        assert x.state == .Seeding && x.seeding_seconds >= before && x.seeding_seconds <= before + 11
+    }
+}
