@@ -50,7 +50,11 @@ def fetched(library, torrent):
             n.do(hands.add, torrent.bytes, target, url_seeds=[server.url])
             if not n.do(hands.seeding, limit=40):
                 raise AssertionError("%s did not finish: %r" % (library, [x["message"] for x in n.do(hands.rest, 0)][-10:]))
-            if n.do(hands.files, target) != n.do(hands.files, source):
+            # libtorrent may say that it seeds a moment before its last bytes are on the disk. btorrent may not.
+            until = time.monotonic() + (5 if library == THEIRS else 0)
+            while (same := n.do(hands.files, target) == n.do(hands.files, source)) is False and time.monotonic() < until:
+                time.sleep(0.05)
+            if not same:
                 raise AssertionError("the files of %s differ" % library)
     ranges, headers = {}, set()
     for head in server.heads:
