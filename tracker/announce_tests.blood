@@ -1,0 +1,1167 @@
+/// A small network for tests: trackers, a name server and a clock that only moves when nothing is
+/// left to do.
+namespace btorrent.tracker
+
+priv const MS: u64 = 1_000_000
+/// One way between any two hosts.
+priv const HOP: u64 = 10_000_000
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b { out.push(x) }
+    out
+}
+
+priv struct Name { host: str, delay: u64, addresses: Vec<std.sys.IpAddr> }
+
+/// An HTTP server. It gives the first of `replies` first, and the last of them for ever. An empty
+/// one closes the connection, and `STALL` never answers.
+priv struct Web { at: std.sys.SocketAddr, path: str, replies: Vec<str>, count: u64 }
+priv const STALL: str = "stall"
+
+/// A UDP tracker. `silent` ones never answer.
+priv struct UdpServer { at: std.sys.SocketAddr, silent: bool, slow: u64, refusal: str, peers: Vec<u8>, connections: Vec<u64>, forgets: bool, connects: u64 }
+
+/// A request a tracker got.
+priv struct Seen { time: u64, host: std.sys.SocketAddr, from: std.sys.SocketAddr, socket: u32, url: str, agent: str, packet: Vec<u8> }
+
+priv enum What {
+    Resolved { job: u64, host: str }
+    HttpResolved { job: u64, host: str }
+    HttpConnected { job: u64, turn: u64 }
+    HttpRefused { job: u64, turn: u64 }
+    HttpSent { job: u64, turn: u64, bytes: Vec<u8> }
+    HttpData { job: u64, turn: u64, bytes: Vec<u8> }
+    Packet { socket: u32, from: std.sys.SocketAddr, bytes: Vec<u8> }
+    Received { socket: u32, to: std.sys.SocketAddr, bytes: Vec<u8> }
+}
+
+priv struct Planned { time: u64, order: u64, what: What }
+
+priv struct Browser { job: u64, turn: u64, client: btorrent.http.Client, to: std.sys.SocketAddr, from: std.sys.SocketAddr, socket: u32, done: bool, answered: Option<std.sys.IpAddr> }
+
+priv struct Told { time: u64, alert: btorrent.Alert, asked: bool }
+
+priv struct World {
+    now: u64
+    order: u64
+    plan: Vec<Planned>
+    names: Vec<Name>
+    webs: Vec<Web>
+    udps: Vec<UdpServer>
+    seen: Vec<Seen>
+    sockets: Vec<Socket>
+    settings: btorrent.Settings
+    progress: Progress
+    torrents: Vec<Announcer>
+    manager: Manager
+    browsers: Vec<Browser>
+    alerts: Vec<Told>
+    peers: Vec<std.sys.SocketAddr>
+    first_peers: u64
+    named: Vec<NamedPeer>
+    external: Vec<std.sys.IpAddr>
+    signals: Vec<Request>
+    lookups: u64
+    blocked: Vec<std.sys.IpAddr>
+}
+
+priv fn socket(id: u32, text: str, port: u16) -> Socket { Socket { id, local: address(text, port), port } }
+
+priv fn World.new() -> World {
+    let settings = btorrent.Settings {}
+    World {
+        now: 1000 * SECOND, order: 0, plan: [], names: [], webs: [], udps: [], seen: [], sockets: [socket(1, "123.0.0.3", 6881)],
+        manager: Manager.new(b"0123456789abcdef", settings), settings, progress: Progress {}, torrents: [], browsers: [],
+        alerts: [], peers: [], first_peers: 0, named: [], external: [], signals: [], lookups: 0, blocked: [],
+    }
+}
+
+priv fn World.apply(mut w: World) { w.manager.configure(w.settings) }
+
+priv fn World.name(mut w: World, host: str, delay: u64, addresses: [str]) {
+    let all: Vec<std.sys.IpAddr> = []
+    for a in addresses { all.push(ip_of(a)) }
+    w.names.push(Name { host: host.clone(), delay, addresses: move all })
+}
+
+priv fn http_reply(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+priv fn ok(body: str) -> str { http_reply("200 OK", body) }
+priv const NO_PEERS: str = "d8:intervali1800e5:peers0:e"
+
+priv fn World.web(mut w: World, ip: str, path: str, replies: [str]) {
+    let all: Vec<str> = []
+    for r in replies { all.push(r.clone()) }
+    w.webs.push(Web { at: address(ip, 8080), path: path.clone(), replies: move all, count: 0 })
+}
+
+priv fn World.udp(mut w: World, ip: str, port: u16) -> u64 {
+    w.udps.push(UdpServer { at: address(ip, port), silent: false, slow: 0, refusal: "", peers: [], connections: [], forgets: false, connects: 0 })
+    w.udps.len() - 1
+}
+
+/// A torrent with the hash `abababababababababab` and these trackers, all of tier 0.
+priv fn World.torrent(mut w: World, trackers: [str]) -> u64 { w.torrent_of(.V1(sha1_of(b"abababababababababab")), Traits {}, trackers) }
+
+priv fn World.torrent_of(mut w: World, hash: btorrent.InfoHash, traits: Traits, trackers: [str]) -> u64 {
+    let all: Vec<btorrent.Tracker> = []
+    for t in trackers { all.push(plain(t, 0)) }
+    w.torrent_with(hash, traits, all)
+}
+
+priv fn World.torrent_with(mut w: World, hash: btorrent.InfoHash, traits: Traits, trackers: [btorrent.Tracker]) -> u64 {
+    let n = w.torrents.len()
+    let a = Announcer.new(btorrent.TorrentId { number: n.to_u32() }, hash, btorrent.PeerId { bytes: b"-BL0100-abcdefghijkl" }, 0x1234abcd, traits)
+    a.load(trackers, btorrent.TrackerSource { torrent: true }, Rules.of(w.settings))
+    w.torrents.push(move a)
+    n
+}
+
+priv fn World.start(mut w: World, t: u64) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].start(false, m, mut out); w.carry(t, move out) }
+priv fn World.stop(mut w: World, t: u64) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].stop(m, mut out); w.carry(t, move out) }
+priv fn World.completed(mut w: World, t: u64) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].completed(m, mut out); w.carry(t, move out) }
+priv fn World.scrape(mut w: World, t: u64, manual: bool) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].scrape(.All, manual, m, mut out); w.carry(t, move out) }
+priv fn World.reannounce(mut w: World, t: u64, which: Which, ignore: bool, urgent: bool) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].reannounce(which, ignore, urgent, m, mut out); w.carry(t, move out) }
+priv fn World.replace(mut w: World, t: u64, trackers: [btorrent.Tracker]) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].replace(trackers, m, mut out); w.carry(t, move out) }
+
+priv fn World.pause_session(mut w: World) {
+    let out: Vec<Action> = []
+    w.manager.abort(w.now, mut out)
+    w.act(move out)
+    for t in 0..w.torrents.len() { w.stop(t) }
+}
+
+priv fn World.at(mut w: World, delay: u64, move what: What) {
+    w.order += 1
+    w.plan.push(Planned { time: w.now + delay, order: w.order, what: move what })
+}
+
+/// Does what a torrent wants done.
+priv fn World.carry(mut w: World, t: u64, move events: Vec<Event>) {
+    for e in move events {
+        match move e {
+            .Ask(r) => { let out: Vec<Action> = []; w.manager.ask(r.clone(), w.now, mut out); w.act(move out) },
+            .Post(a) => w.alerts.push(Told { time: w.now, alert: a.clone(), asked: false }),
+            .Answer(a) => w.alerts.push(Told { time: w.now, alert: a.clone(), asked: true }),
+            .Peers { peers, .. } => {
+                if w.first_peers == 0 { w.first_peers = w.now }
+                for p in peers { w.peers.push(p) }
+            },
+            .Named { peer, .. } => w.named.push(peer.clone()),
+            .External { address, .. } => w.external.push(address),
+            _ => {},
+        }
+    }
+}
+
+/// Does what the manager wants done.
+priv fn World.act(mut w: World, move actions: Vec<Action>) {
+    for a in move actions {
+        match move a {
+            .Resolve { job, host, .. } => { let d = w.delay_of(host); w.at(d, .Resolved { job, host: host.clone() }) },
+            .Fetch(f) => w.fetch(move f),
+            .Cancel { job } => { for b in mut w.browsers { if b.job == job { b.done = true } } },
+            .Send { socket, to, packet } => w.at(HOP, .Received { socket, to, bytes: packet.clone() }),
+            .SendNamed { .. } => {},
+            .Signal(r) => w.signals.push(r.clone()),
+            .Warned { request, message } => { let t = request.torrent.number.to_u64(); let out: Vec<Event> = []; w.torrents[t].warned(request, message, mut out); w.carry(t, move out) },
+            .Answered { request, answer } => { let t = request.torrent.number.to_u64(); let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].answered(request, answer.clone(), m, mut out); w.carry(t, move out) },
+            .Scraped { request, answer } => { let t = request.torrent.number.to_u64(); let out: Vec<Event> = []; w.torrents[t].scraped(request, answer, mut out); w.carry(t, move out) },
+            .Failed { request, failure } => { let t = request.torrent.number.to_u64(); let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].failed(request, failure, m, mut out); w.carry(t, move out) },
+        }
+    }
+}
+
+priv fn World.delay_of(mut w: World, host: str) -> u64 {
+    w.lookups += 1
+    for n in w.names { if n.host == host { return n.delay } }
+    100 * MS
+}
+
+priv fn World.addresses_of(w: World, host: str) -> Vec<std.sys.IpAddr> {
+    for n in w.names { if n.host == host { return n.addresses.clone() } }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return [ip] }
+    []
+}
+
+priv fn World.fetch(mut w: World, move f: Fetch) {
+    let steps: Vec<btorrent.http.Step> = []
+    let Fetch { job, request, socket, .. } = move f
+    let from = if socket is .Some(s) { s.local } else { std.sys.SocketAddr.unspecified(0) }
+    let id = if socket is .Some(s) { s.id } else { 0 }
+    let client = btorrent.http.Client.start(move request, w.now, mut steps)
+    w.browsers.push(Browser { job, turn: 0, client: move client, to: from, from, socket: id, done: false, answered: .None })
+    w.browse(w.browsers.len() - 1, move steps)
+}
+
+priv fn World.browser(w: World, job: u64) -> Option<u64> {
+    for i in 0..w.browsers.len() { if w.browsers[i].job == job && !w.browsers[i].done { return .Some(i) } }
+    .None
+}
+
+/// Does what an HTTP client wants done.
+priv fn World.browse(mut w: World, i: u64, move steps: Vec<btorrent.http.Step>) {
+    let job = w.browsers[i].job
+    for s in move steps {
+        match move s {
+            .Resolve(host) => { let d = w.delay_of(host); w.at(d, .HttpResolved { job, host: host.clone() }) },
+            .Connect(d) => {
+                w.browsers[i].turn += 1
+                let turn = w.browsers[i].turn
+                let ip = d.address ?? ip_of("0.0.0.0")
+                let blocked = w.blocked.clone()
+                let screened = try w.manager.screen(job, [ip], |a| !blocked.contains(a))
+                if screened is .Err(f) {
+                    w.browsers[i].done = true
+                    let out: Vec<Action> = []
+                    w.manager.fetch_failed(job, f.clone(), w.now, mut out)
+                    w.act(move out)
+                    return
+                }
+                let to = std.sys.SocketAddr.from_ip(ip, d.port)
+                w.browsers[i].to = to
+                w.browsers[i].answered = .Some(ip)
+                let there = false
+                for s in w.webs { if s.at == to { there = true } }
+                w.at(HOP * 2, if there { .HttpConnected { job, turn } } else { .HttpRefused { job, turn } })
+            },
+            .Send(b) => { let turn = w.browsers[i].turn; w.at(HOP, .HttpSent { job, turn, bytes: std.bytes.Bytes.into_vec(b.clone()) }) },
+            .Close => { w.browsers[i].turn += 1 },
+            .Done(r) => {
+                w.browsers[i].done = true
+                let out: Vec<Action> = []
+                w.manager.fetched(job, r, w.browsers[i].answered, w.now, mut out)
+                w.act(move out)
+            },
+        }
+    }
+}
+
+priv fn text_between(s: str, from: str, to: str) -> str {
+    let a = s.find(from) catch { std.NotFound { .. } => return "" }
+    let start = a + from.len()
+    let end = s.find_from(to, start) catch { std.NotFound { .. } => s.len() }
+    s[start..end].clone()
+}
+
+/// The HTTP server a request reached, and what it says to it.
+priv fn World.serve(mut w: World, i: u64, request: str) -> str {
+    let url = text_between(request, "GET ", " HTTP/1.1")
+    let agent = text_between(request, "User-Agent: ", "\r\n")
+    let to = w.browsers[i].to
+    let path = text_between("GET $url?", "GET ", "?")
+    w.seen.push(Seen { time: w.now, host: to, from: w.browsers[i].from, socket: w.browsers[i].socket, url, agent, packet: [] })
+    for s in mut w.webs {
+        if s.at != to || s.path != path { continue }
+        let n = std.num.min(s.count, s.replies.len() - 1)
+        s.count += 1
+        return s.replies[n].clone()
+    }
+    http_reply("404 Not Found", "")
+}
+
+priv fn World.udp_reply(mut w: World, socket: u32, to: std.sys.SocketAddr, p: [u8]) {
+    for u in 0..w.udps.len() {
+        if w.udps[u].at != to { continue }
+        let from = to
+        for s in w.sockets { if s.id == socket { from = s.local } }
+        w.seen.push(Seen { time: w.now, host: to, from, socket, url: "", agent: "", packet: owned(p) })
+        if w.udps[u].silent || p.len() < 16 { return }
+        let action = std.bytes.load_u32_be(p, 8)
+        let out = std.bytes.Bytes.new()
+        if action == 0 {
+            w.udps[u].connects += 1
+            let id = 77 + w.udps[u].connects
+            w.udps[u].connections.push(id)
+            out.push_u32_be(0)
+            out.push_bytes(p[12..16])
+            out.push_u64_be(id)
+        } else if !w.udps[u].connections.contains(std.bytes.load_u64_be(p, 0)) {
+            out.push_u32_be(3)
+            out.push_bytes(p[12..16])
+            out.push_str("Connection ID missmatch.\0")
+        } else if !w.udps[u].refusal.is_empty() {
+            out.push_u32_be(3)
+            out.push_bytes(p[12..16])
+            out.push_str(w.udps[u].refusal)
+        } else {
+            out.push_u32_be(action)
+            out.push_bytes(p[12..16])
+            out.push_u32_be(if action == 1 { 1800 } else { 4 })
+            out.push_u32_be(5)
+            out.push_u32_be(6)
+            if action == 1 && std.bytes.load_u32_be(p, 92) > 0 { out.push_bytes(w.udps[u].peers) }
+        }
+        let slow = w.udps[u].slow
+        w.at(HOP + slow, .Packet { socket, from: to, bytes: std.bytes.Bytes.into_vec(move out) })
+        return
+    }
+}
+
+priv fn World.happen(mut w: World, move what: What) {
+    let out: Vec<Action> = []
+    let steps: Vec<btorrent.http.Step> = []
+    match move what {
+        .Resolved { job, host } => {
+            let found = w.addresses_of(host)
+            let blocked = w.blocked.clone()
+            if found.is_empty() { w.manager.resolve_failed(job, btorrent.http.host_not_found(), w.now, mut out) }
+            else { w.manager.resolved(job, found, |a| !blocked.contains(a), w.now, mut out) }
+        },
+        .HttpResolved { job, host } => {
+            let .Some(i) = w.browser(job) else { return }
+            let found = w.addresses_of(host)
+            if found.is_empty() { w.browsers[i].client.resolved(.Err(btorrent.http.host_not_found()), 0, w.now, mut steps) }
+            else {
+                let blocked = w.blocked.clone()
+                let screened = try w.manager.screen(job, found, |a| !blocked.contains(a))
+                match screened {
+                    .Ok(good) => w.browsers[i].client.resolved(.Ok(good.clone()), 0, w.now, mut steps),
+                    .Err(f) => {
+                        w.browsers[i].done = true
+                        w.manager.fetch_failed(job, f.clone(), w.now, mut out)
+                    },
+                }
+            }
+            w.browse(i, move steps)
+        },
+        .HttpConnected { job, turn } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            w.browsers[i].client.connected(w.now, mut steps)
+            w.browse(i, move steps)
+        },
+        .HttpRefused { job, turn } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            w.browsers[i].client.failed(btorrent.Fault { category: "system", code: 111, message: "Connection refused" }, w.now, mut steps)
+            w.browse(i, move steps)
+        },
+        .HttpSent { job, turn, bytes } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            let reply = w.serve(i, std.text.from_utf8_lossy(bytes))
+            if reply != STALL { w.at(HOP, .HttpData { job, turn, bytes: std.bytes.of_str(reply) }) }
+        },
+        .HttpData { job, turn, bytes } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            if bytes.is_empty() { w.browsers[i].client.closed(w.now, mut steps) } else { w.browsers[i].client.feed(bytes, w.now, mut steps) }
+            w.browse(i, move steps)
+        },
+        .Received { socket, to, bytes } => w.udp_reply(socket, to, bytes),
+        .Packet { socket, from, bytes } => { let _ = w.manager.packet(socket, .Some(from), bytes, w.now, mut out) },
+    }
+    w.act(move out)
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    if b is .Some(y) && y < x { b } else { a }
+}
+
+/// Lets `length` nanoseconds pass.
+priv fn World.run(mut w: World, length: u64) {
+    let end = w.now + length
+    let steps: u64 = 0
+    while true {
+        steps += 1
+        assert steps < 200_000
+        let first: Option<u64> = .None
+        for i in 0..w.plan.len() {
+            if first is .Some(f) && (w.plan[f].time < w.plan[i].time || (w.plan[f].time == w.plan[i].time && w.plan[f].order < w.plan[i].order)) { continue }
+            first = .Some(i)
+        }
+        let next: Option<u64> = if first is .Some(f) { .Some(w.plan[f].time) } else { .None }
+        let timer = w.manager.next_deadline()
+        for a in w.torrents { timer = earlier(timer, a.next_deadline()) }
+        for b in w.browsers { if !b.done { timer = earlier(timer, b.client.next_deadline()) } }
+        let .Some(at) = earlier(next, timer) else { break }
+        if at > end { break }
+        w.now = std.num.max(w.now, at)
+        if first is .Some(f) && w.plan[f].time <= w.now {
+            let taken = try w.plan.remove(f)
+            if move taken is .Ok(p) { let Planned { what, .. } = move p; w.happen(move what) }
+            continue
+        }
+        let out: Vec<Action> = []
+        w.manager.tick(w.now, mut out)
+        w.act(move out)
+        for t in 0..w.torrents.len() {
+            let events: Vec<Event> = []
+            let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }
+            w.torrents[t].due(m, mut events)
+            w.carry(t, move events)
+        }
+        for i in 0..w.browsers.len() {
+            if w.browsers[i].done || !(w.browsers[i].client.next_deadline() is .Some(d) && d <= w.now) { continue }
+            let steps: Vec<btorrent.http.Step> = []
+            w.browsers[i].client.tick(w.now, mut steps)
+            w.browse(i, move steps)
+        }
+    }
+    w.now = end
+}
+
+/// How many requests the host at this address got.
+priv fn World.count(w: World, ip: str) -> u64 {
+    let n: u64 = 0
+    for s in w.seen { if s.host.ip() == ip_of(ip) { n += 1 } }
+    n
+}
+
+priv fn World.seen_with(w: World, part: str) -> u64 {
+    let n: u64 = 0
+    for s in w.seen { if s.url.contains(part) { n += 1 } }
+    n
+}
+
+priv const HYBRID: btorrent.InfoHash = .Hybrid { v1: btorrent.Sha1Hash { bytes: b"abababababababababab" }, v2: btorrent.Sha256Hash { bytes: b"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" } }
+priv const TRACKER_COM: str = "http://tracker.com:8080/announce"
+
+/// Two listen sockets, and tracker.com on an IPv4 and an IPv6 address.
+priv fn two_homes(path: str, replies: [str]) -> World {
+    let w = World.new()
+    w.sockets = [socket(1, "123.0.0.3", 6881), socket(2, "ffff::1337", 6881)]
+    w.name("tracker.com", 100 * MS, ["123.0.0.2", "ff::dead:beef"])
+    w.name("localhost", MS, ["127.0.0.1", "::1"])
+    w.name("xn--tracker-.com", 100 * MS, ["123.0.0.2"])
+    w.name("redirector.com", 100 * MS, ["123.0.0.4"])
+    for ip in ["123.0.0.2", "ff::dead:beef", "127.0.0.1", "::1"] { w.web(ip, path, replies) }
+    w
+}
+
+/// Announces to tracker.com and gives the network five seconds.
+priv fn after_reply(reply: str) -> World {
+    let w = two_homes("/announce", [reply.clone()])
+    let t = w.torrent([TRACKER_COM])
+    w.start(t)
+    w.run(5 * SECOND)
+    w
+}
+
+priv fn v1_states(w: World, t: u64) -> Vec<btorrent.TrackerState> {
+    let out: Vec<btorrent.TrackerState> = []
+    for s in w.torrents[t].status() { for e in s.endpoints { out.push(e.v1.clone()) } }
+    out
+}
+
+priv fn code_in(s: btorrent.TrackerState) -> i32 { if s.error is .Some(f) { f.code } else { 0 } }
+
+priv fn announced(w: World) -> u64 {
+    let n: u64 = 0
+    for a in w.alerts { if a.alert is .TrackerAnnounce { .. } { n += 1 } }
+    n
+}
+
+priv fn interval_holds(interval: u64) -> bool {
+    let w = World.new()
+    w.web("2.2.2.2", "/announce", [ok("d8:intervali${interval}e5:peers0:e")])
+    let t = w.torrent_of(HYBRID, Traits {}, ["http://2.2.2.2:8080/announce"])
+    w.start(t)
+    w.run(10000 * SECOND)
+    if w.seen.len() < 4 || w.seen.len() % 2 != 0 || announced(w) != w.seen.len() { return false }
+    for i in 2..w.seen.len() {
+        let gap = w.seen[i].time - w.seen[i - 2].time
+        if gap < interval * SECOND || gap > (interval + 1) * SECOND { return false }
+    }
+    true
+}
+
+test "announces 440 seconds apart when the tracker says so" { assert interval_holds(440) }
+test "announces 1800 seconds apart when the tracker says so" { assert interval_holds(1800) }
+test "announces 3600 seconds apart when the tracker says so" { assert interval_holds(3600) }
+
+/// Runs a torrent from start to stop, and gives back what the v1 hash was announced with.
+priv fn events_of(seeding: bool, replaced: bool) -> Vec<str> {
+    let w = World.new()
+    let url = "http://2.2.2.2:8080/announce"
+    w.web("2.2.2.2", "/announce", [ok("d8:intervali500e5:peers0:e")])
+    let t = if replaced { w.torrent_of(HYBRID, Traits {}, []) } else { w.torrent_of(HYBRID, Traits {}, [url.clone()]) }
+    w.progress = Progress { left: .Some(if seeding { 0 } else { 1000 }), seed: seeding, finished: seeding }
+    if seeding { w.torrents[t].set_complete_sent() }
+    w.start(t)
+    if replaced { w.replace(t, [plain(url, 0)]) }
+    w.run(700 * SECOND)
+    if !seeding {
+        w.progress = Progress { downloaded: 1000, left: .Some(0), seed: true, finished: true }
+        w.completed(t)
+    }
+    w.run(3000 * SECOND)
+    w.stop(t)
+    w.run(10 * SECOND)
+    let out: Vec<str> = []
+    for s in w.seen { if s.url.contains("info_hash=abab") { out.push(s.url.clone()) } }
+    out
+}
+
+priv fn with(urls: Vec<str>, part: str) -> u64 {
+    let n: u64 = 0
+    for u in urls { if u.contains(part) { n += 1 } }
+    n
+}
+
+priv fn begins_and_ends(urls: Vec<str>) -> bool {
+    urls.len() > 2 && urls[0].contains("&event=started") && with(urls, "&event=started") == 1
+        && urls[urls.len() - 1].contains("&event=stopped") && with(urls, "&event=stopped") == 1
+}
+
+test "a download says once that it completed" {
+    let urls = events_of(false, false)
+    assert begins_and_ends(urls)
+    assert with(urls, "&event=completed") == 1
+}
+
+test "a download with new trackers says once that it completed" {
+    let urls = events_of(false, true)
+    assert begins_and_ends(urls)
+    assert with(urls, "&event=completed") == 1
+}
+
+test "a torrent that starts complete never says that it completed" {
+    let urls = events_of(true, false)
+    assert begins_and_ends(urls)
+    assert with(urls, "&event=completed") == 0
+}
+
+test "a complete torrent with new trackers never says that it completed" {
+    let urls = events_of(true, true)
+    assert begins_and_ends(urls)
+    assert with(urls, "&event=completed") == 0
+}
+
+test "the announced address and port can be set" {
+    let w = World.new()
+    w.settings.announce_ip = "1.2.3.4"
+    w.settings.announce_port = 1234
+    w.apply()
+    w.web("2.2.2.2", "/announce", [ok(NO_PEERS)])
+    let t = w.torrent(["http://2.2.2.2:8080/announce"])
+    w.start(t)
+    w.run(5 * SECOND)
+    w.stop(t)
+    w.run(5 * SECOND)
+    assert w.seen.len() == 2
+    for s in w.seen { assert s.url.contains("&port=1234&") && s.url.contains("&ip=1.2.3.4") }
+}
+
+/// How many announces reach each address of a tracker from these listen sockets, start to stop.
+priv fn homes(locals: [str]) -> (u64, u64) {
+    let w = two_homes("/announce", [ok(NO_PEERS)])
+    w.sockets = []
+    let id: u32 = 0
+    for l in locals {
+        id += 1
+        w.sockets.push(socket(id, l, 6881))
+    }
+    let t = w.torrent([TRACKER_COM])
+    w.start(t)
+    w.run(5 * SECOND)
+    w.stop(t)
+    w.run(5 * SECOND)
+    for s in w.seen { assert s.url.contains("&port=6881&") && s.host.is_v6() == s.from.is_v6() }
+    (w.count("123.0.0.2"), w.count("ff::dead:beef"))
+}
+
+test "every listen socket announces to the tracker's address of its own kind" {
+    assert homes(["123.0.0.1", "123.0.0.2", "123.0.0.3", "ffff::1337:1", "ffff::1337:2", "ffff::1337:3"]) == (6, 6)
+}
+test "only IPv6 sockets announce when there are no others" { assert homes(["ffff::1337:1", "ffff::1337:2", "ffff::1337:3"]) == (0, 6) }
+test "one IPv4 socket announces twice, to start and to stop" { assert homes(["123.0.0.3"]) == (2, 0) }
+test "one IPv6 socket announces twice, to start and to stop" { assert homes(["ffff::1337:1"]) == (0, 2) }
+test "an IPv4 and an IPv6 socket both announce" {
+    assert homes(["123.0.0.3", "ffff::1337:1"]) == (2, 2)
+    assert homes(["ffff::1337:1", "123.0.0.3"]) == (2, 2)
+}
+test "nothing is announced without a listen socket" { assert homes([]) == (0, 0) }
+
+test "nothing is announced over UDP without a listen socket" {
+    let w = two_homes("/announce", [ok(NO_PEERS)])
+    w.sockets = []
+    let t = w.torrent(["udp://tracker.com:8080/announce"])
+    w.start(t)
+    w.run(5 * SECOND)
+    w.stop(t)
+    w.run(5 * SECOND)
+    assert announced(w) == 0
+    assert w.alerts.is_empty()
+}
+
+test "a tracker that never heard us start does not hear us stop" {
+    let w = two_homes("/announce", [ok(NO_PEERS)])
+    let t = w.torrent(["udp://tracker.com:8080/announce"])
+    w.start(t)
+    w.run(1800 * SECOND)
+    let before = announced(w)
+    assert before > 0
+    w.stop(t)
+    w.run(10 * SECOND)
+    assert announced(w) == before
+}
+
+test "a refusal is kept with the tracker's reason" {
+    let w = after_reply(ok("d14:failure reason4:teste"))
+    let states = v1_states(w, 0)
+    assert states.len() == 2
+    for s in states {
+        assert s.message == "test"
+        assert code_in(s) == number(.TrackerFailure)
+        assert s.fails == 1
+    }
+}
+
+test "a tracker may have no path" {
+    let w = two_homes("/", [ok("d5:peers6:aaaaaae")])
+    let t = w.torrent(["http://tracker.com:8080"])
+    w.start(t)
+    w.run(5 * SECOND)
+    let states = v1_states(w, t)
+    assert states.len() == 2
+    for s in states {
+        assert s.message == ""
+        assert s.error is .None
+        assert s.fails == 0
+    }
+    assert w.torrents[t].status()[0].verified
+}
+
+test "a paused session announces that it stops, and announces again when it resumes" {
+    let w = two_homes("/announce", [ok("d8:intervali1800e5:peers6:aaaaaae")])
+    let t = w.torrent(["http://123.0.0.2:8080/announce"])
+    w.start(t)
+    w.run(5 * SECOND)
+    assert w.seen.len() == 1
+    w.pause_session()
+    w.run(1801 * SECOND)
+    assert w.seen.len() == 2
+    w.start(t)
+    w.run(5 * SECOND)
+    assert w.seen.len() == 3
+}
+
+test "pausing the session gives up the announces that are out" {
+    let w = World.new()
+    w.web("123.0.0.2", "/announce", [STALL])
+    let t = w.torrent(["http://123.0.0.2:8080/announce"])
+    w.start(t)
+    w.run(2 * SECOND)
+    assert v1_states(w, t)[0].updating
+    w.pause_session()
+    w.run(SECOND)
+    let skipped = false
+    for a in w.alerts { if a.alert is .TrackerError { error, .. } && error.code == number(.AnnounceSkipped) { skipped = true } }
+    assert skipped
+    assert !v1_states(w, t)[0].updating
+}
+
+test "a warning is kept until the next answer" {
+    let w = after_reply(ok("d5:peers6:aaaaaa15:warning message5:test2e"))
+    let states = v1_states(w, 0)
+    assert states.len() == 2
+    for s in states {
+        assert s.message == "test2"
+        assert s.error is .None
+        assert s.fails == 0
+    }
+}
+
+test "an announce can bring the counts of a scrape" {
+    let w = after_reply(ok("d5:peers6:aaaaaa8:completei1e10:incompletei2e10:downloadedi3e11:downloadersi4ee"))
+    let states = v1_states(w, 0)
+    assert states.len() == 2
+    for s in states {
+        assert s.message == ""
+        assert s.error is .None
+        assert s.fails == 0
+        assert s.complete == .Some(1)
+        assert s.incomplete == .Some(2)
+        assert s.downloaded == .Some(3)
+    }
+}
+
+test "a scrape keeps the counts" {
+    let w = two_homes("/scrape", [ok("d5:filesd20:ababababababababababd8:completei1e10:downloadedi3e10:incompletei2eeee")])
+    let t = w.torrent([TRACKER_COM])
+    w.start(t)
+    w.run(5 * SECOND)
+    w.scrape(t, true)
+    w.run(5 * SECOND)
+    let states = v1_states(w, t)
+    assert states.len() == 2
+    for s in states {
+        assert s.complete == .Some(1)
+        assert s.incomplete == .Some(2)
+        assert s.downloaded == .Some(3)
+    }
+    let replies: u64 = 0
+    for a in w.alerts { if a.alert is .ScrapeReply { complete, incomplete, .. } && a.asked && complete == 1 && incomplete == 2 { replies += 1 } }
+    assert replies == 2
+}
+
+test "an HTTP error is kept with its text" {
+    let w = after_reply(http_reply("410 Not A Tracker", ""))
+    let states = v1_states(w, 0)
+    assert states.len() == 2
+    for s in states {
+        assert s.message == "Not A Tracker"
+        let .Some(f) = s.error else { fail std.NotFound {} }
+        assert f.category == "http" && f.code == 410
+        assert s.fails == 1
+    }
+}
+
+test "the id a tracker gives is kept and sent back" {
+    let w = after_reply(ok("d10:tracker id8:testteste"))
+    for s in v1_states(w, 0) {
+        assert s.message == ""
+        assert s.error is .None
+        assert s.fails == 0
+    }
+    assert w.torrents[0].status()[0].tracker.tracker_id == "testtest"
+    w.stop(0)
+    w.run(SECOND)
+    assert w.seen_with("&trackerid=testtest") == 2
+}
+
+test "an answer that is not bencoded counts as a failure" {
+    let w = after_reply(ok("d10:tracer idteste"))
+    let states = v1_states(w, 0)
+    assert states.len() == 2
+    for s in states {
+        assert s.message == ""
+        let .Some(f) = s.error else { fail std.NotFound {} }
+        assert f.category == "bdecode"
+        assert s.fails == 1
+    }
+}
+
+test "the next tracker is asked when the first ones fail" {
+    let w = two_homes("/announce", [ok("d5:peers0:e")])
+    let t = w.torrent(["udp://failing-tracker.com/announce", "http://failing-tracker.com/announce", TRACKER_COM])
+    w.start(t)
+    w.run(65 * SECOND)
+    assert w.torrents[t].current_tracker() == TRACKER_COM
+    let all = w.torrents[t].status()
+    assert all.len() == 3
+    for s in all {
+        let works = s.tracker.url == TRACKER_COM
+        assert s.verified == works
+        for e in s.endpoints {
+            if works { assert e.v1.fails == 0 }
+            else {
+                assert e.v1.fails >= 1
+                assert e.v1.error == .Some(btorrent.http.host_not_found())
+            }
+        }
+    }
+}
+
+test "an answer clears the error before it" {
+    let w = two_homes("/announce", ["", ok(NO_PEERS)])
+    w.sockets = [socket(1, "123.0.0.3", 6881)]
+    w.settings.min_announce_interval = 1
+    w.settings.tracker_backoff = 1
+    let t = w.torrent([TRACKER_COM])
+    w.start(t)
+    w.run(SECOND)
+    assert v1_states(w, t)[0].fails == 1
+    w.run(64 * SECOND)
+    assert w.seen.len() == 2
+    let s = v1_states(w, t)[0].clone()
+    assert s.fails == 0
+    assert s.error is .None
+    assert s.message == ""
+}
+
+priv fn urgent_goes_first(by_url: bool) -> bool {
+    let w = World.new()
+    w.settings.max_concurrent_http_announces = 1
+    w.settings.tracker_completion_timeout = 2
+    w.apply()
+    w.web("3.0.0.1", "/announce", [ok(NO_PEERS)])
+    w.web("3.0.0.2", "/announce", [STALL])
+    w.web("3.0.0.3", "/announce", [ok(NO_PEERS)])
+    let fast = w.torrent(["http://3.0.0.1:8080/announce"])
+    let hold = w.torrent(["http://3.0.0.2:8080/announce"])
+    let low = w.torrent(["http://3.0.0.3:8080/announce"])
+    w.start(fast)
+    w.run(SECOND)
+    w.start(hold)
+    w.run(100 * MS)
+    w.start(low)
+    w.run(100 * MS)
+    let before = w.seen.len()
+    w.reannounce(fast, if by_url { .Url("http://3.0.0.1:8080/announce") } else { .Index(0) }, true, true)
+    w.run(5 * SECOND)
+    let order: Vec<std.sys.IpAddr> = []
+    for i in before..w.seen.len() { if w.seen[i].host.ip() != ip_of("3.0.0.2") { order.push(w.seen[i].host.ip()) } }
+    order == [ip_of("3.0.0.1"), ip_of("3.0.0.3")]
+}
+
+test "an urgent announce goes before those that wait" { assert urgent_goes_first(false) }
+test "an urgent announce to a named tracker goes before those that wait" { assert urgent_goes_first(true) }
+
+priv fn announce_as(traits: Traits, anonymous: bool) -> World {
+    let w = two_homes("/announce", [ok("d5:peers0:e")])
+    w.settings.anonymous_mode = anonymous
+    w.settings.user_agent = "test_agent/1.2.3"
+    w.apply()
+    let t = w.torrent_of(.V1(sha1_of(b"abababababababababab")), traits, [TRACKER_COM])
+    w.start(t)
+    w.run(65 * SECOND)
+    w
+}
+
+test "a private torrent tells the tracker all our addresses" {
+    let w = announce_as(Traits { private: true }, false)
+    assert !w.seen.is_empty()
+    assert w.seen_with("&ipv6=ffff%3a%3a1337") == w.seen.len()
+    assert w.seen_with("&ipv4=123.0.0.3") == w.seen.len()
+}
+
+test "a public torrent does not tell the tracker our other addresses" {
+    let w = announce_as(Traits {}, false)
+    assert !w.seen.is_empty()
+    assert w.seen_with("&ipv6=") == 0 && w.seen_with("&ipv4=") == 0
+}
+
+test "anonymous mode hides our other addresses" {
+    let w = announce_as(Traits { private: true }, true)
+    assert !w.seen.is_empty()
+    assert w.seen_with("&ipv6=") == 0 && w.seen_with("&ipv4=") == 0
+}
+
+test "anonymous mode hides the user agent of a public torrent" {
+    let w = announce_as(Traits {}, true)
+    assert !w.seen.is_empty()
+    for s in w.seen { assert s.agent == "curl/7.81.0" }
+}
+
+test "anonymous mode keeps the user agent of a private torrent" {
+    let w = announce_as(Traits { private: true }, true)
+    assert !w.seen.is_empty()
+    for s in w.seen { assert s.agent == "test_agent/1.2.3" }
+}
+
+test "every listen socket sends the same key" {
+    let w = announce_as(Traits { private: true }, false)
+    assert w.seen.len() >= 2
+    assert w.seen_with("&key=1234ABCD&") == w.seen.len()
+}
+
+priv fn gets_through(path: str, on: bool, url: str) -> bool {
+    let w = two_homes(path, [ok("d5:peers0:e")])
+    w.settings.ssrf_mitigation = on
+    w.apply()
+    let t = w.torrent([url.clone()])
+    w.start(t)
+    w.run(65 * SECOND)
+    !w.seen.is_empty()
+}
+
+test "a tracker on localhost has to end in announce" {
+    assert gets_through("/announce", true, "http://localhost:8080/announce")
+    assert !gets_through("/unusual-announce-path", true, "http://localhost:8080/unusual-announce-path")
+    assert gets_through("/unusual-announce-path", false, "http://localhost:8080/unusual-announce-path")
+    assert !gets_through("/short", true, "http://localhost:8080/short")
+    assert gets_through("/short", false, "http://localhost:8080/short")
+}
+
+test "a tracker on 127.0.0.1 has to end in announce" {
+    assert gets_through("/announce", true, "http://127.0.0.1:8080/announce")
+    assert !gets_through("/unusual-announce-path", true, "http://127.0.0.1:8080/unusual-announce-path")
+    assert gets_through("/unusual-announce-path", false, "http://127.0.0.1:8080/unusual-announce-path")
+}
+
+test "a tracker on ::1 has to end in announce" {
+    assert gets_through("/announce", true, "http://[::1]:8080/announce")
+    assert !gets_through("/unusual-announce-path", true, "http://[::1]:8080/unusual-announce-path")
+    assert gets_through("/unusual-announce-path", false, "http://[::1]:8080/unusual-announce-path")
+}
+
+test "a tracker's address may not bring its own arguments" {
+    for q in ["info_hash=abc", "iNfo_HaSh=abc", "event=abc", "EvEnT=abc"] { assert !gets_through("/announce", true, "$TRACKER_COM?$q") }
+    for q in ["info_hash=abc", "iNfo_HaSh=abc", "event=abc"] { assert gets_through("/announce", false, "$TRACKER_COM?$q") }
+}
+
+priv fn idna_gets_through(url: str, redirect: str, on: bool) -> bool {
+    let w = two_homes("/announce", [ok("d5:peers0:e")])
+    w.web("123.0.0.4", "/announce", ["HTTP/1.1 301 Moved Permanently\r\nLocation: $redirect\r\nContent-Length: 0\r\n\r\n"])
+    w.settings.allow_idna = on
+    w.apply()
+    let t = w.torrent([url.clone()])
+    w.start(t)
+    w.run(65 * SECOND)
+    w.count("123.0.0.2") + w.count("ff::dead:beef") > 0
+}
+
+test "an internationalized tracker name needs the setting" {
+    assert idna_gets_through(TRACKER_COM, "", true)
+    assert idna_gets_through(TRACKER_COM, "", false)
+    assert idna_gets_through("http://xn--tracker-.com:8080/announce", "", true)
+    assert !idna_gets_through("http://xn--tracker-.com:8080/announce", "", false)
+}
+
+test "a redirect to an internationalized name needs the setting" {
+    assert idna_gets_through("http://redirector.com:8080/announce", "http://xn--tracker-.com:8080/announce", true)
+    assert !idna_gets_through("http://redirector.com:8080/announce", "http://xn--tracker-.com:8080/announce", false)
+}
+
+priv const HOSTS: [str; 7] = ["3.0.0.1", "3.0.0.2", "3.0.0.3", "3.0.0.4", "f8e0::1", "f8e0::2", "3.0.0.5"]
+priv const V4: [str; 1] = ["50.0.0.1"]
+priv const BOTH: [str; 2] = ["50.0.0.1", "f8e0::10"]
+
+/// Six trackers that answer without peers, and one that answers 404.
+priv fn tiers(all_tiers: bool, all_trackers: bool, locals: [str], traits: Traits, mixed: bool, trackers: [(str, u8)]) -> World {
+    let w = World.new()
+    w.sockets = []
+    let id: u32 = 0
+    for l in locals {
+        id += 1
+        w.sockets.push(socket(id, l, 6881))
+    }
+    w.settings.announce_to_all_tiers = all_tiers
+    w.settings.announce_to_all_trackers = all_trackers
+    w.settings.allow_i2p_mixed = mixed
+    w.apply()
+    w.name("ipv6-only-tracker.com", 100 * MS, ["f8e0::1"])
+    w.name("ipv4-only-tracker.com", 100 * MS, ["3.0.0.1"])
+    w.name("dual-tracker.com", 100 * MS, ["f8e0::2", "3.0.0.2"])
+    for i in 0u64..6 { w.web(HOSTS[i], "/announce", [ok(NO_PEERS)]) }
+    w.web(HOSTS[6], "/announce", [http_reply("404 Not Found", "")])
+    let all: Vec<btorrent.Tracker> = []
+    for (host, tier) in trackers { all.push(plain(if host.contains("::") { "http://[$host]:8080/announce" } else { "http://$host:8080/announce" }, tier)) }
+    let t = w.torrent_with(HYBRID, traits, all)
+    w.start(t)
+    w.run(30 * SECOND)
+    w
+}
+
+priv fn counts(w: World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in HOSTS { out.push(w.count(h)) }
+    out
+}
+
+priv fn one_of(a: u64, b: u64) -> bool { (a == 2 && b == 0) || (a == 0 && b == 2) }
+
+priv const TWO_TIERS: [(str, u8); 4] = [("3.0.0.1", 0), ("3.0.0.2", 0), ("3.0.0.3", 1), ("3.0.0.4", 1)]
+
+priv fn first_only(locals: [str]) -> bool {
+    let a = counts(tiers(false, false, locals, Traits {}, false, TWO_TIERS))
+    one_of(a[0], a[1]) && a[2..] == [0, 0, 0, 0, 0]
+}
+priv fn whole_tier(locals: [str]) -> bool { counts(tiers(false, true, locals, Traits {}, false, TWO_TIERS)) == [2, 2, 0, 0, 0, 0, 0] }
+priv fn each_tier(locals: [str]) -> bool {
+    let a = counts(tiers(true, false, locals, Traits {}, false, TWO_TIERS))
+    one_of(a[0], a[1]) && one_of(a[2], a[3]) && a[4..] == [0, 0, 0]
+}
+priv fn everything(locals: [str]) -> bool { counts(tiers(true, true, locals, Traits {}, false, TWO_TIERS)) == [2, 2, 2, 2, 0, 0, 0] }
+
+test "one tracker of the first tier is enough" { assert first_only(V4) }
+test "one tracker of the first tier is enough with two listen sockets" { assert first_only(BOTH) }
+test "all trackers of the first tier can be asked" { assert whole_tier(V4) }
+test "all trackers of the first tier can be asked with two listen sockets" { assert whole_tier(BOTH) }
+test "one tracker of every tier can be asked" { assert each_tier(V4) }
+test "one tracker of every tier can be asked with two listen sockets" { assert each_tier(BOTH) }
+test "all trackers of all tiers can be asked" { assert everything(V4) }
+test "all trackers of all tiers can be asked with two listen sockets" { assert everything(BOTH) }
+
+test "a tracker out of our reach makes way for the next" {
+    assert counts(tiers(false, false, V4, Traits {}, false, [("f8e0::1", 0), ("3.0.0.2", 0), ("3.0.0.3", 1), ("3.0.0.4", 1)])) == [0, 2, 0, 0, 0, 0, 0]
+}
+
+test "each kind of address finds its own tracker" {
+    assert counts(tiers(false, false, BOTH, Traits {}, false, [("ipv6-only-tracker.com", 0), ("dual-tracker.com", 0)])) == [0, 2, 0, 0, 2, 0, 0]
+}
+
+test "each kind of address finds its own tracker in another tier" {
+    assert counts(tiers(false, false, BOTH, Traits {}, false, [("ipv6-only-tracker.com", 0), ("dual-tracker.com", 1)])) == [0, 2, 0, 0, 2, 0, 0]
+}
+
+test "asking all trackers of a tier asks both addresses of one" {
+    assert counts(tiers(false, true, BOTH, Traits {}, false, [("ipv6-only-tracker.com", 0), ("dual-tracker.com", 0)])) == [0, 2, 0, 0, 2, 2, 0]
+}
+
+test "asking all trackers of a tier leaves the next tier to who still needs it" {
+    assert counts(tiers(false, true, BOTH, Traits {}, false, [("ipv6-only-tracker.com", 0), ("dual-tracker.com", 1)])) == [0, 2, 0, 0, 2, 0, 0]
+}
+
+test "asking all tiers asks both addresses in the next one" {
+    assert counts(tiers(true, false, BOTH, Traits {}, false, [("ipv6-only-tracker.com", 0), ("dual-tracker.com", 1)])) == [0, 2, 0, 0, 2, 2, 0]
+}
+
+/// How often each host was asked in the first half minute, and in the half hour after it.
+priv fn retried(trackers: [(str, u8)]) -> (Vec<u64>, Vec<u64>) {
+    let w = tiers(true, true, V4, Traits {}, false, trackers)
+    let first = counts(w)
+    w.run(1830 * SECOND)
+    let later = counts(w)
+    for i in 0..later.len() { later[i] -= first[i] }
+    (move first, move later)
+}
+
+test "a failing tracker is asked less and less often" {
+    let (first, later) = retried([("3.0.0.1", 0), ("3.0.0.5", 1)])
+    assert first == [2, 0, 0, 0, 0, 0, 4]
+    assert later == [2, 0, 0, 0, 0, 0, 12]
+}
+
+test "a failing tracker does not change when the others are asked" {
+    let (first, later) = retried([("3.0.0.1", 0), ("3.0.0.5", 1), ("3.0.0.2", 1)])
+    assert first == [2, 2, 0, 0, 0, 0, 4]
+    assert later == [2, 2, 0, 0, 0, 0, 12]
+}
+
+priv const I2P: Traits = Traits { i2p: true }
+
+test "an I2P torrent leaves other trackers alone" {
+    let none: [u64; 7] = [0; 7]
+    assert counts(tiers(false, false, V4, I2P, false, [("tracker.i2p", 0), ("3.0.0.1", 0), ("3.0.0.2", 0)])) == none
+    assert counts(tiers(false, false, V4, I2P, false, [("tracker.i2p", 0), ("3.0.0.1", 1), ("3.0.0.2", 1)])) == none
+    assert counts(tiers(false, false, V4, I2P, false, [("3.0.0.1", 0), ("3.0.0.2", 0), ("tracker.i2p", 1)])) == none
+    assert counts(tiers(false, false, V4, I2P, false, [("3.0.0.1", 0), ("3.0.0.2", 0), ("3.0.0.3", 1)])) == none
+    assert counts(tiers(false, false, V4, I2P, false, [("tracker1.i2p", 0), ("tracker2.i2p", 1)])) == none
+}
+
+test "an I2P torrent asks other trackers when it may mix" {
+    let a = counts(tiers(false, false, V4, I2P, true, [("tracker.i2p", 0), ("3.0.0.1", 0), ("3.0.0.2", 0)]))
+    assert one_of(a[0], a[1]) && a[2..] == [0, 0, 0, 0, 0]
+}
+
+test "another torrent may have an I2P tracker in its list" {
+    let a = counts(tiers(false, false, V4, Traits {}, false, [("tracker.i2p", 0), ("3.0.0.1", 0), ("3.0.0.2", 0)]))
+    assert one_of(a[0], a[1]) && a[2..] == [0, 0, 0, 0, 0]
+}
+
+priv fn ip_filter(on: bool, traits: Traits) -> Vec<u64> {
+    let w = World.new()
+    w.settings.apply_ip_filter_to_trackers = on
+    for i in 0u64..3 { w.blocked.push(ip_of("60.0.0.$i")) }
+    let trackers: Vec<str> = []
+    for i in 0u64..5 {
+        w.web("60.0.0.$i", "/announce", [""])
+        trackers.push("http://60.0.0.$i:8080/announce")
+    }
+    let t = w.torrent_of(.V1(sha1_of(b"abababababababababab")), traits, trackers)
+    w.start(t)
+    w.run(60 * SECOND)
+    let out: Vec<u64> = []
+    for i in 0u64..5 { out.push(std.num.min(w.count("60.0.0.$i"), 1)) }
+    out
+}
+
+test "the IP filter keeps trackers out" { assert ip_filter(true, Traits {}) == [0, 0, 0, 1, 1] }
+test "the IP filter can leave trackers alone" { assert ip_filter(false, Traits {}) == [1, 1, 1, 1, 1] }
+test "a torrent can be left out of the IP filter" { assert ip_filter(true, Traits { apply_ip_filter: false }) == [1, 1, 1, 1, 1] }
+
+priv fn named_peers(proxy: bool, hide: bool) -> u64 {
+    let w = World.new()
+    if proxy {
+        w.settings.proxy_type = .Socks5
+        w.settings.proxy_hostname = "60.0.0.1"
+        w.settings.proxy_port = 4444
+        w.settings.proxy_tracker_connections = false
+    }
+    w.settings.proxy_hostnames = hide
+    w.apply()
+    w.web("3.0.0.1", "/announce", [ok("d8:intervali1800e5:peersld2:ip16:peer.example.com4:porti6881eeee")])
+    let t = w.torrent(["http://3.0.0.1:8080/announce"])
+    w.start(t)
+    w.run(10 * SECOND)
+    assert w.seen.len() == 1
+    w.named.len()
+}
+
+test "a peer with a host name is looked up unless a proxy hides names" {
+    assert named_peers(false, true) == 1
+    assert named_peers(false, false) == 1
+    assert named_peers(true, false) == 1
+    assert named_peers(true, true) == 0
+}
+
+test "the peers a tracker gives are passed on" {
+    let w = World.new()
+    w.web("2.2.2.2", "/announce", [ok("d5:peers12:AAAABBCCCCDD6:peers618:EEEEEEEEEEEEEEEEFFe")])
+    let t = w.torrent(["http://2.2.2.2:8080/announce"])
+    assert w.torrents[t].current_tracker() == ""
+    w.start(t)
+    w.run(SECOND)
+    assert w.torrents[t].current_tracker() == "http://2.2.2.2:8080/announce"
+    assert w.peers == [address("65.65.65.65", 16962), address("67.67.67.67", 17476), address("4545:4545:4545:4545:4545:4545:4545:4545", 17990)]
+}
+
+test "a tracker that never answered is not the current one" {
+    let w = World.new()
+    let t = w.torrent(["http://2.2.2.2:39527/announce"])
+    assert w.torrents[t].current_tracker() == ""
+    w.start(t)
+    assert announced(w) == 1
+    assert w.torrents[t].current_tracker() == ""
+    w.run(5 * SECOND)
+    assert v1_states(w, t)[0].fails == 1
+    assert w.torrents[t].current_tracker() == ""
+}
+
+priv fn stops_heard(timeout: i64) -> u64 {
+    let w = World.new()
+    w.settings.stop_tracker_timeout = timeout
+    w.apply()
+    w.web("2.2.2.2", "/announce", [ok(NO_PEERS)])
+    let t = w.torrent_of(HYBRID, Traits {}, ["http://2.2.2.2:8080/announce"])
+    w.start(t)
+    w.run(SECOND)
+    w.stop(t)
+    w.run(15 * SECOND)
+    w.seen_with("&event=stopped")
+}
+
+test "stopping is announced for both hashes" { assert stops_heard(1) == 2 }
+test "stopping is not announced when it gets no time" { assert stops_heard(0) == 0 }
+
+/// Announces and stops over UDP. Gives back the announces before and after stopping.
+priv fn over_udp(local: str, server: str, peers: [u8]) -> (u64, u64, Vec<std.sys.SocketAddr>) {
+    let w = World.new()
+    w.settings.announce_to_all_tiers = true
+    w.settings.announce_to_all_trackers = true
+    w.sockets = [socket(1, local, 6881)]
+    let u = w.udp(server, 6969)
+    w.udps[u].peers = owned(peers)
+    let host = if server.contains(":") { "[$server]" } else { server.clone() }
+    let t = w.torrent_of(HYBRID, Traits {}, ["udp://$host:6969/announce"])
+    w.start(t)
+    w.run(SECOND)
+    let before = udp_announces(w)
+    w.stop(t)
+    w.run(SECOND)
+    (before, udp_announces(w), w.peers.clone())
+}
+
+priv fn udp_announces(w: World) -> u64 {
+    let n: u64 = 0
+    for s in w.seen { if s.packet.len() >= 98 && std.bytes.load_u32_be(s.packet, 8) == 1 { n += 1 } }
+    n
+}
+
+test "a UDP tracker on IPv4 gives peers" {
+    let (before, after, peers) = over_udp("127.0.0.1", "127.0.0.1", b"\x7f\0\0\x02\x05\x39")
+    assert before == 2 && after == 4
+    assert peers == [address("127.0.0.2", 1337), address("127.0.0.2", 1337)]
+}
+
+test "a UDP tracker on IPv6 gives peers" {
+    let (before, after, peers) = over_udp("::1", "::1", b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x05\x39")
+    assert before == 2 && after == 4
+    assert peers == [address("::1", 1337), address("::1", 1337)]
+}
+
+test "a UDP tracker inside I2P is refused without looking it up" {
+    let w = World.new()
+    let t = w.torrent(["udp://tracker.i2p:6969/announce"])
+    w.start(t)
+    w.run(10 * SECOND)
+    let refused = false
+    for a in w.alerts { if a.alert is .TrackerError { error, .. } && error.code == number(.UnsupportedUrlProtocol) { refused = true } }
+    assert refused
+    assert w.lookups == 0
+}
