@@ -1,0 +1,133 @@
+/// What libtorrent's `test_metadata_extension.cpp` does with a magnet link: whom the metadata comes from, and
+/// what the program does the moment it is here.
+namespace btorrent
+
+@derive(Copy)
+priv struct LinkCase {
+    /// The one with the magnet link has the files, and the other wants them.
+    reverse: bool = false
+    /// The other side is in upload mode, and so is the torrent that is added again.
+    upload_only: bool = false
+    /// Remove the torrent as soon as its metadata is here.
+    leave: bool = false
+    /// Then add it again at once, from the torrent file.
+    readd: bool = false
+    token_limit: i64 = 0
+}
+
+priv struct LinkEnd { got: u32, failed: u32, whole: bool, has_metadata: bool, error: Option<Fault>, torrents: u64 }
+
+priv fn by_link(c: LinkCase) -> LinkEnd needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let full = std.r#test.TempDir.with_prefix("btorrent-full")?
+    defer std.r#test.TempDir.close_quiet(move full)
+    let empty = std.r#test.TempDir.with_prefix("btorrent-empty")?
+    defer std.r#test.TempDir.close_quiet(move empty)
+    lay_files(full.path())?
+    let p = true_files(.Hybrid)?
+    p.flags = TorrentFlags { upload_mode: c.upload_only, ..no_flags() }
+    let (ours, theirs) = if c.reverse { (full.path(), empty.path()) } else { (empty.path(), full.path()) }
+    let config = local()
+    config.settings.allow_multiple_connections_per_ip = true
+    let (other, others) = start(move config)?
+    defer others.close()
+    scope {
+        let more = fork { others.run() }
+        defer more.join_ok()
+        defer other.stop()
+        let give = p.clone()
+        give.save_path = theirs
+        let up = other.add(move give)?.torrent
+        // Slow enough that the download is not over when the test looks.
+        if c.upload_only { other.set_limits(up, 0, 50_000)? }
+        while other.listen_port() == 0 || other.status(up)?.state is .CheckingFiles | .CheckingResumeData { let _ = other.wait_alerts(1_000_000)? }
+        c.follow(mut other, p, ours)?
+    }
+}
+
+priv fn LinkCase.follow(c: LinkCase, mut other: Session, p: AddTorrent, folder: str) -> LinkEnd needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let config = local()
+    if c.token_limit > 0 { config.settings.metadata_token_limit = c.token_limit }
+    let (s, lanes) = start(move config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let at = [std.sys.SocketAddr.localhost(other.listen_port())]
+        let link = AddTorrent.from_magnet(p.to_magnet(), folder)?
+        link.flags = no_flags()
+        link.peers = at.to_vec()
+        let id = s.add(move link)?.torrent
+        let e = LinkEnd { got: 0, failed: 0, whole: false, has_metadata: false, error: .None, torrents: 1 }
+        let ends_early = c.upload_only || c.token_limit > 0 || (c.leave && !c.readd)
+        let over: Option<u64> = .None
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = other.wait_alerts(1_000_000)?
+            for a in s.wait_alerts(1_000_000)? {
+                if a.alert is .MetadataFailed { .. } { e.failed += 1 }
+                if !(a.alert is .MetadataReceived { .. }) { continue }
+                e.got += 1
+                if c.leave { s.remove(id, false)? }
+                if c.readd {
+                    let again = p.clone()
+                    again.save_path = folder.clone()
+                    again.peers = at.to_vec()
+                    id = s.add(move again)?.torrent
+                }
+            }
+            // A while longer, for anything that comes twice or late.
+            if over is .None && ends_early && e.got + e.failed > 0 { over = .Some(std.sys.Clock.now() + 300_000_000) }
+            if over is .Some(t) && std.sys.Clock.now() > t { break }
+            if (try s.status(id)) is .Ok(x) {
+                e.whole = x.state is .Seeding
+                e.has_metadata = x.has_metadata
+                e.error = x.error.clone()
+                if e.whole && over is .None { over = .Some(std.sys.Clock.now() + 50_000_000) }
+            } else { e.torrents = 0 }
+        }
+        move e
+    }
+}
+
+test "metadata comes from a peer that has none of the files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let e = by_link(LinkCase { reverse: true })?
+        assert e.got == 1 && e.failed == 0 && e.whole
+    }
+}
+
+test "metadata comes from a peer in upload mode, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let e = by_link(LinkCase { upload_only: true })?
+        assert e.got == 1 && e.failed == 0 && e.has_metadata && !e.whole
+    }
+}
+
+test "a torrent can be removed the moment its metadata is here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let e = by_link(LinkCase { leave: true })?
+        assert e.got == 1 && e.failed == 0 && e.torrents == 0
+    }
+}
+
+test "a torrent can be removed and added again the moment its metadata is here, and then downloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let e = by_link(LinkCase { leave: true, readd: true })?
+        assert e.got == 1 && e.failed == 0 && e.whole
+    }
+}
+
+test "a torrent removed and added again in upload mode downloads nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let e = by_link(LinkCase { leave: true, readd: true, upload_only: true })?
+        assert e.got == 1 && e.failed == 0 && e.torrents == 1 && e.has_metadata && !e.whole && e.error is .None
+    }
+}
+
+test "metadata from a peer with more values than the limit fails once and stops the torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let e = by_link(LinkCase { token_limit: 10 })?
+        assert e.got == 0 && e.failed == 1 && !e.has_metadata && e.error == .Some(Fault.of(.InvalidSwarmMetadata))
+    }
+}
