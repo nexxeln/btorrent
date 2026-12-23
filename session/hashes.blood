@@ -58,16 +58,110 @@ fn Session.heard_hash_reject(mut s: Session, peer: btorrent.lane.Peer, r: btorre
     if s.torrents[i].ask_of(r) is .Some(a) { s.torrents[i].hashes.rejected(a) }
 }
 
-/// Gives a peer the hashes it asks for, or says that we don't have them.
+/// How many blocks are read again for one request, unless a piece has more. A request is 49 bytes long, so
+/// something has to keep it from costing hours, and BEP 52 lets a peer refuse more than 512 hashes.
+priv const READ_FOR_HASHES: u64 = 512
+
+/// How many of a peer's requests may wait for the disk.
+priv const HASH_WORK: u64 = 64
+
+/// How many hashes of blocks a session remembers, which is 1 MiB for 512 MiB of files.
+priv const REMEMBERED: u64 = 32768
+
+/// Hashes of blocks that were read again lately, by torrent and piece. Their piece's hash proves them, so
+/// they stay right whatever becomes of the files.
+pub struct BlockHashes { priv pieces: std.BTreeMap<(u32, u32), Vec<Sha256Hash>>, priv count: u64 }
+
+fn BlockHashes.new() -> BlockHashes { BlockHashes { pieces: std.BTreeMap.new(), count: 0 } }
+
+/// Starts over when there is no more room.
+fn BlockHashes.keep(mut b: BlockHashes, torrent: TorrentId, piece: u32, hashes: [Sha256Hash]) {
+    if hashes.len() > REMEMBERED || b.pieces.contains((torrent.number, piece)) { return }
+    if b.count + hashes.len() > REMEMBERED {
+        b.pieces = std.BTreeMap.new()
+        b.count = 0
+    }
+    let row: Vec<Sha256Hash> = Vec.with_capacity(hashes.len())
+    for h in hashes { row.push(h) }
+    b.count += hashes.len()
+    let _ = b.pieces.insert((torrent.number, piece), move row)
+}
+
+/// The hashes of `count` pieces from `first` on, or nothing when one is missing.
+fn BlockHashes.of(b: BlockHashes, torrent: TorrentId, first: u32, count: u32) -> Vec<Sha256Hash> {
+    let out: Vec<Sha256Hash> = []
+    for p in first..first + count {
+        let .Some(row) = b.pieces.get_view((torrent.number, p)) else { return [] }
+        for j in 0..row.len() { out.push(row[j]) }
+    }
+    out
+}
+
+/// Gives a peer the hashes it asks for, or says that we don't have them. A tree keeps no hashes under its
+/// pieces, which would take 2 MiB for each GiB of files, so for those the disk reads the pieces again.
 fn Session.give_hashes(mut s: Session, peer: btorrent.lane.Peer, r: btorrent.wire.HashRequest) {
     let .Some(i) = s.peer_torrent(peer) else { return }
-    let hashes: Vec<Sha256Hash> = match s.torrents[i].ask_of(r) {
-        .Some(a) => s.torrents[i].trees[a.file].hashes(a.base, a.index.to_u64(), a.count.to_u64(), a.proof_layers),
-        .None => [],
+    let .Some(a) = s.torrents[i].ask_of(r) else {
+        s.answer_hashes(peer, r, [])
+        return
     }
+    let hashes = s.torrents[i].trees[a.file].hashes(a.base, a.index.to_u64(), a.count.to_u64(), a.proof_layers)
+    if hashes.is_empty() && s.plan_hashes(i, peer, r, a) { return }
+    s.answer_hashes(peer, r, hashes)
+}
+
+priv fn Session.answer_hashes(mut s: Session, peer: btorrent.lane.Peer, r: btorrent.wire.HashRequest, hashes: [Sha256Hash]) {
     let out = std.bytes.Bytes.new()
     if hashes.is_empty() { btorrent.wire.write_hash_reject(mut out, r) } else { btorrent.wire.write_hashes(mut out, r, hashes) }
     s.links.send(peer, .Send { peer, messages: out })
+}
+
+/// Has the disk read what the request needs, if we have those pieces and it is not too much.
+priv fn Session.plan_hashes(mut s: Session, i: u64, peer: btorrent.lane.Peer, r: btorrent.wire.HashRequest, a: btorrent.picker.HashAsk) -> bool {
+    let .Some(m) = s.torrents[i].metainfo else { return false }
+    let .Some((first, pieces)) = s.torrents[i].trees[a.file].lacks(a.base, a.index.to_u64(), a.count.to_u64()) else { return false }
+    let from = m.layout.files[a.file].offset / m.layout.piece_length.to_u64()
+    if pieces > 1 && pieces * (m.layout.piece_length / btorrent.BLOCK).to_u64() > READ_FOR_HASHES { return false }
+    for p in first..first + pieces { if !s.torrents[i].done.has(from + p) { return false } }
+    let leaves = s.block_hashes.of(s.torrents[i].id, (from + first).to_u32(), pieces.to_u32())
+    if !leaves.is_empty() {
+        let hashes = s.torrents[i].trees[a.file].hashes_with(a.base, a.index.to_u64(), a.count.to_u64(), a.proof_layers, first, leaves)
+        s.answer_hashes(peer, r, hashes)
+        return true
+    }
+    if s.torrents[i].hash_work.filter({ w => w.peer == peer }).len() >= HASH_WORK { return false }
+    s.torrents[i].hash_work.push(btorrent.session.HashWork { peer, request: r, ask: a, first, pieces })
+    if s.torrents[i].hash_work.len() == 1 { s.hash_next(i) }
+    true
+}
+
+/// Starts on the first request that waits. One at a time, so that a peer that asks for much does not keep
+/// the torrent's other disk jobs waiting.
+priv fn Session.hash_next(mut s: Session, i: u64) {
+    let .Some(m) = s.torrents[i].metainfo else { return }
+    if s.torrents[i].hash_work.is_empty() { return }
+    let w = s.torrents[i].hash_work[0]
+    let t = s.torrents[i].trees[w.ask.file]
+    let roots: Vec<Sha256Hash> = [t.node(t.first_piece() + p) for p in w.first..w.first + w.pieces]
+    let from = m.layout.files[w.ask.file].offset / m.layout.piece_length.to_u64()
+    s.send_job(s.torrents[i].id, .HashBlocks { first: (from + w.first).to_u32(), roots })
+}
+
+fn Session.heed_hashes(mut s: Session, torrent: TorrentId, done: btorrent.disk.Done) {
+    let .Some(i) = s.spot(torrent) else { return }
+    let .Some(w) = s.torrents[i].hash_work.try_remove(0) else { return }
+    let hashes: Vec<Sha256Hash> = []
+    if done is .Blocks { first, hashes: leaves } && w.ask.file < s.torrents[i].trees.len() {
+        hashes = s.torrents[i].trees[w.ask.file].hashes_with(w.ask.base, w.ask.index.to_u64(), w.ask.count.to_u64(), w.ask.proof_layers, w.first, leaves)
+        // Only the last piece of a file has fewer blocks.
+        let each = (leaves.len() + w.pieces - 1) / w.pieces
+        if s.torrents[i].metainfo is .Some(m) && w.pieces > 1 { each = (m.layout.piece_length / btorrent.BLOCK).to_u64() }
+        for p in 0..w.pieces { s.block_hashes.keep(torrent, first + p.to_u32(), leaves[p * each..std.num.min((p + 1) * each, leaves.len())]) }
+    }
+    if s.links.index(w.peer) is .Some(_) { s.answer_hashes(w.peer, w.request, hashes) }
+    // Those of peers that left meanwhile need no answer.
+    s.torrents[i].hash_work = s.torrents[i].hash_work.filter { x => s.links.index(x.peer) is .Some(_) }
+    s.hash_next(i)
 }
 
 /// Tells the lanes the hashes of a file's pieces that came after its metadata, and hears about the

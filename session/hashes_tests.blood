@@ -1,0 +1,193 @@
+namespace btorrent
+
+/// The tree of a file with the hash of every block, from the file itself.
+priv fn whole_tree(path: str, piece_length: u32) -> btorrent.codec.merkle.Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let leaves: Vec<Sha256Hash> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + BLOCK.to_u64(), data.len())
+        leaves.push(Sha256Hash { bytes: std.crypto.sha256(data.view_of()[at..end]) })
+        at = end
+    }
+    let top = btorrent.codec.merkle.root(leaves, btorrent.codec.merkle.width(leaves.len()), Sha256Hash.zero())
+    let t = btorrent.codec.merkle.Tree.new(top, leaves.len(), (piece_length / BLOCK).to_u64())
+    for i in 0..leaves.len() { let _ = t.set_block(i, leaves[i]) }
+    t
+}
+
+/// Everyone in these tests has the same address.
+priv fn open_to_all() -> Config {
+    let c = quiet()
+    c.settings.allow_multiple_connections_per_ip = true
+    c
+}
+
+/// Asks a session for hashes as a v2 peer, all at once, and answers what came back for each request:
+/// nothing at all, or the hashes, of which a refusal has none.
+priv fn asked(mut s: Session, id: TorrentId, asks: Vec<btorrent.wire.HashRequest>) -> Vec<Option<Vec<Sha256Hash>>> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError, Error } {
+    let got: Vec<Option<Vec<Sha256Hash>>> = [Option<Vec<Sha256Hash>>.None for _ in asks]
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100014 }, s.info_hash(id)?.best(), PeerId { bytes: [(asks.len() & 255).to_u8(); 20] })
+    for a in asks { btorrent.wire.write_hash_request(mut out, a) }
+    let _ = std.sys.Net.send(fd, out)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let input = std.bytes.Bytes.new()
+    let greeted = false
+    let open = asks.len()
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while open > 0 && std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(1_000_000)?
+        let n = (try std.sys.Net.recv_upto(fd, mut input, 1048576)).ok() ?? 1
+        if n == 0 { break }
+        if !greeted && input.len() >= 68 {
+            input.consume(68)
+            greeted = true
+        }
+        while greeted && input.len() >= 4 {
+            let size = 4 + std.bytes.load_u32_be(input, 0).to_u64()
+            if input.len() < size { break }
+            if size >= 53 && (input.byte(4) == 22 || input.byte(4) == 23) {
+                let hashes: Vec<Sha256Hash> = []
+                let at: u64 = 53
+                while at + 32 <= size {
+                    if Sha256Hash.read(input.view_range(at, at + 32)) is .Some(h) { hashes.push(h) }
+                    at += 32
+                }
+                let r = btorrent.wire.HashRequest.read(input.view_range(5, size))
+                for i in 0..asks.len() {
+                    if r == .Some(asks[i]) && got[i] is .None {
+                        got[i] = .Some(move hashes)
+                        open -= 1
+                        break
+                    }
+                }
+            }
+            input.consume(size)
+        }
+    }
+    got
+}
+
+@derive(Copy, Eq)
+priv enum Came { Checked, Trusted, Downloaded, Spoiled }
+
+/// Asks for hashes on every level of three files, of a session that came by them in one of these ways, and
+/// answers which came back wrong.
+priv fn wrong_hashes(came: Came, format: TorrentFormat) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-hashes")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-hashes")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let asks: Vec<btorrent.wire.HashRequest> = []
+    let right: Vec<Vec<Sha256Hash>> = []
+    for n in 0u64..3 {
+        let t = whole_tree(from.join("t/$n"), 65536)?
+        let deep = btorrent.codec.merkle.levels(btorrent.codec.merkle.width(t.blocks))
+        for base in 0..deep {
+            let row = btorrent.codec.merkle.width(t.blocks) >> base
+            for x in [(0u64, 1u64), (0, row), (row / 2, std.num.min(row / 2, 4)), (4, 4), ((t.blocks - 1) >> base, 1)] {
+                if x.0 + x.1 > row { continue }
+                let r = btorrent.wire.HashRequest { root: t.root(), base, index: x.0.to_u32(), count: x.1.to_u32(), proof_layers: deep - base - 1 }
+                if asks.contains(r) { continue }
+                asks.push(r)
+                right.push(t.hashes(base, x.0, x.1, deep - base - 1))
+            }
+        }
+    }
+    let wrong: Vec<str> = []
+    // The sample comes with resume data that says every piece is here.
+    if came != .Downloaded { p.have_pieces = .None }
+    if came == .Trusted { p.flags.seed_mode = true }
+    let (seed, lanes) = start(open_to_all())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let t = seed.add(p.clone())?.torrent
+        let checked = false
+        while seed.listen_port() == 0 || seed.status(t)?.state != .Seeding {
+            for x in seed.wait_alerts(1_000_000)? { if x.alert is .StateChanged { to, .. } && to == .CheckingFiles { checked = true } }
+        }
+        if checked != (came == .Checked || came == .Spoiled) { wrong.push("checked: $checked") }
+        if came == .Spoiled { for n in 0u64..3 { std.sys.Fs.write(from.join("t/$n"), Vec.filled(20_000, 1u8))? } }
+        // The second time the session remembers what it read for the first.
+        let again: Vec<btorrent.wire.HashRequest> = asks.clone()
+        again.push(asks[0])
+        let got: Vec<Vec<Option<Vec<Sha256Hash>>>> = []
+        if came == .Downloaded {
+            let (leech, others) = start(open_to_all())?
+            defer others.close()
+            scope {
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer leech.stop()
+                let mine = leech.add(AddTorrent.from_magnet(p.to_magnet(), to.path())?)?.torrent
+                leech.connect_peer(mine, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let _ = finish(mut seed, mut leech, mine)?
+                got.push(asked(mut leech, mine, asks)?)
+                got.push(asked(mut leech, mine, again)?)
+            }
+        } else {
+            got.push(asked(mut seed, t, asks)?)
+            got.push(asked(mut seed, t, again)?)
+        }
+        for round in got {
+            for i in 0..asks.len() {
+                let a = asks[i]
+                // Under the pieces, what the files have now is all there is to go by.
+                let want: Vec<Sha256Hash> = if came == .Spoiled && a.base < 2 && right[i].len() > 0 { [] } else { right[i].clone() }
+                if round[i] != .Some(want.clone()) { wrong.push("level ${a.base}, ${a.count} from ${a.index}: ${if round[i] is .Some(h) { "${h.len()} hashes" } else { "no answer" }}, not ${want.len()}") }
+            }
+        }
+    }
+    wrong
+}
+
+test "a session that checked its files gives peers the hashes of their blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert wrong_hashes(.Checked, .V2)? == []
+        assert wrong_hashes(.Checked, .Hybrid)? == []
+    }
+}
+
+test "a seed that nobody checked gives peers the hashes of its blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert wrong_hashes(.Trusted, .V2)? == [] }
+}
+
+test "a session that downloaded its files gives peers the hashes of their blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert wrong_hashes(.Downloaded, .V2)? == [] }
+}
+
+test "blocks that changed on the disk give no hashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert wrong_hashes(.Spoiled, .V2)? == [] }
+}
+
+test "a request that takes too much reading is refused, and so are more than wait at a time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-hashes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = torrent_of(dir.path(), [("one", 16_777_216)], CreateOptions { format: .V2, piece_length: 65536 })?
+        let t = whole_tree(dir.join("one"), 65536)?
+        let (s, lanes) = start(open_to_all())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(move p)?.torrent
+            while s.listen_port() == 0 || s.status(id)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+            let one = btorrent.wire.HashRequest { root: t.root(), base: 0, index: 512, count: 512, proof_layers: 9 }
+            let got = asked(mut s, id, [btorrent.wire.HashRequest { count: 1024, index: 0, ..one }, one])?
+            assert got[0] == .Some([]) && got[1] == .Some(t.hashes(0, 512, 512, 9))
+            let many: Vec<btorrent.wire.HashRequest> = [btorrent.wire.HashRequest { index: n, count: 1, ..one } for n in 0u32..1000]
+            let (full, none) = (0u64, 0u64)
+            for x in asked(mut s, id, many)? { if x is .Some(h) { if h.is_empty() { none += 1 } else { full += 1 } } }
+            assert full >= 64 && none > 0 && full + none == 1000
+        }
+    }
+}
