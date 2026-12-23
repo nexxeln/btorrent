@@ -1,0 +1,521 @@
+/// The routing table: the nodes we know, in buckets by distance from our own id.
+namespace btorrent.dht
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Nodes in a full bucket, and in a list of nodes sent to others.
+pub const BUCKET_SIZE: u64 = 8
+
+/// The round trip of a node nobody measured, and the failure count of one that never answered.
+pub const RTT_UNKNOWN: u16 = 0xffff
+pub const NEVER_PINGED: u8 = 0xff
+
+@derive(Copy, Eq)
+pub struct Entry {
+    pub id: Id
+    pub endpoint: Endpoint
+    /// When the node was last asked or last answered, 0 for never.
+    pub last_queried: u64
+    /// Milliseconds.
+    pub rtt: u16 = RTT_UNKNOWN
+    /// How many requests in a row it left unanswered.
+    pub timeouts: u8 = NEVER_PINGED
+    /// Whether the id fits the address.
+    pub verified: bool = false
+}
+
+pub fn Entry.heard(id: Id, endpoint: Endpoint) -> Entry { Entry { id, endpoint, last_queried: 0, verified: verify_id(id, endpoint.ip()) } }
+
+pub fn Entry.answered(id: Id, endpoint: Endpoint, rtt: u16, now: u64) -> Entry {
+    Entry { id, endpoint, last_queried: now, rtt, timeouts: 0, verified: verify_id(id, endpoint.ip()) }
+}
+
+/// Whether it ever answered us.
+@inline
+pub fn Entry.pinged(e: Entry) -> bool { e.timeouts != NEVER_PINGED }
+/// Whether it answered the last request.
+@inline
+pub fn Entry.confirmed(e: Entry) -> bool { e.timeouts == 0 }
+pub fn Entry.fail_count(e: Entry) -> u8 { if e.pinged() { e.timeouts } else { 0 } }
+pub fn Entry.set_pinged(mut e: Entry) { if !e.pinged() { e.timeouts = 0 } }
+pub fn Entry.reset_fail_count(mut e: Entry) { if e.pinged() { e.timeouts = 0 } }
+pub fn Entry.timed_out(mut e: Entry) { if e.timeouts < 0xfe { e.timeouts += 1 } }
+
+pub fn Entry.update_rtt(mut e: Entry, rtt: u16) {
+    if rtt == RTT_UNKNOWN { return }
+    e.rtt = if e.rtt == RTT_UNKNOWN { rtt } else { (e.rtt.to_u32() * 2 / 3 + rtt.to_u32() / 3).to_u16() }
+}
+
+/// Whether `a` is the better node to keep: an id that fits its address first, then a short round trip.
+pub fn better(a: Entry, b: Entry) -> bool { if a.verified != b.verified { a.verified } else { a.rtt < b.rtt } }
+
+pub struct Bucket {
+    /// Nodes that answered.
+    pub live: Vec<Entry>
+    /// Nodes waiting for a place.
+    pub spare: Vec<Entry>
+}
+
+pub struct Table {
+    priv id: Id
+    priv v6: bool
+    /// Nodes in a full bucket.
+    priv width: u64
+    priv buckets: Vec<Bucket>
+    /// Every address in the table and how many nodes have it.
+    priv ips: std.SecureMap<Ip, u32>
+    priv routers: Vec<Endpoint>
+    priv depth: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Placed { Failed, Added, NeedsSplit }
+
+pub fn Table.new(id: Id, v6: bool, width: u64, mut random: Random) -> Table {
+    Table { id, v6, width, buckets: [], ips: std.SecureMap.with_key(random.map_key()), routers: [], depth: 0 }
+}
+
+pub fn Random.map_key(mut r: Random) -> std.crypto.SipKey {
+    let b: [u8; 16] = [0; 16]
+    let x = r.word()
+    let y = r.word()
+    for i in 0u64..8 {
+        b[i] = (x >> (i * 8)).to_u8()
+        b[i + 8] = (y >> (i * 8)).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(b)
+}
+
+pub fn Table.id(t: Table) -> Id { t.id }
+pub fn Table.buckets(t: Table) -> [Bucket] { t.buckets }
+
+/// How many nodes bucket `i` holds. The first four are larger unless the setting is off, because the
+/// first steps of every lookup start there.
+pub fn Table.limit(t: Table, i: u64, options: Options) -> u64 { if options.extended_table && i < 4 { t.width << (4 - i).to_u32() } else { t.width } }
+
+priv fn Table.hold(mut t: Table, ip: Ip) {
+    let n = t.ips.get_cloned(ip) ?? 0
+    t.ips.insert(ip, n + 1)
+}
+
+priv fn Table.release(mut t: Table, ip: Ip) {
+    let n = t.ips.get_cloned(ip) ?? 0
+    if n > 1 { t.ips.insert(ip, n - 1) } else { let _ = t.ips.remove(ip) }
+}
+
+pub fn Table.has_ip(t: Table, ip: Ip) -> bool { t.ips.contains(ip) }
+
+/// Live nodes, spare ones, and live ones that answered last time.
+pub fn Table.size(t: Table) -> (u64, u64, u64) {
+    let live: u64 = 0
+    let spare: u64 = 0
+    let confirmed: u64 = 0
+    for b in t.buckets {
+        live += b.live.len()
+        spare += b.spare.len()
+        for e in b.live { if e.confirmed() { confirmed += 1 } }
+    }
+    (live, spare, confirmed)
+}
+
+/// A guess at how many nodes the whole network has, from how deep our buckets are full.
+pub fn Table.global_nodes(t: Table) -> u64 {
+    let deepest: u64 = 0
+    let size: u64 = 0
+    for b in t.buckets {
+        size = b.live.len()
+        if size < t.width { break }
+        deepest += 1
+    }
+    if deepest == 0 { return 1 + size }
+    let shift = std.num.min(deepest, 50)
+    if size < t.width / 2 { (1u64 << shift) * t.width } else { (2u64 << shift) * size }
+}
+
+/// The deepest bucket that is at least half full. Less than 4 means the table needs more nodes.
+pub fn Table.depth(mut t: Table) -> u64 {
+    let n = t.buckets.len()
+    if n == 0 { return 0 }
+    if t.depth >= n { t.depth = n - 1 }
+    while t.depth + 1 < n && t.buckets[t.depth + 1].live.len() >= t.width / 2 { t.depth += 1 }
+    while t.depth > 0 && t.buckets[t.depth - 1].live.len() < t.width / 2 { t.depth -= 1 }
+    t.depth
+}
+
+/// The node asked longest ago, for a refresh. A new spare node goes first where its bucket has room.
+pub fn Table.next_refresh(mut t: Table, options: Options, now: u64) -> Option<Entry> {
+    let best: Option<(u64, u64, bool)> = .None
+    let oldest = std.u64.MAX
+    let n = t.buckets.len()
+    for back in 0..n {
+        let i = n - 1 - back
+        let done = false
+        for j in 0..t.buckets[i].live.len() {
+            let q = t.buckets[i].live[j].last_queried
+            if q < oldest {
+                oldest = q
+                best = .Some((i, j, true))
+            }
+            if q == 0 {
+                done = true
+                break
+            }
+        }
+        if !done && (back == 0 || t.buckets[i].live.len() < t.limit(i, options)) {
+            if t.buckets[i].spare.find_index({ e => !e.pinged() && e.last_queried == 0 }) is .Some(j) {
+                best = .Some((i, j, false))
+                done = true
+            }
+        }
+        if done { break }
+    }
+    let .Some(at) = best else { return .None }
+    let (i, j, live) = at
+    if live {
+        t.buckets[i].live[j].last_queried = now
+        .Some(t.buckets[i].live[j])
+    } else {
+        t.buckets[i].spare[j].last_queried = now
+        .Some(t.buckets[i].spare[j])
+    }
+}
+
+priv fn Table.bucket_of(mut t: Table, id: Id) -> u64 {
+    if t.buckets.len() == 0 { t.buckets.push(Bucket { live: [], spare: [] }) }
+    std.num.min(159 - distance_exp(t.id, id).to_u64(), t.buckets.len() - 1)
+}
+
+/// Bucket, place in it, and whether that is among the live nodes.
+priv fn Table.locate(t: Table, at: Endpoint) -> Option<(u64, u64, bool)> {
+    for i in 0..t.buckets.len() {
+        if t.buckets[i].spare.find_index({ e => e.endpoint == at }) is .Some(j) { return .Some((i, j, false)) }
+        if t.buckets[i].live.find_index({ e => e.endpoint == at }) is .Some(j) { return .Some((i, j, true)) }
+    }
+    .None
+}
+
+priv fn Table.take(mut t: Table, i: u64, j: u64, live: bool) -> Entry {
+    let e = if live { t.buckets[i].live[j] } else { t.buckets[i].spare[j] }
+    if live { let _ = try t.buckets[i].live.remove(j) } else { let _ = try t.buckets[i].spare.remove(j) }
+    t.release(e.endpoint.ip())
+    e
+}
+
+priv fn Table.fill_from_spare(mut t: Table, i: u64, options: Options) {
+    let limit = t.limit(i, options)
+    if t.buckets[i].live.len() >= limit { return }
+    t.buckets[i].spare.sort_by { a, b => if better(a, b) { .Less } else if better(b, a) { .Greater } else { .Equal } }
+    while t.buckets[i].live.len() < limit {
+        let .Some(j) = t.buckets[i].spare.find_index({ e => e.pinged() }) else { break }
+        let e = t.buckets[i].spare[j]
+        let _ = try t.buckets[i].spare.remove(j)
+        t.buckets[i].live.push(e)
+    }
+}
+
+priv fn Table.prune(mut t: Table) {
+    let n = t.buckets.len()
+    if n > 0 && t.buckets[n - 1].live.len() == 0 && t.buckets[n - 1].spare.len() == 0 { t.buckets.truncate(n - 1) }
+}
+
+/// Whether two thirds of a bucket's nodes have ids that fit their addresses.
+pub fn mostly_verified(b: [Entry]) -> bool {
+    let n: u64 = 0
+    for e in b { if e.verified { n += 1 } }
+    if n == 0 && b.len() > 0 { return false }
+    n >= b.len() * 2 / 3
+}
+
+/// Whether splitting bucket `i` would leave every node, `id` too, on one side.
+pub fn all_in_same_bucket(b: [Entry], id: Id, i: u64) -> bool {
+    let side = id.bit(i.to_u32())
+    for e in b { if e.id.bit(i.to_u32()) != side { return false } }
+    true
+}
+
+/// Which part of its bucket an id falls in, by the bits after the ones that decide the bucket. A
+/// bucket of 8 has 8 parts. The last bucket has not split yet, so the bit that would decide counts too.
+pub fn classify_prefix(bucket: u64, last: bool, size: u64, id: Id) -> u8 {
+    let bits = (63 - size.leading_zeros()).to_u32()
+    let top = id.bits_at(bucket.to_u32() + (if last { 0 } else { 1 }))
+    (top.to_u32() >> (8 - bits)).to_u8()
+}
+
+/// Puts `e` in the place of a worse node of a full bucket: one that failed, else the worst of the part
+/// of the bucket `e` falls in, else the worst of a part that has more than one. Answers the node that
+/// left, or `None` when `e` is no improvement. Spreading nodes over the parts shortens lookups.
+pub fn replace_worse(mut b: [Entry], e: Entry, bucket: u64, limit: u64, last: bool) -> Option<Entry> {
+    let stale: Option<u64> = .None
+    let fails: u8 = 0
+    for i in 0..b.len() {
+        if b[i].fail_count() > fails {
+            fails = b[i].fail_count()
+            stale = .Some(i)
+        }
+    }
+    if stale is .Some(i) {
+        let old = b[i]
+        b[i] = e
+        return .Some(old)
+    }
+    let mine = classify_prefix(bucket, last, limit, e.id)
+    let count: [u16; 256] = [0; 256]
+    for x in b { count[classify_prefix(bucket, last, limit, x.id).to_u64()] += 1 }
+    let taken = count[mine.to_u64()] > 0
+    let worst: Option<u64> = .None
+    for i in 0..b.len() {
+        let p = classify_prefix(bucket, last, limit, b[i].id)
+        if if taken { p != mine } else { count[p.to_u64()] < 2 } { continue }
+        let .Some(w) = worst else {
+            worst = .Some(i)
+            continue
+        }
+        if better(b[w], b[i]) { worst = .Some(i) }
+    }
+    let .Some(w) = worst else { return .None }
+    if taken && !better(e, b[w]) { return .None }
+    let old = b[w]
+    b[w] = e
+    .Some(old)
+}
+
+/// Adds a node or updates the one we have. False when it was turned away.
+pub fn Table.add(mut t: Table, e: Entry, options: Options, filter: btorrent.policy.IpFilter, now: u64, mut out: Output) -> bool {
+    loop {
+        match t.place(e, options, filter, now, mut out) {
+            .Failed => return false,
+            .Added => return true,
+            .NeedsSplit => {},
+        }
+        loop {
+            t.split(options)
+            // Deeper than this is a fault or an attack: real tables stop at 26 or 27.
+            if t.buckets.len() > 50 { return t.place(e, options, filter, now, mut out) == .Added }
+            let last = t.buckets.len() - 1
+            if t.buckets[last].live.len() <= t.limit(last, options) { break }
+        }
+        let placed = t.place(e, options, filter, now, mut out)
+        let last = t.buckets.len() - 1
+        if t.buckets[last].live.len() == 0 && t.buckets[last].spare.len() == 0 { t.buckets.truncate(last) }
+        if placed != .NeedsSplit { return placed == .Added }
+    }
+}
+
+priv fn Table.place(mut t: Table, given: Entry, options: Options, filter: btorrent.policy.IpFilter, now: u64, mut out: Output) -> Placed {
+    let e = given
+    let ip = e.endpoint.ip()
+    if ip.v6 != t.v6 { return .Failed }
+    if options.filter && filter.blocks(ip.address()) { return .Failed }
+    if t.routers.contains(e.endpoint) { return .Failed }
+
+    if t.has_ip(ip) {
+        match t.locate(e.endpoint) {
+            .None => {
+                if options.restrict_routing_ips {
+                    if out.log { say(mut out, "routing_table", "ignoring node (duplicate IP): ${e.id} ${ip.text()}") }
+                    return .Failed
+                }
+            },
+            .Some(at) => {
+                let (i, j, live) = at
+                let old = if live { t.buckets[i].live[j] } else { t.buckets[i].spare[j] }
+                if old.id == e.id {
+                    let kept = old
+                    kept.timeouts = 0
+                    if e.pinged() {
+                        kept.update_rtt(e.rtt)
+                        kept.last_queried = e.last_queried
+                    }
+                    if live { t.buckets[i].live[j] = kept } else { t.buckets[i].spare[j] = kept }
+                    t.fill_from_spare(i, options)
+                    t.prune()
+                    return .Added
+                }
+                if old.id.is_zero() {
+                    let _ = t.take(i, j, live)
+                } else if !e.pinged() {
+                    // Someone we have not heard from says this node has another id. It may be a lie.
+                    if options.restrict_routing_ips { return .Failed }
+                } else {
+                    // The node itself changed its id, which honest nodes rarely do.
+                    if out.log { say(mut out, "routing_table", "evicting node (changed ID): old: ${old.id} new: ${e.id} ${ip.text()}") }
+                    let _ = t.take(i, j, live)
+                    t.fill_from_spare(i, options)
+                    for x in mut t.buckets[i].live { if x.last_queried + 300 * SECOND < now { x.last_queried = 0 } }
+                    t.prune()
+                    return .Failed
+                }
+            },
+        }
+    }
+    if e.id == t.id { return .Failed }
+
+    let i = t.bucket_of(e.id)
+    let limit = t.limit(i, options)
+    if t.buckets[i].live.find_index({ x => x.id == e.id }) is .Some(j) {
+        if t.buckets[i].live[j].endpoint != e.endpoint { return .Failed }
+        t.buckets[i].live[j].timeouts = 0
+        t.buckets[i].live[j].update_rtt(e.rtt)
+        return .Added
+    }
+    if t.buckets[i].spare.find_index({ x => x.id == e.id }) is .Some(j) {
+        if t.buckets[i].spare[j].endpoint != e.endpoint { return .Failed }
+        e = t.take(i, j, false)
+        e.timeouts = 0
+        e.update_rtt(given.rtt)
+    }
+    if options.restrict_routing_ips {
+        let near = t.buckets[i].live.find_index({ x => same_block(x.endpoint.ip(), ip) }) is .Some(_)
+            || t.buckets[i].spare.find_index({ x => same_block(x.endpoint.ip(), ip) }) is .Some(_)
+        if near {
+            if out.log { say(mut out, "routing_table", "ignoring node: ${e.id} ${ip.text()}") }
+            return .Failed
+        }
+    }
+    if e.pinged() && t.buckets[i].live.len() < limit {
+        t.buckets[i].live.push(e)
+        t.hold(ip)
+        return .Added
+    }
+
+    // Only the last bucket splits, only for a node that answered, and only when that separates nodes.
+    let last = i + 1 == t.buckets.len()
+    if last && t.buckets.len() < 159
+        && (!options.prefer_verified || (e.verified && mostly_verified(t.buckets[i].live)))
+        && e.confirmed()
+        && (i == 0 || t.buckets[i - 1].live.len() > 1)
+        && !all_in_same_bucket(t.buckets[i].live, e.id, i) {
+        return .NeedsSplit
+    }
+    if e.confirmed() {
+        if replace_worse(mut t.buckets[i].live, e, i, limit, last) is .Some(old) {
+            if out.log { say(mut out, "routing_table", "replacing node with better one: ${e.id} ${ip.text()} ${e.rtt}ms vs. ${old.id} ${old.rtt}ms") }
+            t.release(old.endpoint.ip())
+            t.hold(ip)
+            return .Added
+        }
+    }
+    if t.buckets[i].spare.len() >= t.width {
+        let .Some(j) = t.buckets[i].spare.find_index({ x => !x.pinged() }) else {
+            let .Some(old) = replace_worse(mut t.buckets[i].spare, e, i, t.width, last) else { return .Failed }
+            t.release(old.endpoint.ip())
+            t.hold(ip)
+            return .Added
+        }
+        let _ = t.take(i, j, false)
+    }
+    t.buckets[i].spare.push(e)
+    t.hold(ip)
+    .Added
+}
+
+/// Adds a bucket after the last and moves the nodes that belong there.
+priv fn Table.split(mut t: Table, options: Options) {
+    let i = t.buckets.len() - 1
+    let limit = t.limit(i, options)
+    let next_limit = t.limit(i + 1, options)
+    let live: Vec<Entry> = []
+    let spare: Vec<Entry> = []
+    std.mem.swap(mut live, mut t.buckets[i].live)
+    std.mem.swap(mut spare, mut t.buckets[i].spare)
+    let next = Bucket { live: [], spare: [] }
+    for e in live {
+        if distance_exp(t.id, e.id).to_u64() >= 159 - i {
+            if t.buckets[i].live.len() < limit { t.buckets[i].live.push(e) } else { spare.push(e) }
+        } else {
+            next.live.push(e)
+        }
+    }
+    for e in spare {
+        if distance_exp(t.id, e.id).to_u64() >= 159 - i {
+            if e.pinged() && t.buckets[i].live.len() < limit { t.buckets[i].live.push(e) } else { t.buckets[i].spare.push(e) }
+        } else {
+            if e.pinged() && next.live.len() < next_limit { next.live.push(e) } else { next.spare.push(e) }
+        }
+    }
+    t.buckets.push(move next)
+}
+
+/// Gives the table another id of ours and sorts every node again.
+pub fn Table.set_id(mut t: Table, id: Id, options: Options, filter: btorrent.policy.IpFilter, now: u64, mut out: Output) {
+    t.id = id
+    t.ips.clear()
+    let old: Vec<Bucket> = []
+    std.mem.swap(mut old, mut t.buckets)
+    for b in old { for e in b.live { let _ = t.add(e, options, filter, now, mut out) } }
+    for b in old { for e in b.spare { let _ = t.add(e, options, filter, now, mut out) } }
+}
+
+/// A node did not answer. It makes way for a spare one, or leaves after enough failures.
+pub fn Table.failed(mut t: Table, id: Id, at: Endpoint, options: Options, mut out: Output) {
+    if id == t.id { return }
+    let i = t.bucket_of(id)
+    let .Some(j) = t.buckets[i].live.find_index({ e => e.id == id }) else {
+        if t.buckets[i].spare.find_index({ e => e.id == id }) is .Some(k) {
+            if t.buckets[i].spare[k].endpoint == at {
+                t.buckets[i].spare[k].timed_out()
+                if out.log { say_failed(mut out, t.buckets[i].spare[k]) }
+            }
+        }
+        return
+    }
+    if t.buckets[i].live[j].endpoint != at { return }
+    if t.buckets[i].spare.len() == 0 {
+        t.buckets[i].live[j].timed_out()
+        let e = t.buckets[i].live[j]
+        if out.log { say_failed(mut out, e) }
+        if e.fail_count() >= options.max_fail_count || !e.pinged() { let _ = t.take(i, j, true) }
+        return
+    }
+    let _ = t.take(i, j, true)
+    t.fill_from_spare(i, options)
+    t.prune()
+}
+
+priv fn say_failed(mut out: Output, e: Entry) {
+    say(mut out, "routing_table", "NODE FAILED id: ${e.id} ip: ${e.endpoint.text()} fails: ${e.fail_count()} pinged: ${e.pinged()}")
+}
+
+/// A well known node to start from. It never enters the table.
+pub fn Table.add_router(mut t: Table, at: Endpoint) { if !t.routers.contains(at) { t.routers.push(at) } }
+pub fn Table.routers(t: Table) -> [Endpoint] { t.routers }
+
+/// Another node told us about this one, or it asked us something. Its address may be forged.
+pub fn Table.heard_about(mut t: Table, id: Id, at: Endpoint, options: Options, filter: btorrent.policy.IpFilter, now: u64, mut out: Output) {
+    let e = Entry.heard(id, at)
+    if options.enforce_ids && !e.verified { return }
+    let _ = t.add(e, options, filter, now, mut out)
+}
+
+/// This node answered us, so its address is real. `rtt` is in milliseconds.
+pub fn Table.seen(mut t: Table, id: Id, at: Endpoint, rtt: u16, options: Options, filter: btorrent.policy.IpFilter, now: u64, mut out: Output) -> bool {
+    let e = Entry.answered(id, at, rtt, now)
+    if options.enforce_ids && !e.verified { return false }
+    t.add(e, options, filter, now, mut out)
+}
+
+/// Appends up to `count` of the nodes closest to `target`. Without `failing`, only nodes that answered
+/// last time.
+pub fn Table.nearest(mut t: Table, target: Id, count: u64, failing: bool, mut out: Vec<Entry>) {
+    let base = out.len()
+    let i = t.bucket_of(target)
+    for step in 0..t.buckets.len() {
+        let from = out.len()
+        let j = if i + step < t.buckets.len() { i + step } else { t.buckets.len() - 1 - step }
+        for e in t.buckets[j].live { if failing || e.confirmed() { out.push(e) } }
+        let have = out.len() - base
+        if have >= count {
+            if have > count {
+                let tail = out.slice_mut(from, out.len())
+                tail.sort_unstable_by { a, b => if closer(a.id, b.id, target) { .Less } else if a.id == b.id { .Equal } else { .Greater } }
+                out.truncate(base + count)
+            }
+            return
+        }
+    }
+}
+
+/// Whether bucket `i` has neither room for a live node nor for a spare one.
+pub fn Table.is_full(t: Table, i: u64, options: Options) -> bool {
+    i < t.buckets.len() && t.buckets[i].live.len() >= t.limit(i, options) && t.buckets[i].spare.len() >= t.width
+}
