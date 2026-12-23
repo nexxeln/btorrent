@@ -18,6 +18,8 @@ priv const MS: u64 = 1_000_000
 priv const MINUTE: u64 = 60_000 * MS
 /// Sequence numbers wrap, so only so many packets can be on their way at once.
 priv const MAX_SENT: u32 = 16_000
+/// Bytes that `send` takes before any packet carries them.
+priv const MAX_UNSENT: u64 = 256 * 1024
 /// Output waits when this much is already waiting to be sent.
 priv const MAX_WAITING: u64 = 1024 * 1024
 
@@ -31,6 +33,8 @@ pub enum State {
     Closing
     /// Dead, and the owner has not let go of it.
     Failed
+    /// The peer never acked our FIN. The next tick frees it, as it does with those that are gone.
+    Abandoned
     Gone
 }
 
@@ -41,8 +45,8 @@ fn State.index(s: State) -> u64 {
         .Connecting => 1,
         .Connected => 2,
         .Closing => 3,
-        .Failed => 4,
-        .Gone => 5,
+        .Abandoned => 4,
+        .Failed | .Gone => 5,
     }
 }
 
@@ -134,6 +138,9 @@ struct Socket {
     /// Bytes in order that the owner has not taken. `dropped` counts those nobody will.
     ready: std.bytes.Bytes
     dropped: u64 = 0
+    /// How much of `ready` the owner left there at the last `flush`. Only that closes the window: what a
+    /// batch brought in is about to be taken.
+    unread: u64 = 0
     early: Window<std.bytes.Bytes>
     early_bytes: u64 = 0
     advertised: u64 = 0
@@ -180,7 +187,7 @@ struct Socket {
 }
 
 @inline
-fn Socket.over(s: Socket) -> bool { s.state is .Failed | .Gone }
+fn Socket.over(s: Socket) -> bool { s.state is .Failed | .Abandoned | .Gone }
 
 /// The largest datagram to try towards an address.
 fn Shared.size_limit(c: Shared, to: std.sys.SocketAddr) -> u16 {
@@ -248,7 +255,7 @@ fn Socket.fail(mut s: Socket, mut c: Shared, kind: std.sys.IoKind, mut out: Outp
         s.become(mut c, .Failed)
         out.events.push(.Failed { socket: s.id, fault: btorrent.Fault.system(std.sys.io(kind, "")) })
     } else {
-        s.become(mut c, .Gone)
+        s.become(mut c, .Abandoned)
     }
     s.mark(mut c)
 }
@@ -265,7 +272,7 @@ fn Socket.patience(s: Socket, c: Shared) -> u64 {
 /// What the peer may still send ahead of the owner.
 @inline
 fn Socket.room(s: Socket, c: Shared) -> u64 {
-    let used = s.ready.len() + s.dropped + s.early_bytes
+    let used = s.unread + s.dropped + s.early_bytes
     if used >= c.options.receive_window { 0 } else { c.options.receive_window - used }
 }
 
@@ -448,7 +455,7 @@ fn Socket.send(mut s: Socket, mut c: Shared, ack: bool, fin: bool, now: u64, mut
     } else if fin {
         let _ = s.sent.insert(s.seq, p)
     }
-    s.unsent > s.held && !s.window_full
+    s.unsent > s.held
 }
 
 /// Sends a FIN once everything before it is out.
@@ -653,7 +660,7 @@ fn Socket.adjust(mut s: Socket, mut c: Shared, bytes: i64, delay: u32, out: i64)
 fn Socket.take(mut s: Socket, mut c: Shared, h: Header, payload: [u8], mut out: Output) -> bool {
     if !(h.kind is .Data) { return false }
     if s.end_known && s.ack == s.end { return true }
-    let used = s.ready.len() + s.dropped + s.early_bytes
+    let used = s.unread + s.dropped + s.early_bytes
     if used >= c.options.receive_window { return false }
     let fits = used + payload.len() <= c.options.receive_window
     if h.seq == plus(s.ack, 1) {
@@ -667,6 +674,7 @@ fn Socket.take(mut s: Socket, mut c: Shared, h: Header, payload: [u8], mut out: 
             b.clear()
             if c.spare.len() < 64 { c.spare.push(move b) }
         }
+        if s.owned { s.mark(mut c) }
         if s.owned && !s.readable_told && s.ready.len() > 0 {
             s.readable_told = true
             out.events.push(.Readable { socket: s.id })
@@ -831,7 +839,7 @@ fn Socket.receive(mut s: Socket, mut c: Shared, h: Header, b: [u8], random: u16,
             }
             if !s.take(mut c, h, payload, mut out) { s.settle(mut c) }
         },
-        .Failed | .Gone => (),
+        .Failed | .Abandoned | .Gone => (),
     }
     s.release()
     true
@@ -869,11 +877,11 @@ fn Socket.converse(mut s: Socket, mut c: Shared, h: Header, payload: [u8], sampl
     s.tell_end(mut out)
 }
 
-/// How many bytes `send` takes now.
+/// How many bytes `send` takes now: enough to stay ahead of the acks. What the peer has already acked
+/// after a missing packet does not count, or one loss would stop the stream.
 fn Socket.space(s: Socket, c: Shared) -> u64 {
-    let window = std.num.max(0, std.num.min(s.window >> 16, s.peer_window)).to_u64()
-    let most = std.num.min(window + 128 * 1024, c.options.send_buffer)
-    if s.stream.held >= most { 0 } else { most - s.stream.held }
+    if s.unsent >= MAX_UNSENT || s.stream.held >= c.options.send_buffer { return 0 }
+    std.num.min(MAX_UNSENT - s.unsent, c.options.send_buffer - s.stream.held)
 }
 
 @inline

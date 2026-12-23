@@ -1,0 +1,245 @@
+/// Replays what one of two real libtorrent 2.1.2 sockets was given and expects the packets it sent, bit for
+/// bit. `docs/utp.md` says how the traces were recorded.
+namespace btorrent.utp
+
+priv struct Replay {
+    sockets: Sockets
+    out: Output
+    peer: std.sys.SocketAddr
+    now: u64
+    id: Option<Id>
+    /// Bytes to send, and where the next one is in the stream.
+    left: u64
+    at: u64
+    /// The next packet of `out` to compare.
+    run: u64
+    packet: u64
+}
+
+priv fn stream_part(at: u64, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in at..at + n { v.push(((i * 7 + i / 251) % 256).to_u8()) }
+    v
+}
+
+priv fn Replay.feed(mut r: Replay) {
+    if r.id is .Some(id) && r.left > 0 {
+        let took = r.sockets.send(id, stream_part(r.at, r.left), r.now, mut r.out)
+        r.at += took
+        r.left -= took
+    }
+}
+
+priv fn Replay.own(mut r: Replay) {
+    let events = std.mem.replace(mut r.out.events, [])
+    for e in events {
+        match e {
+            .Incoming { socket, .. } => { r.id = .Some(socket) },
+            .Readable { socket } => {
+                let part = std.bytes.Bytes.new()
+                let _ = r.sockets.receive(socket, mut part)
+            },
+            .Writable { .. } => r.feed(),
+            _ => (),
+        }
+    }
+    r.sockets.flush(r.now, mut r.out)
+}
+
+/// The next packet that was sent, as the trace writes it.
+priv fn Replay.next(mut r: Replay) -> Option<str> {
+    if r.run >= r.out.packets.runs.len() { return .None }
+    let run = r.out.packets.runs[r.run]
+    let d = r.out.packets.datagram(run, r.packet)
+    r.packet += 1
+    if r.packet == run.count() {
+        r.packet = 0
+        r.run += 1
+    }
+    let at = HEADER
+    let extension = d[1]
+    let head: Vec<u8> = []
+    for x in d[0..HEADER] { head.push(x) }
+    while extension != 0 {
+        let end = at + 2 + d[at + 1].to_u64()
+        let stop = end
+        // libtorrent does not fill a selective ack up to four bytes, as BEP 29 asks.
+        while extension == SACK && stop > at + 3 && d[stop - 1] == 0 { stop -= 1 }
+        head.push(d[at])
+        head.push((stop - at - 2).to_u8())
+        for x in d[at + 2..stop] { head.push(x) }
+        extension = d[at]
+        at = end
+    }
+    let head = std.enc.hex_str(head)
+    let size = d.len() - at
+    let probe = if run.probe { 1 } else { 0u64 }
+    .Some("$head $size $probe")
+}
+
+/// Whether two packets are the same. Ours may ack more: libtorrent's selective ack stops too early when
+/// there is a gap before the first packet it covers.
+priv fn same_packet(got: str, want: str) -> bool {
+    if got == want { return true }
+    let g = std.text.split(got, " ")
+    let w = std.text.split(want, " ")
+    if g.len() != 3 || w.len() != 3 || g[1] != w[1] || g[2] != w[2] || w[0].len < 46 || g[0].len <= w[0].len { return false }
+    // 20 bytes of header, then the next extension, the length and the bits.
+    g[0][0..42] == w[0][0..42] && g[0][44..w[0].len] == w[0][44..]
+}
+
+priv fn setting(mut s: btorrent.Settings, name: str, value: i64) {
+    if name == "utp_target_delay" { s.utp_target_delay = value }
+    if name == "utp_gain_factor" { s.utp_gain_factor = value }
+    if name == "utp_loss_multiplier" { s.utp_loss_multiplier = value }
+    if name == "utp_cwnd_reduce_timer" { s.utp_cwnd_reduce_timer = value }
+    if name == "utp_min_timeout" { s.utp_min_timeout = value }
+    if name == "utp_syn_resends" { s.utp_syn_resends = value }
+    if name == "utp_connect_timeout" { s.utp_connect_timeout = value }
+    if name == "utp_num_resends" { s.utp_num_resends = value }
+    if name == "utp_fin_resends" { s.utp_fin_resends = value }
+}
+
+/// Answers the first difference, or nothing.
+priv fn replay(trace: str, first: bool, keep_defaults: bool) -> str fails { std.Malformed, std.Overflow } {
+    let settings = btorrent.Settings {}
+    let r = Replay { sockets: Sockets.new(Options {}, [if first { 1u8 } else { 2 }; 16]), out: Output.new(), peer: std.sys.SocketAddr.localhost(if first { 2000 } else { 1000 }), now: 0, id: .None, left: 0, at: 0, run: 0, packet: 0 }
+    let line: u64 = 0
+    for l in std.text.split(trace, "\n") {
+        line += 1
+        if l.len == 0 { continue }
+        let w = std.text.split(l, " ")
+        let what = w[0]
+        if what == "s" && !keep_defaults {
+            setting(mut settings, w[1], std.num.parse_i64(w[2])?)
+            r.sockets.set_options(Options.of(settings))
+        }
+        if what == "t" || what == "n" {
+            if r.next() is .Some(more) { return "line $line, at ${r.now}: also sent $more" }
+            r.out.packets.clear()
+            r.run = 0
+            r.packet = 0
+        }
+        if what == "t" { r.now = std.num.parse_u64(w[1])? }
+        if what == "c" { r.id = .Some(r.sockets.connect(r.peer, r.now, mut r.out)) }
+        if what == "w" {
+            r.left += std.num.parse_u64(w[1])?
+            r.feed()
+            r.own()
+        }
+        if what == "x" {
+            if r.id is .Some(id) { r.sockets.close(id, std.num.parse_u64(w[1])?.to_u16(), r.now, mut r.out) }
+            r.own()
+        }
+        if what == "i" {
+            let b: Vec<u8> = std.enc.hex_decode_vec(w[1])?
+            let payload = stream_part(std.num.parse_u64(w[3])?, std.num.parse_u64(w[2])?)
+            for x in payload { b.push(x) }
+            let _ = r.sockets.packet(r.peer, b, r.now, mut r.out)
+        }
+        // A packet that was damaged on the way.
+        if what == "r" { let _ = r.sockets.packet(r.peer, std.enc.hex_decode_vec(w[1])?, r.now, mut r.out) }
+        if what == "g" {
+            for i in 0u64..6 {
+                let c = r.sockets.shared.counts[STATES + i]
+                if w[i + 1] != "$c" { return "line $line, at ${r.now}: $c sockets in state $i, not ${w[i + 1]}" }
+            }
+        }
+        if what == "f" { r.own() }
+        if what == "k" {
+            r.sockets.tick(r.now, mut r.out)
+            r.own()
+        }
+        if what == "o" {
+            let head = w[1]
+            let size = w[2]
+            let probe = w[4]
+            let want = "$head $size $probe"
+            let got = r.next() ?? "nothing"
+            if !same_packet(got, want) { return "line $line, at ${r.now}: sent $got\n                          not $want" }
+        }
+        if what == "n" {
+            let mine = btorrent.Counters.new()
+            r.sockets.count(mut mine)
+            let metrics = btorrent.Metric.all()
+            let seen: u64 = 0
+            for i in 0..metrics.len() {
+                for entry in w {
+                    if entry.starts_with("=") || !metrics[i].name.starts_with("utp.") { continue }
+                    let p = std.text.split("utp.$entry", "=")
+                    if p[0] != metrics[i].name { continue }
+                    seen += 1
+                    if p[1] != "${mine.all()[i]}" { return "${p[0]} is ${mine.all()[i]}, not ${p[1]}" }
+                }
+            }
+            if seen != 18 { return "$seen counters" }
+        }
+    }
+    ""
+}
+
+priv fn load(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.from_utf8(std.sys.Fs.read("utp/traces/$name.txt")?)?
+}
+
+priv fn expect_same(names: [str]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for name in names {
+        let bad = replay(load(name)?, name.ends_with(".a"), false)?
+        if bad != "" { let _ = dbg("$name: $bad") }
+        assert bad == ""
+    }
+}
+
+/// The trace replays with its settings and not without them, so it depends on them.
+priv fn expect_setting(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    expect_same([name.clone()])?
+    assert replay(load(name)?, true, true)? != ""
+}
+
+test "packets get lost as they do for libtorrent" {
+    provide { std.sys.Host } { expect_same(["loss.a", "loss.b", "loss_back.a", "resends.a", "resends.b"])? }
+}
+
+test "packets come late as they do for libtorrent" {
+    provide { std.sys.Host } { expect_same(["late.a", "late.b"])? }
+}
+
+test "the packet size is searched as libtorrent does" {
+    provide { std.sys.Host } { expect_same(["mtu.a", "mtu.b", "hole.a"])? }
+}
+
+test "a slow link fills up as it does for libtorrent" {
+    provide { std.sys.Host } { expect_same(["slow.a", "slow.b"])? }
+}
+
+test "utp_target_delay does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("target.a")? }
+}
+
+test "utp_gain_factor does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("gain.a")? }
+}
+
+test "utp_loss_multiplier does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("multiplier.a")? }
+}
+
+test "utp_cwnd_reduce_timer does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("cut.a")? }
+}
+
+test "utp_min_timeout does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("min_timeout.a")? }
+}
+
+test "utp_num_resends does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("resends.a")? }
+}
+
+test "utp_fin_resends does what it does in libtorrent" {
+    provide { std.sys.Host } { expect_setting("fin.a")? }
+}
+
+test "damaged packets are taken or left as libtorrent does, and counted" {
+    provide { std.sys.Host } { expect_same(["damage.a", "damage.b"])? }
+}
