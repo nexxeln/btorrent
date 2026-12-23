@@ -1,0 +1,202 @@
+/// libtorrent's transfer matrix, from `test_transfer_no_files.cpp` and `test_transfer_partial_valid_files.cpp`:
+/// every kind of torrent is downloaded, whole or spoiled, in one go or over a restart.
+namespace btorrent.harness
+
+@derive(Copy)
+priv enum Sizes { Normal, Small, Large, Odd }
+
+@derive(Copy)
+priv enum Kind { Hybrid, V2, V1, HybridNoV1 }
+
+@derive(Copy)
+priv struct Case { sizes: Sizes, kind: Kind, corrupt: bool = false, magnet: bool = false, several: bool = false, restart: bool = false, half: bool = false }
+
+priv fn Case.name(c: Case) -> str {
+    let sizes = match c.sizes { .Normal => "normal", .Small => "small", .Large => "large", .Odd => "odd" }
+    let kind = match c.kind { .Hybrid => "hybrid", .V2 => "v2", .V1 => "v1", .HybridNoV1 => "hybrid without v1" }
+    "$sizes pieces, $kind, ${if c.corrupt { "corrupt" } else { "valid" }}, ${if c.magnet { "magnet" } else { "torrent" }}, ${if c.several { "three files" } else { "one file" }}, ${if c.restart { "restarted" } else { "in one go" }}"
+}
+
+/// The torrent `create_test_torrent` makes: ten pieces for each file and 1234 bytes.
+priv fn Case.pair(c: Case) -> Pair {
+    let piece: u32 = match c.sizes { .Normal => 32768, .Small => 16384, .Large => 65536, .Odd => 32768 + 123 }
+    let files: Vec<(u64, bool)> = []
+    let left = (if c.several { 3u64 } else { 1u64 }) * piece.to_u64() * 10 + 1234
+    if c.several {
+        let each = left / 3 + 10
+        for _ in 0..3 {
+            let size = std.num.min(each, left)
+            files.push((size, false))
+            left -= size
+        }
+    } else { files.push((left, false)) }
+    let format: btorrent.TorrentFormat = match c.kind { .V1 => .V1, .V2 => .V2, .Hybrid | .HybridNoV1 => .Hybrid }
+    let skip = c.kind is .HybridNoV1
+    Pair { files, piece_length: piece, format, odd: c.sizes is .Odd, bad_v1: skip, skip_v1: skip, magnet: c.magnet, alone: !c.several }
+}
+
+/// How many pieces libtorrent counts on. A v1 torrent has no padding between its files.
+priv fn Case.pieces(c: Case) -> u64 { if !c.several { 11 } else if c.kind is .V1 { 31 } else { 33 } }
+
+/// One bit too many, which resume data may have.
+priv fn longer(mut b: btorrent.Bitfield) { if b.len() > 0 { b.resize(b.len() + 1, false) } }
+
+/// Spoils what lies behind a place in the torrent.
+priv fn spoil(dir: str, layout: btorrent.FileLayout, from: u64, zeros: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in layout.files {
+        if f.pad || f.offset + f.size <= from { continue }
+        let path = std.path.join(dir, f.path)
+        let b = std.sys.Fs.read(path)?
+        for i in from.saturating_sub(f.offset)..b.len() { b[i] = if zeros { 0 } else { b[i] ^ 0x5a } }
+        std.sys.Fs.write(path, b)?
+    }
+}
+
+/// Runs a case in a folder of its own and says what is wrong.
+priv fn Case.run(c: Case, dir: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let (full, empty) = ("$dir/full", "$dir/empty")
+    let p = c.pair()
+    let made = craft(full, p)?
+    let half = (made.layout.pieces() / 2).to_u64() * made.layout.piece_length.to_u64()
+    if c.half {
+        let _ = craft(empty, p)?
+        spoil(empty, made.layout, half, true)?
+    }
+    let config = p.config()
+    // Without this the second connection after a restart can be turned away, as libtorrent notes too.
+    config.settings.allow_multiple_connections_per_ip = c.restart
+    let (seed, lanes) = btorrent.start(move config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let give = made.add.clone()
+        give.have_pieces = .Some(btorrent.Bitfield.full(made.layout.pieces().to_u64()))
+        give.flags.disable_v1_hashes = p.skip_v1
+        let source = seed.add(move give)?.torrent
+        while seed.listen_port() == 0 || seed.status(source)?.state is .CheckingFiles | .CheckingResumeData { let _ = seed.wait_alerts(1_000_000)? }
+        // libtorrent's seed sends good data for a quarter of the pieces.
+        if c.corrupt { spoil(full, made.layout, (if c.half { half } else { 0 }) + (made.layout.pieces() / 4).to_u64() * made.layout.piece_length.to_u64(), false)? }
+        // A restart has to fit in before the download is over.
+        if c.restart { seed.set_limits(source, 0, made.layout.total * 4)? }
+        c.fetch(mut seed, made, empty)?
+    }
+}
+
+priv fn Case.fetch(c: Case, mut seed: btorrent.Session, made: Crafted, to: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let (s, lanes) = btorrent.start(c.pair().config())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let want = if c.magnet { btorrent.AddTorrent { info_hash: made.add.info_hash, save_path: to.clone() } } else { made.add.clone() }
+        want.save_path = to.clone()
+        want.flags = btorrent.TorrentFlags { paused: false, auto_managed: false, disable_v1_hashes: c.kind is .HybridNoV1 }
+        want.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+        let peers = want.peers.clone()
+        let t = s.add(move want)?.torrent
+        let wrong: Vec<str> = []
+        let passed = btorrent.Bitfield.new(made.layout.pieces().to_u64())
+        let (asked, restarted, failed, banned, over) = (false, false, false, false, false)
+        let story: Vec<str> = []
+        let saved: Vec<u8> = []
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while !over && std.sys.Clock.now() < end {
+            for a in seed.wait_alerts(500_000)? { if story.len() < 60 { if a.alert is .PeerDisconnected { error, .. } { story.push("seed left: ${error.message}") } else if !(a.alert is .BlockUploaded { .. } | .Stats { .. } | .PieceFinished { .. }) { story.push("seed ${a.alert.name()}") } } }
+            for a in s.wait_alerts(500_000)? {
+                if !(a.alert is .PieceFinished { .. } | .BlockFinished { .. } | .BlockDownloading { .. } | .PickerLog { .. } | .Stats { .. }) && story.len() < 60 { story.push(if a.alert is .PeerDisconnected { error, .. } { "left: ${error.message}" } else { a.alert.name() }) }
+                match a.alert {
+                    .PieceFinished { piece, .. } => passed.insert(piece.to_u64()),
+                    .HashFailed { .. } => { failed = true },
+                    .PeerError { error, .. } => { failed = true; if !c.corrupt && !c.restart && !c.half { wrong.push("peer error: ${error.message}") } },
+                    .PeerBan { .. } => { banned = true },
+                    .TorrentError { error, .. } => { wrong.push(error.message.clone()); over = true },
+                    .SaveResumeData { data, .. } => {
+                        saved = data.clone()
+                        s.remove(t, false)?
+                    },
+                    .TorrentRemoved { .. } => {
+                        let again = btorrent.AddTorrent.from_resume_data(saved)?
+                        if again.have_pieces is .Some(b) {
+                            let more = b.clone()
+                            longer(mut more)
+                            again.have_pieces = .Some(move more)
+                        }
+                        if again.verified_pieces is .Some(b) {
+                            let more = b.clone()
+                            longer(mut more)
+                            again.verified_pieces = .Some(move more)
+                        }
+                        for i in 0..again.trees.len() {
+                            longer(mut again.trees[i].mask)
+                            longer(mut again.trees[i].verified)
+                        }
+                        again.peers = peers.clone()
+                        t = s.add(move again)?.torrent
+                        restarted = true
+                    },
+                    _ => {},
+                }
+            }
+            let Ok(now) = (try s.status(t)) else { continue }
+            if c.restart && !asked && now.num_pieces >= 7 {
+                asked = true
+                s.save_resume_data(t, .Always, true)?
+            }
+            // The hashes of a magnet link's files can come after the last piece.
+            if ((now.state is .Seeding && (try s.metainfo(t)).is_ok()) || banned) && !(asked && !restarted) { over = true }
+        }
+        let now = s.status(t)?
+        if !over { wrong.push("did not end, ${now.state} with ${now.num_pieces} pieces, after ${std.text.join(story, " ")}") }
+        if made.layout.pieces().to_u64() != c.pieces() { wrong.push("${made.layout.pieces()} pieces") }
+        if c.corrupt {
+            if now.state is .Seeding || passed.is_full() { wrong.push("took corrupt data") }
+            return wrong
+        }
+        if !(now.state is .Seeding) { wrong.push("is ${now.state}") }
+        if !passed.is_full() { wrong.push("told of ${passed.count()} pieces") }
+        if c.restart && !restarted { wrong.push("was over before the restart") }
+        if failed && !c.restart && !c.half { wrong.push("a piece failed") }
+        if (s.metainfo(t) ?? []) != made.torrent { wrong.push("the torrent files differ") }
+        wrong
+    }
+}
+
+/// Runs the 16 cases of one kind of torrent. The last of the 13 kinds has odd pieces, which only v1 allows.
+priv fn sixteen(dir: str, which: u64, half: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    let out: Vec<str> = []
+    let sizes = [Sizes.Normal, .Small, .Large, .Odd][which / 4]
+    let kind = if which == 12 { Kind.V1 } else { [Kind.Hybrid, .V2, .V1, .HybridNoV1][which % 4] }
+    for n in 0u32..16 {
+        let c = Case { sizes, kind, corrupt: n & 8 != 0, magnet: n & 4 != 0, several: n & 2 != 0, restart: n & 1 != 0, half }
+        let wrong: Vec<str> = []
+        try { wrong = c.run("$dir/$which-$n")? } catch {
+            btorrent.Error { message, .. } => wrong.push(message.clone()),
+            btorrent.Fault { message, .. } => wrong.push(message.clone()),
+            std.sys.IoError { path, .. } => wrong.push("failed on $path"),
+        }
+        for w in wrong { out.push("${c.name()}: $w") }
+    }
+    out
+}
+
+/// Runs the matrix, each kind of torrent in a task of its own. `half` starts with the first half on disk.
+priv fn matrix(half: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-matrix")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base = dir.path().clone()
+    let out: Vec<str> = []
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+        for n in 0u64..13 { all.push_linear(fork { sixteen(base, n, half) }) }
+        for t in move all { for w in t.join_ok() { out.push(w.clone()) } }
+    }
+    for w in out { let _ = std.dbg(w.clone(), 0) }
+    out
+}
+
+test "every kind of torrent downloads" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert matrix(false)? == [] } }
+test "every kind of torrent downloads when half of it is on the disk" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert matrix(true)? == [] } }

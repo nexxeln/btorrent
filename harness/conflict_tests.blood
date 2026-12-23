@@ -1,0 +1,115 @@
+/// libtorrent's simulations of a hybrid torrent that was added once for each of its hashes, from
+/// `test_v2.cpp`. The metadata shows that both are one torrent, and stops both.
+namespace btorrent.harness
+
+/// Runs a session that has the hybrid torrent twice, from its v1 hash and from its v2 hash, beside a
+/// seed of it. `step` hears what the session said, until it says that all is done, and
+/// gets what adds a torrent that knows the seed.
+priv fn twice(step: |mut btorrent.Session, Vec<btorrent.Alert>, btorrent.AddTorrent| -> bool) -> bool
+    needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-conflict")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let made = craft(dir.join("full")?, plain())?
+    let (seed, lanes) = btorrent.start(plain().config())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let give = made.add.clone()
+        give.have_pieces = .Some(btorrent.Bitfield.full(made.layout.pieces().to_u64()))
+        let source = seed.add(move give)?.torrent
+        while seed.listen_port() == 0 || seed.status(source)?.state is .CheckingFiles | .CheckingResumeData { let _ = seed.wait_alerts(1_000_000)? }
+        leech(mut seed, made, "${dir.path()}/empty", step)?
+    }
+}
+
+priv fn leech(mut seed: btorrent.Session, made: Crafted, to: str, step: |mut btorrent.Session, Vec<btorrent.Alert>, btorrent.AddTorrent| -> bool) -> bool
+    needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    // libtorrent waits out the minute before a peer is tried again.
+    let c = plain().config()
+    c.settings.min_reconnect_time = 1
+    let (s, lanes) = btorrent.start(move c)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let .Some(hash) = made.add.info_hash else { return false }
+        let (.Some(v1), .Some(v2)) = (hash.v1(), hash.v2()) else { return false }
+        let peer = std.sys.SocketAddr.localhost(seed.listen_port())
+        let bare = btorrent.AddTorrent { save_path: to.clone(), flags: btorrent.TorrentFlags { paused: false, auto_managed: false }, peers: [peer] }
+        for h in [btorrent.InfoHash.V1(v1), .V2(v2)] {
+            let add = bare.clone()
+            add.info_hash = .Some(h)
+            let _ = s.add(move add)?
+        }
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = seed.wait_alerts(1_000_000)?
+            if step(mut s, [a.alert.clone() for a in s.wait_alerts(1_000_000)?], bare) { return true }
+        }
+        false
+    }
+}
+
+test "one of two torrents that are the same can go on without the other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (errors, finished, removed, wrong) = (0u32, 0u32, 0u32, false)
+        let done = twice({ mut s, new, _bare =>
+            for a in new {
+                match a {
+                    .TorrentRemoved { .. } => { removed += 1 },
+                    .TorrentError { torrent, error, .. } => {
+                        errors += 1
+                        wrong = wrong || error != btorrent.Fault.of(.DuplicateTorrent)
+                        if errors == 1 { let _ = try s.remove(torrent, false) } else {
+                            let _ = try s.clear_error(torrent)
+                            let _ = try s.resume(torrent)
+                        }
+                    },
+                    .TorrentFinished { .. } => { finished += 1 },
+                    _ => {},
+                }
+            }
+            if errors == 2 && s.torrents().len() != 1 { wrong = true }
+            finished == 1 && removed == 1
+        })?
+        assert (errors, finished, removed, wrong) == (2, 1, 1, false)
+        assert done
+    }
+}
+
+test "two torrents that are the same can be replaced by the one they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (errors, finished, removed, conflicts, wrong) = (0u32, 0u32, 0u32, 0u32, false)
+        let last: Option<btorrent.TorrentId> = .None
+        let done = twice({ mut s, new, bare =>
+            for a in new {
+                match a {
+                    .TorrentRemoved { .. } => { removed += 1 },
+                    .TorrentError { error, .. } => {
+                        errors += 1
+                        wrong = wrong || error != btorrent.Fault.of(.DuplicateTorrent)
+                    },
+                    .TorrentFinished { torrent } => {
+                        finished += 1
+                        wrong = wrong || last != .Some(torrent)
+                    },
+                    .TorrentConflict { torrent, other, metainfo } => {
+                        conflicts += 1
+                        let _ = try s.remove(torrent, false)
+                        let _ = try s.remove(other, false)
+                        let add = bare.clone()
+                        add.metainfo = .Some(metainfo.get().clone())
+                        if (try s.add(move add)) is .Ok(x) { last = .Some(x.torrent) } else { wrong = true }
+                    },
+                    _ => {},
+                }
+            }
+            finished == 1 && removed == 2
+        })?
+        assert (errors, finished, removed, conflicts) == (2, 1, 2, 1) && !wrong
+        assert done
+    }
+}
