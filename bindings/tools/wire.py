@@ -133,6 +133,8 @@ def put(kind, value, pad, depth=0):
         return f"{p}put_address(mut w, {value})\n"
     if head == "std.sys.IpAddr":
         return f"{p}w.text(std.bytes.of_str({value}.text()))\n"
+    if head.startswith("std.Box<"):
+        return put(head[8:-1], value + ".get()", pad, depth)
     return f"{p}put_{snake(head)}(mut w, {value})\n"
 
 

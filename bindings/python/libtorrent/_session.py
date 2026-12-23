@@ -1239,7 +1239,7 @@ class session:
         self._ask("post_stats")
 
     def post_dht_stats(self):
-        _unbuilt("post the DHT's state")
+        self._ask("post_dht_stats")
 
     def is_listening(self):
         return self._ask("listen_port") != 0
@@ -1270,13 +1270,12 @@ class session:
         return self._core.filter._copy()
 
     def is_dht_running(self):
-        return self._ask("dht_nodes") > 0
+        return bool(self._ask("is_dht_running"))
 
     def add_dht_node(self, node, /):
         if not isinstance(node, tuple):
             refuse(node, "tuple")
-        string(node[0]), i32(node[1])
-        _unbuilt("add a DHT node")
+        self._ask("add_dht_node", string(node[0]), i32(node[1]) & 0xFFFF)
 
     def get_dht_settings(self):
         d = object.__new__(dht_settings)
@@ -1290,20 +1289,15 @@ class session:
         self.apply_settings({"dht_" + k: getattr(settings, k) for k in _DHT_SETTINGS})
 
     def dht_get_immutable_item(self, target, /):
-        instance(sha1_hash)(target)
-        _unbuilt("look up an item in the DHT")
+        self._ask("dht_get_item", instance(sha1_hash)(target).to_bytes())
 
     def dht_get_mutable_item(self, key, salt, /):
         if len(raw(key)) != 32:
             raise ValueError("key has wrong size, should be 32")
-        raw(salt)
-        _unbuilt("look up an item in the DHT")
+        self._ask("dht_get_signed_item", raw(key), raw(salt))
 
     def dht_put_immutable_item(self, data, /):
-        import hashlib
-
-        hashlib.sha1(_values._entry(data, 3))
-        _unbuilt("store an item in the DHT")
+        return sha1_hash(self._ask("dht_put_item", _values._entry(data, 3)))
 
     def dht_put_mutable_item(self, private_key, public_key, data, salt, /):
         if len(raw(private_key)) != 64:
@@ -1314,20 +1308,16 @@ class session:
         _unbuilt("store an item in the DHT")
 
     def dht_get_peers(self, info_hash, /):
-        instance(sha1_hash)(info_hash)
-        _unbuilt("look up peers in the DHT")
+        self._ask("dht_get_peers", instance(sha1_hash)(info_hash).to_bytes())
 
     def dht_announce(self, info_hash, port=0, flags=0):
-        instance(sha1_hash)(info_hash), i32(port), i32(flags)
-        _unbuilt("announce to the DHT")
+        self._ask("dht_announce", instance(sha1_hash)(info_hash).to_bytes(), i32(port) & 0xFFFF, i32(flags) & 0xFF)
 
     def dht_live_nodes(self, node, /):
-        instance(sha1_hash)(node)
-        _unbuilt("list the DHT's nodes")
+        self._ask("dht_live_nodes", instance(sha1_hash)(node).to_bytes())
 
     def dht_sample_infohashes(self, endpoint, target, /):
-        _values.endpoint(endpoint), instance(sha1_hash)(target)
-        _unbuilt("sample info-hashes from the DHT")
+        self._ask("dht_sample_infohashes", list(_values.endpoint(endpoint)), instance(sha1_hash)(target).to_bytes())
 
     def add_port_mapping(self, protocol, external, local, /):
         _values.member("portmap_protocol")(protocol), i32(external), i32(local)
@@ -1457,6 +1447,12 @@ def _socket(a):
 
 def _digest(name):
     return lambda a: sha1_hash(getattr(a._f, name))
+
+
+def _info_from(wire):
+    ti = object.__new__(torrent_info)
+    ti._from(wire)
+    return ti
 
 
 def _of(a, i):
@@ -1595,7 +1591,7 @@ _READ = {
     "stats_alert": {"interval": _plain("interval"), "transferred": _plain("transferred")},
     "storage_moved_alert": {"old_path": _said("old"), "storage_path": _said("path")},
     "storage_moved_failed_alert": {"error": _fault(), "file_path": _said("path"), "op": _op}, "torrent_checked_alert": {},
-    "torrent_conflict_alert": {"conflicting_torrent": lambda a: _of(a, a._f.other), "metadata": lambda a: a.handle.torrent_file()},
+    "torrent_conflict_alert": {"conflicting_torrent": lambda a: _of(a, a._f.other), "metadata": lambda a: _info_from(a._f.metainfo)},
     "torrent_delete_failed_alert": dict(_hashes, error=_fault()), "torrent_deleted_alert": _hashes, "torrent_removed_alert": _hashes,
     "torrent_error_alert": {"error": _fault()}, "torrent_finished_alert": {}, "torrent_log_alert": {"log_message": _said("message")},
     "torrent_need_cert_alert": {}, "torrent_paused_alert": {}, "torrent_resumed_alert": {},

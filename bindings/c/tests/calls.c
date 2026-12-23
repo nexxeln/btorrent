@@ -20,8 +20,16 @@ static int num_lines = 0;
 
 static int by_words(void const* a, void const* b) { return strcmp((char const*)a, (char const*)b); }
 
+/* The torrents, in the order they were added. */
+static int torrents[3] = {-2, -2, -2};
+
+static char const* which(int t)
+{
+	return t < 0 ? "none" : t == torrents[0] ? "seed" : t == torrents[1] ? "magnet" : t == torrents[2] ? "hash" : "other";
+}
+
 /* Alerts come in an order that depends on timing, so each kind is kept once and they are printed sorted. */
-static void collect(struct libtorrent_session* s, int known)
+static void collect(struct libtorrent_session* s)
 {
 	struct libtorrent_alert const* alerts[400];
 	int n = 400;
@@ -36,8 +44,10 @@ static void collect(struct libtorrent_session* s, int known)
 		int64_t const* counters = alert_stats_counters(alerts[i], &count);
 		alert_message(alerts[i], msg, sizeof(msg));
 		if (alert_type(alerts[i]) == ALERT_LISTEN_SUCCEEDED) strcpy(msg, "(has a port)");
+		/* libtorrent looks the hash up when it is asked for the message, and has only dashes once the torrent is gone. */
+		if (alert_type(alerts[i]) == ALERT_CACHE_FLUSHED && strcmp(msg, "------") == 0) strcpy(msg, "616263");
 		snprintf(line, sizeof(line), "%d category %u torrent %s stats %s %d time %d: %s", alert_type(alerts[i])
-			, alert_category(alerts[i]), t < 0 ? "none" : t == known ? "known" : "other"
+			, alert_category(alerts[i]), which(t)
 			, counters ? "some" : "none", count, alert_timestamp(alerts[i]) > 0, msg);
 		int j = 0;
 		while (j < num_lines && strcmp(lines[j], line) != 0) ++j;
@@ -98,7 +108,7 @@ static int wait_for(struct libtorrent_session* s, int t, enum state_t state)
 	struct torrent_status st;
 	for (int i = 0; i < 1000; ++i)
 	{
-		collect(s, t);
+		collect(s);
 		if (torrent_get_status(t, &st, sizeof(st)) == 0 && st.state == state) return 1;
 		usleep(10000);
 	}
@@ -154,6 +164,7 @@ int main(void)
 	fclose(f);
 
 	int const seed = session_add_torrent(s, TOR_FILENAME, "hello.torrent", TOR_SAVE_PATH, ".", TOR_FLAGS, 0, TAG_END);
+	torrents[0] = seed;
 	printf("file %d\n", seed >= 0);
 	printf("again %d\n", session_add_torrent(s, TOR_TORRENT_SIZE, hello_size, TOR_TORRENT, hello, TOR_SAVE_PATH, ".", TOR_FLAGS, 0, TAG_END) == seed);
 	printf("as an error %d\n", session_add_torrent(s, TOR_TORRENT, hello, TOR_TORRENT_SIZE, hello_size, TOR_SAVE_PATH, ".", TOR_FLAGS, TF_DUPLICATE_IS_ERROR, TAG_END));
@@ -163,12 +174,14 @@ int main(void)
 	int const magnet = session_add_torrent(s,
 		TOR_MAGNETLINK, "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=wanted",
 		TOR_SAVE_PATH, "magnet", TOR_FLAGS, TF_PAUSED, TOR_STORAGE_MODE, SM_ALLOCATE, TOR_USER_DATA, &f, TAG_END);
+	torrents[1] = magnet;
 	printf("magnet %d %d\n", magnet >= 0, magnet != seed);
 	wait_for(s, magnet, downloading_metadata);
 	print_status("magnet", magnet);
 
 	int const hash = session_add_torrent(s, TOR_INFOHASH, "abcdefghijklmnopqrst", TOR_NAME, "named", TOR_SAVE_PATH, "hash",
 		TOR_FLAGS, TF_PAUSED | TF_SEQUENTIAL_DOWNLOAD, TOR_TRACKER_URL, "http://127.0.0.1:1/announce", TAG_END);
+	torrents[2] = hash;
 	printf("hash %d\n", hash >= 0 && hash != magnet && hash != seed);
 
 	int const all[] = {TSET_UPLOAD_RATE_LIMIT, TSET_DOWNLOAD_RATE_LIMIT, TSET_MAX_UPLOAD_SLOTS, TSET_MAX_CONNECTIONS, TSET_FLAGS, TSET_FLAGS_MASK, 0x500};
@@ -186,7 +199,7 @@ int main(void)
 	struct torrent_status st;
 	printf("wrong size %d\n", torrent_get_status(seed, &st, sizeof(st) - 1));
 	print_status("nothing", -1);
-	collect(s, seed);
+	collect(s);
 	print_alerts("so far");
 
 	/* Alerts with little room and with none. */
@@ -204,7 +217,7 @@ int main(void)
 	for (int i = 0; i < 500 && access("hello.txt", F_OK) == 0; ++i) usleep(10000);
 	printf("file is there %d\n", access("hello.txt", F_OK) == 0);
 	usleep(300000);
-	collect(s, magnet);
+	collect(s);
 	print_alerts("after removing");
 	print_status("magnet", magnet);
 

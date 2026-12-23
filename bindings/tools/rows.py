@@ -8,6 +8,9 @@ every question of tests/probes.py about it as libtorrent's does, or when a passi
 differ.txt does not list it. A name that
 libtorrent 2.1.2's module does not have is verified when replaced.txt names its successor and that is
 verified. A name that exists here without such a proof is built.
+
+A function of the C interface is verified when tests/calls.c calls it, whose output is compared with what
+it prints on libtorrent's library.
 """
 
 import collections
@@ -22,6 +25,7 @@ ROWS = os.path.join(ROOT, "parity", "rows", "bindings.tsv")
 TESTS = os.path.join(ROOT, "bindings", "python", "tests")
 RAN = "bindings/c/python_tests.blood: libtorrent's own Python tests pass on the module"
 ANSWERED = "bindings/c/python_tests.blood: the Python module answers as libtorrent's does"
+PRINTED = "bindings/c/c_tests.blood: a C program prints the same as on libtorrent"
 WHAT = "Python name"
 
 
@@ -87,6 +91,11 @@ def main():
         wrong.append("%s is not in the module and not in replaced.txt" % name)
         return "missing", "-", WHAT
 
+    with open(os.path.join(ROOT, "bindings", "c", "include", "libtorrent.h")) as f:
+        declared = set(re.findall(r"^(?:LIBTORRENT_C_DECL|static inline) .*?(\w+)\(", f.read(), re.M))
+    with open(os.path.join(ROOT, "bindings", "c", "tests", "calls.c")) as f:
+        called = set(re.findall(r"(\w+)\(", f.read()))
+
     count = collections.Counter()
     left = []
     with open(ROWS) as f:
@@ -100,6 +109,12 @@ def main():
                 row[1], row[4], row[5] = judge(row[0][len("python.") :])
                 if row[1] == "built":
                     left.append(row[0][len("python.") :])
+            elif row[0].startswith("c."):
+                name = row[0][len("c.") :]
+                if name in declared:
+                    row[1], row[4] = ("verified", PRINTED) if name in called else ("built", "-")
+                else:
+                    row[5] = "a word from a comment in the header, which has no such function"
             count[row[1]] += 1
             out.append("\t".join(row) + "\n")
     if wrong:

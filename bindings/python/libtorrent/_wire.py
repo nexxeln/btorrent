@@ -139,7 +139,7 @@ ALERTS = {
     96: ("Socks5", [["address", "std.sys.SocketAddr"], ["operation", "Operation"], ["error", "Fault"]]),
     97: ("FilePrio", [["torrent", "TorrentId"], ["operation", "Operation"], ["error", "Option<Fault>"]]),
     98: ("OversizedFile", [["torrent", "TorrentId"]]),
-    99: ("TorrentConflict", [["torrent", "TorrentId"], ["other", "TorrentId"]]),
+    99: ("TorrentConflict", [["torrent", "TorrentId"], ["other", "TorrentId"], ["metainfo", "std.Box<Metainfo>"]]),
     100: ("PeerInfo", [["torrent", "TorrentId"], ["peers", "Vec<PeerInfo>"]]),
     101: ("FileProgress", [["torrent", "TorrentId"], ["bytes", "Vec<u64>"]]),
     102: ("PieceInfo", [["torrent", "TorrentId"], ["pieces", "Vec<DownloadingPiece>"]]),
