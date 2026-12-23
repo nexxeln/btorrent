@@ -15,7 +15,7 @@ import traceback
 
 import tell
 
-PARTS = ["trackers", "peers", "sessions", "routers", "dhts", "early", "settings", "i2p", "i2pd", "proxies", "webseeds"]
+PARTS = ["trackers", "peers", "sessions", "routers", "dhts", "early", "settings", "i2p", "i2pd", "proxies", "webseeds", "encryption"]
 
 
 def main(args):
