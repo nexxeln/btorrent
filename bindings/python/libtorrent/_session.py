@@ -997,6 +997,8 @@ class _Core:
         self.given = dict(settings)
         # What each torrent was added with, until its add_torrent_alert is taken.
         self.added = {}
+        # The same for those that were refused, in their order.
+        self.refused = []
         self.filter = ip_filter()
         self.limited = set()
         self.stop = threading.Event()
@@ -1106,7 +1108,11 @@ class session:
         w = _values.params_to_wire(p)
         if p._ti is not None and p._ti._wire is not None:
             w[_values._ADD.index("name")] = b""
-        i = self._ask("add", w)[0]
+        try:
+            i = self._ask("add", w)[0]
+        except RuntimeError:
+            self._core.refused.append(p._copy())
+            raise
         self._core.added[i] = p._copy()
         return self._handle(i)
 
@@ -1320,16 +1326,15 @@ class session:
         self._ask("dht_sample_infohashes", list(_values.endpoint(endpoint)), instance(sha1_hash)(target).to_bytes())
 
     def add_port_mapping(self, protocol, external, local, /):
-        _values.member("portmap_protocol")(protocol), i32(external), i32(local)
-        _unbuilt("map a port")
+        return self._ask("add_port_mapping", int(_values.member("portmap_protocol")(protocol)), i32(external) & 0xFFFF, i32(local) & 0xFFFF)
 
     def delete_port_mapping(self, mapping, /):
-        number(mapping)
-        _unbuilt("remove a port mapping")
+        n = number(mapping)
+        if 0 <= n < 1 << 32:
+            self._ask("delete_port_mapping", n)
 
     def reopen_network_sockets(self, flags, /):
-        _flags(flags)
-        _unbuilt("open the network sockets again")
+        self._ask("reopen_network_sockets", _flags(flags) & 1)
 
     def set_peer_class_filter(self, filter, /):
         self._ask("set_class_filter", instance(ip_filter)(filter)._wire())
@@ -1457,7 +1462,8 @@ def _info_from(wire):
 
 def _of(a, i):
     h = torrent_handle()
-    h._core, h._id = a._core, i
+    if i is not None:
+        h._core, h._id = a._core, i
     return h
 
 
@@ -1695,8 +1701,8 @@ def _alert(core, wire):
     a._what, a._category, a._kept = what, _wire.CATEGORIES.get(wire[0], 0), None
     a._f = _native.Struct(names, [f(x) for f, x in zip(ofs, wire[4:])])
     if what == "add_torrent":
-        a._kept = core.added.pop(a._f.torrent, None)
-        if a._kept is not None:
+        a._kept = core.added.pop(a._f.torrent, None) if a._f.torrent is not None else core.refused.pop(0) if core.refused else None
+        if a._kept is not None and a._f.info_hash is not None:
             a._kept._info_hashes = info_hash_from(a._f.info_hash)
     return a
 
