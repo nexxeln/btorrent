@@ -26,7 +26,7 @@ Reads and writes everything a torrent client keeps in files and links: bencoding
 Torrent files, links, metadata from peers and resume data come from strangers or from a damaged disk. So:
 
 - `TorrentLimits` caps bytes, pieces, nesting, values, folders and renamed files before anything is built from them. The defaults are libtorrent's.
-- Every parser has tests that feed it random and damaged input. The answer must be a value or a `Fault`, never a stop of the program.
+- Every parser has tests that feed it random and damaged input. The answer must be a value or a `Fault`, never a stop of the program. Each of these 12 tests ran with 5,000 seeds, and the one for hash trees with 20,000. That run found a tree that could take an unproven hash for a proven one, which no request of a session could bring about.
 - No name can lead out of the save folder. `..`, separators, bad UTF-8 and names that clash are changed the way libtorrent changes them, because the files on disk have to match.
 - Piece hashes of a v2 file count only when the file's root proves them.
 
@@ -43,6 +43,22 @@ A magnet link brings the roots of the files but not the hashes of their pieces. 
 The format is libtorrent's, so each can go on with what the other saved. What the caller changes in `AddTorrent` after reading resume data wins over what was saved. A path keeps its bytes even when they are not UTF-8, because Linux takes any bytes for a name. `path_text` in `text.blood` writes such a byte into text as a zero byte and the character of its number, and `path_bytes` gives it back.
 
 `unfinished` names the blocks that are written of pieces that are not whole. They count again after a restart when their files are there and long enough, but only as bytes on the disk: the whole piece is read and hashed before anybody gets any of it. See `lane.md`.
+
+## Files the program saved itself
+
+Hashing the info dictionary is about half of what it takes to read a torrent file. A program that reads its own files back at every start knows their hashes, so it can leave that out:
+
+- `AddTorrent.from_known_torrent(bytes, hash, save_path, limits)` and `Metainfo.read_known` take `hash` as given.
+- `AddTorrent.from_known_resume_data(bytes, limits)` takes the hashes that stand in the resume data. Use it too when the resume data holds the info dictionary, or that one is hashed.
+
+`Metainfo.hash_checked` is false afterwards, and the session makes up for it before anything uses the torrent (`session/proof.blood`):
+
+- A disk job hashes the info dictionary when the torrent starts, before it opens a file or meets a peer. One that the queue manages is hashed right away, because the queue has to know its pieces.
+- A paused torrent outside the queue is not hashed until it is resumed. Its files are not looked at either, so `Alert.TorrentChecked` comes only then. Its status shows what its resume data says.
+- When the hash is wrong, the torrent stops with `MismatchingInfoHash`. None of its files is opened, moved or deleted, and `metainfo`, `info_dictionary` and resume data with the metadata fail with the same error.
+- A call that can't wait, such as moving the files of a torrent that never ran, hashes on the spot. So does `Session.add` for an SSL torrent.
+
+A hash of the wrong kind is refused while reading. If only one hash of a hybrid torrent is given, the other is worked out right away.
 
 ## The same as libtorrent
 
@@ -80,7 +96,8 @@ Resume data and session state:
 | Two files with one name, when the resume data has no new name for the second | both keep the name | the second gets its new name again |
 | Tracker addresses that are empty | are kept | are dropped |
 | A torrent that runs while nothing moves | counts as changed every second, so `only_if_modified` always saves it | counts as changed only once there is something new. The seconds it has run are then saved with the next change |
-| What the tracker counted | is saved and never read back | is known again after a restart |
+| What the tracker counted | is saved and never read back | is known again after a restart, and the queue ranks a seed by it |
+| A torrent that `stop_when_ready` stops while there is nothing to check | counts as saved | counts as changed, since it is paused now |
 | The end of an unfinished piece whose last block is short | counts 16 KiB | counts its real size |
 
 New torrents:
@@ -118,6 +135,17 @@ Times are in milliseconds, on a cloud machine with 4 processors (AMD EPYC, SHA i
 | v2, 100,000 files | 99.3 · 46.8 | 82.1 · 68.4 | 13.3 · 4.9 |
 
 **Reading resume data of v2 torrents is no safe win.** A later run on the same machine was two to three times slower for both programs, though little of our processor time was taken away, so the memory was probably slower. Then 100 files of 2,000 pieces took libtorrent 2.0 to 3.0 ms and btorrent 2.1 to 3.6, and 100,000 files 153 to 163 and 166 to 193. A build from before the last change to the hash trees was just as slow. The other cases kept their order, and one file of 200,000 pieces stayed even.
+
+Bringing 1,000 v1 torrents with 79 MB of info dictionaries into a session, whose files are not on the disk. The first number is the time the session's own task spends, the second when every torrent is ready, and the third the processor time of the whole program. Medians of 9 runs:
+
+| Torrents | Hashed while reading | With known hashes |
+|---|---|---|
+| Torrent files, all paused | 208 · 1,090 · 2,207 | 164 · 169 · 164 |
+| Resume data, all paused | 215 · 716 · 1,410 | 169 · 173 · 170 |
+| Torrent files, all running | 202 · 1,080 · 2,253 | 163 · 1,124 · 2,426 |
+| Resume data, all running | 214 · 697 · 1,402 | 173 · 684 · 1,440 |
+
+So the session's task is free about a fifth sooner. Running torrents are not ready sooner, since looking for their files takes most of the time. Paused ones win much more, because nothing looks for their files.
 
 New torrents with pieces of 1 MiB, from files that were in memory already (`make`). The output is the same byte for byte:
 
