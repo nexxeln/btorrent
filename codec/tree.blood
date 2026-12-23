@@ -1,0 +1,649 @@
+/// The hash tree of one file in a v2 torrent.
+namespace btorrent.codec.merkle
+
+/// How a tree keeps its nodes.
+@derive(Copy, Eq, Show)
+priv enum Kept {
+    /// Only the root is known.
+    Root
+    /// `nodes` is the whole tree. Nodes that are not known are zero.
+    Whole
+    /// `nodes` holds the hash of every piece.
+    Pieces
+    /// `nodes` holds the hash of every block.
+    Blocks
+}
+
+/// What is known of a file's hash tree. Every node above the blocks is proven by the root or not
+/// there. The hash of a block may come from data on disk that nothing has proven yet.
+pub struct Tree {
+    root: btorrent.Sha256Hash
+    blocks: u64
+    /// How many levels lie between a piece and its blocks.
+    depth: u32
+    kept: Kept
+    nodes: Vec<btorrent.Sha256Hash>
+    /// The blocks whose hashes are proven, while `kept` is `Whole`.
+    proven: btorrent.Bitfield
+}
+
+/// What `Tree.add_hashes` found out about blocks that were already on disk.
+@derive(Eq)
+pub struct Added {
+    pub passed: Vec<u32>
+    /// Pieces that are wrong, with the blocks at fault. No blocks when it could be any of them.
+    pub failed: Vec<(u32, Vec<u32>)>
+}
+
+/// What the hash of a block says about it, and which blocks from `first` on it says that for.
+@derive(Copy, Eq, Show)
+pub struct Checked { pub answer: Answer, pub first: u64, pub count: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Right
+    /// More hashes are needed to tell.
+    Unknown
+    /// One of the blocks is wrong. Their hashes are forgotten.
+    Wrong
+    /// This block is wrong, and the others are not in question.
+    WrongBlock
+}
+
+priv const ZERO: btorrent.Sha256Hash = btorrent.Sha256Hash { bytes: [0; 32] }
+
+pub fn above(node: u64) -> u64 { (node - 1) / 2 }
+pub fn beside(node: u64) -> u64 { if node % 2 == 1 { node + 1 } else { node - 1 } }
+/// The first of the nodes `levels` levels under `node`.
+pub fn below(node: u64, levels: u32) -> u64 { ((node + 1) << levels) - 1 }
+/// The level `node` is on, counted from the root.
+pub fn level_of(node: u64) -> u32 { 63 - (node + 1).leading_zeros().to_u32() }
+
+/// The first node on a level, counted from the root.
+pub fn first_on(level: u32) -> u64 { (1u64 << level) - 1 }
+pub fn node_at(level: u32, index: u64) -> u64 { first_on(level) + index }
+
+/// The tree of a file of `blocks` blocks, with pieces of `blocks_per_piece`, a power of two.
+pub fn Tree.new(root: btorrent.Sha256Hash, blocks: u64, blocks_per_piece: u64) -> Tree {
+    Tree { root, blocks: if blocks == 0 { 1 } else { blocks }, depth: levels(width(blocks_per_piece)), kept: .Root, nodes: [], proven: btorrent.Bitfield.new(0) }
+}
+
+/// How many nodes the whole tree has.
+pub fn Tree.len(t: Tree) -> u64 { width(t.blocks) * 2 - 1 }
+pub fn Tree.pieces(t: Tree) -> u64 { (t.blocks + (1u64 << t.depth) - 1) >> t.depth }
+pub fn Tree.root(t: Tree) -> btorrent.Sha256Hash { t.root }
+/// The node of the first block.
+pub fn Tree.first_block(t: Tree) -> u64 { width(t.blocks) - 1 }
+/// The node of the first piece.
+pub fn Tree.first_piece(t: Tree) -> u64 { width(t.pieces()) - 1 }
+
+priv fn Tree.forget(mut t: Tree) {
+    t.nodes = []
+    t.proven = btorrent.Bitfield.new(0)
+    t.kept = .Root
+}
+
+priv fn Tree.keep(mut t: Tree, kept: Kept, move nodes: Vec<btorrent.Sha256Hash>) {
+    t.nodes = nodes
+    t.proven = btorrent.Bitfield.new(0)
+    t.kept = kept
+}
+
+/// Takes a tree with every node in place, and keeps what the root proves. `proven` says which
+/// blocks were known to be right before.
+pub fn Tree.load(mut t: Tree, nodes: [btorrent.Sha256Hash], proven: btorrent.Bitfield) {
+    if nodes.len() != t.len() || nodes[0] != t.root { return }
+    if nodes.len() == 1 {
+        t.forget()
+        return
+    }
+    t.spread()
+    copy_proven(nodes, mut t.nodes, mut t.proven)
+    t.trust(proven)
+    t.shrink()
+    t.shrink_to_pieces()
+}
+
+/// Copies the nodes that the root in `to` proves, and notes which blocks those are.
+priv fn copy_proven(nodes: [btorrent.Sha256Hash], mut to: Vec<btorrent.Sha256Hash>, mut proven: btorrent.Bitfield) {
+    let leaves = nodes.len() / 2
+    for i in 0..leaves {
+        if to[i] == ZERO { continue }
+        let left = below(i, 1)
+        if parent(nodes[left], nodes[left + 1]) != to[i] { continue }
+        to[left] = nodes[left]
+        to[left + 1] = nodes[left + 1]
+        if left >= leaves {
+            proven.insert(left - leaves)
+            proven.insert(left + 1 - leaves)
+        }
+    }
+}
+
+/// Takes the nodes that `mask` names, in order, and keeps what the root proves.
+pub fn Tree.load_sparse(mut t: Tree, nodes: [btorrent.Sha256Hash], mask: btorrent.Bitfield, proven: btorrent.Bitfield) {
+    let size = if mask.len() < t.len() { mask.len() } else { t.len() }
+    let blocks_at = t.first_block()
+    if all_in(mask, blocks_at, blocks_at + t.blocks) {
+        let from = count_in(mask, blocks_at)
+        if nodes.len() < from + t.blocks || root(nodes[from..from + t.blocks], width(t.blocks), ZERO) != t.root {
+            t.forget()
+            return
+        }
+        t.keep(.Blocks, nodes[from..from + t.blocks].to_vec())
+        return
+    }
+    if t.depth > 0 {
+        let at = t.first_piece()
+        let pieces = t.pieces()
+        let next = mask.next_set(at + pieces)
+        let alone = match next { .Some(i) => i >= size, .None => true }
+        if all_in(mask, at, at + pieces) && alone {
+            let from = count_in(mask, at)
+            if nodes.len() < from + pieces || root(nodes[from..from + pieces], width(pieces), pad(t.depth)) != t.root {
+                t.forget()
+                return
+            }
+            t.keep(.Pieces, nodes[from..from + pieces].to_vec())
+            return
+        }
+    }
+    let first = mask.first_set()
+    if nodes.len() == 0 || first.is_none() || (first ?? 0) >= size {
+        t.forget()
+        return
+    }
+    t.spread()
+    let from: u64 = 0
+    let next = first
+    while next is .Some(i) {
+        if i >= size || from >= nodes.len() { break }
+        t.nodes[i] = nodes[from]
+        from += 1
+        next = mask.next_set(i + 1)
+    }
+    fill_gaps(mut t.nodes, t.first_block() + t.blocks)
+    if t.nodes[0] != t.root {
+        t.forget()
+        return
+    }
+    t.trust(proven)
+    t.shrink()
+}
+
+/// Whether `mask` has every bit from `from` to `to`.
+priv fn all_in(mask: btorrent.Bitfield, from: u64, to: u64) -> bool {
+    if to > mask.len() { return false }
+    for i in from..to { if !mask.has(i) { return false } }
+    true
+}
+
+/// How many bits before `to` are set.
+priv fn count_in(mask: btorrent.Bitfield, to: u64) -> u64 {
+    let n: u64 = 0
+    let next = mask.first_set()
+    while next is .Some(i) {
+        if i >= to { break }
+        n += 1
+        next = mask.next_set(i + 1)
+    }
+    n
+}
+
+/// Works out the nodes above known pairs, then drops those the root does not lead to. Nodes from
+/// `end` on are padding under the last block.
+priv fn fill_gaps(mut nodes: Vec<btorrent.Sha256Hash>, end: u64) {
+    let i = nodes.len() / 2
+    while i > 0 {
+        i -= 1
+        let left = below(i, 1)
+        if nodes[left] != ZERO && (nodes[left + 1] != ZERO || left + 1 == end) { nodes[i] = parent(nodes[left], nodes[left + 1]) }
+    }
+    for p in 0..nodes.len() / 2 {
+        let left = below(p, 1)
+        if nodes[p] == ZERO || nodes[left] == ZERO || (nodes[left + 1] == ZERO && left + 1 != end) {
+            nodes[left] = ZERO
+            nodes[left + 1] = ZERO
+        }
+    }
+}
+
+/// Takes over which blocks were proven before, for those whose hash is there.
+priv fn Tree.trust(mut t: Tree, proven: btorrent.Bitfield) {
+    let first = t.first_block()
+    let next = proven.first_set()
+    while next is .Some(i) {
+        if i >= t.blocks { break }
+        if t.nodes[first + i] != ZERO { t.proven.insert(i) }
+        next = proven.next_set(i + 1)
+    }
+}
+
+/// Takes the hashes of all pieces, as a torrent file has them. Answers false when the root does not
+/// prove them, and then nothing changes.
+pub fn Tree.load_layer(mut t: Tree, bytes: [u8]) -> bool {
+    if t.kept == .Blocks { return true }
+    let n = t.pieces()
+    if bytes.len() != n * 32 { return false }
+    let nodes: Vec<btorrent.Sha256Hash> = Vec.with_capacity(n)
+    for i in 0..n { if btorrent.Sha256Hash.read(bytes[i * 32..]) is .Some(h) { nodes.push(h) } }
+    if t.blocks == 1 {
+        if nodes[0] != t.root { return false }
+        t.forget()
+        return true
+    }
+    if root(nodes, width(n), pad(t.depth)) != t.root { return false }
+    t.keep(if t.depth == 0 { .Blocks } else { .Pieces }, move nodes)
+    true
+}
+
+/// Whether node `i` is known. Padding under the last block is not.
+pub fn Tree.has(t: Tree, i: u64) -> bool {
+    match t.kept {
+        .Root => i == 0,
+        .Whole => i < t.nodes.len() && t.nodes[i] != ZERO,
+        .Pieces => i < below(t.first_piece(), 1),
+        .Blocks => i < t.first_block() + t.blocks,
+    }
+}
+
+/// Node `i`, or zero when it is not known.
+pub fn Tree.node(t: Tree, i: u64) -> btorrent.Sha256Hash {
+    let row: Vec<btorrent.Sha256Hash> = []
+    t.node_with(i, mut row)
+}
+
+priv fn Tree.node_with(t: Tree, i: u64, mut row: Vec<btorrent.Sha256Hash>) -> btorrent.Sha256Hash {
+    if t.kept == .Root { return if i == 0 { t.root } else { ZERO } }
+    if t.kept == .Whole { return if i < t.nodes.len() { t.nodes[i] } else { ZERO } }
+    if i == 0 { return t.root }
+    let start = if t.kept == .Pieces { t.first_piece() } else { t.first_block() }
+    if i >= below(start, 1) { return ZERO }
+    let at = i
+    let up: u32 = 0
+    while at < start {
+        at = below(at, 1)
+        up += 1
+    }
+    at -= start
+    let under: u32 = if t.kept == .Pieces { t.depth } else { 0 }
+    if at >= t.nodes.len() { return pad(up + under) }
+    let end = at + (1u64 << up)
+    if end > t.nodes.len() { end = t.nodes.len() }
+    root_with(t.nodes.view_of()[at..end], 1u64 << up, pad(under), mut row)
+}
+
+/// The whole tree, with zero for nodes that are not known.
+pub fn Tree.to_vec(t: Tree) -> Vec<btorrent.Sha256Hash> {
+    if t.kept == .Whole { return t.nodes.clone() }
+    let out: Vec<btorrent.Sha256Hash> = Vec.filled(t.len(), ZERO)
+    if t.kept != .Root {
+        let pieces = t.kept == .Pieces
+        let start = if pieces { t.first_piece() } else { t.first_block() }
+        let filler = if pieces { pad(t.depth) } else { ZERO }
+        for i in 0..start + 1 { out[start + i] = if i < t.nodes.len() { t.nodes[i] } else { filler } }
+        fill(mut out, start, start + 1)
+    }
+    out[0] = t.root
+    out
+}
+
+/// The nodes that are known, as resume data keeps them.
+pub fn Tree.to_sparse(t: Tree) -> btorrent.FileTree {
+    let mask = btorrent.Bitfield.new(t.len())
+    let hashes: Vec<btorrent.Sha256Hash> = []
+    match t.kept {
+        .Root => {},
+        .Whole => {
+            for i in 0..t.nodes.len() {
+                if t.nodes[i] == ZERO { continue }
+                hashes.push(t.nodes[i])
+                mask.insert(i)
+            }
+        },
+        .Pieces => {
+            hashes = t.nodes.clone()
+            for i in 0..hashes.len() { mask.insert(t.first_piece() + i) }
+        },
+        .Blocks => {
+            hashes = t.nodes.clone()
+            for i in 0..hashes.len() { mask.insert(t.first_block() + i) }
+        },
+    }
+    btorrent.FileTree { hashes, mask, verified: t.proven() }
+}
+
+/// One bit for each block, set when its hash is proven by the root.
+pub fn Tree.proven(t: Tree) -> btorrent.Bitfield {
+    if t.kept == .Whole { return t.proven.clone() }
+    if t.is_complete() { btorrent.Bitfield.full(t.blocks) } else { btorrent.Bitfield.new(t.blocks) }
+}
+
+/// Whether the hash of every block is known and proven.
+pub fn Tree.is_complete(t: Tree) -> bool {
+    match t.kept {
+        .Root => t.blocks == 1,
+        .Whole => t.proven.is_full(),
+        .Pieces => t.depth == 0,
+        .Blocks => true,
+    }
+}
+
+/// Whether the hashes of `count` blocks from `first` on are proven.
+pub fn Tree.are_proven(t: Tree, first: u64, count: u64) -> bool {
+    if first + count > t.blocks { return false }
+    if t.kept != .Whole { return t.is_complete() }
+    for i in first..first + count { if !t.proven.has(i) { return false } }
+    true
+}
+
+/// Computes the nodes above `count` nodes that start at `at`, a power of two on one level.
+priv fn fill(mut nodes: Vec<btorrent.Sha256Hash>, at: u64, count: u64) {
+    let start = at
+    let n = count
+    while n > 1 {
+        let up = above(start)
+        for i in 0..n / 2 { nodes[up + i] = parent(nodes[start + i * 2], nodes[start + i * 2 + 1]) }
+        start = up
+        n /= 2
+    }
+}
+
+/// Forgets `count` nodes that start at `at` and everything above them, up to where they meet.
+priv fn wipe(mut nodes: Vec<btorrent.Sha256Hash>, at: u64, count: u64) {
+    let start = at
+    let n = count
+    while true {
+        for i in start..start + n { nodes[i] = ZERO }
+        if n == 1 { break }
+        start = above(start)
+        n /= 2
+    }
+}
+
+/// Makes room for every node.
+priv fn Tree.spread(mut t: Tree) {
+    if t.kept == .Whole { return }
+    let nodes = t.to_vec()
+    t.keep(.Whole, move nodes)
+    t.proven = btorrent.Bitfield.new(t.blocks)
+    if t.blocks == 1 { t.proven.insert(0) }
+}
+
+/// Keeps only the blocks once all of them are proven, since the rest follows from them.
+priv fn Tree.shrink(mut t: Tree) {
+    if t.kept != .Whole { return }
+    if t.blocks == 1 {
+        t.forget()
+    } else if t.proven.is_full() {
+        let at = t.first_block()
+        let nodes = t.nodes.view_of()[at..at + t.blocks].to_vec()
+        t.keep(.Blocks, move nodes)
+    }
+}
+
+/// Keeps only the pieces when all of them are known and no block is.
+priv fn Tree.shrink_to_pieces(mut t: Tree) {
+    if t.kept != .Whole || t.depth == 0 { return }
+    for i in t.first_block()..t.nodes.len() { if t.nodes[i] != ZERO { return } }
+    let at = t.first_piece()
+    for i in at..at * 2 + 1 { if t.nodes[i] == ZERO { return } }
+    let nodes = t.nodes.view_of()[at..at + t.pieces()].to_vec()
+    t.keep(.Pieces, move nodes)
+}
+
+/// The hashes of all pieces, or nothing when some are missing.
+pub fn Tree.piece_layer(t: Tree) -> Vec<btorrent.Sha256Hash> {
+    let n = t.pieces()
+    match t.kept {
+        .Root => if t.blocks == 1 { [t.root] } else { [] },
+        .Whole => {
+            let at = t.first_piece()
+            let out = t.nodes.view_of()[at..at + n].to_vec()
+            if out.contains(ZERO) { [] } else { out }
+        },
+        .Pieces => t.nodes.clone(),
+        .Blocks => {
+            let size: u64 = 1u64 << t.depth
+            let out: Vec<btorrent.Sha256Hash> = Vec.with_capacity(n)
+            let row: Vec<btorrent.Sha256Hash> = []
+            let at: u64 = 0
+            while at < t.blocks {
+                let end = if at + size < t.blocks { at + size } else { t.blocks }
+                out.push(root_with(t.nodes.view_of()[at..end], size, ZERO, mut row))
+                at += size
+            }
+            out
+        },
+    }
+}
+
+/// The largest range of known blocks around `block` that fills a part of the tree, and the node on
+/// top of it. The node is zero when the next larger range has a gap.
+priv fn find_known(nodes: [btorrent.Sha256Hash], block: u64, blocks: u64) -> (u64, u64, u64) {
+    let leaves = nodes.len() / 2
+    let first = block
+    let count: u64 = 1
+    let top = leaves + block
+    let side = block
+    while true {
+        let other = if side % 2 == 1 { first - count } else { first + count }
+        let end = if other + count < blocks { other + count } else { blocks }
+        for i in other..end { if nodes[leaves + i] == ZERO { return (first, count, if count == 1 { beside(top) } else { top }) } }
+        if side % 2 == 1 { first -= count }
+        count *= 2
+        top = above(top)
+        if nodes[top] != ZERO || top == 0 { break }
+        side /= 2
+    }
+    (first, count, top)
+}
+
+/// Tells what the hash of a block that arrived says about it.
+pub fn Tree.set_block(mut t: Tree, block: u64, hash: btorrent.Sha256Hash) -> Checked {
+    if block >= t.blocks { return Checked { answer: .WrongBlock, first: block, count: 1 } }
+    let leaves = t.first_block()
+    if t.are_proven(block, 1) {
+        return Checked { answer: if t.node(leaves + block) == hash { .Right } else { .WrongBlock }, first: block, count: 1 }
+    }
+    t.spread()
+    t.nodes[leaves + block] = hash
+    let (first, count, top) = find_known(t.nodes, block, t.blocks)
+    // Nothing is hashed until every block under a known node is there.
+    if t.nodes[top] == ZERO { return Checked { answer: .Unknown, first, count } }
+    let known = t.nodes[top]
+    fill(mut t.nodes, leaves + first, count)
+    if t.nodes[top] != known {
+        wipe(mut t.nodes, leaves + first, count)
+        t.nodes[top] = known
+        return Checked { answer: .Wrong, first, count }
+    }
+    let end = if first + count < t.blocks { first + count } else { t.blocks }
+    for i in first..end { t.proven.insert(i) }
+    if block + 1 == t.blocks || t.nodes[leaves + block + 1] != ZERO { t.shrink() }
+    Checked { answer: .Right, first, count }
+}
+
+/// Puts `hash` at node `at` if `proofs`, the nodes beside the way up, lead to a node that is known.
+/// Otherwise nothing changes.
+priv fn anchor(mut nodes: Vec<btorrent.Sha256Hash>, at: u64, hash: btorrent.Sha256Hash, proofs: [btorrent.Sha256Hash]) -> bool {
+    if hash == ZERO { return false }
+    let known = nodes[at] == hash
+    if !known && nodes[at] != ZERO { return false }
+    if proofs.len() == 0 { return known }
+    // The way is walked without writing, so that a wrong proof leaves no trace.
+    let node = at
+    let value = hash
+    let steps: u64 = 0
+    let found = false
+    for p in proofs {
+        if node == 0 { return false }
+        let side = nodes[beside(node)]
+        if side != ZERO && side != p { return false }
+        value = if node % 2 == 1 { parent(value, p) } else { parent(p, value) }
+        node = above(node)
+        steps += 1
+        if nodes[node] == value {
+            found = true
+            break
+        }
+        if nodes[node] != ZERO { return false }
+    }
+    if !found { return false }
+    node = at
+    value = hash
+    for i in 0..steps {
+        nodes[node] = value
+        nodes[beside(node)] = proofs[i]
+        value = if node % 2 == 1 { parent(value, proofs[i]) } else { parent(proofs[i], value) }
+        node = above(node)
+    }
+    true
+}
+
+/// Adds hashes a peer sent: nodes from `at` on, and the nodes beside the way up from where they
+/// meet. `first_piece` is the number the file's first piece has in the torrent. `None` when the
+/// root does not prove them, and then nothing changes.
+pub fn Tree.add_hashes(mut t: Tree, at: u64, first_piece: u32, hashes: [btorrent.Sha256Hash], proofs: [btorrent.Sha256Hash]) -> Option<Added> {
+    let out = Added { passed: [], failed: [] }
+    if t.kept == .Blocks { return .Some(out) }
+    if hashes.len() == 0 || at >= t.len() || hashes.len() > t.len() { return .None }
+    let level = level_of(at)
+    let leaves = t.first_block()
+    let n = width(hashes.len())
+    let offset = at + 1 - (1u64 << level)
+    if offset + n > 1u64 << level || offset % n != 0 { return .None }
+    if proofs.len() > 64 { return .None }
+
+    // A small tree over the hashes, filled up at the end of the file.
+    let part: Vec<btorrent.Sha256Hash> = Vec.filled(n * 2 - 1, ZERO)
+    let under = level_of(leaves) - level
+    let filler = if n > hashes.len() { pad(under) } else { ZERO }
+    for i in 0..n { part[n - 1 + i] = if i < hashes.len() { hashes[i] } else { filler } }
+    fill(mut part, n - 1, n)
+
+    let was_whole = t.kept == .Whole
+    t.spread()
+    let top = (at + 1) / n - 1
+    let top_known = t.nodes[top] != ZERO
+    let one = top >= leaves && top > 0 && top - leaves < t.blocks && proofs.len() > 0
+    let beside_known = one && t.nodes[beside(top)] != ZERO
+    if !anchor(mut t.nodes, top, part[0], proofs) {
+        if !was_whole { t.fold() }
+        return .None
+    }
+    if one {
+        let b = beside(top) - leaves
+        if b < t.blocks {
+            let before = t.proven.has(b)
+            t.proven.insert(b)
+            if t.depth == 0 && !before && beside_known { out.passed.push(b.to_u32() + first_piece) }
+        }
+    }
+
+    let size: u64 = 1u64 << t.depth
+    let piece: u64 = u64.MAX
+    let matched: u64 = 0
+    let row = n
+    let to = at
+    while true {
+        for i in 0..row {
+            let d = to + i
+            let hash = part[row - 1 + i]
+            let known = if d == top { top_known } else { t.nodes[d] != ZERO }
+            if d >= leaves && d - leaves < t.blocks {
+                let b = d - leaves
+                let p = b >> t.depth
+                if known && t.nodes[d] != hash {
+                    let last = out.failed.len()
+                    if last > 0 && out.failed[last - 1].0.to_u64() == p + first_piece.to_u64() {
+                        out.failed[last - 1].1.push((b % size).to_u32())
+                    } else {
+                        out.failed.push((p.to_u32() + first_piece, [(b % size).to_u32()]))
+                    }
+                } else if known {
+                    if p != piece {
+                        piece = p
+                        matched = 0
+                    }
+                    matched += 1
+                    let from = p << t.depth
+                    let all = if from + size < t.blocks { size } else { t.blocks - from }
+                    if matched == all { out.passed.push(p.to_u32() + first_piece) }
+                }
+                t.proven.insert(b)
+            }
+            t.nodes[d] = hash
+        }
+        if row == 1 { break }
+        to = above(to)
+        row /= 2
+    }
+
+    // New piece hashes can settle blocks that were waiting for them.
+    let pieces_at = t.first_piece()
+    if t.depth > 0 && at >= pieces_at && at < pieces_at + t.pieces() {
+        for i in 0..hashes.len() {
+            let node = at + i
+            let p = node - pieces_at
+            if p >= t.pieces() { break }
+            // A file smaller than a piece has fewer levels under its root.
+            let own = if under < t.depth { under } else { t.depth }
+            let size: u64 = 1u64 << own
+            let from = below(node, own)
+            let end = if from + size < leaves + t.blocks { from + size } else { leaves + t.blocks }
+            let whole = true
+            for j in from..end { if t.nodes[j] == ZERO { whole = false } }
+            if !whole { continue }
+            fill(mut t.nodes, from, size)
+            if t.nodes[node] != hashes[i] {
+                wipe(mut t.nodes, from, size)
+                t.nodes[node] = hashes[i]
+                out.failed.push((p.to_u32() + first_piece, []))
+            } else {
+                out.passed.push(p.to_u32() + first_piece)
+                for j in from..end { t.proven.insert(j - leaves) }
+            }
+        }
+    }
+    t.shrink()
+    .Some(out)
+}
+
+/// Undoes `spread` on a tree that had less than all nodes.
+priv fn Tree.fold(mut t: Tree) {
+    let any = false
+    for i in 1..t.nodes.len() { if t.nodes[i] != ZERO { any = true } }
+    if any { t.shrink_to_pieces() } else { t.forget() }
+}
+
+/// What a peer gets that asks for `count` hashes, a power of two, from `index` on. `base` is how
+/// many levels above the blocks they lie, and `proofs` how many levels to prove. Nothing when some
+/// of it is not known.
+pub fn Tree.hashes(t: Tree, base: u32, index: u64, count: u64, proofs: u32) -> Vec<btorrent.Sha256Hash> {
+    let deep = levels(width(t.blocks))
+    if base > deep || count == 0 || count > t.len() { return [] }
+    let on_level: u64 = 1u64 << (deep - base)
+    if index >= on_level || count > on_level - index { return [] }
+    let start = on_level - 1 + index
+    let real = if base == 0 { t.first_block() + t.blocks } else { u64.MAX }
+    let out: Vec<btorrent.Sha256Hash> = Vec.with_capacity(count + deep.to_u64())
+    let row: Vec<btorrent.Sha256Hash> = []
+    for i in start..start + count {
+        if i < real && !t.has(i) { return [] }
+        out.push(if i < real { t.node_with(i, mut row) } else { ZERO })
+    }
+    // The hashes themselves prove the levels up to where they meet.
+    let node = start
+    let own = levels(width(count))
+    for _ in 0..own { if node > 0 { node = above(node) } }
+    for i in own..proofs + 1 {
+        if node == 0 { break }
+        let side = beside(node)
+        let there = i > 0 || side < real
+        if !t.has(node) || (there && !t.has(side)) { return [] }
+        out.push(if there { t.node_with(side, mut row) } else { ZERO })
+        node = above(node)
+    }
+    out
+}
