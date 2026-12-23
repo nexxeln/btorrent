@@ -9,15 +9,23 @@ pub struct Fabric {
     priv wakers: Vec<std.sys.Waker>
     priv session: std.sys.Waker
     pub homes: btorrent.lane.Homes
+    /// What the disk is asked to do beside the lanes, and how it went.
+    pub jobs: btorrent.disk.Jobs
+    priv done: std.sync.Channel<btorrent.disk.Report>
+    /// The places in `jobs` that no task has taken yet.
+    priv seats: std.sync.Channel<u32>
 }
 
 priv struct LanePoller { lane: u32, poller: std.sys.Poller }
 
-pub fn Fabric.new(lanes: u32, move session: std.sys.Waker) -> Fabric needs { std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+/// `workers` is how many disk jobs may run at once.
+pub fn Fabric.new(lanes: u32, workers: u32, move session: std.sys.Waker) -> Fabric needs { std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
     let f = Fabric {
         commands: Vec.new_linear<std.sync.Channel<Vec<btorrent.lane.Command>>>(), events: std.sync.Channel.unbounded(),
         pollers: std.sync.Channel.unbounded(), wakers: Vec.new_linear<std.sys.Waker>(), session: move session, homes: btorrent.lane.Homes.new(),
+        jobs: btorrent.disk.Jobs.new(workers), done: std.sync.Channel.unbounded(), seats: std.sync.Channel.unbounded(),
     }
+    for i in 0u32..workers { let _ = f.seats.send(i) }
     let failure: Option<std.sys.IoError> = .None
     for lane in 0u32..lanes {
         try { f.add_lane(lane)? } catch { e => { failure = .Some(e) } }
@@ -44,6 +52,54 @@ pub fn Fabric.serve(f: Fabric, lanes: u32) needs { std.sys.Net, std.sys.Poll, st
     let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
 }
 
+/// Tells a torrent's files which pieces are done, before the lanes take it.
+pub fn Fabric.reset(f: Fabric, torrent: btorrent.TorrentId, done: btorrent.Bitfield) needs { std.sys.Fs } {
+    if move f.homes.get(torrent) is .Some(home) {
+        home.with({ h => if h.files() is .Some(c) { c.begin(done) } })
+        std.sync.Shared.release_with(move home, { move h => h.close() })
+    }
+}
+
+/// Ends the check of a torrent's files early.
+pub fn Fabric.stop_check(f: Fabric, torrent: btorrent.TorrentId) needs { std.sys.Fs } {
+    if move f.homes.get(torrent) is .Some(home) {
+        home.with({ h => if h.files() is .Some(c) { c.store.progress().stop() } })
+        std.sync.Shared.release_with(move home, { move h => h.close() })
+    }
+}
+
+/// Does disk jobs until the session stops.
+pub fn Fabric.work(f: Fabric) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    let seat = try { f.seats.recv()? } catch { _ => return }
+    while f.jobs.next(seat) is .Some(orders) {
+        for o in orders {
+            f.work_on(o)
+            f.jobs.over(o, f.session)
+        }
+    }
+}
+
+priv fn Fabric.work_on(f: Fabric, o: btorrent.disk.Order) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    if move f.homes.get(o.torrent) is .Some(home) {
+        home.with({ h => run_job(f, o, h) })
+        std.sync.Shared.release_with(move home, { move h => h.close() })
+    }
+}
+
+priv fn run_job(f: Fabric, o: btorrent.disk.Order, h: btorrent.lane.Home) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    let .Some(c) = h.files() else { return }
+    f.jobs.began()
+    let _ = f.done.send(o.on(c.store))
+    f.jobs.ended()
+}
+
+/// The disk jobs that ended since the last call.
+pub fn Fabric.finished(f: Fabric) -> Vec<btorrent.disk.Report> {
+    let out: Vec<btorrent.disk.Report> = []
+    let _ = f.done.drain(mut out)
+    out
+}
+
 /// Puts homes in the table that lanes take them from.
 pub fn Fabric.take_homes(f: Fabric, mut homes: Vec<btorrent.lane.Home>) needs { std.sys.Fs } {
     while (try homes.pop_linear()) is .Ok(h) { f.homes.put(move h) }
@@ -62,12 +118,15 @@ pub fn Fabric.reports(f: Fabric) -> Vec<Vec<btorrent.lane.Event>> {
 }
 
 pub fn Fabric.close(move f: Fabric) needs { std.sys.Fs } {
-    let Fabric { commands, events, pollers, wakers, session, homes } = move f
+    let Fabric { commands, events, pollers, wakers, session, homes, jobs, done, seats } = move f
     commands.drain_with({ move c => std.sync.Channel.release(move c) })
     std.sync.Channel.release(move events)
     pollers.close_drain({ move p => drop_poller(move p) })
     wakers.drain_with({ move w => w.release() })
     session.release()
+    jobs.close()
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move seats)
     homes.close()
 }
 

@@ -7,8 +7,9 @@ priv const TICK: u64 = 500_000_000
 /// How long a peer without anything to send waits before blocks others were asked for are tried.
 priv const END_GAME: u64 = 5_000_000_000
 
-/// A torrent that `lanes` lanes still hold.
-priv struct Leaving { torrent: TorrentId, name: str, hash: InfoHash, lanes: u32, removed: bool }
+/// A torrent that `lanes` lanes and disk jobs still hold. Once they let go, its files are deleted for
+/// `delete`, and nothing is said for `quiet`.
+struct Leaving { torrent: TorrentId, name: str, hash: InfoHash, lanes: u32, removed: bool, delete: bool, quiet: bool }
 
 /// Hears what the lanes reported and sends them their next commands.
 fn Session.turn(mut s: Session, now: u64) needs { std.sys.Fs } {
@@ -17,13 +18,14 @@ fn Session.turn(mut s: Session, now: u64) needs { std.sys.Fs } {
     for i in 0..s.torrents.len() {
         if s.offline { break }
         let f = s.torrents[i].flags
-        if s.torrents[i].attached || (f.paused && !f.auto_managed) || s.torrents[i].fault is .Some(_) || s.is_leaving(s.torrents[i].id) { continue }
+        if s.torrents[i].attached || s.torrents[i].loading || (f.paused && !f.auto_managed) || s.torrents[i].fault is .Some(_) || s.is_leaving(s.torrents[i].id) { continue }
         if f.paused {
             s.torrents[i].flags.paused = false
             s.alerts.post(.TorrentResumed { torrent: s.torrents[i].id })
         }
         s.start(i)
     }
+    for r in s.fabric.with({ f => f.finished() }) { s.heed_disk(r, now) }
     for batch in s.fabric.with({ f => f.reports() }) { for e in batch { s.heed(e, now) } }
     if now - s.ticked >= TICK { s.tick(now) }
     for i in 0..s.torrents.len() {
@@ -108,32 +110,29 @@ priv fn probe(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { 
     std.sys.Net.local_port(fd)?
 }
 
-/// Gives the torrent to the lanes.
+/// Readies the torrent's files, or goes on at once when there is nothing to look at.
 fn Session.start(mut s: Session, i: u64) needs { std.sys.Fs } {
-    let torrent = s.torrents[i].id
-    let content: Vec<btorrent.lane.Content> = Vec.new_linear<btorrent.lane.Content>()
-    let failure: Option<btorrent.disk.Failure> = .None
-    if s.torrents[i].metainfo is .Some(m) {
-        let options = btorrent.disk.Options { mode: s.torrents[i].storage, passed: .Some(s.torrents[i].done.clone()), renamed: s.torrents[i].renamed.clone(), priorities: s.torrents[i].file_priorities.clone() }
-        let opened = try { btorrent.disk.Store.open(s.disk, m.layout.clone(), s.torrents[i].save_path, options)? }
-        match move opened {
-            .Ok(store) => content.push_linear(btorrent.lane.Content.of(m, move store, s.torrents[i].done)),
-            .Err(e) => { failure = .Some(e) },
-        }
-    }
-    let home = btorrent.lane.Home.new(torrent, s.torrents[i].hash, s.peer_id(torrent), (try content.pop_linear()).ok())
-    content.drain_with({ move c => btorrent.lane.Content.close(move c) })
-    if failure is .Some(f) {
-        home.close()
-        s.fail_torrent(i, f.fault, in_file(f.file))
+    if s.torrents[i].home && !s.torrents[i].recheck {
+        s.begin(i)
         return
     }
+    // A job for a paused torrent may be moving the files.
+    if !s.torrents[i].home && s.torrents[i].jobs > 0 { return }
+    if !s.torrents[i].home && !s.open_files(i) { return }
+    if s.torrents[i].metainfo is .None {
+        s.begin(i)
+        return
+    }
+    let all = std.mem.replace(mut s.torrents[i].recheck, false)
+    s.load(i, all)
+}
+
+/// Gives the torrent to the lanes.
+fn Session.begin(mut s: Session, i: u64) needs { std.sys.Fs } {
+    let torrent = s.torrents[i].id
+    s.fabric.with({ f => f.reset(torrent, s.torrents[i].done) })
     if (try s.picker_for(s.torrents[i], s.pickers[i].deadlines())) is .Ok(p) { s.pickers[i] = move p }
     s.follow(i)
-    let homes = Vec.new_linear<btorrent.lane.Home>()
-    homes.push_linear(move home)
-    s.fabric.with({ f => f.take_homes(mut homes) })
-    homes.drain_with({ move h => h.close() })
     s.torrents[i].attached = true
     s.links.all(.Attach { torrent, done: s.torrents[i].done.clone() })
     s.shape(i)
@@ -199,43 +198,65 @@ fn Session.fail_torrent(mut s: Session, i: u64, fault: Fault, file: Option<Error
     s.torrents[i].fault_file = file
     s.torrents[i].flags.paused = true
     s.alerts.post(.TorrentError { torrent: s.torrents[i].id, path, error: fault.clone() })
-    let _ = s.detach(i, false)
+    if !s.detach(i, false) {
+        s.torrents[i].home = false
+        s.close_files(s.torrents[i].id)
+    }
 }
 
-/// Takes the torrent back from the lanes. False when they did not have it. Its files are closed once
-/// the last lane has answered.
+/// Takes the torrent back from the lanes. False when they did not have it.
 fn Session.detach(mut s: Session, i: u64, removed: bool) -> bool needs { std.sys.Fs } {
-    let torrent = s.torrents[i].id
-    for l in mut s.leaving {
-        if l.torrent == torrent {
-            l.removed = removed
+    s.withdraw(i, Leaving { torrent: s.torrents[i].id, name: s.torrents[i].name.clone(), hash: s.torrents[i].hash, lanes: 0, removed, delete: false, quiet: false })
+}
+
+/// Takes the torrent back from the lanes and ends the check of its files. False when nobody had it.
+fn Session.withdraw(mut s: Session, i: u64, l: Leaving) -> bool needs { std.sys.Fs } {
+    let torrent = l.torrent
+    for x in mut s.leaving {
+        if x.torrent == torrent {
+            x.removed = x.removed || l.removed
+            x.delete = x.delete || l.delete
+            x.quiet = l.quiet
             return true
         }
     }
-    if !s.torrents[i].attached { return false }
+    let lanes: u32 = 0
+    if s.torrents[i].attached {
+        s.links.all(.Detach { torrent })
+        lanes += s.links.lanes()
+    }
+    if s.torrents[i].loading {
+        s.fabric.with({ f => f.stop_check(torrent) })
+        lanes += 1
+    }
     s.torrents[i].attached = false
-    s.fabric.with({ f => f.homes.remove(torrent) })
-    s.links.all(.Detach { torrent })
-    s.leaving.push(Leaving { torrent, name: s.torrents[i].name.clone(), hash: s.torrents[i].hash, lanes: s.links.lanes(), removed })
+    s.torrents[i].loading = false
+    if lanes == 0 { return false }
+    s.leaving.push(Leaving { torrent, name: l.name.clone(), hash: l.hash, lanes, removed: l.removed, delete: l.delete, quiet: l.quiet })
     true
 }
 
-/// A lane let go of the torrent.
+/// A lane or the check of its files let go of the torrent.
 fn Session.let_go(mut s: Session, torrent: TorrentId) needs { std.sys.Fs } {
     for n in 0..s.leaving.len() {
         if s.leaving[n].torrent != torrent { continue }
         s.leaving[n].lanes -= 1
         if s.leaving[n].lanes > 0 { return }
-        let hash = s.leaving[n].hash
-        let removed = s.leaving[n].removed
-        let name = s.leaving[n].name.clone()
+        let l = s.leaving[n].clone()
         let _ = try s.leaving.swap_remove(n)
-        if removed {
-            s.alerts.answer(.TorrentRemoved { torrent, info_hash: hash })
-            s.alerts.label(torrent, name, hash)
+        if l.removed {
+            s.alerts.answer(.TorrentRemoved { torrent, info_hash: l.hash })
+            s.alerts.label(torrent, l.name, l.hash)
+            if l.delete { s.delete_files(torrent, l.name, l.hash) } else { s.close_files(torrent) }
             return
         }
         let .Some(i) = s.spot(torrent) else { return }
+        // Without a finished check, or after an error, the files are looked at afresh next time.
+        if s.torrents[i].home && s.torrents[i].fault is .None { s.send_job(torrent, .Release) } else {
+            s.torrents[i].home = false
+            s.close_files(torrent)
+        }
+        if l.quiet { return }
         if s.torrents[i].fault is .None || s.torrents[i].flags.paused { s.alerts.post(.TorrentPaused { torrent }) }
         if !s.torrents[i].flags.paused && !s.offline { s.alerts.post(.TorrentResumed { torrent }) }
         return
@@ -361,9 +382,7 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
         .DiskError { torrent, piece, file, operation, fault } => {
             let .Some(i) = s.spot(torrent) else { return }
             s.pickers[i].failed(piece, [])
-            if !s.torrents[i].attached { return }
-            s.alerts.post(.FileError { torrent, path: s.torrents[i].save_path.clone(), operation, error: fault.clone() })
-            s.fail_torrent(i, fault, in_file(file))
+            if s.torrents[i].attached { s.disk_failed(i, btorrent.disk.Failure { fault: fault.clone(), operation, file }) }
         },
         .Closed { peer, fault, operation } => s.closed(peer, fault, operation, now),
         .Moved { peer, down, up, payload_down, payload_up } => {

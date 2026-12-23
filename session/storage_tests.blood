@@ -1,0 +1,116 @@
+/// The session's handling of files: checks before a torrent starts, and the calls that move, rename
+/// and delete.
+namespace btorrent
+
+priv const SIZE: u64 = 300_000
+
+/// A v1 torrent of the files `t/a` and `t/b`, which are written to `dir`.
+priv fn two_files(dir: str) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "t"))?
+    let data: Vec<u8> = []
+    for i in 0u64..SIZE * 2 { data.push(((i * 31 + i / 251) & 255).to_u8()) }
+    std.sys.Fs.write(std.path.join(dir, "t/a"), data.view_of()[..SIZE].to_vec())?
+    std.sys.Fs.write(std.path.join(dir, "t/b"), data.view_of()[SIZE..].to_vec())?
+    let made = NewTorrent.new([FileEntry { path: "t/a", size: SIZE, offset: 0 }, FileEntry { path: "t/b", size: SIZE, offset: 0 }], CreateOptions { format: .V1, piece_length: 32768 })?
+    for piece in 0..made.layout.pieces() {
+        let at = piece.to_u64() * 32768
+        let h = made.hash_piece(piece, data.view_of()[at..at + made.layout.piece_size(piece).to_u64()])
+        made.set_piece(piece, h)?
+    }
+    AddTorrent.from_torrent(made.write()?, dir)?
+}
+
+/// Runs the session until an alert of this name comes, for 10 seconds at most, and answers it.
+priv fn until(mut s: Session, name: str) -> Option<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let found: Option<Alert> = .None
+        for a in s.wait_alerts(100_000_000)? { if a.alert.name() == name && found is .None { found = .Some(a.alert.clone()) } }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+test "files that are there already are found, and only what is wrong is fetched again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-there")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let bytes = std.sys.Fs.read(dir.join("t/a"))?
+        bytes[40000] = bytes[40000] ^ 1
+        std.sys.Fs.write(dir.join("t/a"), bytes)?
+        let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0" }, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            let got = s.status(t)?
+            assert got.num_pieces + 1 == got.pieces.len().to_u32() && !got.pieces.has(1) && got.state == .Downloading
+            bytes[40000] = bytes[40000] ^ 1
+            std.sys.Fs.write(dir.join("t/a"), bytes)?
+            s.recheck(t)?
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(t)?.state == .Seeding
+        }
+    }
+}
+
+test "resume data for files that are gone is not believed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-gone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        p.have_pieces = .Some(Bitfield.full(19))
+        std.sys.Fs.remove(dir.join("t/b"))?
+        let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0" }, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            let got = s.status(t)?
+            assert got.pieces.has(0) && !got.pieces.has(18) && got.state == .Downloading
+        }
+    }
+}
+
+test "files move, get new names and are deleted, also while paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0" }, lanes: 2 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            s.rename_file(t, 1, "t/c")?
+            assert until(mut s, "file_renamed")? is .Some(_)
+            assert std.sys.Fs.exists(dir.join("t/c")?)? && !std.sys.Fs.exists(dir.join("t/b")?)?
+            s.pause(t)?
+            assert until(mut s, "torrent_paused")? is .Some(_)
+            s.move_storage(t, dir.join("new"), .Replace)?
+            assert until(mut s, "storage_moved")? is .Some(_)
+            assert std.sys.Fs.read(dir.join("new/t/a"))?.len() == SIZE && std.sys.Fs.exists(dir.join("new/t/c")?)? && !std.sys.Fs.exists(dir.join("t/a")?)?
+            s.save_resume_data(t, .Always)?
+            let saved: Vec<u8> = []
+            if until(mut s, "save_resume_data")? is .Some(a) { if a is .SaveResumeData { data, .. } { saved = data.clone() } }
+            let back = AddTorrent.from_resume_data(saved)?
+            assert back.save_path == dir.join("new")? && back.renamed_files.contains((1, "t/c"))
+            s.resume(t)?
+            assert until(mut s, "torrent_resumed")? is .Some(_)
+            assert s.status(t)?.state == .Seeding
+            s.remove(t, true)?
+            assert until(mut s, "torrent_deleted")? is .Some(_)
+            assert !std.sys.Fs.exists(dir.join("new/t/a")?)? && !std.sys.Fs.exists(dir.join("new/t/c")?)?
+        }
+    }
+}

@@ -21,6 +21,8 @@ pub linear struct Session {
     priv pickers: Vec<btorrent.picker.Picker>
     /// Torrents some lane still holds after they were paused or removed.
     priv leaving: Vec<Leaving>
+    /// Removed torrents whose files are being deleted.
+    priv deleting: Vec<(TorrentId, str, InfoHash)>
     priv next: u32
     priv alerts: btorrent.session.AlertQueue
     priv counters: Counters
@@ -86,10 +88,12 @@ priv const I2P_ONLY: str = "the torrent is only for I2P, which sessions cannot u
 pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
     if config.settings.missing_route() is .Some(why) { fail Error.no_route(why) }
     let lanes = if config.lanes > 0 { config.lanes } else { std.tasks.Tasks.width().to_u32() }
+    // Each waits for a disk most of the time, and the lanes write pieces themselves.
+    let workers = std.num.clamp(config.settings.aio_threads, 1, lanes.to_i64()).to_u32()
     let secret = try { std.sys.Random.bytes(32)? } catch { e => fail Error.native(Fault.system(std.sys.io_of(e.code, ""))) }
     let poller = try { std.sys.Poll.open()? } catch { e => fail Error.native(Fault.system(e)) }
     let waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch { e => fail Error.native(Fault.system(e)) }
-    let made = try { btorrent.session.Fabric.new(lanes, waker.share())? }
+    let made = try { btorrent.session.Fabric.new(lanes, workers, waker.share())? }
     let fabric = match move made {
         .Ok(f) => std.sync.Shared.new(move f),
         .Err(e) => {
@@ -99,9 +103,9 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     }
     let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
     let disk = btorrent.disk.Disk.new(config.settings)
-    let shared = Lanes { count: lanes, fabric: fabric.share() }
+    let shared = Lanes { count: lanes, workers, fabric: fabric.share() }
     let s = Session {
-        config: move config, torrents: [], pickers: [], leaving: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
+        config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
         links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(), offline: false,
     }
@@ -111,22 +115,25 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
 }
 
 /// The tasks that own connections, files being written and hashing.
-pub struct Lanes { priv count: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
+pub struct Lanes { priv count: u32, priv workers: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
 
 /// Moves bytes until `Session.stop`. Run it in a task beside the one that owns the session.
 pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u32..l.count { tasks.push_linear(fork { serve(l) }) }
+        for _ in 0u32..l.workers { tasks.push_linear(fork { work(l) }) }
         for t in move tasks { t.join_ok() }
     }
 }
 
 priv fn serve(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { l.fabric.with({ f => f.serve(l.count) }) }
 
+priv fn work(l: Lanes) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } { l.fabric.with({ f => f.work() }) }
+
 /// Gives up the lanes, once `Lanes.run` has returned.
 pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
-    let Lanes { count: _, fabric } = move l
+    let Lanes { count: _, workers: _, fabric } = move l
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
 }
 
@@ -135,7 +142,11 @@ pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
 pub fn Session.stop(move s: Session) needs { std.sys.Poll, std.sys.Fs } {
     s.links.all(.Stop)
     s.flush()
-    let Session { config: _, torrents: _, pickers: _, leaving: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _, offline: _ } = move s
+    s.fabric.with({ f =>
+        for t in s.torrents { if t.loading { f.stop_check(t.id) } }
+        f.jobs.stop()
+    })
+    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _, offline: _ } = move s
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
     disk.close()
     waker.release()
@@ -207,13 +218,17 @@ pub fn Session.info_hash(s: Session, id: TorrentId) -> InfoHash fails { Error } 
 /// Removes the torrent. `delete_files` also deletes what it downloaded.
 pub fn Session.remove(mut s: Session, id: TorrentId, delete_files: bool) needs { std.sys.Fs } fails { Error } {
     let i = s.index(id)?
-    if delete_files { unbuilt<()>()? }
     let hash = s.torrents[i].hash
     let name = s.torrents[i].name.clone()
-    let held = s.detach(i, true)
+    let delete = delete_files && (s.torrents[i].home || s.torrents[i].loading || (s.torrents[i].metainfo is .Some(_) && s.open_files(i)))
+    let held = s.withdraw(i, Leaving { torrent: id, name: name.clone(), hash, lanes: 0, removed: true, delete, quiet: false })
     let _ = try s.torrents.remove(i)
     let _ = try s.pickers.remove(i)
-    if !held { s.alerts.answer(.TorrentRemoved { torrent: id, info_hash: hash }) }
+    if !held {
+        s.alerts.answer(.TorrentRemoved { torrent: id, info_hash: hash })
+        if delete { s.delete_files(id, name, hash) } else { s.close_files(id) }
+    }
+    if delete_files && !delete { s.alerts.answer(.TorrentDeleteFailed { torrent: id, info_hash: hash, error: Fault.of(.NoMetadata) }) }
     s.alerts.label(id, name, hash)
 }
 
@@ -254,8 +269,6 @@ pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) fai
     if was != now { s.torrents[i].unsaved.config = true }
 }
 
-pub fn Session.recheck(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
-
 /// Announces now to every tracker, or to one.
 pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
 pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
@@ -283,7 +296,11 @@ pub fn Session.set_file_priorities(mut s: Session, id: TorrentId, priorities: Ve
     s.torrents[i].set_priorities(priorities)
     s.prioritize(i)
     s.torrents[i].unsaved.config = true
-    s.alerts.post(.FilePrio { torrent: id, operation: .Unknown, error: .None })
+    if s.torrents[i].home || s.torrents[i].loading {
+        s.send_job(id, .Priorities { priorities: s.torrents[i].file_priorities.clone() })
+    } else {
+        s.alerts.post(.FilePrio { torrent: id, operation: .Unknown, error: .None })
+    }
     if s.torrents[i].state != .CheckingResumeData && s.torrents[i].state != .CheckingFiles { s.settle(i) }
     s.weigh_all(i, std.sys.Clock.now())
 }
@@ -317,9 +334,12 @@ pub fn Session.save_resume_data(mut s: Session, id: TorrentId, save: SaveIf) fai
         s.alerts.answer(.SaveResumeDataFailed { torrent: id, error: Fault.of(.ResumeDataNotModified) })
         return
     }
-    let data = s.torrents[i].params().to_resume_data()
-    s.torrents[i].unsaved = Unsaved {}
-    s.alerts.answer(.SaveResumeData { torrent: id, data })
+    if s.torrents[i].home {
+        s.torrents[i].flushes.push(.Resume)
+        s.send_job(id, .Flush)
+    } else {
+        s.give_resume_data(i)
+    }
 }
 
 /// The torrent file. Fails with `NoMetadata` until every v2 piece layer is here too.
