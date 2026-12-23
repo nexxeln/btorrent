@@ -1,0 +1,141 @@
+/// What a session says of peers in trouble, beside what libtorrent 2.1.2 said: two peers that owe the same block,
+/// a piece that fails its hash, and requests that an upload limit holds back.
+namespace btorrent
+
+/// The recorded line of a peer at a stage.
+priv fn troubled(stage: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for l in std.sys.Fs.read("session/testdata/troubles.txt")?.into_str()?.split("\n") { if l.starts_with("$stage peer=$name ") { return l.clone() } }
+    ""
+}
+
+/// Waits until the peer at `at` looks as recorded in these fields, and says which don't when it never does.
+priv fn await_look(mut s: Session, t: TorrentId, at: std.sys.SocketAddr, line: str, fields: [str]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    let wrong: str = "no peer"
+    while std.sys.Clock.now() < end {
+        for x in s.peers(t)? {
+            if x.address != at { continue }
+            wrong = ""
+            for f in fields {
+                let ours: i64 = match f {
+                    "queue" => x.requests_out.to_i64(), "busy" => x.requests_shared.to_i64(), "in_buffer" => x.requests_unsent.to_i64(), "hashfails" => x.hash_failures.to_i64()
+                    "failcount" => x.failures.to_i64(), "parole" => if x.on_parole { 1 } else { 0 }, "endgame" => if x.endgame { 1 } else { 0 }, "choked" => if x.remote_choked { 1 } else { 0 }, "late" => x.requests_late.to_i64(), _ => -1
+                }
+                if ours != recorded_count(line, f) { wrong = "$wrong $f=$ours" }
+            }
+            if wrong == "" { return "" }
+        }
+        let _ = s.wait_alerts(5_000_000)?
+    }
+    "$wrong, theirs: $line"
+}
+
+/// Sends the first block of `asked` that starts at `start`, with wrong bytes if `lies`.
+priv fn give(fd: std.os.Fd, r: Request, lies: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_piece(mut out, r)
+    for i in 0..r.length { out.push_byte(if lies { '!' } else { ((r.piece.to_u64() * 32768 + r.start.to_u64() + i.to_u64()) * 7 % 251).to_u8() }) }
+    std.sys.Net.send(fd, out)?
+}
+
+priv fn in_trouble() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-trouble")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    p.piece_priorities = Vec.filled(20, Priority.SKIP)
+    p.piece_priorities[3] = Priority.NORMAL
+    let wrong: Vec<str> = []
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let hello = std.bytes.Bytes.new()
+        btorrent.wire.write_have_all(mut hello)
+        btorrent.wire.write_unchoke(mut hello)
+        let (input_a, input_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let (asked_a, asked_b): (Vec<Request>, Vec<Request>) = ([], [])
+        let end = std.sys.Clock.now() + PATIENCE
+        let (a, a_at) = call_in(s.listen_port(), hash, 1, false)?
+        defer std.sys.Net.close_quiet(move a)
+        std.sys.Net.send(a, hello)?
+        while asked_a.len() < 2 && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(5_000_000)?
+            read_requests(a, mut input_a, mut asked_a)
+        }
+        wrong.push(await_look(mut s, t, a_at, troubled("one-asked", "a")?, ["queue", "busy", "in_buffer", "hashfails", "parole", "endgame", "choked", "late"])?)
+        let (b, b_at) = call_in(s.listen_port(), hash, 2, false)?
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(b, hello)?
+        while asked_b.is_empty() && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(5_000_000)?
+            read_requests(b, mut input_b, mut asked_b)
+        }
+        if asked_a.len() < 2 || asked_b.is_empty() { return ["nothing asked"] }
+        wrong.push(await_look(mut s, t, a_at, troubled("both-asked", "a")?, ["queue", "busy", "hashfails", "parole", "endgame"])?)
+        wrong.push(await_look(mut s, t, b_at, troubled("both-asked", "b")?, ["queue", "busy", "hashfails", "parole", "endgame"])?)
+        // The second peer owes the block it was asked for first, and the first peer sends the other.
+        let other = if asked_a[0].start == asked_b[0].start { asked_a[1] } else { asked_a[0] }
+        give(a, other, true)?
+        wrong.push(await_look(mut s, t, a_at, troubled("one-lied", "a")?, ["queue", "busy", "hashfails", "parole", "endgame"])?)
+        give(b, asked_b[0], false)?
+        for (name, at) in [("a", a_at), ("b", b_at)] { wrong.push(await_look(mut s, t, at, troubled("both-sent", name)?, ["hashfails", "parole", "failcount"])?) }
+    }
+    wrong.filter { w => w != "" }
+}
+
+priv fn held_back() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-held")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let wrong: Vec<str> = []
+    let settings = direct()
+    settings.max_out_request_queue = 4
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let (fd, at) = call_in(s.listen_port(), hash, 1, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_have_all(mut out)
+        std.sys.Net.send(fd, out)?
+        // Everything we say at the start goes out before the limit comes.
+        let input = std.bytes.Bytes.new()
+        let asked: Vec<Request> = []
+        let end = std.sys.Clock.now() + 1_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(5_000_000)?
+            read_requests(fd, mut input, mut asked)
+        }
+        s.set_limits(t, 0, 20)?
+        wrong.push(await_look(mut s, t, at, troubled("held-before", "a")?, ["in_buffer"])?)
+        out.clear()
+        btorrent.wire.write_unchoke(mut out)
+        std.sys.Net.send(fd, out)?
+        wrong.push(await_look(mut s, t, at, troubled("held", "a")?, ["in_buffer"])?)
+        wrong.push(await_look(mut s, t, at, troubled("held-later", "a")?, ["in_buffer"])?)
+        read_requests(fd, mut input, mut asked)
+        if asked.len() != 4 { wrong.push("asked for ${asked.len()}") }
+    }
+    wrong.filter { w => w != "" }
+}
+
+test "a session tells of shared blocks and failed pieces as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert in_trouble()? == [] }
+}
+
+test "a session tells which requests a limit holds back as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert held_back()? == [] }
+}
