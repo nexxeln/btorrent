@@ -882,12 +882,24 @@ test "the last file priorities count, also when the disk could not follow them" 
                 }
                 let errors: Vec<(i32, Operation)> = []
                 let end = std.sys.Clock.now() + 10_000_000_000
-                while errors.len() < 2 && std.sys.Clock.now() < end {
-                    for a in s.wait_alerts(100_000_000)? { if a.alert is .FilePrio { error, operation, .. } { errors.push((if error is .Some(e) { e.code } else { 0 }, operation)) } }
+                let answers: u64 = 0
+                while answers < 2 && std.sys.Clock.now() < end {
+                    for a in s.wait_alerts(100_000_000)? {
+                        if a.alert is .FileError { error, operation, .. } { errors.push((error.code, operation)) }
+                        if a.alert is .FileError { .. } | .FilePrio { .. } { answers += 1 }
+                    }
                 }
-                let wrong = (std.os.EISDIR, Operation.PartfileRead)
-                assert errors == [wrong, wrong]
+                // The second change fails too, unless the files were closed by then.
+                assert answers == 2 && errors.len() > 0 && s.status(t)?.flags.paused
+                for e in errors { assert e == (std.os.EISDIR, Operation.PartfileRead) }
                 assert s.file_priorities(t)? == last
+                std.sys.Fs.remove_tree(std.path.join(folder, ".${hash.best().hex()}.parts"))?
+                s.resume(t)?
+                s.recheck(t)?
+                let checked = false
+                end = std.sys.Clock.now() + 10_000_000_000
+                while !checked && std.sys.Clock.now() < end { for a in s.wait_alerts(100_000_000)? { if a.alert is .TorrentChecked { .. } { checked = true } } }
+                assert checked && s.status(t)?.error is .None && s.file_priorities(t)? == last
             }
         }
     }
@@ -962,6 +974,78 @@ test "a web seed can be taken from a torrent that has no metadata yet" {
             s.add_web_seed(t, "http://google.com/")?
             s.remove_web_seed(t, "http://google.com/")?
             assert s.web_seeds(t)?.is_empty()
+        }
+    }
+}
+
+/// What stands in the way of a torrent of `t/a` and `t/b`.
+@derive(Copy)
+priv enum InTheWay { FolderForFile, FileForFolder, NoFolder }
+
+/// Adds a torrent to a save folder with something in the way, skipping all files at first if `later`, and
+/// says what the session told, with paths below the save folder.
+priv fn told_of(way: InTheWay, later: bool) -> (Vec<str>, TorrentStatus) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { Fault, Error, std.sys.IoError } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-way")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-way")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = torrent_of(from.path(), [("t/a", 900_000), ("t/b", 700_000)], CreateOptions { format: .V1, piece_length: 16384 })?
+    p.have_pieces = .None
+    p.save_path = to.path().clone()
+    p.flags.paused = false
+    match way {
+        .FolderForFile => std.sys.Fs.make_dir_all(to.join("t/a"))?,
+        .FileForFolder => std.sys.Fs.write(to.join("t"), [120u8])?,
+        .NoFolder => p.save_path = "/proc/nowhere",
+    }
+    if later { p.file_priorities = [Priority.SKIP, Priority.SKIP] }
+    let base = p.save_path.clone()
+    let out: Vec<str> = []
+    let (s, lanes) = start(alone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(move p)?.torrent
+        let asked = false
+        let end = std.sys.Clock.now() + 10_000_000_000
+        while !out.contains("paused") && std.sys.Clock.now() < end {
+            for a in s.wait_alerts(100_000_000)? {
+                match a.alert {
+                    .FileError { path, operation, .. } => out.push("$operation ${path.replace(base, "")}"),
+                    .TorrentError { path, .. } => out.push("stopped by ${path ?? "nothing"}"),
+                    .TorrentPaused { .. } => out.push("paused"),
+                    .TorrentChecked { .. } => out.push("checked"),
+                    .FilePrio { error, .. } => out.push("priorities ${error.is_none()}"),
+                    _ => {},
+                }
+            }
+            if later && !asked && out.contains("checked") {
+                asked = true
+                s.set_file_priorities(t, [Priority.NORMAL, Priority.NORMAL])?
+            }
+        }
+        (move out, s.status(t)?)
+    }
+}
+
+test "a torrent whose files cannot be looked at stops, says that it is paused, and leaves the queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (way, first) in [(InTheWay.FolderForFile, "Operation.FileRead /t/a"), (.FileForFolder, "Operation.FileStat /t/a")] {
+            let (said, st) = told_of(way, false)?
+            assert said == [first.clone(), "stopped by t/a", "paused"]
+            assert st.flags.paused && !st.flags.auto_managed && st.error is .Some(_) && st.state == .CheckingFiles
+        }
+    }
+}
+
+test "what is in the way of a skipped file matters once the file is wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for way in [InTheWay.FileForFolder, .NoFolder] {
+            let (said, st) = told_of(way, true)?
+            assert said == ["checked", "Operation.FileOpen /t/a", "stopped by t/a", "paused"]
+            assert st.flags.paused && st.error is .Some(_)
         }
     }
 }
