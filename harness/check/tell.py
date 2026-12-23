@@ -1,5 +1,6 @@
 """What the checks share: their list, the addresses there are, torrents, and how two accounts are compared."""
 
+import concurrent.futures
 import difflib
 import hashlib
 import re
@@ -74,6 +75,12 @@ def differ(theirs, ours):
         return []
     lines = list(difflib.unified_diff(theirs, ours, "libtorrent", "btorrent", lineterm="", n=1))
     return lines or ["the same lines in another order"]
+
+
+def beside(function, *arguments):
+    """Runs `function` for each library at the same time, and compares the lines it gives."""
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        return differ(*pool.map(lambda library: function(library, *arguments), (THEIRS, OURS)))
 
 
 def words(alert, *skip):

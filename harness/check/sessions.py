@@ -2,10 +2,13 @@
 
 import hashlib
 import os
+import re
+import struct
 import time
 
 import hands
 import tell
+from fake import HAVE, INTERESTED, PIECE, REQUEST, Fake
 from node import Node, OURS, THEIRS
 from peers import BIG, TCP, WAYS, at, folder
 from tell import LEECH, SEED, bencode, check
@@ -179,3 +182,104 @@ def logged():
         return sorted(out)
 
     return tell.differ(one(THEIRS), one(OURS))
+
+
+def shared(library, target):
+    """What a session in share mode holds after each piece that it gave away. One peer has everything, and five
+    others take pieces from it one at a time."""
+    with folder() as target_folder, Node(library, **at(SEED), **TCP, share_mode_target=target, close_redundant_connections=False) as a:
+        a.do(hands.add, BIG.bytes, target_folder, (), ("share_mode",))
+        a.do(hands.heard, ("torrent_checked",))
+        port, held, lines = a.do(hands.port), [], []
+        # First the one that has everything: libtorrent decides when a peer comes, and not when it hears what it has.
+        seed = Fake(BIG, "5.6.7.8", (SEED, port))
+        seed.offer(BIG.data)
+        seed.listen(0.3, seed.answer)
+        others = [Fake(BIG, "5.6.7.%d" % i, (SEED, port)) for i in range(2, 7)]
+
+        def pump(ready, limit):
+            end = time.monotonic() + limit
+            while not ready() and time.monotonic() < end:
+                seed.listen(0.01, seed.answer)
+                for f in others:
+                    f.listen(0.01)
+                held[:] = [struct.unpack(">I", b)[0] for k, b in others[0].messages if k == HAVE]
+            return ready()
+
+        for f in others:
+            f.message(INTERESTED)
+        pump(lambda: held, 4)
+        for given in range(7):
+            # Whether it takes one more now, after `given` pieces went out.
+            before = len(held)
+            pump(lambda: len(held) > before, 2.5)
+            lines.append("gave %d and has %d" % (given, len(held)))
+            taker = next(((f, p) for f in others for p in held if p not in f.got), None)
+            if not taker:
+                break
+            f, p = taker
+            size = min(BIG.piece, len(BIG.data) - p * BIG.piece)
+            for start in range(0, size, 16384):
+                f.message(REQUEST, struct.pack(">III", p, start, min(16384, size - start)))
+            f.got.add(p)
+            had = sum(k == PIECE for k, _ in f.messages)
+            if not pump(lambda: sum(k == PIECE for k, _ in f.messages) >= had + (size + 16383) // 16384, 15):
+                return lines + ["it did not give piece"]
+            # libtorrent adds up what it sent only once a second, and decides only when it sent something. One more
+            # KiB after that second makes it decide with the right sum.
+            pump(lambda: False, 1.2)
+            f.message(REQUEST, struct.pack(">III", p, 0, 1024))
+        return lines
+
+
+for target in (2, 3, 6):
+    check("share mode with a target of %d takes a piece only when that pays" % target)(lambda t=target: tell.beside(shared, t))
+
+
+def overheard(library, seeds):
+    """The lines of `peer_log` alerts about one peer that says a little of everything, by direction."""
+    with folder(BIG if seeds else None) as path, Node(library, **at(SEED), **TCP, close_redundant_connections=False) as a:
+        # One piece is enough, or each would ask for others.
+        a.do(hands.add, BIG.bytes, path, **({} if seeds else {"piece_priorities": [4 * (i == 7) for i in range(len(BIG.pieces))]}))
+        a.do(hands.heard, ("torrent_checked",))
+        f = Fake(BIG, LEECH, (SEED, a.do(hands.port)), extended=True)
+        f.listen(0.5)
+        f.message(20, b"\0" + bencode({"m": {"ut_pex": 1, "ut_metadata": 2, "lt_donthave": 7}, "reqq": 100, "v": "fake"}))
+        if seeds:
+            f.message(14 + 1)
+            f.message(INTERESTED)
+            f.listen(1)
+            for start in (0, 16384):
+                f.message(REQUEST, struct.pack(">III", 3, start, 16384))
+            f.listen(0.5)
+            f.message(8, struct.pack(">III", 3, 0, 16384))
+            f.message(HAVE, struct.pack(">I", 3))
+            f.message(3)
+            f.message(9, struct.pack(">H", 6881))
+            f.send(bytes(4))
+        else:
+            f.offer(BIG.data)
+            f.message(17, struct.pack(">I", 4))
+            f.message(13, struct.pack(">I", 5))
+            f.listen(2, f.answer)
+            f.message(0)
+        f.listen(0.5)
+        f.close()
+        a.do(hands.heard, ("peer_disconnected", "peer_error"))
+        return [x["message"] for x in a.do(hands.rest, 0.5) if x["what"] == "peer_log"]
+
+
+def spoken(library, seeds):
+    """The messages that `overheard` gives, in both directions, and the end. libtorrent also notes what its
+    sockets, timers and queues do, and adds the state of its request queue to some messages."""
+    lines = [x for x in overheard(library, seeds) if re.search(r"==>|<==|CONNECTION_CLOSED \[ op", x)]
+    # The first lines come before libtorrent knows which torrent the peer wants.
+    lines = [tell.masked(x, (r"^\S+ ", ""), (r"\.2:\d+", ".2:P"), (r"'yourip': '\w+'", "'yourip'"), (r" (ds|qs|q|dqs|rqs|blk): \S+", "")) for x in lines]
+    said = [x for x in lines if "==>" in x]
+    # libtorrent gives every peer an upload slot at first and takes it away at once. The last word counts.
+    choke = [x for x in said if "CHOKE" in x][-1:]
+    return [x for x in lines if x not in said] + sorted(x for x in said if "CHOKE" not in x) + choke
+
+
+for seeds in (True, False):
+    check("the peer log tells of the same messages when a peer %s" % ("asks" if seeds else "gives"))(lambda s=seeds: tell.beside(spoken, s))

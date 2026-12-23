@@ -196,28 +196,30 @@ for slots in (1, 2, 5):
         crowd(x, unchoked, unchoke_slots_limit=n, allowed_fast_set_size=0) for x in (THEIRS, OURS)]))
 
 
-def pace(giver, taker, **limit):
-    """Seconds for a download in which one side has a limit."""
+LIMIT = 400000
+
+
+def paced(giver, taker, up={}, down={}):
+    """Downloads with a limit on one side. Says when more came than the limit lets through, or when it took longer
+    than it had to. What counts are the bytes with the headers of their packets."""
     with folder(BIG) as source, folder() as target:
-        ways = {THEIRS: {}, OURS: {}}
-        with Node(giver, **at(SEED), **TCP, **limit.get("up", {})) as a, Node(taker, **at(LEECH), **TCP, **limit.get("down", {})) as b:
+        with Node(giver, **at(SEED), **TCP, **up) as a, Node(taker, **at(LEECH), **TCP, **down) as b:
             a.do(hands.add, BIG.bytes, source)
             assert a.do(hands.seeding)
-            start = time.monotonic()
             b.do(hands.add, BIG.bytes, target, [(SEED, a.do(hands.port))])
-            assert b.do(hands.seeding, limit=40)
-            return time.monotonic() - start
+            seen = b.do(hands.watch, 40)
+    # Both give out what a limit allows in steps, at most half a second at a time, and a block may be on its way.
+    wrong = ["%.2f s: %d bytes, and the limit allows %d" % (t, n, LIMIT * (t + 0.5) + 16384) for t, n in seen if n > LIMIT * (t + 0.5) + 16384]
+    took, least = seen[-1][0], len(BIG.data) / LIMIT
+    if took < least - 0.5 or (OURS in (giver, taker) and took > 1.25 * least + 1):
+        wrong.append("it took %.2f s, and %d bytes at %d a second take %.2f s" % (took, len(BIG.data), LIMIT, least))
+    return ["%s to %s: %s" % (giver, taker, x) for x in wrong]
 
 
-for side, setting in (("up", "upload_rate_limit"), ("down", "download_rate_limit")):
-
-    @check("a limit of 400 kB/s for %sloads takes as long as in libtorrent" % side)
-    def limited(side=side, setting=setting):
-        ours = pace(*((OURS, THEIRS) if side == "up" else (THEIRS, OURS)), **{side: {setting: 400000}})
-        theirs = pace(THEIRS, THEIRS, **{side: {setting: 400000}})
-        # 2 MB take 5 seconds at this rate, less what may come at once in the beginning. A busy machine is slower.
-        if min(ours, theirs) < 4 or ours > 1.25 * max(5, theirs):
-            return ["libtorrent took %.1f s and btorrent %.1f s" % (theirs, ours)]
+check("a limit of 400 kB/s for uploads lets through that much and no more")(
+    lambda: paced(OURS, THEIRS, up={"upload_rate_limit": LIMIT}) + paced(THEIRS, THEIRS, up={"upload_rate_limit": LIMIT}))
+check("a limit of 400 kB/s for downloads lets through that much and no more")(
+    lambda: paced(THEIRS, OURS, down={"download_rate_limit": LIMIT}) + paced(THEIRS, THEIRS, down={"download_rate_limit": LIMIT}))
 
 
 @check("a seed that sends wrong bytes is banned")
@@ -225,6 +227,7 @@ def spoiled():
     def one(library):
         with folder() as target, Node(library, **at(SEED), **TCP) as a:
             a.do(hands.add, BIG.bytes, target)
+            a.do(hands.heard, ("torrent_checked",))
             bad = Fake(BIG, LEECH, (SEED, a.do(hands.port)))
             gone = not bad.seed(bytes(len(BIG.data)), 15)
             told = [x for x in a.do(hands.rest, 0.5) if x["what"] in SETTLED + ("peer_ban", "peer_connect")]

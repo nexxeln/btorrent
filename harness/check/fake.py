@@ -12,7 +12,7 @@ class Fake:
     def __init__(self, torrent, address, to, name=None, extended=False):
         self.torrent, self.address = torrent, address
         self.id = name or b"-FF0001-" + address.encode().ljust(12, b"_")[:12]
-        self.extended = extended
+        self.extended, self.got = extended, set()
         if to is None:
             self.door = socket.create_server((address, 0))
             self.port = self.door.getsockname()[1]
@@ -64,19 +64,23 @@ class Fake:
                         answer(m[0], m[1:])
         return self.open
 
-    def seed(self, data, seconds):
-        """Has every piece and gives `data` for what is asked."""
+    def offer(self, data):
+        """Says that it has every piece, and will `answer` with `data`."""
         pieces = len(self.torrent.pieces)
+        self.data = data
         self.message(BITFIELD, bytes(sum(128 >> b for b in range(8) if i + b < pieces) for i in range(0, pieces, 8)))
         self.message(UNCHOKE)
 
-        def answer(kind, body):
-            if kind == REQUEST:
-                piece, start, length = struct.unpack(">III", body)
-                at = piece * self.torrent.piece + start
-                self.message(PIECE, body[:8] + data[at : at + length])
+    def answer(self, kind, body):
+        if kind == REQUEST:
+            piece, start, length = struct.unpack(">III", body)
+            at = piece * self.torrent.piece + start
+            self.message(PIECE, body[:8] + self.data[at : at + length])
 
-        return self.listen(seconds, answer)
+    def seed(self, data, seconds):
+        """Has every piece and gives `data` for what is asked."""
+        self.offer(data)
+        return self.listen(seconds, self.answer)
 
     def close(self):
         self.socket.close()
