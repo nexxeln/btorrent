@@ -1,15 +1,18 @@
 """Peers: btorrent and libtorrent download from each other, and end connections and turn peers away alike."""
 
 import contextlib
+import hashlib
 import itertools
 import os
+import struct
 import tempfile
 import time
+import types
 
 import hands
 import tell
 import trackers
-from fake import CHOKE, INTERESTED, UNCHOKE, Fake
+from fake import CHOKE, HASH_REJECT, HASH_REQUEST, HASHES, INTERESTED, PIECE, REJECT, REQUEST, UNCHOKE, Fake
 from node import Node, OURS, THEIRS
 from tell import LEECH, LEECH6, SEED, SEED6, SERVER, bencode, check
 
@@ -241,6 +244,86 @@ def spoiled():
             return ["hung up: %s, and again: %s" % (gone, not again.open)] + peerless(told)
 
     return tell.differ(one(THEIRS), one(OURS))
+
+
+def mended(library, gives):
+    """Downloads a v2 torrent from two peers, one of which spoils a block of every piece it helps with, and says what
+    is asked for when a piece fails. The peers give the hashes of its blocks or refuse them."""
+    size, per = 65536, 4
+    # Eight good pieces would be enough for libtorrent to ban a peer that helps with a bad one (docs/better.md).
+    data = tell.noise(5 * size)
+    leaves = [hashlib.sha256(data[i : i + 16384]).digest() for i in range(0, len(data), 16384)]
+    with folder() as source, folder() as target, Node(library, **at(SEED), **TCP) as a:
+        with open(os.path.join(source, "film"), "wb") as f:
+            f.write(data)
+        torrent, _ = a.do(hands.make, source, ["film"], size, "v2")
+        a.do(hands.add, torrent, target)
+        a.do(hands.heard, ("torrent_checked",))
+        # The info dictionary goes on to where the piece layers begin.
+        info = torrent[torrent.index(b"4:info") + 6 : torrent.index(b"12:piece layers")]
+        about = types.SimpleNamespace(hash=hashlib.sha256(info).digest()[:20], piece=size, pieces=[None] * 5)
+        fakes = [Fake(about, address, (SEED, a.do(hands.port)), v2=True) for address in (LEECH, "5.6.7.3")]
+        asked, spoilt, sent, again = [], set(), {}, {}
+
+        def answer(f, kind, body):
+            if kind == HASH_REQUEST:
+                base, first, count, proof = struct.unpack(">IIII", body[32:])
+                asked.append((first // per, (base, first % per, count, proof)))
+                f.message(HASHES, body + b"".join(leaves[first : first + count])) if gives else f.message(HASH_REJECT, body)
+            elif kind == REQUEST:
+                piece, start, length = struct.unpack(">III", body)
+                if len(sent.setdefault(piece, set())) == per:
+                    again.setdefault(piece, set()).add(start)
+                block = data[piece * size + start :][:length]
+                if f is fakes[1]:
+                    if spoilt:
+                        f.message(REJECT, body)
+                        return
+                    spoilt.add(piece)
+                    block = bytes(length)
+                sent[piece].add(start)
+                f.message(PIECE, body[:8] + block)
+
+        # The second gives one wrong block and then nothing more.
+        for f in reversed(fakes):
+            f.offer(data)
+            f.listen(0.5, lambda kind, body, f=f: answer(f, kind, body))
+            if f is fakes[1]:
+                f.message(CHOKE)
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not a.do(hands.seeding, limit=0):
+            for f in fakes:
+                f.listen(0.005, lambda kind, body, f=f: answer(f, kind, body))
+        for f in fakes:
+            f.listen(0.2, lambda kind, body, f=f: answer(f, kind, body))
+        failed = {x["piece_index"] for x in a.do(hands.rest, 0) if x["what"] == "hash_failed"}
+        return ["pieces failed: %s, and hashes were asked for of the same: %s" % (bool(failed), failed == {p for p, _ in asked}),
+                "asked for: %r" % sorted({x for _, x in asked}), "blocks fetched again: %r" % sorted((len(x), p in failed) for p, x in again.items()),
+                "whole: %s" % a.do(hands.seeding, limit=5)]
+
+
+for gives in (True, False):
+    check("when a v2 piece fails, peers are asked for its blocks' hashes, which they %s" % ("give" if gives else "refuse"))(lambda gives=gives: tell.beside(mended, gives))
+
+
+@check("the blocks of a started piece are open, asked for or finished")
+def blocks():
+    """Resumes with half of a piece on disk, and asks what became of each block before and after a peer comes that never
+    sends anything."""
+
+    def one(library):
+        with folder(BIG) as target, Node(library, **at(SEED), **TCP) as a:
+            have = [True] * len(BIG.pieces)
+            have[3] = False
+            a.do(hands.add, BIG.bytes, target, have_pieces=have, unfinished_pieces={3: [True, False, True, False]})
+            a.do(hands.heard, ("torrent_checked",))
+            told = ["%r" % a.do(hands.queue)]
+            quiet = Fake(BIG, LEECH, (SEED, a.do(hands.port)))
+            quiet.offer(BIG.data)
+            quiet.listen(1)
+            return told + ["%r" % a.do(hands.queue)]
+
+    return tell.beside(one)
 
 
 @check("BEP 53: a magnet link that names files gets only those")

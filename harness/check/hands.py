@@ -119,6 +119,14 @@ def make(h, folder, names, piece, version):
     return b, h.lt.make_magnet_uri(h.lt.torrent_info(h.lt.bdecode(b)))
 
 
+def queue(h, of=0):
+    """The started pieces, with the state, the peer, the bytes and the size of each block."""
+    return [
+        (p["piece_index"], [(int(b["state"]), b["peer"][0] if b["peer"] else None, b["num_peers"], b["bytes_progress"], b["block_size"]) for b in p["blocks"]])
+        for p in h.torrents[of].get_download_queue()
+    ]
+
+
 def gone(h, of=0):
     """Waits until a torrent has no peers."""
     return h.wait(lambda _: not h.torrents[of].get_peer_info(), 5)

@@ -6,13 +6,14 @@ import struct
 import time
 
 CHOKE, UNCHOKE, INTERESTED, HAVE, BITFIELD, REQUEST, PIECE, EXTENDED = 0, 1, 2, 4, 5, 6, 7, 20
+REJECT, HASH_REQUEST, HASHES, HASH_REJECT = 16, 21, 22, 23
 
 
 class Fake:
-    def __init__(self, torrent, address, to, name=None, extended=False):
+    def __init__(self, torrent, address, to, name=None, extended=False, v2=False):
         self.torrent, self.address = torrent, address
         self.id = name or b"-FF0001-" + address.encode().ljust(12, b"_")[:12]
-        self.extended, self.got = extended, set()
+        self.extended, self.v2, self.got = extended, v2, set()
         if to is None:
             self.door = socket.create_server((address, 0))
             self.port = self.door.getsockname()[1]
@@ -25,7 +26,7 @@ class Fake:
 
     def greet(self, s):
         self.socket, self.left, self.messages, self.open = s, b"", [], True
-        bits = b"\0\0\0\0\0\x10\0\x04" if self.extended else b"\0\0\0\0\0\0\0\x04"
+        bits = bytes([0, 0, 0, 0, 0, 0x10 if self.extended else 0, 0, 0x14 if self.v2 else 4])
         self.send(b"\x13BitTorrent protocol" + bits + self.torrent.hash + self.id)
         self.greeted = False
 
