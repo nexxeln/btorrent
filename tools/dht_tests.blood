@@ -1,0 +1,153 @@
+/// The programs that use the DHT, in a DHT of sessions of our own on this machine.
+namespace btorrent.tools
+
+/// The hashes of the hybrid torrent as the DHT has them.
+priv const FILM_HASH: str = "0eaae31ece975beefbfcd1ca56c124d2648a8da9"
+priv const FILM_HASH_V2: str = "8d50b087bdfc66d5ed26fc5a3694eee454753953"
+
+/// Ctrl+C, pressed once the program has printed all of `texts`, or at `end`.
+priv layer PressedAfter(texts: Vec<str>, end: u64): std.sys.Signals needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio.CaptureControl } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if std.sys.Clock.now() > end || texts.all({ t => out.contains(t) }) { .Some(.Int) } else { .None }
+    }
+    ..
+}
+
+/// A node at an address of its own, since a table takes one node for each network. It shares `torrent`, if
+/// there is one, and runs until `over`. `door` gets its port, or 1 if there is no session.
+priv fn node(address: str, bootstrap: str, torrent: Option<btorrent.AddTorrent>, door: std.sync.Atomic<u32>, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    let ran = try {
+        let settings = btorrent.Settings { ..settings(.Here { port: 0 }, 0) }
+        settings.listen_interfaces = "$address:0"
+        settings.enable_dht = true
+        settings.dht_bootstrap_nodes = bootstrap.clone()
+        settings.dht_ignore_dark_internet = false
+        let (s, lanes) = btorrent.start(btorrent.Config { lanes: 1, settings })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            if torrent is .Some(t) { let _ = s.add(t.clone())? }
+            while !s.is_dht_running() || s.listen_port() == 0 { let _ = s.wait_alerts(20_000_000)? }
+            door.store(s.listen_port().to_u32(), .Release)
+            while !over.load(.Acquire) { let _ = s.wait_alerts(20_000_000)? }
+        }
+    }
+    if ran is .Err(_) { door.store(1, .Release) }
+}
+
+priv fn opened(door: std.sync.Atomic<u32>) -> u32 needs { std.sys.Clock } {
+    while door.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    door.load(.Acquire)
+}
+
+/// Runs a program for each of `runs` in one folder, beside a node that knows another with the film, until it
+/// has printed `until` or ends. Then come the names of the torrents that were saved. The folder has a key and the state of an earlier run, which names the first node.
+priv fn in_dht(torrent: str, runs: Vec<Vec<str>>, until: Vec<str>) -> Vec<Fetched> needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, btorrent.Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-dht")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let film = btorrent.AddTorrent.from_torrent(std.sys.Fs.read("$GIVEN/$torrent.torrent")?, std.sys.Fs.resolve("$GIVEN/whole")?)?
+    film.flags.paused = false
+    film.flags.auto_managed = false
+    std.sys.Fs.create_dir("${to.path()}/torrents")?
+    std.sys.Fs.write("${to.path()}/a.key", std.sys.Fs.read("tools/testdata/dht_put/a.key")?)?
+    let first = std.sync.Atomic.new(0u32)
+    let second = std.sync.Atomic.new(0u32)
+    let over = std.sync.Atomic.new(false)
+    let all: Vec<Fetched> = []
+    scope {
+        let a = fork { node("127.0.1.1", "", .None, first, over) }
+        defer a.join_ok()
+        defer over.store(true, .Release)
+        let known = "127.0.1.1:${opened(first)}"
+        let b = fork { node("127.0.2.1", known, .Some(film.clone()), second, over) }
+        defer b.join_ok()
+        defer over.store(true, .Release)
+        let _ = opened(second)
+        let state = btorrent.SessionState.new()
+        state.settings.dht_bootstrap_nodes = known.clone()
+        state.settings.dht_ignore_dark_internet = false
+        std.sys.Fs.write("${to.path()}/.dht", state.write(btorrent.StateParts {}))?
+        for args in runs {
+            let got = provide { std.sys.Stdio.Capture, InFolder(std.sync.Shared.new_mutex<str>(to.path().clone())), PressedAfter(until, std.sys.Clock.now() + 30_000_000_000) } {
+                let code = match args[0] {
+                    "dht_put" => btorrent.tools.dht_put.run(args, .Here { port: 0 }),
+                    "dht_sample" => btorrent.tools.dht_sample.run(args, .Here { port: 0 }),
+                    _ => btorrent.tools.dht_scrape.run(args, .Here { port: 0 }),
+                }
+                Fetched { code, out: std.sys.Stdio.Capture.stdout_text() ?? "not text", err: std.sys.Stdio.Capture.stderr_text() ?? "not text", files: [] }
+            }
+            all.push(got)
+        }
+    }
+    for e in std.sys.Fs.list("${to.path()}/torrents")? { all.push(Fetched { code: 0, out: e.name.clone(), err: "", files: [] }) }
+    all
+}
+
+/// The lines a person sees at the end, without the wheel that turns while the program waits.
+priv fn seen(f: Fetched) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(f.out, "\n") {
+        let parts = std.text.split(line, "\r")
+        if parts[parts.len() - 1] != "" { out.push(parts[parts.len() - 1].clone()) }
+    }
+    out
+}
+
+test "dht_put puts and gets values as libtorrent's does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        // The key and the hash are those libtorrent's prints.
+        let key = "8f1543a1c4eb3b61652685597ecf7b32f43fdb57367de144d99324f0c8aaeb09"
+        let hash = "e28910ea0adb94dd45ced75fbff3e135c01bc437"
+        let all = in_dht("film", [
+            ["dht_put", "put", "hello"], ["dht_put", "get", hash.clone()], ["dht_put", "mput", "a.key", "signed", "salt"], ["dht_put", "mget", key.clone(), "salt"]
+            ["dht_put", "get", std.text.repeat("ab", 20)]
+        ], [])?
+        let said: Vec<Vec<str>> = []
+        for f in all {
+            assert f.code == 0 && f.err == ""
+            let lines = seen(f)
+            assert lines[..3].to_vec() == ["load dht state from .dht", "bootstrapping", "bootstrap done."]
+            said.push(lines[3..].to_vec())
+        }
+        assert said[0].len() == 2 && said[0][0] == "PUT $hash"
+        assert said[0][1].starts_with("DHT put complete (success=") && !said[0][1].contains("=0 ") && said[0][1].ends_with(" hash=$hash)")
+        assert said[1] == ["GET $hash", "'hello'"]
+        assert said[2].len() == 2 && said[2][0] == "MPUT public key: $key [salt: salt]"
+        assert said[2][1].starts_with("DHT put complete (success=") && !said[2][1].contains("=0 ") && said[2][1].contains(" key=$key sig=") && said[2][1].ends_with(" salt=salt seq=1)")
+        assert said[3][0] == "MGET $key [salt: salt]" && said[3][said[3].len() - 1] == "auth: 'signed'"
+        assert said[4] == ["GET ${std.text.repeat("ab", 20)}", "<uninitialized>"]
+    }
+}
+
+test "dht_sample prints the hashes that nodes know until Ctrl+C" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let all = in_dht("film", [["dht_sample"]], ["$FILM_HASH\n", "$FILM_HASH_V2\n"])?
+        assert all.len() == 1 && all[0].code == 0 && all[0].err == ""
+        let out = all[0].out
+        assert out.starts_with("load dht state from .dht\n") && out.contains("\n$FILM_HASH\n") && out.contains("\n$FILM_HASH_V2\n") && out.len() == 25 + 82
+    }
+}
+
+test "dht_scrape saves the torrents that nodes know until Ctrl+C" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let all = in_dht("film-v1", [["dht_scrape"]], ["saved torrent: "])?
+        assert all.len() == 2 && all[0].code == 0 && all[0].err == ""
+        let out = all[0].out
+        assert out.starts_with("know about 0 torrents\nload dht state from .dht\nsuccessfully listening on [TCP] 127.0.0.1:")
+        assert out.contains("\n20c71e metadata successfully received\n") && out.contains("\nsaved torrent: torrents/20c71e243f88979a690debbe242274044aa4475e.torrent\n")
+        assert all[1].out == "20c71e243f88979a690debbe242274044aa4475e.torrent"
+    }
+}
+
+test "session_log_alerts prints the log until there is enough" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } { provide { std.sys.Stdio.Capture } {
+        assert btorrent.tools.session_log_alerts.run(.Here { port: 0 }, 1) == 0
+        let lines = std.text.split(std.sys.Stdio.Capture.stdout_text() ?? "", "\n")
+        assert lines[0] == "press Ctrl+C, kill the process or wait for 1000 alerts" && lines.len() > 4
+        assert lines[1].starts_with("log_alert -  listening on: 127.0.0.1 TCP port: ") && lines[2].starts_with("log_alert -  listening on: 127.0.0.1 UDP port: ")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    } }
+}
