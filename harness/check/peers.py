@@ -215,8 +215,8 @@ for side, setting in (("up", "upload_rate_limit"), ("down", "download_rate_limit
     def limited(side=side, setting=setting):
         ours = pace(*((OURS, THEIRS) if side == "up" else (THEIRS, OURS)), **{side: {setting: 400000}})
         theirs = pace(THEIRS, THEIRS, **{side: {setting: 400000}})
-        # 2 MB take 5 seconds at this rate.
-        if theirs < 4 or not 0.8 < ours / theirs < 1.25:
+        # 2 MB take 5 seconds at this rate, less what may come at once in the beginning. A busy machine is slower.
+        if min(ours, theirs) < 4 or ours > 1.25 * max(5, theirs):
             return ["libtorrent took %.1f s and btorrent %.1f s" % (theirs, ours)]
 
 

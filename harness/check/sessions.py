@@ -7,8 +7,11 @@ import time
 import hands
 import tell
 from node import Node, OURS, THEIRS
-from peers import TCP, WAYS, at, folder
+from peers import BIG, TCP, WAYS, at, folder
 from tell import LEECH, SEED, bencode, check
+
+# An address nobody else uses.
+FREE = "5.6.7.7"
 
 
 @check("many torrents share one port")
@@ -141,3 +144,38 @@ def left():
                 return wrong
 
     return [x for first, second in WAYS for x in one(first, second)]
+
+
+# What libtorrent notes about its own insides, for which btorrent has nothing or another part: threads, timers, how
+# it opens a socket step by step, and who gets an upload slot at each round.
+INSIDE = ("SSL ", "version: ", "max-connections: ", "lanes: ", " *** session thread init", " done starting session", "RECALCULATE UNCHOKE SLOTS",
+          "parsed listen interfaces", "not starting DHT", "about to stop DHT, running: false", "attempting to open listen socket",
+          ">>> SET_DSCP", "listen socket buffer size", "closing listen socket", "aborting DHT", "not starting LSD", "prioritizing")
+
+
+@check("the session log tells of the same events in the same words")
+def logged():
+    def one(library):
+        with folder(BIG) as source, folder() as target, Node(THEIRS, **at(LEECH), **TCP) as b:
+            with Node(library, listen_interfaces=SEED + ":0", **TCP, enable_dht=True) as a:
+                a.do(hands.add, BIG.bytes, source)
+                assert a.do(hands.seeding)
+                b.do(hands.add, BIG.bytes, target, [(SEED, a.do(hands.port))])
+                assert b.do(hands.seeding)
+                a.do(hands.connect, ("5.6.7.8", 9))
+                a.do(hands.heard, ("peer_error", "peer_disconnected"), 2)
+                a.do(hands.call, "apply_settings", {"upload_rate_limit": 1000000})
+                a.do(hands.call, "apply_settings", {"enable_dht": False})
+                a.do(hands.call, "apply_settings", {"listen_interfaces": SEED + ":0," + FREE + ":0"})
+                a.do(hands.heard, ("listen_succeeded",), 4)
+                a.do(hands.call, "pause")
+                lines = [x["message"] for x in a.do(hands.rest, 1) if x["what"] == "log"]
+        out = []
+        for line in lines:
+            line = tell.masked(line, (r"port: \d+", "port: P"), (r"(\d+\.\d+\.\d+\.\d+):\d\d+", r"\1:P"))
+            # The system tells of a changed address whenever it likes.
+            if not line.startswith(INSIDE + ("received ip change", "reopen listen")) and line not in out:
+                out.append(line)
+        return sorted(out)
+
+    return tell.differ(one(THEIRS), one(OURS))

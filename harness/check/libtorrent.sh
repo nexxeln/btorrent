@@ -2,6 +2,7 @@
 # Runs btorrent beside libtorrent 2.1.2: the same calls on both, and each as the other's peer. Builds
 # libtorrent's Python module first, in LIBTORRENT or .blood/libtorrent-2.1.2, unless it is there already.
 #   libtorrent.sh [TEXT]...   only the checks with one of these in their name
+#   libtorrent.sh --build     builds the module and checks nothing
 # Needs cmake, ninja-build, g++, libssl-dev, libboost-dev, libboost-python-dev and python3-dev. Everything
 # runs on a network of its own that leads nowhere.
 set -euo pipefail
@@ -38,6 +39,7 @@ if ! ls "$module"/libtorrent.*.so >/dev/null 2>&1; then
     -DPython3_EXECUTABLE="$(command -v python3)" -Dpython-bindings=ON -Dwebtorrent=OFF >/dev/null
   cmake --build "$there/build" | tail -1
 fi
+[ "${1:-}" != --build ] || exit 0
 export LIBTORRENT_MODULE=$module BTORRENT_MODULE=$PWD/bindings/python
 [ -n "${BTORRENT_LIBRARY:-}" ] || python3 bindings/python/build.py >/dev/null
 unshare -rnm bash harness/check/libtorrent.sh --inside "$@"
