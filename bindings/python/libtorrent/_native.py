@@ -156,7 +156,9 @@ def _check(code, answer):
     if code == REFUSED:
         raise error_of(answer)
     if code == CLOSED or code == -2:
-        raise RuntimeError("invalid session handle [libtorrent:26]")
+        e = RuntimeError("invalid session handle used [libtorrent:115]")
+        e.fault = ("libtorrent", 115)
+        raise e
     if code == -4:
         raise ValueError("btorrent could not read the request")
     raise RuntimeError("btorrent stopped because of an internal error")
