@@ -421,8 +421,6 @@ def mended(library, gives):
                 f.message(HASHES, body + b"".join(leaves[first : first + count])) if gives else f.message(HASH_REJECT, body)
             elif kind == REQUEST:
                 piece, start, length = struct.unpack(">III", body)
-                if len(sent.setdefault(piece, set())) == per:
-                    again.setdefault(piece, set()).add(start)
                 block = data[piece * size + start :][:length]
                 if f is fakes[1]:
                     if spoilt:
@@ -430,6 +428,9 @@ def mended(library, gives):
                         return
                     spoilt.add(piece)
                     block = bytes(length)
+                # A request that was refused fetched nothing. It may have waited here until the other peer gave the block.
+                if len(sent.setdefault(piece, set())) == per:
+                    again.setdefault(piece, set()).add(start)
                 sent[piece].add(start)
                 f.message(PIECE, body[:8] + block)
 
