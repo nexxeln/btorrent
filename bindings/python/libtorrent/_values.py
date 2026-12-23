@@ -1425,7 +1425,7 @@ def params_to_wire(p):
     trackers, tier = [], 0
     for i, url in enumerate(p._trackers):
         tier = tiers[i] if i < len(tiers) else tier
-        trackers.append([url, max(0, min(tier, 255)), p._trackerid, 0])
+        trackers.append([url, max(0, min(tier, 255)), b"", 0])
     ti = p._ti
     renamed = dict(ti._renames()) if ti is not None else {}
     renamed.update(p._renamed_files)
@@ -1451,7 +1451,7 @@ def params_to_wire(p):
         "trees": p._trees, "replaces_trackers": 1 if p._flags & OVERRIDE_TRACKERS else 0,
         "replaces_web_seeds": 1 if p._flags & OVERRIDE_WEB_SEEDS else 0, "root_certificate": p._root_certificate,
         "comment": p._comment, "created_by": p._created_by, "created": p._creation_date,
-        "tracker_complete": p._num_complete, "tracker_incomplete": p._num_incomplete, "tracker_downloaded": p._num_downloaded,
+        "tracker_complete": p._num_complete, "tracker_incomplete": p._num_incomplete, "tracker_downloaded": p._num_downloaded, "tracker_id": p._trackerid,
     }
     return [w[n] for n in _ADD]
 
@@ -1474,7 +1474,7 @@ def params_from(wire, resumed=False):
         p._ti = ti
     p._trackers = [t.url for t in trackers]
     p._tracker_tiers = [t.tier for t in trackers]
-    p._trackerid = next((t.tracker_id for t in trackers if t.tracker_id), b"")
+    p._trackerid = a.tracker_id or next((t.tracker_id for t in trackers if t.tracker_id), b"")
     p._url_seeds = seeds
     p._dht_nodes = nodes
     p._name, p._save_path, p._part_file_dir = a.name, a.save_path, a.part_file_dir
