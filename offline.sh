@@ -7,6 +7,15 @@ set -euo pipefail
 judge=1
 if [ "${1:-}" = --any-name ]; then judge=0; shift; fi
 if [ "${1:-}" != --inside ]; then
+    if [ "$(uname)" = Darwin ]; then
+        # macOS has no network of our own to give, but it can refuse everything beyond loopback and every question
+        # for a name. So no name is written down either: a test that asks for one fails by itself. The two ports are
+        # those of local discovery and of UPnP, whose tests send to a group through the loopback interface.
+        exec sandbox-exec -p '(version 1) (allow default)
+            (deny network-outbound (remote ip "*:*")) (allow network-outbound (remote ip "localhost:*"))
+            (allow network-outbound (remote udp "*:6771") (remote udp "*:1900"))
+            (deny network-outbound (literal "/private/var/run/mDNSResponder"))' "$@"
+    fi
     if ! unshare -rnm true 2>/dev/null; then
         echo "offline.sh: this system gives us no network of our own" >&2
         [ $judge = 1 ] || exit 1

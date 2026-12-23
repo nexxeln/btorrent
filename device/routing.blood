@@ -1,0 +1,164 @@
+/// macOS' interface and routing lists, read out of the messages of its routing socket.
+namespace btorrent.device
+
+priv const ROUTE_LINE: u8 = 4
+priv const ADDRESS_LINE: u8 = 12
+priv const ADDRESS_GONE: u8 = 13
+priv const LINK_LINE: u8 = 14
+
+/// The places of the addresses a message can carry, in the order they come.
+priv const TO: u64 = 0
+priv const THROUGH: u64 = 1
+priv const MASK: u64 = 2
+priv const LINK: u64 = 4
+priv const OWN: u64 = 5
+
+priv const FAMILY_V4: u8 = 2
+priv const FAMILY_LINK: u8 = 18
+priv const FAMILY_V6: u8 = 30
+
+/// A route through a router, one to a neighbour's hardware address, and one the system made from another as
+/// it was used.
+priv const HAS_ROUTER: u32 = 0x2
+priv const IS_UP: u32 = 0x1
+priv const NEIGHBOUR: u32 = 0x400
+priv const MADE_IN_USE: u32 = 0x20000
+/// Routes for what must not be sent: `RTF_REJECT` and `RTF_BLACKHOLE`.
+priv const LEADS_NOWHERE: u32 = 0x1008
+
+/// The message that starts at `at`, and where the next one starts.
+priv fn line_at(bytes: [u8], at: u64) -> Option<(Item, u64)> {
+    if at + 4 > bytes.len() { return .None }
+    let len = std.bytes.load_u16_le(bytes, at).to_u64()
+    if len < 4 || len > bytes.len() - at { return .None }
+    .Some((Item { kind: bytes[at + 3].to_u16(), start: at, end: at + len }, at + len))
+}
+
+/// Where each address of a message lies. `fixed` is how long the message is before them, and `present` has a bit
+/// for each one that is there. An address that is missing or cut off has no bytes.
+priv fn addresses_in(bytes: [u8], m: Item, fixed: u64, present: u32) -> [(u64, u64); 8] {
+    let out: [(u64, u64); 8] = [(0, 0); 8]
+    let at = m.start + fixed
+    for i in 0u64..8 {
+        if present >> i.to_u32() & 1 == 0 { continue }
+        if at >= m.end { break }
+        let len = bytes[at].to_u64()
+        if len > m.end - at { break }
+        out[i] = (at, at + len)
+        at += if len == 0 { 4 } else { (len + 3) / 4 * 4 }
+    }
+    out
+}
+
+/// The address in a C `struct sockaddr`, and the interface it belongs to when it is link-local.
+priv fn address_from(b: [u8]) -> Option<(std.sys.IpAddr, u32)> {
+    if b.len() >= 8 && b[1] == FAMILY_V4 { return .Some((.V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 4))), 0)) }
+    if b.len() < 24 || b[1] != FAMILY_V6 { return .None }
+    let ip = std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, 8), lo: std.bytes.load_u64_be(b, 16) }
+    if !is_link_local(.V6(ip)) { return .Some((.V6(ip), 0)) }
+    // The kernel keeps the interface's number inside such an address.
+    let inside = (ip.hi >> 32 & 0xffff).to_u32()
+    let beside = if b.len() >= 28 { std.bytes.load_u32_le(b, 24) } else { 0 }
+    .Some((.V6(std.sys.Ipv6Addr { hi: ip.hi & 0xffff_0000_ffff_ffff, lo: ip.lo }), if inside != 0 { inside } else { beside }))
+}
+
+/// A mask, which ends after its last byte that isn't 0 and may not say its family.
+priv fn mask_from(b: [u8], v6: bool) -> std.sys.IpAddr {
+    let raw: [u8; 16] = [0; 16]
+    let (from, most) = if v6 { (8u64, 16u64) } else { (4u64, 4u64) }
+    for i in 0..most { if from + i < b.len() { raw[i] = b[from + i] } }
+    if v6 { .V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }) } else { .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(raw, 0))) }
+}
+
+/// The interfaces in a list of them, by number.
+priv fn links_in(bytes: [u8]) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let at: u64 = 0
+    while line_at(bytes, at) is .Some((m, next)) {
+        at = next
+        if m.kind != LINK_LINE.to_u16() || m.end - m.start < 112 { continue }
+        let (from, to) = addresses_in(bytes, m, 112, std.bytes.load_u32_le(bytes, m.start + 4))[LINK]
+        let b = bytes[from..to]
+        // C's `struct sockaddr_dl`: how long the name is comes sixth, and the name after eight bytes.
+        if b.len() < 8 || b[1] != FAMILY_LINK || 8 + b[5].to_u64() > b.len() { continue }
+        out.push(Link {
+            index: std.bytes.load_u16_le(bytes, m.start + 12).to_u32()
+            name: std.text.from_utf8_lossy(b[8..8 + b[5].to_u64()])
+            mtu: std.bytes.load_u32_le(bytes, m.start + 24)
+            flags: std.bytes.load_u32_le(bytes, m.start + 8)
+            state: .Unknown
+        })
+    }
+    out
+}
+
+/// The addresses in a list of the interfaces.
+priv fn interfaces_in(bytes: [u8]) -> Vec<Interface> {
+    let links = links_in(bytes)
+    let out: Vec<Interface> = []
+    let at: u64 = 0
+    while line_at(bytes, at) is .Some((m, next)) {
+        at = next
+        if m.kind != ADDRESS_LINE.to_u16() || m.end - m.start < 20 { continue }
+        let index = std.bytes.load_u16_le(bytes, m.start + 12).to_u32()
+        let .Some(i) = link_named(links, index) else { continue }
+        let parts = addresses_in(bytes, m, 20, std.bytes.load_u32_le(bytes, m.start + 4))
+        let .Some((address, _)) = address_from(bytes[parts[OWN].0..parts[OWN].1]) else { continue }
+        let flags = links[i].flags
+        out.push(Interface {
+            name: links[i].name.clone()
+            index
+            address
+            scope: if is_link_local(address) { index } else { 0 }
+            netmask: mask_from(bytes[parts[MASK].0..parts[MASK].1], address is .V6(_))
+            up: flags & 0x1 != 0
+            loopback: flags & 0x8 != 0
+            point_to_point: flags & 0x10 != 0
+            multicast: flags & 0x8000 != 0
+        })
+    }
+    out
+}
+
+/// The routes in a list of them. `interfaces` is the list of the interfaces they belong to.
+priv fn routes_in(interfaces: [u8], bytes: [u8]) -> Vec<Route> {
+    let links = links_in(interfaces)
+    let out: Vec<Route> = []
+    let at: u64 = 0
+    while line_at(bytes, at) is .Some((m, next)) {
+        at = next
+        if m.kind != ROUTE_LINE.to_u16() || m.end - m.start < 92 { continue }
+        let flags = std.bytes.load_u32_le(bytes, m.start + 8)
+        if flags & IS_UP == 0 || flags & (NEIGHBOUR | MADE_IN_USE | LEADS_NOWHERE) != 0 { continue }
+        let present = std.bytes.load_u32_le(bytes, m.start + 12)
+        let parts = addresses_in(bytes, m, 92, present)
+        let .Some((destination, _)) = address_from(bytes[parts[TO].0..parts[TO].1]) else { continue }
+        let v6 = destination is .V6(_)
+        let any: std.sys.IpAddr = if v6 { .V6(std.sys.Ipv6Addr.UNSPECIFIED) } else { .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+        let (gateway, gateway_scope) = if flags & HAS_ROUTER != 0 { address_from(bytes[parts[THROUGH].0..parts[THROUGH].1]) ?? (any, 0u32) } else { (any, 0u32) }
+        let r = Route {
+            destination
+            netmask: if present >> MASK.to_u32() & 1 == 0 { netmask(if v6 { 128 } else { 32 }, if v6 { .V6 } else { .V4 }) } else { mask_from(bytes[parts[MASK].0..parts[MASK].1], v6) }
+            gateway
+            gateway_scope
+            source: (address_from(bytes[parts[OWN].0..parts[OWN].1]) ?? (any, 0u32)).0
+            name: ""
+        }
+        if link_named(links, std.bytes.load_u16_le(bytes, m.start + 4).to_u32()) is .Some(i) {
+            r.name = links[i].name.clone()
+            r.mtu = links[i].mtu
+        }
+        out.push(move r)
+    }
+    out
+}
+
+/// Whether any message in `bytes` says an address came or went.
+priv fn has_new_address(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while line_at(bytes, at) is .Some((m, next)) {
+        if m.kind == ADDRESS_LINE.to_u16() || m.kind == ADDRESS_GONE.to_u16() { return true }
+        at = next
+    }
+    false
+}
