@@ -1,0 +1,171 @@
+/// Runs our DHT node on a real socket, against real libtorrent nodes. `docs/dht.md` says how.
+namespace btorrent.dht_check
+
+priv const USAGE: str = "usage: check <address> <file of routers> <state in or -> <state out or -> <seconds> <job>\n  look <hash> <now|after>     finds peers, at once or after the bootstrap\n  announce <hash> <port>\n  put <text>                  stores a value under its hash\n  get <hash>\n  sign <seed byte> <text>     stores a signed value\n  signed <seed byte>          fetches it\n  serve                       answers others"
+
+/// What came of a run, for the line printed at the end. Times are in nanoseconds.
+priv struct Tally { started: u64, sent: u64, first: u64, first_sent: u64, last: u64, boot: u64, boot_sent: u64, over: u64, over_sent: u64, peers: Vec<std.sys.SocketAddr>, stored: i64, value: str }
+
+priv struct Run { node: btorrent.dht.Node<btorrent.dht.Store>, out: btorrent.dht.Output, tally: Tally, seed: [u8; 32], text: str, asked: bool }
+
+priv fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { if path == "-" { [] } else { std.sys.Fs.read(path)? } }
+
+priv fn secret() -> [u8; 32] needs { std.sys.Random } fails { std.Malformed } {
+    let out: [u8; 32] = [0; 32]
+    let r = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.Malformed { at: 0 } }
+    for i in 0u64..32 { out[i] = r[i] }
+    out
+}
+
+/// A bencoded string.
+priv fn bencoded(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(text.len())
+    b.push_byte(':')
+    b.push_str(text)
+    b.into_vec()
+}
+
+priv fn send(mut r: Run, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    for i in 0..r.out.packets.len() {
+        r.tally.sent += 1
+        try { let _ = std.sys.Net.send_to(fd, r.out.packets[i].to, r.out.packet(i))? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Sends what the node put out and notes what it found.
+priv fn settle(mut r: Run, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    while r.out.packets.len() > 0 || r.out.events.len() > 0 {
+        send(mut r, fd)
+        let now = std.sys.Clock.now()
+        let wanted: Vec<(u32, u32, i64)> = []
+        for e in r.out.events {
+            match e {
+                .Peers { peers, .. } => {
+                    if r.tally.peers.len() == 0 {
+                        r.tally.first = now
+                        r.tally.first_sent = r.tally.sent
+                    }
+                    for p in peers {
+                        if r.tally.peers.contains(p) { continue }
+                        r.tally.peers.push(p)
+                        r.tally.last = now
+                    }
+                },
+                .Bootstrapped { .. } => {
+                    r.tally.boot = now
+                    r.tally.boot_sent = r.tally.sent
+                },
+                .PeersDone { .. } => {
+                    r.tally.over = now
+                    r.tally.over_sent = r.tally.sent
+                },
+                .ImmutableItem { value, .. } => {
+                    r.tally.over = now
+                    r.tally.value = std.text.from_utf8_lossy(value)
+                },
+                .MutableItem { item, authoritative, .. } => {
+                    r.tally.over = now
+                    r.tally.value = "$authoritative ${std.text.from_utf8_lossy(item.value)}"
+                },
+                .ItemWanted { lookup, socket, item } => { wanted.push((lookup, socket, if item.signed is .Some(s) { s.sequence } else { 0 })) },
+                .Put { stored, .. } => {
+                    r.tally.over = now
+                    r.tally.stored = stored.to_i64()
+                },
+                _ => {},
+            }
+        }
+        r.out.clear()
+        for w in wanted {
+            let value = bencoded(r.text)
+            let signature = btorrent.dht.sign_item(r.seed, value, [], w.2 + 1)
+            let _ = r.node.write_item(w.0, w.1, value, w.2 + 1, signature, now, mut r.out)
+        }
+    }
+}
+
+priv fn begin(mut r: Run, fd: std.os.Fd, job: Vec<str>) needs { std.sys.Net, std.sys.Clock } fails { std.Malformed } {
+    let now = std.sys.Clock.now()
+    r.asked = true
+    if job[0] == "look" || job[0] == "announce" {
+        let hash = hash_of(job[1])?
+        if job[0] == "look" { let _ = r.node.get_peers(hash, now, mut r.out) } else { let _ = r.node.announce(hash, (std.num.parse_u64(job[2]) ?? 0).to_u16(), btorrent.dht.AnnounceOptions {}, now, mut r.out) }
+    } else if job[0] == "get" {
+        let _ = r.node.get_item(hash_of(job[1])?, now, mut r.out)
+    } else if job[0] == "put" {
+        let _ = r.node.put_item(bencoded(job[1]), now, mut r.out)
+    } else if job[0] == "sign" {
+        r.text = job[2].clone()
+        let _ = r.node.put_signed(std.crypto.ed25519_public(r.seed), [], now, mut r.out)
+    } else if job[0] == "signed" {
+        let _ = r.node.get_signed(std.crypto.ed25519_public(r.seed), [], now, mut r.out)
+    }
+    settle(mut r, fd)
+}
+
+priv fn hash_of(hex: str) -> btorrent.Sha1Hash fails { std.Malformed } { btorrent.Sha1Hash.read(std.enc.hex_decode_vec(hex)?).ok_or(std.Malformed { at: 0 })? }
+
+priv fn millis(t: Tally, at: u64) -> f64 { if at == 0 { -1.0 } else { (at - t.started).to_f64() / 1e6 } }
+
+priv fn go(args: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let at = std.sys.SocketAddr.parse(args[0])?
+    let fd = std.sys.bind_udp(at)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let settings = btorrent.Settings {}
+    settings.dht_ignore_dark_internet = false
+    let state = btorrent.dht.State.read(file(args[2])?)
+    let node = btorrent.dht.Node.new(move state, settings, secret()?)
+    let job: Vec<str> = []
+    for i in 5..args.len() { job.push(args[i].clone()) }
+    let seed: [u8; 32] = [if job.len() > 1 { (std.num.parse_u64(job[1]) ?? 0).to_u8() } else { 0 }; 32]
+    let started = std.sys.Clock.now()
+    let tally = Tally { started, sent: 0, first: 0, first_sent: 0, last: 0, boot: 0, boot_sent: 0, over: 0, over_sent: 0, peers: [], stored: -1, value: "" }
+    let r = Run { node: move node, out: btorrent.dht.Output.new(), tally: move tally, seed, text: "", asked: false }
+    let _ = r.node.add_socket(0, at, .Some(at.ip()), started, mut r.out)
+    for line in std.text.from_utf8_lossy(file(args[1])?).split("\n") { if line.len() > 0 { r.node.add_router(std.sys.SocketAddr.parse(line)?, started, mut r.out) } }
+    r.node.start(started, mut r.out)
+    if job[0] != "serve" && !(job.len() > 2 && job[2] == "after") { begin(mut r, fd, job)? }
+    settle(mut r, fd)
+    let end = started + (std.num.parse_u64(args[4]) ?? 8) * 1_000_000_000
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        let until = std.num.min(end, r.node.next_deadline() ?? end)
+        if until > now { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now))? }
+        loop {
+            data.clear()
+            let info: Option<std.sys.DatagramInfo> = try { .Some(std.sys.Net.recv_from(fd, mut data, 65536)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(i) = info else { break }
+            let _ = r.node.packet(0, i.addr, data, std.sys.Clock.now(), mut r.out)
+            settle(mut r, fd)
+        }
+        r.node.tick(std.sys.Clock.now(), mut r.out)
+        settle(mut r, fd)
+        if !r.asked && r.tally.boot > 0 && job[0] != "serve" { begin(mut r, fd, job)? }
+    }
+    let t = r.tally
+    let nodes = r.node.status(end)[0].nodes
+    std.sys.Stdio.write_out("{\"who\":\"btorrent\",\"first_ms\":${millis(t, t.first)},\"first_sent\":${t.first_sent},\"boot_ms\":${millis(t, t.boot)},\"boot_sent\":${t.boot_sent},\"last_ms\":${millis(t, t.last)},\"over_ms\":${millis(t, t.over)},\"over_sent\":${t.over_sent},\"peers\":${t.peers.len()},\"sent\":${t.sent},\"nodes\":$nodes,\"stored\":${t.stored},\"value\":\"${t.value}\"}\n")?
+    if args[3] != "-" { std.sys.Fs.write(args[3], r.node.state().write())? }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 6 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        go(args)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln(USAGE); 2 },
+    }
+}
