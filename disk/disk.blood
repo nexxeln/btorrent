@@ -20,6 +20,9 @@ priv struct Files {
     stores: Atomic<u64>
     /// The setting `ascii_names`.
     ascii: Atomic<bool>
+    /// The settings `no_atime_storage` and `disk_disable_copy_on_write`.
+    keep_times: Atomic<bool>
+    in_place: Atomic<bool>
     tallies: Vec<Tally>
     /// Reads that passed by how long they took, `SLOTS` for each stripe.
     latency: Vec<Atomic<u64>>
@@ -40,7 +43,8 @@ priv struct Stripe { open: Vec<Open>, hits: u64, misses: u64, waits: u64 }
 priv struct Open { store: u64, file: u32, write: bool, turn: u64, used: u64, handle: Shared<Handle> }
 
 /// An open descriptor. The last one to let go of it closes it.
-priv struct Handle { raw: i32 }
+/// `told` says that the system was told how to treat the file's access time.
+priv struct Handle { raw: i32, told: Atomic<bool> }
 
 /// What the disk did so far. Times are in nanoseconds, summed over all lanes.
 @derive(Copy, Eq, Show, Default)
@@ -111,7 +115,7 @@ pub fn Disk.new(settings: btorrent.Settings) -> Disk {
     for _ in 0..STRIPES * SLOTS { latency.push(Atomic.new(0)) }
     let folders: Vec<Mutex<Option<Kept>>> = []
     for _ in 0..KEPT { folders.push(Mutex.new(.None)) }
-    Disk { files: Shared.new(Files { folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), tallies: move tallies, latency: move latency }) }
+    Disk { files: Shared.new(Files { folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), keep_times: Atomic.new(settings.no_atime_storage), in_place: Atomic.new(settings.disk_disable_copy_on_write), tallies: move tallies, latency: move latency }) }
 }
 
 priv fn pool_size(s: btorrent.Settings) -> u64 { if s.file_pool_size < 1 { 1 } else { s.file_pool_size.to_u64() } }
@@ -122,6 +126,8 @@ pub fn Disk.apply(d: Disk, settings: btorrent.Settings) needs { std.sys.Fs } {
     d.files.with { f => {
         f.limit.store(pool_size(settings), .Relaxed)
         f.ascii.store(settings.ascii_names, .Relaxed)
+        f.keep_times.store(settings.no_atime_storage, .Relaxed)
+        f.in_place.store(settings.disk_disable_copy_on_write, .Relaxed)
         files_trim(f)
     } }
 }
@@ -203,7 +209,7 @@ pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
 /// Lets go of the table. The last one to do so finds it empty: a store closes its files first.
 priv fn files_release(move files: Shared<Files>) needs { std.sys.Fs } {
     files.release_with { move f => {
-        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _, ascii: _, tallies: _, latency: _, folders } = move f
+        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _, ascii: _, keep_times: _, in_place: _, tallies: _, latency: _, folders } = move f
     for x in move folders { drop_kept(Mutex.into_inner(move x)) }
         Vec.drain_with(move stripes) { move m => {
             let Stripe { open, hits: _, misses: _, waits: _ } = Mutex.into_inner(move m)
@@ -220,6 +226,18 @@ priv fn Open.release(move o: Open) needs { std.sys.Fs } {
 priv fn let_go(move h: Shared<Handle>) needs { std.sys.Fs } {
     h.release_with { move last => shut(std.os.from_raw(last.raw)) }
 }
+
+/// Keeps the calls that follow from changing when the file was last read, if the settings ask for it.
+/// Only the file's owner may, and only on Linux; elsewhere the time changes as usual.
+priv fn files_tell(f: Files, h: Shared<Handle>) needs { btorrent.device.Device } {
+    if !f.keep_times.load(.Relaxed) { return }
+    let told = h.with { x => x.told.swap(true, .Relaxed) }
+    if told { return }
+    let _ = try with_fd(h, |fd| btorrent.device.Device.skip_access_time(fd)?)
+}
+
+/// Whether [[files_tell]] still has something to say about this file.
+priv fn files_untold(f: Files, h: Shared<Handle>) -> bool { f.keep_times.load(.Relaxed) && !h.with { x => x.told.load(.Relaxed) } }
 
 /// Lends the descriptor for one call.
 priv fn with_fd<R>(h: Shared<Handle>, f: (std.os.Fd) -> R from { f } fails E) -> R fails E {
@@ -250,7 +268,7 @@ priv fn files_take(f: Files, of: Store, file: u32, write: bool) -> Shared<Handle
         } else {
             let fd = open_file(of, file, write)?
             s.misses += 1
-            let handle = Shared.new(Handle { raw: std.os.into_raw(move fd) })
+            let handle = Shared.new(Handle { raw: std.os.into_raw(move fd), told: Atomic.new(false) })
             let mine = handle.share()
             let fresh = Open { store, file, write, turn: turn + 1, used: now, handle: move handle }
             if known { Open.release(std.mem.replace(mut s.open[at], move fresh)) } else { s.open.push(move fresh) }
@@ -312,7 +330,7 @@ priv fn files_folder(f: Files, store: u64, path: str) -> Option<Shared<Handle>> 
 
 /// Keeps a folder open. Its descriptor is ours from here on.
 priv fn files_keep(f: Files, store: u64, path: str, raw: i32) needs { std.sys.Fs } {
-    let hold: Option<Kept> = .Some(Kept { store, path: path.clone(), since: std.perf.now_ns(), handle: Shared.new(Handle { raw }) })
+    let hold: Option<Kept> = .Some(Kept { store, path: path.clone(), since: std.perf.now_ns(), handle: Shared.new(Handle { raw, told: Atomic.new(false) }) })
     f.folders[kept_at(path)].with { mut k => std.mem.swap(mut k, mut hold) }
     drop_kept(move hold)
 }

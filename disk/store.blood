@@ -39,6 +39,8 @@ pub struct Store {
     priv mode: btorrent.StorageMode
     priv absolute: bool
     priv links: bool
+    /// Files are asked to be written in place, until a file system refuses.
+    priv in_place: Atomic<bool>
 }
 
 /// Where the files are, and which are wanted.
@@ -92,7 +94,7 @@ pub fn Store.open(disk: Disk, move layout: btorrent.FileLayout, save_path: str, 
     let files = layout.files.len()
     let priorities: Vec<btorrent.Priority> = Vec.filled(files, btorrent.Priority.NORMAL)
     for i in 0..std.num.min(files, options.priorities.len()) { priorities[i] = options.priorities[i] }
-    let ascii = disk.files.with { f => f.ascii.load(.Relaxed) }
+    let (ascii, in_place) = disk.files.with { f => (f.ascii.load(.Relaxed), f.in_place.load(.Relaxed)) }
     let names = names_new(ascii, layout, renamed)
     let parted = bits(files)
     for i in 0..files { if priorities[i] == btorrent.Priority.SKIP && !layout.files[i].pad { set_bit(parted, i.to_u32()) } }
@@ -100,6 +102,7 @@ pub fn Store.open(disk: Disk, move layout: btorrent.FileLayout, save_path: str, 
         files: disk.files.share(), id: disk.files.with { f => f.stores.fetch_add(1, .Relaxed) }, layout: move layout,
         place: Mutex.new(Place { base: save_path.clone(), part_file: move part_file, renamed: move renamed, priorities: move priorities, names: move names }),
         slots: Mutex.new(.None), gate: gate_new(), passed: move passed, sized: bits(files), parted: move parted, progress: no_progress(), mode: options.mode, absolute: options.absolute, links: options.follow_links,
+        in_place: Atomic.new(in_place),
     }
 }
 
@@ -114,7 +117,7 @@ priv fn has_safe_parts(name: str) -> bool { safe_parts(name) is .Some }
 pub fn Store.finish(move s: Store) needs { std.sys.Fs } fails { Failure } {
     let written = try flush_slots(s)
     s.files.with { f => files_drop_where(f) { o => o.store == s.id } }
-    let Store { files, id: _, layout: _, place, slots, gate: _, passed: _, sized: _, parted: _, progress: _, mode: _, absolute: _, links: _ } = move s
+    let Store { files, id: _, layout: _, place, slots, gate: _, passed: _, sized: _, parted: _, progress: _, mode: _, absolute: _, links: _, in_place: _ } = move s
     let _ = Mutex.into_inner(move place)
     let _ = Mutex.into_inner(move slots)
     files_release(move files)
@@ -163,13 +166,13 @@ pub fn Store.forget(s: Store, piece: u32) { if piece < s.layout.pieces() { clear
 
 /// Where `length` bytes of a piece start in the torrent, or a failure when the piece lacks them.
 priv fn Store.start_of(s: Store, piece: u32, start: u32, length: u64, operation: btorrent.Operation) -> u64 fails { Failure } {
-    if start.to_u64() + length > s.layout.piece_size(piece).to_u64() { fail invalid(operation, .None) }
+    if piece >= s.layout.pieces() || start.to_u64() + length > s.layout.piece_size(piece).to_u64() { fail invalid(operation, .None) }
     piece.to_u64() * s.layout.piece_length.to_u64() + start.to_u64()
 }
 
 /// Writes part of a piece, of any length. Fails with `FailedHashCheck` when bytes that belong to a
 /// pad file are not zero, since they would not read back as they came.
-pub fn Store.write(s: Store, piece: u32, start: u32, bytes: [u8]) needs { std.sys.Fs } fails { Failure } {
+pub fn Store.write(s: Store, piece: u32, start: u32, bytes: [u8]) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     let at = s.start_of(piece, start, bytes.len(), .FileWrite)?
     if bit(s.passed, piece) { fail invalid(.FileWrite, .None) }
     gate_enter(s.gate)?
@@ -182,8 +185,10 @@ pub fn Store.write(s: Store, piece: u32, start: u32, bytes: [u8]) needs { std.sy
         match spot_of(s, piece, part, true)? {
             .Zeros => if !is_zero(data) { fail refused(.FailedHashCheck, .FileWrite, .Some(part.file)) }
             .At { file, offset } => {
+                begin_file(s, file)
                 let h = (s.files.with { f => try files_take(f, s, file, true) })?
                 defer let_go(move h)
+                s.files.with { f => files_tell(f, h) }
                 let from = std.perf.now_ns()
                 let _ = io(try with_fd(h, |fd| std.sys.Fs.write_at(fd, offset, data)?), if file == PART_FILE { .PartfileWrite } else { .FileWrite }, .Some(part.file))?
                 s.files.with { f => files_note(f, s.id, file, .Write, part.size, from) }
@@ -276,30 +281,48 @@ priv fn is_zero(b: [u8]) -> bool {
 }
 
 /// Adds part of a piece that passed to the end of `out`. On failure `out` is as it was.
-pub fn Store.read(s: Store, piece: u32, start: u32, length: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Failure } {
+pub fn Store.read(s: Store, piece: u32, start: u32, length: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     if !s.has(piece) { fail invalid(.FileRead, .None) }
-    s.fetch(piece, start, length, mut out, .Read)?
+    look_through(s, piece, start, length, mut out, .Read)?
 }
 
 /// Like [[Store.read]] for a piece that has not passed, to hash it. Never give these bytes to anyone.
 pub fn Store.read_back(s: Store, piece: u32, start: u32, length: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Failure } {
-    s.fetch(piece, start, length, mut out, .Hash)?
+    let done: u64 = 0
+    if s.fetch(piece, start, length, mut done, mut out, .Hash, false)? is .Some(h) { let_go(move h) }
 }
 
-priv fn Store.fetch(s: Store, piece: u32, start: u32, length: u32, mut out: std.bytes.Bytes, why: Work) needs { std.sys.Fs } fails { Failure } {
+/// Reads whatever is known about the piece, and leaves the time a file was last read alone if the
+/// settings ask for it.
+priv fn look_through(s: Store, piece: u32, start: u32, length: u32, mut out: std.bytes.Bytes, why: Work) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    let done: u64 = 0
+    let told: Option<u64> = .None
+    loop {
+        // A file that closed again before it was read is not waited for a second time.
+        let ask = told != .Some(done)
+        let .Some(h) = s.fetch(piece, start, length, mut done, mut out, why, ask)? else { return }
+        told = .Some(done)
+        s.files.with { f => files_tell(f, h) }
+        let_go(move h)
+    }
+}
+
+/// Adds the bytes of a piece from `done` on to `out`. With `ask` it stops at a file whose access time
+/// is to be kept and gives it back, so that the caller can tell the system and go on.
+priv fn Store.fetch(s: Store, piece: u32, start: u32, length: u32, mut done: u64, mut out: std.bytes.Bytes, why: Work, ask: bool) -> Option<Shared<Handle>> needs { std.sys.Fs } fails { Failure } {
     let at = s.start_of(piece, start, length.to_u64(), .FileRead)?
     gate_enter(s.gate)?
     defer gate_leave(s.gate)
-    let before = out.len()
+    let before = out.len() - done
     errdefer out.truncate(before)
     let began = std.perf.now_ns()
-    let done: u64 = 0
     while done < length {
         let part = part_of(s, at + done, length.to_u64() - done)
         match spot_of(s, piece, part, false)? {
             .Zeros => out.resize(out.len() + part.size, 0)
             .At { file, offset } => {
                 let h = (s.files.with { f => try files_take(f, s, file, false) })?
+                if ask && (s.files.with { f => files_untold(f, h) }) { return .Some(move h) }
                 defer let_go(move h)
                 let from = std.perf.now_ns()
                 let what: btorrent.Operation = if file == PART_FILE { .PartfileRead } else { .FileRead }
@@ -311,11 +334,12 @@ priv fn Store.fetch(s: Store, piece: u32, start: u32, length: u32, mut out: std.
         done += part.size
     }
     s.files.with { f => files_note_call(f, piece, why, length.to_u64(), began) }
+    .None
 }
 
 /// Sends part of a piece that passed to a socket and answers how many bytes went out, which can be
 /// fewer than `length`: a call sends from one file. Bytes of plain files never enter this process.
-pub fn Store.send(s: Store, socket: std.os.Fd, piece: u32, start: u32, length: u32) -> u64 needs { std.sys.Fs, std.sys.Net } fails { Failure } {
+pub fn Store.send(s: Store, socket: std.os.Fd, piece: u32, start: u32, length: u32) -> u64 needs { std.sys.Fs, std.sys.Net, btorrent.device.Device } fails { Failure } {
     if !s.has(piece) { fail invalid(.FileRead, .None) }
     let at = s.start_of(piece, start, length.to_u64(), .FileRead)?
     if length == 0 { return 0 }
@@ -331,6 +355,7 @@ pub fn Store.send(s: Store, socket: std.os.Fd, piece: u32, start: u32, length: u
         .At { file, offset } => {
             let h = (s.files.with { f => try files_take(f, s, file, false) })?
             defer let_go(move h)
+            s.files.with { f => files_tell(f, h) }
             let from = std.perf.now_ns()
             let sent = io(try with_fd(h, |fd| std.sys.Net.sendfile(socket, fd, offset, part.size)?), .SockWrite, .Some(part.file))?
             if sent == 0 { fail refused(.FileTooShort, .FileRead, .Some(part.file)) }
@@ -339,6 +364,16 @@ pub fn Store.send(s: Store, socket: std.os.Fd, piece: u32, start: u32, length: u
             sent
         }
     }
+}
+
+/// Asks for a file that is about to be made to be written in place, which only an empty file can be.
+/// After a file system refused once, the store asks no more.
+priv fn begin_file(s: Store, file: u32) needs { std.sys.Fs, btorrent.device.Device } {
+    if file == PART_FILE || !s.in_place.load(.Relaxed) || bit(s.sized, file) { return }
+    let (base, name) = place_of(s, file)
+    let .Ok(fd) = try open_quickly(s, base, name, true, s.layout.files[file].executable) else { return }
+    defer shut(move fd)
+    if (try btorrent.device.Device.no_copy_on_write(fd)).is_err() { s.in_place.store(false, .Relaxed) }
 }
 
 /// Opens a file of the torrent, or its part file. The first time a file is opened for writing it
