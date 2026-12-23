@@ -1,0 +1,426 @@
+/// The web seeds of one torrent: which to connect to and when, where they redirect, and which files
+/// each still has. The session keeps one of these for each torrent. It does no IO.
+namespace btorrent.http
+
+/// The settings that decide how web seeds are used.
+pub struct SeedRules {
+    /// `Proxy {}` when `proxy_peer_connections` is off.
+    pub proxy: Proxy = Proxy {}
+    pub allow_idna: bool = false
+    /// Let a server on the local network see no query, and no server on the internet send us to one.
+    pub guard: bool = true
+    /// Connections at once for one torrent. 0 means 100.
+    pub limit: u64 = 3
+    /// Nanoseconds before a server that failed is tried again.
+    pub retry: u64 = 30_000_000_000
+    /// The same for a name that was not found.
+    pub lookup_retry: u64 = 1_800_000_000_000
+    pub timeout: u64 = 20_000_000_000
+    pub max_request: u64 = 16_777_216
+    pub user_agent: str = ""
+    pub always_user_agent: bool = false
+    /// Never use a server again that sent bad data.
+    pub ban: bool = true
+}
+
+pub fn SeedRules.of(s: btorrent.Settings) -> SeedRules {
+    let second: u64 = 1_000_000_000
+    SeedRules {
+        proxy: if s.proxy_peer_connections { Proxy.of(s) } else { Proxy {} },
+        allow_idna: s.allow_idna,
+        guard: s.ssrf_mitigation,
+        limit: at_least_zero(s.max_web_seed_connections),
+        retry: at_least_zero(s.urlseed_wait_retry) * second,
+        lookup_retry: at_least_zero(s.web_seed_name_lookup_retry) * second,
+        timeout: at_least_zero(s.urlseed_timeout) * second,
+        max_request: at_least_zero(s.urlseed_max_request_bytes),
+        user_agent: if s.anonymous_mode { "" } else { s.user_agent.clone() },
+        always_user_agent: s.always_send_user_agent,
+        ban: s.ban_web_seeds,
+    }
+}
+
+priv fn at_least_zero(n: i64) -> u64 { if n < 0 { 0 } else if n > 0xffff_ffff { 0xffff_ffff } else { n.to_u64() } }
+
+/// One web seed of a torrent. Numbers are never used twice.
+@derive(Copy, Eq, Show)
+pub struct SeedId { pub number: u32 }
+
+/// What the session has to do, in order.
+pub enum SeedStep {
+    /// Look a host up and call `WebSeeds.resolved`.
+    Resolve { seed: SeedId, host: str }
+    /// Open a connection and give the lane `source`. Then call `WebSeeds.closed` when it ends, or
+    /// `WebSeeds.unreachable` when it never opened. Refuse a blocked address with `WebSeeds.refuse`.
+    Connect { seed: SeedId, dial: Dial, source: SeedSource }
+    /// The connection may be asked for these pieces from now on, and for no others. Give the lane
+    /// `moved`, a file and its path on this server, for `WebSeed.learn` before it asks for more.
+    Has { seed: SeedId, pieces: btorrent.Bitfield, moved: Option<(u32, str)> }
+    /// Close its connection. Its end is known, so do not report it.
+    Close { seed: SeedId, fault: btorrent.Fault }
+    /// Post a `UrlSeed` alert.
+    Alert { url: str, message: str, error: btorrent.Fault }
+}
+
+@derive(Copy, Eq)
+priv enum SeedState { Idle, FindingHost, FindingProxy, Connected }
+
+priv struct Seed {
+    id: SeedId
+    url: str
+    auth: str
+    headers: Vec<Header>
+    script: bool
+    state: SeedState = .Idle
+    retry_at: u64 = 0
+    addresses: Vec<std.sys.IpAddr> = []
+    proxies: Vec<std.sys.IpAddr> = []
+    /// The files it has. `None` until it turns out not to have one.
+    files: Option<btorrent.Bitfield> = .None
+    /// Pieces across several files that came out wrong.
+    bad: Vec<u32> = []
+    redirects: Vec<(u32, str)> = []
+    /// No piece lies only in files it has.
+    empty: bool = false
+    /// It came from a redirect, and is not kept in resume data.
+    ephemeral: bool
+    /// It came from a server on the internet, so it may not be on the local network.
+    global_only: bool
+    /// Not used again in this session.
+    disabled: bool = false
+    banned: bool = false
+    keeps_alive: bool = true
+    kept: Option<Kept> = .None
+}
+
+pub struct WebSeeds {
+    priv seeds: Vec<Seed> = []
+    priv next: u32 = 1
+}
+
+/// The most web seeds one torrent may have.
+priv const MAX_SEEDS: u64 = 4096
+
+pub fn WebSeeds.new() -> WebSeeds { WebSeeds {} }
+
+/// Adds a server, or finds the one with the same address. True when what resume data keeps changed.
+pub fn WebSeeds.add(mut w: WebSeeds, url: str, auth: str, headers: Vec<Header>) -> bool {
+    let i = w.add_as(url, auth, headers, false, false, false)
+    i.1
+}
+
+/// Adds a script that serves pieces (BEP 17).
+pub fn WebSeeds.add_script(mut w: WebSeeds, url: str) -> bool {
+    let i = w.add_as(url, "", [], true, false, false)
+    i.1
+}
+
+priv fn WebSeeds.add_as(mut w: WebSeeds, url: str, auth: str, headers: Vec<Header>, script: bool, ephemeral: bool, global_only: bool) -> (Option<u64>, bool) {
+    for i in 0..w.seeds.len() {
+        if w.seeds[i].url != url || w.seeds[i].script != script { continue }
+        let promoted = w.seeds[i].ephemeral && !ephemeral
+        if promoted { w.seeds[i].ephemeral = false }
+        return (.Some(i), promoted)
+    }
+    if w.seeds.len() >= MAX_SEEDS { return (.None, false) }
+    w.seeds.push(Seed { id: SeedId { number: w.next }, url: url.clone(), auth: auth.clone(), headers: headers.clone(), script, ephemeral, global_only })
+    w.next += 1
+    (.Some(w.seeds.len() - 1), !ephemeral)
+}
+
+/// Forgets a server and closes its connection. True when what resume data keeps changed.
+pub fn WebSeeds.remove(mut w: WebSeeds, url: str, mut out: Vec<SeedStep>) -> bool {
+    for i in 0..w.seeds.len() {
+        if w.seeds[i].url != url { continue }
+        let kept = !w.seeds[i].ephemeral
+        w.drop_at(i, mut out)
+        return kept
+    }
+    false
+}
+
+priv fn WebSeeds.drop_at(mut w: WebSeeds, i: u64, mut out: Vec<SeedStep>) {
+    if w.seeds[i].state is .Connected { out.push(.Close { seed: w.seeds[i].id, fault: aborted() }) }
+    let _ = try w.seeds.remove(i)
+}
+
+priv fn aborted() -> btorrent.Fault { system_fault(125, "Operation canceled") }
+
+/// The addresses in use, without banned ones.
+pub fn WebSeeds.urls(w: WebSeeds) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in w.seeds { if !s.banned { out.push(s.url.clone()) } }
+    out
+}
+
+/// The addresses that resume data keeps.
+pub fn WebSeeds.kept(w: WebSeeds) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in w.seeds { if !s.ephemeral { out.push(s.url.clone()) } }
+    out
+}
+
+pub fn WebSeeds.is_empty(w: WebSeeds) -> bool { w.seeds.is_empty() }
+
+priv fn WebSeeds.index(w: WebSeeds, id: SeedId) -> Option<u64> {
+    for i in 0..w.seeds.len() { if w.seeds[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether a request to it would carry a query.
+priv fn Seed.has_query(s: Seed, path: str) -> bool {
+    for r in s.redirects { if r.1.contains("?") { return true } }
+    path.contains("?")
+}
+
+/// Whether there is anything to fetch from it.
+priv fn Seed.is_useful(s: Seed) -> bool { !s.disabled && !s.empty }
+
+/// The pieces a server has: those that lie only in files it has, and in pad files.
+pub fn WebSeeds.pieces(w: WebSeeds, id: SeedId, layout: btorrent.FileLayout) -> btorrent.Bitfield {
+    let count = layout.pieces().to_u64()
+    let .Some(i) = w.index(id) else { return btorrent.Bitfield.new(count) }
+    let s = w.seeds[i]
+    let out = btorrent.Bitfield.full(count)
+    if s.files is .Some(files) {
+        for f in 0..layout.files.len() {
+            if files.has(f) || layout.files[f].pad { continue }
+            let (from, to) = layout.piece_range(f.to_u32(), 0, layout.files[f].size)
+            for p in from..to { out.remove(p.to_u64()) }
+        }
+    }
+    for p in s.bad { out.remove(p.to_u64()) }
+    out
+}
+
+/// Connects to servers up to the limit. Call it every second while the torrent is downloading and
+/// may have more connections. `script` is the torrent's hash, which BEP 17 servers need.
+pub fn WebSeeds.connect(mut w: WebSeeds, rules: SeedRules, script: Option<btorrent.Sha1Hash>, now: u64, mut out: Vec<SeedStep>) {
+    let left = if rules.limit == 0 { 100 } else { rules.limit }
+    let ids: Vec<SeedId> = []
+    for s in w.seeds {
+        if left == 0 { break }
+        if !s.is_useful() || s.retry_at > now { continue }
+        left -= 1
+        if s.state is .Idle { ids.push(s.id) }
+    }
+    for id in ids { w.open(id, rules, script, mut out) }
+}
+
+/// When `connect` has something new to do, if a server is waiting.
+pub fn WebSeeds.next_retry(w: WebSeeds) -> Option<u64> {
+    let first: Option<u64> = .None
+    for s in w.seeds {
+        if !s.is_useful() || !(s.state is .Idle) { continue }
+        first = .Some(match first { .Some(at) => std.num.min(at, s.retry_at), .None => s.retry_at })
+    }
+    first
+}
+
+/// Stops using a server for the rest of the session, and says why.
+pub fn WebSeeds.refuse(mut w: WebSeeds, id: SeedId, fault: btorrent.Fault, mut out: Vec<SeedStep>) {
+    let .Some(i) = w.index(id) else { return }
+    w.seeds[i].disabled = true
+    w.seeds[i].state = .Idle
+    out.push(.Alert { url: w.seeds[i].url.clone(), message: fault.message.clone(), error: fault.clone() })
+}
+
+/// The next step towards a connection.
+priv fn WebSeeds.open(mut w: WebSeeds, id: SeedId, rules: SeedRules, script: Option<btorrent.Sha1Hash>, mut out: Vec<SeedStep>) {
+    let .Some(i) = w.index(id) else { return }
+    let url = Url.parse(w.seeds[i].url) catch { e => return w.refuse(id, e, mut out) }
+    if !rules.allow_idna && is_idna(url.host) { return w.refuse(id, btorrent.Fault.of(.BlockedByIdna), mut out) }
+    if !same_text(url.scheme, "http") && !same_text(url.scheme, "https") { return w.refuse(id, btorrent.Fault.of(.UnsupportedUrlProtocol), mut out) }
+    if url.port_or_default() == 0 { return w.refuse(id, btorrent.Fault.of(.InvalidPort), mut out) }
+    if w.seeds[i].script && script.is_none() { return w.refuse(id, btorrent.Fault.of(.UnsupportedUrlProtocol), mut out) }
+    let literal = (try std.sys.IpAddr.parse(url.host)).ok()
+    let hidden = rules.proxy.resolves() && literal.is_none()
+    if !hidden && w.seeds[i].addresses.is_empty() {
+        if literal is .None {
+            w.seeds[i].state = .FindingHost
+            out.push(.Resolve { seed: id, host: url.host.clone() })
+            return
+        }
+        if literal is .Some(ip) { w.seeds[i].addresses.push(ip) }
+        if w.seeds[i].global_only && !is_global(w.seeds[i].addresses[0]) { return w.refuse(id, btorrent.Fault.of(.BannedByIpFilter), mut out) }
+    }
+    if !hidden && rules.guard && w.seeds[i].has_query(url.path) {
+        let allowed = w.seeds[i].addresses.clone()
+        allowed.retain { ip => !is_local(ip) }
+        w.seeds[i].addresses = allowed
+        if w.seeds[i].addresses.is_empty() { return w.refuse(id, btorrent.Fault.of(.SsrfMitigation), mut out) }
+    }
+    let forwards = rules.proxy.is_http() && !url.is_tls()
+    if forwards && w.seeds[i].proxies.is_empty() {
+        match (try std.sys.IpAddr.parse(rules.proxy.host)).ok() {
+            .Some(ip) => w.seeds[i].proxies.push(ip),
+            .None => {
+                w.seeds[i].state = .FindingProxy
+                out.push(.Resolve { seed: id, host: rules.proxy.host.clone() })
+                return
+            },
+        }
+    }
+    let s = w.seeds[i]
+    let address: Option<std.sys.IpAddr> = if forwards { .Some(s.proxies[0]) } else if hidden { .None } else { .Some(s.addresses[0]) }
+    let dial = Dial {
+        host: if forwards { rules.proxy.host.clone() } else { url.host.clone() },
+        port: if forwards { rules.proxy.port } else { url.port_or_default() },
+        address,
+        tls: url.is_tls(),
+        tunnel: !forwards && !(rules.proxy.kind is .None),
+        name_host: rules.proxy.send_host && rules.proxy.is_http() && literal.is_none(),
+    }
+    let source = SeedSource {
+        url: s.url.clone(), auth: s.auth.clone(), headers: s.headers.clone(), redirects: s.redirects.clone(),
+        script: if s.script { script } else { .None },
+        user_agent: rules.user_agent.clone(), always_user_agent: rules.always_user_agent, proxy: rules.proxy.clone(),
+        max_request: rules.max_request, timeout: rules.timeout, kept: s.kept.clone(),
+    }
+    w.seeds[i].state = .Connected
+    out.push(.Connect { seed: id, dial, source })
+}
+
+/// The addresses of the host in the last `Resolve` for this server, or why there are none.
+pub fn WebSeeds.resolved(mut w: WebSeeds, id: SeedId, result: Result<Vec<std.sys.IpAddr>, btorrent.Fault>, rules: SeedRules, script: Option<btorrent.Sha1Hash>, now: u64, mut out: Vec<SeedStep>) {
+    let .Some(i) = w.index(id) else { return }
+    let was_proxy = w.seeds[i].state is .FindingProxy
+    if !was_proxy && !(w.seeds[i].state is .FindingHost) { return }
+    w.seeds[i].state = .Idle
+    let found: Vec<std.sys.IpAddr> = match result { .Ok(all) => all.clone(), .Err(_) => [] }
+    if found.is_empty() {
+        let fault = match result { .Err(e) => e.clone(), .Ok(_) => host_not_found() }
+        if was_proxy { return w.refuse(id, fault, mut out) }
+        w.seeds[i].retry_at = now + rules.lookup_retry
+        out.push(.Alert { url: w.seeds[i].url.clone(), message: fault.message.clone(), error: fault })
+        return
+    }
+    if was_proxy {
+        w.seeds[i].proxies = found
+    } else {
+        if w.seeds[i].global_only { found.retain { ip => is_global(ip) } }
+        if found.is_empty() { return w.refuse(id, btorrent.Fault.of(.BannedByIpFilter), mut out) }
+        w.seeds[i].addresses = found
+    }
+    if w.seeds[i].disabled { return }
+    w.open(id, rules, script, mut out)
+}
+
+/// The connection never opened. The next attempt goes to the host's next address.
+pub fn WebSeeds.unreachable(mut w: WebSeeds, id: SeedId, rules: SeedRules, now: u64) {
+    let .Some(i) = w.index(id) else { return }
+    w.seeds[i].state = .Idle
+    if !w.seeds[i].proxies.is_empty() { let _ = try w.seeds[i].proxies.remove(0) } else if !w.seeds[i].addresses.is_empty() { let _ = try w.seeds[i].addresses.remove(0) }
+    w.seeds[i].retry_at = std.num.max(w.seeds[i].retry_at, now + rules.retry)
+}
+
+/// The connection ended. `report` is what `WebSeed.report` said.
+pub fn WebSeeds.closed(mut w: WebSeeds, id: SeedId, fault: btorrent.Fault, report: SeedReport, layout: btorrent.FileLayout, rules: SeedRules, now: u64, mut out: Vec<SeedStep>) {
+    let .Some(i) = w.index(id) else { return }
+    if !(w.seeds[i].state is .Connected) { return }
+    w.seeds[i].state = .Idle
+    if !report.keeps_alive { w.seeds[i].keeps_alive = false }
+    w.seeds[i].kept = report.kept.clone()
+    if report.useless {
+        out.push(.Alert { url: w.seeds[i].url.clone(), message: fault.message.clone(), error: fault.clone() })
+        if w.seeds[i].ephemeral { let _ = try w.seeds.remove(i) } else { w.seeds[i].disabled = true }
+        return
+    }
+    if report.refusal is .Some(words) {
+        if report.file is .Some(file) { w.lose_file(i, file, layout) }
+        out.push(.Alert { url: w.seeds[i].url.clone(), message: words.clone(), error: fault.clone() })
+        w.seeds[i].retry_at = std.num.max(w.seeds[i].retry_at, now + match report.wait { .Some(s) => std.num.min(s, 0xffff_ffff) * 1_000_000_000, .None => rules.retry })
+        return
+    }
+    if report.location is .Some(location) {
+        let file = report.file ?? 0
+        w.redirect(i, file, location, layout, rules, now, mut out)
+        return
+    }
+    if fault == end_of_file() && report.worked { return }
+    w.seeds[i].retry_at = std.num.max(w.seeds[i].retry_at, now + rules.retry)
+}
+
+priv fn WebSeeds.files(w: WebSeeds, i: u64, layout: btorrent.FileLayout) -> btorrent.Bitfield {
+    match w.seeds[i].files { .Some(f) => f.clone(), .None => btorrent.Bitfield.full(layout.files.len()) }
+}
+
+/// Changes which files a server has.
+priv fn WebSeeds.set_files(mut w: WebSeeds, i: u64, files: btorrent.Bitfield, layout: btorrent.FileLayout) {
+    w.seeds[i].files = .Some(files.clone())
+    w.seeds[i].empty = w.pieces(w.seeds[i].id, layout).is_clear()
+}
+
+priv fn WebSeeds.lose_file(mut w: WebSeeds, i: u64, file: u32, layout: btorrent.FileLayout) {
+    let files = w.files(i, layout)
+    files.remove(file.to_u64())
+    w.set_files(i, files, layout)
+}
+
+priv fn WebSeeds.redirect(mut w: WebSeeds, i: u64, file: u32, location: str, layout: btorrent.FileLayout, rules: SeedRules, now: u64, mut out: Vec<SeedStep>) {
+    let url = w.seeds[i].url.clone()
+    let script = w.seeds[i].script
+    let single = layout.files.len() == 1 || script
+    let base = if single || url.ends_with("/") { url.clone() } else { "$url/" }
+    let to = repair_url(resolve_redirect(base, location))
+    let auth = if same_origin(url, to) { w.seeds[i].auth.clone() } else { "" }
+    let headers = w.seeds[i].headers.clone()
+    let global_only = rules.guard && !w.seeds[i].addresses.is_empty() && is_global(w.seeds[i].addresses[0])
+    if single {
+        w.set_files(i, btorrent.Bitfield.new(layout.files.len()), layout)
+        let _ = w.add_as(to, auth, headers, script, true, global_only)
+        return
+    }
+    let parts = split_url(to) catch { _ => ("", "") }
+    w.lose_file(i, file, layout)
+    if parts.0.is_empty() {
+        w.seeds[i].retry_at = now + rules.retry
+        return
+    }
+    let (added, _) = w.add_as(parts.0, auth, headers, false, true, global_only)
+    let .Some(j) = added else { return }
+    for r in w.seeds[j].redirects { if r.0 == file && r.1 == parts.1 { return } }
+    let files = if w.seeds[j].files is .None && w.seeds[j].ephemeral { btorrent.Bitfield.new(layout.files.len()) } else { w.files(j, layout) }
+    let news = !files.has(file.to_u64())
+    files.insert(file.to_u64())
+    w.set_files(j, files, layout)
+    let redirects = w.seeds[j].redirects.clone()
+    redirects.retain { r => r.0 != file }
+    redirects.push((file, parts.1.clone()))
+    w.seeds[j].redirects = redirects
+    if news && w.seeds[j].state is .Connected {
+        let id = w.seeds[j].id
+        out.push(.Has { seed: id, pieces: w.pieces(id, layout), moved: .Some((file, parts.1.clone())) })
+    }
+}
+
+/// Bad data came from this server alone. It loses the file the piece is in, or the piece when that
+/// touches several files, because a server may have a newer copy of one file only. It is banned once
+/// nothing is left.
+pub fn WebSeeds.sent_bad_piece(mut w: WebSeeds, id: SeedId, piece: u32, layout: btorrent.FileLayout, rules: SeedRules, now: u64, mut out: Vec<SeedStep>) {
+    let .Some(i) = w.index(id) else { return }
+    if layout.files.len() == 1 { return w.ban(id, rules, now, mut out) }
+    let at = piece.to_u64() * layout.piece_length.to_u64()
+    let parts = layout.slices(at, layout.piece_size(piece).to_u64())
+    if parts.len() == 1 {
+        w.lose_file(i, parts[0].file, layout)
+    } else {
+        w.seeds[i].bad.push(piece)
+        let files = w.files(i, layout)
+        w.set_files(i, files, layout)
+    }
+    if w.seeds[i].empty { return w.ban(id, rules, now, mut out) }
+    out.push(.Has { seed: id, pieces: w.pieces(id, layout), moved: .None })
+}
+
+/// Closes the connection and, unless `ban_web_seeds` is off, never uses the server again.
+pub fn WebSeeds.ban(mut w: WebSeeds, id: SeedId, rules: SeedRules, now: u64, mut out: Vec<SeedStep>) {
+    let .Some(i) = w.index(id) else { return }
+    if w.seeds[i].state is .Connected { out.push(.Close { seed: id, fault: btorrent.Fault.of(.TooManyCorruptPieces) }) }
+    w.seeds[i].state = .Idle
+    w.seeds[i].retry_at = std.num.max(w.seeds[i].retry_at, now + rules.retry)
+    if !rules.ban { return }
+    w.seeds[i].banned = true
+    w.seeds[i].disabled = true
+    out.push(.Alert { url: w.seeds[i].url.clone(), message: btorrent.Code.PeerBanned.message(), error: btorrent.Fault.of(.PeerBanned) })
+}

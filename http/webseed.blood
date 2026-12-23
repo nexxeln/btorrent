@@ -1,0 +1,385 @@
+/// Fetches pieces from a web server that has the torrent's files (BEP 19), or from a script that
+/// hands out pieces (BEP 17). It takes leases and gives blocks back the way `wire.Reader` does. It
+/// does no IO and never copies payload.
+namespace btorrent.http
+
+/// What a connection has to know of its web seed.
+pub struct SeedSource {
+    pub url: str
+    /// The value of the `Authorization` header, used instead of a password in the address.
+    pub auth: str = ""
+    pub headers: Vec<Header> = []
+    /// Files the server keeps somewhere else: the file, and its path on the server.
+    pub redirects: Vec<(u32, str)> = []
+    /// The torrent's hash, for a script as in BEP 17. `None` for plain files as in BEP 19.
+    pub script: Option<btorrent.Sha1Hash> = .None
+    /// Empty to send none.
+    pub user_agent: str = ""
+    /// Send it with every request, not only the first.
+    pub always_user_agent: bool = false
+    pub proxy: Proxy = Proxy {}
+    /// The most bytes to ask for at once.
+    pub max_request: u64 = 16_777_216
+    /// Nanoseconds the server may stay silent.
+    pub timeout: u64 = 20_000_000_000
+    /// What an earlier connection left in `SeedReport.kept`.
+    pub kept: Option<Kept> = .None
+}
+
+/// The start of a block that spans several files. A server that closes after every answer never
+/// sends such a block whole, so the next connection goes on with it.
+@derive(Eq, Show)
+pub struct Kept {
+    /// Where the block starts in the torrent.
+    pub at: u64
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeedEvent {
+    /// Bytes `from` to `to` of the input belong at `start` in the piece. `done` marks the block's last.
+    Payload { piece: u32, start: u32, from: u64, to: u64, done: bool }
+    /// These bytes of a piece are zero. They lie in a pad file, which no server has.
+    Zeros { piece: u32, start: u32, length: u32, done: bool }
+    /// `WebSeed.kept` belongs at `start` in the piece. The rest of the block follows.
+    Kept { piece: u32, start: u32 }
+}
+
+/// What a connection learned about the server, for `WebSeeds.closed`.
+@derive(Eq, Show)
+pub struct SeedReport {
+    /// The file the last answer was about.
+    pub file: Option<u32> = .None
+    /// Where the server says that file is.
+    pub location: Option<str> = .None
+    /// The status and words of an answer that was an error.
+    pub refusal: Option<str> = .None
+    /// Seconds the server asks to be left alone.
+    pub wait: Option<u64> = .None
+    /// The server answers in a way that will never work.
+    pub useless: bool = false
+    /// The server keeps connections open between requests.
+    pub keeps_alive: bool = true
+    /// Some payload arrived.
+    pub worked: bool = false
+    pub kept: Option<Kept> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Source { Server, Pad, Kept }
+
+/// Bytes that come next: from a request on its way, or from what needs none.
+@derive(Copy)
+priv struct Ask { file: u32, first: u64, size: u64, at: u64, source: Source }
+
+pub struct WebSeed {
+    priv single: bool
+    priv script: bool
+    /// What comes before the file's path in a request, already escaped. The whole target when the
+    /// torrent has one file.
+    priv target: str
+    /// The headers of the first request, and of later ones.
+    priv first_headers: str
+    priv next_headers: str
+    priv forwards: bool
+    priv redirects: Vec<(u32, str)>
+    priv max_request: u64
+    priv timeout: u64
+    priv heard: u64 = 0
+    priv sent: u64 = 0
+    priv answers: u64 = 0
+    priv asks: std.VecDeque<Ask>
+    /// Bytes of the first ask that are here.
+    priv have: u64 = 0
+    priv parser: Parser = Parser.new()
+    priv closing: bool = false
+    /// The start of the block that is being read, when it may have to outlive the connection.
+    priv kept: Vec<u8>
+    priv kept_at: u64
+    /// The server's name for itself, or its host name.
+    priv name: str
+    priv report: SeedReport = SeedReport {}
+}
+
+pub fn WebSeed.new(s: SeedSource, layout: btorrent.FileLayout) -> WebSeed fails { btorrent.Fault } {
+    let url = Url.parse(s.url)?
+    let single = layout.files.len() == 1
+    let forwards = s.proxy.is_http() && !url.is_tls()
+    let target = if forwards { s.url[0..first(s.url, 0, '#')].clone() } else { url.path[0..first(url.path, 0, '#')].clone() }
+    if s.script is .Some(hash) {
+        target.push(if target.contains("?") { "&" } else { "?" })
+        target.push("info_hash=${escape(hash.bytes)}&piece=")
+    } else {
+        if !single && !target.ends_with("/") { target.push("/") }
+        if single && target.ends_with("/") { target.push(escape_path(layout.files[0].path)) }
+    }
+    let common = std.bytes.Bytes.new()
+    if !s.auth.is_empty() {
+        push_header(mut common, "Authorization", s.auth)
+    } else if !url.auth.is_empty() {
+        push_header(mut common, "Authorization", "Basic ${std.enc.base64_str(url.auth, .Standard)}")
+    }
+    if forwards && s.proxy.kind is .HttpPassword { push_header(mut common, "Proxy-Authorization", "Basic ${s.proxy.credentials()}") }
+    for h in s.headers { push_header(mut common, h.name, h.value) }
+    if forwards { push_header(mut common, "Proxy-Connection", "keep-alive") }
+    let host = std.bytes.Bytes.new()
+    push_header(mut host, "Host", url.host_header())
+    let agent = std.bytes.Bytes.new()
+    if !s.user_agent.is_empty() { push_header(mut agent, "User-Agent", s.user_agent) }
+    let rest = std.text.from_utf8_lossy(common)
+    let keep = "Connection: keep-alive\r\n"
+    let start = std.text.from_utf8_lossy(host)
+    let named = std.text.from_utf8_lossy(agent)
+    WebSeed {
+        single, script: s.script.is_some(), target: escape_binary(target), forwards,
+        first_headers: "$start$named$rest$keep",
+        next_headers: "$start${if s.always_user_agent { named.clone() } else { "" }}$rest${if forwards { keep } else { "" }}",
+        redirects: s.redirects.clone(),
+        max_request: std.num.max(s.max_request / btorrent.BLOCK.to_u64(), 1) * btorrent.BLOCK.to_u64(),
+        timeout: s.timeout, asks: std.VecDeque.new(), name: url.host.clone(),
+        kept: match s.kept { .Some(k) => k.bytes.clone(), .None => [] },
+        kept_at: match s.kept { .Some(k) => k.at, .None => 0 },
+    }
+}
+
+/// False once the server said it will close. Leases it still had come back when it does.
+pub fn WebSeed.can_request(w: WebSeed) -> bool { !w.closing }
+/// Nothing is asked for that has not arrived.
+pub fn WebSeed.is_idle(w: WebSeed) -> bool { w.asks.is_empty() }
+pub fn WebSeed.client(w: WebSeed) -> str { w.name.clone() }
+pub fn WebSeed.report(w: WebSeed) -> SeedReport {
+    let r = w.report.clone()
+    if !w.kept.is_empty() { r.kept = .Some(Kept { at: w.kept_at, bytes: w.kept.clone() }) }
+    r
+}
+pub fn WebSeed.kept(w: WebSeed) -> [u8] { w.kept }
+
+/// Notes that bytes arrived.
+pub fn WebSeed.hear(mut w: WebSeed, now: u64) { w.heard = now }
+
+/// When to give up on the server with `TimedOutInactivity`, if nothing arrives until then.
+pub fn WebSeed.deadline(w: WebSeed) -> Option<u64> { if w.asks.is_empty() { .None } else { .Some(w.heard + w.timeout) } }
+
+/// Notes that the server keeps a file at another path.
+pub fn WebSeed.learn(mut w: WebSeed, file: u32, path: str) {
+    w.redirects.retain { r => r.0 != file }
+    w.redirects.push((file, path.clone()))
+}
+
+/// Asks for leases, in order. Neighbours go into one request. Writes the requests at the end of
+/// `out`, which stays empty when only pad files were asked for: call `next` either way.
+pub fn WebSeed.request(mut w: WebSeed, layout: btorrent.FileLayout, leases: [btorrent.lane.Lease], now: u64, mut out: std.bytes.Bytes) {
+    if w.asks.is_empty() { w.heard = now }
+    let block = btorrent.BLOCK.to_u64()
+    let from: u64 = 0
+    let to: u64 = 0
+    for l in leases {
+        let size = layout.piece_size(l.piece).to_u64()
+        let base = l.piece.to_u64() * layout.piece_length.to_u64()
+        let start = std.num.min(l.first.to_u64() * block, size)
+        let end = std.num.min((l.first.to_u64() + l.count.to_u64()) * block, size)
+        if start == end { continue }
+        if base + start != to || (w.script && start == 0) {
+            w.ask(layout, from, to, mut out)
+            from = base + start
+        }
+        to = base + end
+    }
+    w.ask(layout, from, to, mut out)
+}
+
+/// Asks for bytes `from` to `to` of the torrent.
+priv fn WebSeed.ask(mut w: WebSeed, layout: btorrent.FileLayout, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let at = from
+    let size = w.kept.len()
+    if size > 0 && from <= w.kept_at && w.kept_at + size < to && !w.closing {
+        let middle = w.kept_at
+        if w.asks.is_empty() || from < middle {
+            w.ask_server(layout, from, middle, mut out)
+            w.asks.push_back(Ask { file: 0, first: 0, size, at: middle, source: .Kept })
+            at = middle + size
+        }
+    }
+    w.ask_server(layout, at, to, mut out)
+}
+
+priv fn WebSeed.ask_server(mut w: WebSeed, layout: btorrent.FileLayout, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let at = from
+    while at < to {
+        let size = std.num.min(to - at, w.max_request)
+        if w.script {
+            let piece = at / layout.piece_length.to_u64()
+            let start = at % layout.piece_length.to_u64()
+            w.write_request("${w.target}$piece&ranges=$start-${start + size - 1}", "", mut out)
+            w.asks.push_back(Ask { file: 0, first: 0, size, at, source: .Server })
+            at += size
+            continue
+        }
+        for s in layout.slices(at, size) {
+            let f = layout.files[s.file.to_u64()]
+            w.asks.push_back(Ask { file: s.file, first: s.offset, size: s.size, at: f.offset + s.offset, source: if f.pad { .Pad } else { .Server } })
+            if f.pad { continue }
+            let range = "Range: bytes=${s.offset}-${s.offset + s.size - 1}\r\n"
+            if w.single { w.write_request(w.target.clone(), range, mut out); continue }
+            let moved = w.redirects.find(|r| r.0 == s.file)
+            let target = match moved {
+                .None => "${w.target}${escape_path(f.path)}",
+                .Some(r) => if w.forwards && r.1.starts_with("/") { "${w.target}${r.1[1..]}" } else if w.forwards { "${w.target}${r.1}" } else { r.1.clone() },
+            }
+            w.write_request(target, range, mut out)
+        }
+        at += size
+    }
+}
+
+priv fn WebSeed.write_request(mut w: WebSeed, target: str, range: str, mut out: std.bytes.Bytes) {
+    out.push_str("GET ")
+    push_target(mut out, target)
+    out.push_str(" HTTP/1.1\r\n")
+    out.push_str(if w.sent == 0 { w.first_headers.clone() } else { w.next_headers.clone() })
+    out.push_str(range)
+    out.push_str("\r\n")
+    w.sent += 1
+}
+
+/// Bytes until the end of the block that byte `at` of the torrent is in.
+priv fn block_left(layout: btorrent.FileLayout, at: u64) -> u64 {
+    let size = layout.piece_length.to_u64()
+    let start = at % size
+    let end = (start / btorrent.BLOCK.to_u64() + 1) * btorrent.BLOCK.to_u64()
+    std.num.min(std.num.min(end, size) - start, layout.total - at)
+}
+
+/// The next block or part of one in `input` from byte `at` on, which moves past it. `None` means all
+/// of the input is used: read more from the server and start again at 0. After a `Fault` close the
+/// connection, and hand `report` to the session. Call it after `request` too, with no input.
+pub fn WebSeed.next(mut w: WebSeed, layout: btorrent.FileLayout, input: [u8], mut at: u64) -> Option<SeedEvent> fails { btorrent.Fault } {
+    loop {
+        let front: Option<Ask> = match w.asks.front() { .Some(a) => .Some(a.to_owned()), .None => .None }
+        if front is .Some(a) && a.source is .Kept {
+            w.pop()
+            return .Some(.Kept { piece: (a.at / layout.piece_length.to_u64()).to_u32(), start: (a.at % layout.piece_length.to_u64()).to_u32() })
+        }
+        if front is .Some(a) && a.source is .Pad {
+            let start = a.at + w.have
+            let n = std.num.min(a.size - w.have, block_left(layout, start))
+            let done = n == block_left(layout, start)
+            w.have += n
+            if w.keeps(start) { w.kept.append_copy(Vec.filled(n, 0u8)) }
+            if done { w.kept.clear() }
+            if w.have == a.size { w.pop() }
+            return .Some(.Zeros { piece: (start / layout.piece_length.to_u64()).to_u32(), start: (start % layout.piece_length.to_u64()).to_u32(), length: n.to_u32(), done })
+        }
+        let end = input.len()
+        if w.parser.has_head() {
+            let .Some(a) = front else { fail btorrent.Fault.of(.HttpParseError) }
+            let left = if w.have == a.size { 1 } else { std.num.min(a.size - w.have, block_left(layout, a.at + w.have)) }
+            end = std.num.min(end, at + left)
+        } else if w.parser.is_untouched() && at < end && input[at] != 'H' {
+            fail btorrent.Fault.of(.HttpParseError)
+        }
+        match w.parser.next(input[0..end], mut at)? {
+            .More => { if at >= input.len() { return .None } },
+            .Head => w.read_head(front)?,
+            .Body { from, to } => {
+                let .Some(a) = front else { fail btorrent.Fault.of(.HttpParseError) }
+                if w.have + (to - from) > a.size { fail btorrent.Fault.of(.InvalidRange) }
+                let start = a.at + w.have
+                let done = to - from == block_left(layout, start)
+                if w.closing && w.have + block_left(layout, start) > a.size {
+                    let begins = start % layout.piece_length.to_u64() % btorrent.BLOCK.to_u64() == 0
+                    if begins {
+                        w.kept.clear()
+                        w.kept_at = start
+                    }
+                    if begins || w.keeps(start) { w.kept.push_bytes(input[from..to]) }
+                }
+                if done { w.kept.clear() }
+                w.have += to - from
+                w.report.worked = true
+                return .Some(.Payload { piece: (start / layout.piece_length.to_u64()).to_u32(), start: (start % layout.piece_length.to_u64()).to_u32(), from, to, done })
+            },
+            .End => {
+                let .Some(a) = front else { fail btorrent.Fault.of(.HttpParseError) }
+                if w.have != a.size { fail btorrent.Fault.of(.InvalidRange) }
+                w.parser.reset()
+                w.pop()
+            },
+        }
+    }
+}
+
+/// Whether byte `start` of the torrent goes on with the block that is kept.
+priv fn WebSeed.keeps(w: WebSeed, start: u64) -> bool { !w.kept.is_empty() && w.kept_at + w.kept.len() == start }
+
+priv fn WebSeed.pop(mut w: WebSeed) {
+    let _ = w.asks.pop_front()
+    w.have = 0
+}
+
+/// Payload the caller may read straight from the socket to where it belongs, all of it in one block.
+/// Say so with `took`.
+pub fn WebSeed.payload_left(w: WebSeed, layout: btorrent.FileLayout) -> u64 {
+    let .Some(a) = w.asks.front() else { return 0 }
+    if !(a.source is .Server) || (w.closing && w.have + block_left(layout, a.at + w.have) > a.size) { return 0 }
+    std.num.min(w.parser.body_left(), std.num.min(a.size - w.have, block_left(layout, a.at + w.have)))
+}
+
+/// Notes that the caller read `size` bytes itself, and answers where they go. The range in the answer
+/// counts from the start of what was read.
+pub fn WebSeed.took(mut w: WebSeed, layout: btorrent.FileLayout, size: u64) -> SeedEvent {
+    let n = std.num.min(size, w.payload_left(layout))
+    let start = match w.asks.front() { .Some(a) => a.at + w.have, .None => 0 }
+    let done = n == block_left(layout, start)
+    w.parser.skip_body(n)
+    if done { w.kept.clear() }
+    w.have += n
+    w.report.worked = true
+    .Payload { piece: (start / layout.piece_length.to_u64()).to_u32(), start: (start % layout.piece_length.to_u64()).to_u32(), from: 0, to: n, done }
+}
+
+/// Decides what an answer means once its headers are here.
+priv fn WebSeed.read_head(mut w: WebSeed, front: Option<Ask>) fails { btorrent.Fault } {
+    let h = w.parser.head
+    if h.status == 0 { fail btorrent.Fault.of(.HttpParseError) }
+    w.answers += 1
+    if h.close {
+        w.closing = true
+        if w.answers == 1 { w.report.keeps_alive = false }
+    }
+    if front is .Some(a) && !w.script { w.report.file = .Some(a.file) }
+    if !is_ok_status(h.status) || (w.script && h.status != 200 && h.status != 206) {
+        w.report.refusal = .Some("${h.status} ${h.reason}")
+        w.report.wait = h.seconds("retry-after")
+        fail status_fault(h.status)
+    }
+    if is_redirect(h.status) {
+        let location = h.get("location") ?? ""
+        if location.is_empty() {
+            w.report.useless = true
+            fail btorrent.Fault.of(.MissingLocation)
+        }
+        if front.is_none() { fail btorrent.Fault.of(.HttpParseError) }
+        w.report.location = .Some(location)
+        fail btorrent.Fault.of(.Redirecting)
+    }
+    if h.get("server") is .Some(name) { w.name = name }
+    let .Some(a) = front else { fail btorrent.Fault.of(.HttpParseError) }
+    let from: u64 = 0
+    let to: u64 = 0
+    if h.status == 206 && !w.script {
+        let .Some(r) = h.range else {
+            w.report.useless = true
+            fail btorrent.Fault.of(.InvalidRange)
+        }
+        from = r.0
+        to = r.1 + 1
+    } else {
+        let .Some(size) = h.length else {
+            w.report.useless = true
+            fail btorrent.Fault.of(.NoContentLength)
+        }
+        to = size
+    }
+    if from != a.first || to != a.first + a.size { fail btorrent.Fault.of(.InvalidRange) }
+}
