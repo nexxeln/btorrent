@@ -40,7 +40,7 @@ Some of what libtorrent does is easy to take for a mistake here:
 | What | libtorrent | btorrent |
 |---|---|---|
 | A block with a deadline | goes to peers by their download queue | goes to the peer that would deliver it soonest, and to a second one when it is late |
-| An urgent block at a slow peer | stays there until the piece is late | also goes to a peer with nothing urgent left that would send it much sooner. A third peer gets it only when both are slow. The first copy counts, and the others are cancelled |
+| An urgent block at a slow peer | stays there until the piece is late | also goes to a peer with nothing urgent left that would send it in less than half the time and at least 100 ms sooner, going by how fast both are now. One that sent nothing for 250 ms counts as slower by that time. A third peer gets it only when both are slow. The first copy counts, and the others are cancelled |
 | What one peer owes while urgent pieces are missing | the usual queue, which grows by one for each block that comes | 16 blocks at first, then two for each that came in its last round trip, and 2 more. The rest stays free for whoever is faster. A peer alone has no such limit |
 | Other pieces while urgent ones are missing | fill the usual queue | fill only what the round trip needs, so that a fast peer is free to help |
 | The first four pieces | always random | not random when deadlines are set |
@@ -67,6 +67,20 @@ A script that is not included jumps at a random moment between 1.5 and 3.5 s int
 | 50 Mbit/s, round trip 100 ms | 0.18, 0.22 | 0.22, 0.40 | 0.20, 0.34 and 0.32, 0.47 |
 
 libtorrent's own means differ that much from one round to the next. With a libtorrent seed that limits its upload to 2 MB/s the result depends on the moment of the jump: such a seed sends every half second, and what it holds ready by then goes first. There btorrent took 0.60 s in 70 runs and libtorrent 0.49 s in 94.
+
+## Watching a film from slow peers
+
+The player reads 5 MB/s from peers that send 8 MB/s together. It has 8 MiB with deadlines ahead of it, starts at the beginning and jumps twice. Eight runs of each, how long the film stood still in all and how much of what came was there already:
+
+| Peers | Before | Now |
+|---|---|---|
+| five, equally fast | 1.85 s, 21% | 1.76 s, 8% |
+| five, from 0.4 to 3 MB/s | 2.38 s, 18% | 2.11 s, 7% |
+| six, one stops sending | 1.98 s, 18% | 1.42 s, 7% |
+
+Before, a peer's own speed was the best of the last second and its average, and the others' was their average only. So each found the others slow and asked for their blocks too. Without any second requests the film stood still for 3.2 to 3.8 s. Taking a block back where it was asked for first, instead of having it come from both, was worse: 28% came twice, because a libtorrent seed has put its next 500 KB into the socket's buffer before it hears of that.
+
+The start of a download is about as fast as before. Medians before and now: 261 and 261 ms at 2 ms and 200 Mbit/s, 670 and 676 ms at 30 ms and 100 Mbit/s. At 100 ms with 0.5% lost, two rounds gave 1,440 and 1,491 ms (21 runs each) and 1,475 and 1,483 ms (30 runs each).
 
 ## Jumping in a film from a web server
 
