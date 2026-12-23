@@ -6,6 +6,8 @@ namespace btorrent.lane
 @derive(Copy, Eq, Show)
 priv enum Play {
     NotThere
+    /// Neither over uTP nor over TCP, which follows once uTP has given up.
+    NowhereAtAll
     HangsUp
     /// It closes while bytes of ours wait to be read, which resets the connection.
     Resets
@@ -28,7 +30,7 @@ priv fn hello(name: u8) -> std.bytes.Bytes {
 priv fn lines(play: Play) -> std.bytes.Bytes {
     let out = hello(if play == .NamesAnother { 8 } else { 9 })
     match play {
-        .NotThere | .SaysNothing => out.clear(),
+        .NotThere | .NowhereAtAll | .SaysNothing => out.clear(),
         .LongChoke => out.push_bytes([0u8, 0, 0, 1, 15, 0, 0, 0, 2, 0, 0]),
         .HugeMessage => out.push_bytes([0u8, 0, 0, 1, 15, 127, 255, 255, 255, 7]),
         .HaveOutOfRange => out.push_bytes([0u8, 0, 0, 1, 15, 0, 0, 0, 5, 4, 0, 1, 134, 159]),
@@ -46,7 +48,7 @@ priv fn read_all(fd: std.os.Fd, n: u64) needs { std.sys.Net } {
 
 /// Plays a peer until it has nothing more to do, and until `over` if it stays.
 priv fn act(play: Play, incoming: bool, door: std.os.Fd, own: std.sys.SocketAddr, over: Atomic<bool>) needs { std.sys.Net } {
-    if play == .NotThere { return }
+    if play is .NotThere | .NowhereAtAll { return }
     let fd = match move (if incoming { try std.sys.Net.connect(own, .None) } else { try std.sys.Net.accept(door) }) { .Ok(x) => move x, .Err(_) => return }
     defer std.sys.Net.close_quiet(move fd)
     if play == .SaysNothing && !incoming { read_all(fd, 68) }
@@ -74,7 +76,10 @@ priv fn moved(sums: [i64]) -> str {
     std.text.join(out, " ")
 }
 
-priv fn sum(mut total: Vec<i64>, c: btorrent.Counters) { for i in 0..total.len() { total[i] += c.all()[i] } }
+priv fn sum(mut total: Vec<i64>, c: btorrent.Counters) {
+    while total.len() < c.all().len() { total.push(0) }
+    for i in 0..total.len() { total[i] += c.all()[i] }
+}
 
 /// Runs a lane with one peer. Answers what it counted while the peer was there, and once all was closed.
 priv fn counted(play: Play, incoming: bool, dir: str) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device, std.tasks.Tasks } fails { std.sys.IoError, btorrent.disk.Failure } {
@@ -86,7 +91,7 @@ priv fn counted(play: Play, incoming: bool, dir: str) -> (str, str) needs { std.
     let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move door)
     let own = std.sys.SocketAddr.localhost(free_port()?)
-    let address = std.sys.SocketAddr.localhost(if play == .NotThere { free_port()? } else { std.sys.Net.local_port(door)? })
+    let address = std.sys.SocketAddr.localhost(if play is .NotThere | .NowhereAtAll { free_port()? } else { std.sys.Net.local_port(door)? })
     let session = std.sys.Poll.open()?
     let waker = session.waker(std.sys.WAKE_TOKEN)?
     defer waker.release()
@@ -95,7 +100,9 @@ priv fn counted(play: Play, incoming: bool, dir: str) -> (str, str) needs { std.
     scope {
         let lane = fork { side.run(waker) }
         side.tell([.Configure { settings: std.Box.new(btorrent.Settings {}) }])
-        if incoming { side.tell([.Listen { address: own, transport: .Tcp }]) } else { side.tell([.Connect { peer: Peer { number: 0 }, torrent: TORRENT, address, transport: .Tcp, encrypt: false, fallback: .None }]) }
+        if incoming { side.tell([.Listen { address: own, transport: .Tcp }]) } else if play == .NowhereAtAll {
+            side.tell([.Listen { address: own, transport: .Utp }, .Connect { peer: Peer { number: 0 }, torrent: TORRENT, address, transport: .Utp, encrypt: false, fallback: .Some(std.u64.MAX) }])
+        } else { side.tell([.Connect { peer: Peer { number: 0 }, torrent: TORRENT, address, transport: .Tcp, encrypt: false, fallback: .None }]) }
         let gone: Atomic<bool> = Atomic.new(false)
         let listening = std.sync.WaitFlag.new()
         let peer = fork {
@@ -119,6 +126,7 @@ priv fn counted(play: Play, incoming: bool, dir: str) -> (str, str) needs { std.
                                 live = moved(total)
                                 over = true
                             }
+                            if play == .NowhereAtAll && live == "" { live = moved(total) }
                         },
                         _ => {},
                     }
@@ -176,5 +184,94 @@ test "connections that peers open are counted as libtorrent counts them, however
         assert same(.HugeMessage, true, "disconnected_peers=1 error_incoming_peers=1 error_peers=1 error_tcp_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1 recv_bytes=30 socket_recv_size6=1")?
         assert same(.HaveOutOfRange, true, "disconnected_peers=1 error_incoming_peers=1 error_peers=1 error_tcp_peers=1 incoming_connections=1 on_accept_counter=1 on_read_counter=1 recv_bytes=34 socket_recv_size6=1")?
         assert same(.Stays, true, "incoming_connections=1 num_peers_connected=1 num_tcp_peers=1 on_accept_counter=1 on_read_counter=1 on_write_counter=1 recv_bytes=25 recv_ip_overhead_bytes=40 sent_bytes=73 sent_ip_overhead_bytes=40 socket_recv_size6=1 socket_send_size6=1")?
+    }
+}
+
+test "a uTP connection that fails and goes on over TCP counts as the two connections it is in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-counts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (live, all) = counted(.NowhereAtAll, false, dir.path())?
+        assert live == "num_peers_half_open=1 num_utp_peers=1 sent_ip_overhead_bytes=40"
+        assert all == "connect_timeouts=2 connrefused_peers=1 disconnected_peers=2 error_outgoing_peers=1 error_tcp_peers=1 sent_ip_overhead_bytes=80 transport_timeout_peers=1"
+    }
+}
+
+test "every byte of a download is counted on both sides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for transport in [btorrent.Transport.Tcp, .Utp] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-counts")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let sums: (Vec<i64>, Vec<i64>) = ([], [])
+            assert cross(dir.path(), 40, 65536, 20001, .None, false, transport, false, false, mut sums)? == (40, 0)
+            let (seed, leech) = sums
+            let size: i64 = 39 * 65536 + 20001
+            assert seed[btorrent.Metric.SentPayloadBytes.index()] == size
+            assert leech[btorrent.Metric.RecvPayloadBytes.index()] == size
+            assert seed[btorrent.Metric.SentBytes.index()] == leech[btorrent.Metric.RecvBytes.index()]
+            assert seed[btorrent.Metric.RecvPayloadBytes.index()] == 0 && leech[btorrent.Metric.SentPayloadBytes.index()] == 0
+            assert (seed[btorrent.Metric.OnUdpCounter.index()] > 0) == (transport == .Utp)
+            assert (leech[btorrent.Metric.OnUdpCounter.index()] > 0) == (transport == .Utp)
+        }
+    }
+}
+
+test "reads and writes are sorted by size as libtorrent sorts them" {
+    for x in [(0u64, 0u64), (1, 0), (8, 0), (15, 0), (16, 1), (31, 1), (32, 2), (127, 3), (128, 4), (16384, 11), (16397, 11), (262143, 14), (524288, 16), (1048575, 16), (1048576, 17), (2097152, 17), (8388608, 17)] { assert size_class(x.0) == x.1 }
+    for i in 0u64..18 {
+        assert RECV_SIZES[i].index() == btorrent.Metric.SocketRecvSize3.index() + i
+        assert SEND_SIZES[i].index() == btorrent.Metric.SocketSendSize3.index() + i
+    }
+}
+
+/// Closes an open connection for this reason. Answers what was counted.
+priv fn why(mut s: Scene, fault: btorrent.Fault, operation: btorrent.Operation) -> str needs { std.sys.Net, std.sys.Poll } {
+    let peer = Peer { number: 9 }
+    s.meet(peer)
+    s.l.b.desk.counters = btorrent.Counters.new()
+    if s.l.slots.lookup(peer) is .Some(slot) { s.l.close(slot, fault, operation, s.held, mut s.poller) }
+    moved(s.l.b.desk.counters.all())
+}
+
+test "each reason to close a connection moves the counter it has in libtorrent" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-counts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let system = [
+            (std.os.ECONNRESET, "connreset_peers"),
+            (std.os.ECONNREFUSED, "connrefused_peers"),
+            (std.os.ECONNABORTED, "connaborted_peers"),
+            (std.os.ENOTCONN, "notconnected_peers"),
+            (std.os.ENOBUFS, "buffer_peers"),
+            (std.os.EHOSTUNREACH, "unreachable_peers"),
+            (std.os.EPIPE, "broken_pipe_peers"),
+            (std.os.EADDRINUSE, "addrinuse_peers"),
+            (std.os.EACCES, "no_access_peers"),
+            (std.os.EINVAL, "invalid_arg_peers"),
+            (std.os.ETIMEDOUT, "transport_timeout_peers"),
+        ]
+        for x in system { assert why(mut s, btorrent.Fault.system(std.sys.io_of(x.0, "")), .SockRead).contains("${x.1}=1") }
+        let own: [(btorrent.Code, str); 11] = [
+            (.UploadUploadConnection, "uninteresting_peers"),
+            (.UninterestingUploadPeer, "uninteresting_peers"),
+            (.TorrentAborted, "uninteresting_peers"),
+            (.TorrentPaused, "uninteresting_peers"),
+            (.TimedOut, "transport_timeout_peers"),
+            (.TimedOutInactivity, "timeout_peers"),
+            (.TimedOutNoRequest, "timeout_peers"),
+            (.TimedOutNoInterest, "timeout_peers"),
+            (.NoMemory, "no_memory_peers"),
+            (.TooManyConnections, "too_many_peers"),
+            (.TimedOutNoHandshake, "connect_timeouts"),
+        ]
+        for x in own { assert why(mut s, btorrent.Fault.of(x.0), .Bittorrent).contains("${x.1}=1") }
+        // libtorrent takes only the last of these for an error, and not for one of the peer's.
+        assert why(mut s, btorrent.Fault.of(.TimedOutInactivity), .Bittorrent) == "disconnected_peers=1 timeout_peers=1"
+        assert why(mut s, btorrent.Fault.of(.DuplicatePeerId), .Bittorrent) == "disconnected_peers=1"
+        assert why(mut s, btorrent.Fault.of(.SelfConnection), .Bittorrent) == "disconnected_peers=1 error_outgoing_peers=1 error_tcp_peers=1 uninteresting_peers=1"
     }
 }
