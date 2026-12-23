@@ -8,12 +8,30 @@
 /// Peers, listeners and the split of UDP datagrams stay as they are, because a lane moves with all it has.
 namespace btorrent.lane
 
-/// How long the first task looks at its own load.
-priv const LOOK: u64 = 5_000_000
+/// How much longer the first task has to be awake than asleep until its lanes get tasks of their own.
+priv const FILL: u64 = 4_000_000
+/// The most of that. A slow download comes in bursts, which one task can do one after the other.
+priv const MOST_FILL: u64 = 64_000_000
 /// How long lanes stay apart after the last of them had much to do.
-priv const CALM: u64 = 5_000_000_000
+priv const CALM: u64 = 1_000_000_000
 /// The most of that, for a load that is too much for one task and too little to see in each lane.
-priv const MOST_CALM: u64 = 80_000_000_000
+priv const MOST_CALM: u64 = 64_000_000_000
+/// Lanes that come back this soon after they had to parted too easily.
+priv const SOON_BACK: u64 = 1_000_000_000
+/// How long the first task rests before it looks for news, while small pieces of it keep coming. What comes
+/// meanwhile is done in one go, which spares most of the wake-ups of a slow download with many peers.
+priv const REST: u64 = 30_000_000
+/// How long there is no rest after an upload.
+priv const HASTE: u64 = 2_000_000_000
+/// The most a peer may send during a rest. Its socket has room for more, so it never has to wait.
+priv const ROOM_LEFT: u64 = 32768
+/// A shorter rest than this spares nothing.
+priv const LEAST_REST: u64 = 2_000_000
+/// The same while uTP or WebRTC is in use, whose packets wait in one socket for all peers, and which slows down when answers
+/// take long.
+priv const REST_UTP: u64 = 10_000_000
+/// Over how long the first task looks at how much its lanes receive.
+priv const STRETCH: u64 = 500_000_000
 /// How long a lane may wait for a task of its own.
 priv const TASK_WAIT: u64 = 50_000_000
 /// How long a lane that is apart looks at its load.
@@ -44,20 +62,23 @@ pub struct Together {
     /// Lanes that have a task of their own, or are on their way.
     priv away: Atomic<u32>
     priv first: std.sys.Waker
-    /// How long the first task looks at its load, and how long lanes stay apart without a reason.
-    priv look: Atomic<u64>
+    /// When a lane last had much to do while lanes were apart.
+    priv stirred: Atomic<u64>
+    /// How long lanes stay apart without a reason.
     priv calm: Atomic<u64>
+    /// Lanes move all the time. For tests.
+    priv hurried: Atomic<bool>
     /// How often a lane got a task of its own.
     priv moves: Atomic<u32>
 }
 
 /// `first` wakes the poller that the first task gets.
 pub fn Together.new(move first: std.sys.Waker) -> Together {
-    Together { leaving: std.sync.Channel.unbounded(), coming: std.sync.Channel.unbounded(), calls: std.sync.Channel.unbounded(), away: Atomic.new(0), first: move first, look: Atomic.new(LOOK), calm: Atomic.new(CALM), moves: Atomic.new(0) }
+    Together { leaving: std.sync.Channel.unbounded(), coming: std.sync.Channel.unbounded(), calls: std.sync.Channel.unbounded(), away: Atomic.new(0), first: move first, stirred: Atomic.new(0), calm: Atomic.new(CALM), hurried: Atomic.new(false), moves: Atomic.new(0) }
 }
 
 pub fn Together.close(move t: Together) needs { std.sys.Fs } {
-    let Together { leaving, coming, calls, away: _, first, look: _, calm: _, moves: _ } = move t
+    let Together { leaving, coming, calls, away: _, first, stirred: _, calm: _, hurried: _, moves: _ } = move t
     leaving.close_drain({ move x => x.drop() })
     coming.close_drain({ move x => x.drop() })
     std.sync.Channel.release(move calls)
@@ -66,7 +87,7 @@ pub fn Together.close(move t: Together) needs { std.sys.Fs } {
 
 /// Has lanes move after a millisecond, whatever they have to do. For tests.
 pub fn Together.hurry(t: Together) {
-    t.look.store(0, .Relaxed)
+    t.hurried.store(true, .Relaxed)
     t.calm.store(1_000_000, .Relaxed)
 }
 
@@ -125,8 +146,8 @@ priv fn pass(c: std.sync.Channel<Berth>, move x: Berth) needs { std.sys.Fs } {
     if move c.send(move x) is .Err(e) { match move e { .Full { item } | .Closed { item } => item.drop() } }
 }
 
-/// How much of its time a task is awake.
-priv struct Pulse { since: u64, slept: u64 }
+/// How much of its time a task is awake. `debt` is how much longer it was awake than asleep.
+priv struct Pulse { since: u64, slept: u64, woke: u64, debt: u64 }
 
 /// Whether the task was awake for more than one part in `parts` of the last `look`. `.None` until that has passed.
 priv fn Pulse.beat(mut p: Pulse, now: u64, look: u64, parts: u64) -> Option<bool> {
@@ -138,14 +159,50 @@ priv fn Pulse.beat(mut p: Pulse, now: u64, look: u64, parts: u64) -> Option<bool
     .Some(busy)
 }
 
-/// Waits for news and says how long that took.
-priv fn Pulse.wait(mut p: Pulse, most: Option<u64>, mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>) -> u64 needs { std.sys.Poll, std.sys.Clock } {
+/// Waits for news, after a rest if there is to be one, and says when it came.
+priv fn Pulse.wait(mut p: Pulse, most: Option<u64>, rest: u64, mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>) -> u64 needs { std.sys.Poll, std.sys.Clock } {
     let from = std.sys.Clock.now()
+    if rest > 0 { std.sys.Clock.sleep(std.time.nanos(rest)) }
     let _ = try { std.sys.Poll.wait(mut poller, mut ready, most)? } catch { _ => 0 }
     let now = std.sys.Clock.now()
     p.slept += now - from
+    p.debt = (p.debt + (from - p.woke)).saturating_sub(now - from)
+    p.woke = now
     now
 }
+
+/// How much lanes receive in one stretch of time after the other. `most` is the most of the last few seconds.
+priv struct Flow { since: u64, had: u64, most: u64, rest: u64 }
+
+/// Notes how long a rest may be, none when more came than lately. A download that gets faster needs its requests out
+/// at once.
+priv fn Flow.look(mut f: Flow, now: u64, here: [Berth]) {
+    if now - f.since < STRETCH { return }
+    let all: u64 = 0
+    for x in here { all += x.l.received }
+    let got = all.saturating_sub(f.had)
+    let top: u64 = 1
+    for x in here { for c in x.l.conns {
+        // Nobody measures how fast a web server is, but it can't be faster than all together.
+        if c.live { top = std.num.max(top, if c.seed.len() > 0 { got * 1_000_000_000 / (now - f.since) } else { c.p.down.speed }) }
+    } }
+    let rest = std.num.min(REST, ROOM_LEFT * 1_000_000_000 / top)
+    f.rest = if got > 0 && f.most > 0 && got < f.most + f.most / 2 && rest >= LEAST_REST { rest } else { 0 }
+    f.since = now
+    f.had = all
+    f.most = std.num.max(got, f.most - f.most / 8)
+}
+
+/// How long the lane may leave its sockets alone. Not at all while it uploads, because somebody waits for its answers.
+fn Lane.longest_rest(l: Lane) -> u64 {
+    if l.b.now.saturating_sub(l.hasty) < HASTE { return 0 }
+    if l.web_deadline().is_some() { return REST_UTP }
+    for p in l.ports { if p.u.next_deadline().is_some() { return REST_UTP } }
+    REST
+}
+
+/// Notes that a lane has much to do, so that all stay apart.
+priv fn Together.stir(t: Together, now: u64) { if now > t.stirred.load(.Relaxed) { t.stirred.store(now, .Release) } }
 
 priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { .Some(std.num.min(x, b ?? x)) } else { b } }
 
@@ -161,8 +218,10 @@ pub fn Together.run(t: Together, mut poller: std.sys.Poller, commands: [std.sync
     let rx = std.bytes.Bytes.new()
     let ready: Vec<std.sys.PollEvent> = []
     let now = std.sys.Clock.now()
-    let pulse = Pulse { since: now, slept: 0 }
-    let (parted, met): (u64, u64) = (now, 0)
+    let pulse = Pulse { since: now, slept: 0, woke: now, debt: 0 }
+    let (parted, met, fill): (u64, u64, u64) = (now, 0, FILL)
+    let flow = Flow { since: now, had: 0, most: 0, rest: 0 }
+    let brief = false
     let stopping = false
     loop {
         // A program may have no thread to spare. Then the lanes that got none go on here.
@@ -194,20 +253,30 @@ pub fn Together.run(t: Together, mut poller: std.sys.Poller, commands: [std.sync
         let most: Option<u64> = .None
         for x in here.view_linear() { most = sooner(most, x.l.patience()) }
         if t.leaving.len() > 0 { most = sooner(most, .Some(TASK_WAIT)) }
-        now = pulse.wait(most, mut poller, mut ready)
+        let rest: u64 = if brief && here.len_linear() == lanes.to_u64() && t.leaving.len() == 0 { flow.rest } else { 0 }
+        if rest > 0 { for x in here.view_linear() { rest = std.num.min(rest, x.l.longest_rest()) } }
+        let from = now
+        now = pulse.wait(most, rest, mut poller, mut ready)
+        brief = now - from < REST * 2
+        flow.look(now, here.view_linear())
         for x in mut here { x.l.b.now = now }
         for e in ready {
             if e.token == std.sys.WAKE_TOKEN { continue }
             for x in mut here { if x.l.index == owner(e.token) { x.answer(e, homes, mut rx, mut poller) } }
         }
-        let look = t.look.load(.Relaxed)
-        let busy = pulse.beat(now, look, 2) ?? false
-        if look == 0 { busy = true }
-        if stopping || here.len_linear() < 2 || !(busy || homes.crew.wanted.load(.Acquire) > parted) { continue }
+        if here.len_linear() < lanes.to_u64() && (pulse.beat(now, GLANCE, 10) ?? false) { t.stir(now) }
+        let hurried = t.hurried.load(.Relaxed)
+        if stopping || here.len_linear() < 2 || !(hurried || pulse.debt >= fill) { continue }
         // Without a descriptor for a poller they come right back.
-        if met > 0 && now - met < 20 * look { continue }
-        // One task is too little again so soon, so they stay apart for longer.
-        if met > 0 && now - met < 2 * CALM && look > 0 { t.calm.store(std.num.min(t.calm.load(.Relaxed) * 2, MOST_CALM), .Relaxed) }
+        if met > 0 && now - met < TASK_WAIT && !hurried { continue }
+        if met > 0 && !hurried {
+            let calm = t.calm.load(.Relaxed)
+            if met - parted >= calm + SOON_BACK {
+                fill = FILL
+                t.calm.store(CALM, .Relaxed)
+            } else if fill < MOST_FILL { fill *= 2 } else { t.calm.store(std.num.min(calm * 2, MOST_CALM), .Relaxed) }
+        }
+        pulse.debt = 0
         parted = std.sys.Clock.now()
         homes.crew.join(0)
         let stay = Vec.new_linear<Berth>()
@@ -245,7 +314,8 @@ pub fn Together.apart(t: Together, commands: [std.sync.Channel<Vec<Command>>], e
     let rx = std.bytes.Bytes.new()
     let ready: Vec<std.sys.PollEvent> = []
     let now = std.sys.Clock.now()
-    let (pulse, busy) = (Pulse { since: now, slept: 0 }, now)
+    let pulse = Pulse { since: now, slept: 0, woke: now, debt: 0 }
+    t.stir(now)
     loop {
         if !x.turn(commands[index.to_u64()], events, session, homes, mut rx, mut poller) {
             x.finish(events, session, homes, mut poller, mut ready)
@@ -253,11 +323,11 @@ pub fn Together.apart(t: Together, commands: [std.sync.Channel<Vec<Command>>], e
             break
         }
         let calm = t.calm.load(.Relaxed)
-        now = pulse.wait(sooner(.Some(calm), x.l.patience()), mut poller, mut ready)
+        now = pulse.wait(sooner(.Some(calm), x.l.patience()), 0, mut poller, mut ready)
         x.l.b.now = now
         for e in ready { x.answer(e, homes, mut rx, mut poller) }
-        if ((pulse.beat(now, GLANCE, 10) ?? false) && t.look.load(.Relaxed) > 0) || !x.l.errands.out.is_empty() || !x.l.errands.late.is_empty_linear() || !x.l.parked.is_empty() { busy = now }
-        if now - std.num.max(busy, std.num.min(homes.crew.wanted.load(.Acquire), now)) < calm { continue }
+        if ((pulse.beat(now, GLANCE, 10) ?? false) && !t.hurried.load(.Relaxed)) || !x.l.errands.out.is_empty() || !x.l.errands.late.is_empty_linear() || !x.l.parked.is_empty() { t.stir(now) }
+        if now.saturating_sub(t.stirred.load(.Acquire)) < calm { continue }
         homes.crew.leave(index)
         let _ = homes.help(index, std.u32.MAX, mut x.l.b.scratch)
         x.l.leave_poller(mut poller)
