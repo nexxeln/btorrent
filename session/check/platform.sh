@@ -142,7 +142,8 @@ for way in tcp utp; do
   seed=127.0.0.1:$port
   # What is complete is there from the start, so it only uploads.
   mkdir -p "seed-$way" && cp -r films "seed-$way/"
-  here get here.torrent "$work/seed-$way" "$seed" $way - 600 > seed-$way.txt &
+  # Not through `here`: that would be a shell around the program, and killing it would leave the program on its port.
+  "$work/here" get here.torrent "$work/seed-$way" "$seed" $way - 600 > seed-$way.txt &
   seeds+=($!)
   ready seed-$way.txt
   up=127.0.0.1:$((port + 1))
