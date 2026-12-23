@@ -32,6 +32,9 @@ priv struct Sim {
     late: Option<u64> = .None
     /// What else to send with every request, when `late` is set.
     headers: Vec<btorrent.http.Header> = []
+    /// All servers speak HTTPS and prove to be `webseed.example.com`. `trusts` is the root the session knows.
+    secure: bool = false
+    trusts: str = ""
     /// Removes a web seed as soon as it is connected.
     fickle: bool = false
     /// Milliseconds to go on for after a web seed was given up.
@@ -88,9 +91,42 @@ priv fn header_line(head: str, name: str) -> str {
     ""
 }
 
-/// Answers for `host` until `over`. Asked for whole URLs, it is a proxy for all the other servers.
-/// Answers the requests it got.
-priv fn attend(door: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, over: Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+/// Answers the first request in `got` for `host`, once all of it is there. Asked for whole URLs, the server
+/// is a proxy for all the others.
+priv fn answer_for(host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, mut got: std.bytes.Bytes, mut heads: Vec<str>) -> Option<std.bytes.Bytes> {
+    let text = std.text.from_utf8_lossy(got)
+    let .Some(end) = (try std.text.find(text, "\r\n\r\n")).ok() else { return .None }
+    let head = text[0..end].clone()
+    got.consume(end + 4)
+    let at = host.clone()
+    let path = head.split(" ")[1].clone()
+    if path.starts_with("http://") {
+        let whole = btorrent.http.Url.parse(path) catch { _ => return .None }
+        at = "${address_of(whole.host) ?? whole.host}:${whole.port_or_default()}"
+        path = whole.path
+    }
+    heads.push("$at$path\r\n$head")
+    let reply = Reply.Status("404 Not Found")
+    for p in pages { if p.host == at && p.path == path { reply = p.reply.clone() } }
+    let out = std.bytes.Bytes.new()
+    match reply {
+        .Silence => {},
+        .Raw(s) => out.push_str(s),
+        .Status(s) => out.push_str("HTTP/1.1 $s\r\nContent-Length: 0\r\n\r\n"),
+        .Moved(to) => out.push_str("HTTP/1.1 301 Moved Permanently\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n"),
+        .File(i) | .Wrong(i) => {
+            let ends = header_line(head, "Range").replace("bytes=", "").split("-")
+            let from = std.num.parse_u64(ends[0]) ?? 0
+            let to = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? 0 } else { files[i].len() - 1 }
+            out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to + 1 - from}\r\nContent-Range: bytes $from-$to/${files[i].len()}\r\n\r\n")
+            if reply is .Wrong(_) { for b in files[i].view_of()[from..to + 1] { out.push_bytes([b ^ 255]) } } else { out.push_bytes(files[i].view_of()[from..to + 1]) }
+        },
+    }
+    .Some(out)
+}
+
+/// Takes connections until `over`, and answers the requests that came. With `secure` they are HTTPS.
+priv fn attend(door: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, secure: bool, over: Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
     let heads: Vec<str> = []
     while !over.load(.Acquire) {
         let taken = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
@@ -99,46 +135,93 @@ priv fn attend(door: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>
             continue
         }
         let fd = std.os.from_raw(taken)
-        defer std.sys.Net.close_quiet(move fd)
         let _ = try std.sys.Net.set_nonblocking(fd, false)
+        if secure {
+            talk_securely(move fd, host, pages, files, mut heads)
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
         let got = std.bytes.Bytes.new()
         loop {
-            let text = std.text.from_utf8_lossy(got)
-            let .Some(end) = (try std.text.find(text, "\r\n\r\n")).ok() else {
-                let n = try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }
-                if n == 0 { break }
+            if answer_for(host, pages, files, mut got, mut heads) is .Some(out) {
+                if (try std.sys.Net.send(fd, out)) is .Err(_) { break }
                 continue
             }
-            let head = text[0..end].clone()
-            got.consume(end + 4)
-            let at = host.clone()
-            let path = head.split(" ")[1].clone()
-            if path.starts_with("http://") {
-                let whole = btorrent.http.Url.parse(path) catch { _ => break }
-                at = "${address_of(whole.host) ?? whole.host}:${whole.port_or_default()}"
-                path = whole.path
-            }
-            heads.push("$at$path\r\n$head")
-            let reply = Reply.Status("404 Not Found")
-            for p in pages { if p.host == at && p.path == path { reply = p.reply.clone() } }
-            let out = std.bytes.Bytes.new()
-            match reply {
-                .Silence => {},
-                .Raw(s) => out.push_str(s),
-                .Status(s) => out.push_str("HTTP/1.1 $s\r\nContent-Length: 0\r\n\r\n"),
-                .Moved(to) => out.push_str("HTTP/1.1 301 Moved Permanently\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n"),
-                .File(i) | .Wrong(i) => {
-                    let ends = header_line(head, "Range").replace("bytes=", "").split("-")
-                    let from = std.num.parse_u64(ends[0]) ?? 0
-                    let to = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? 0 } else { files[i].len() - 1 }
-                    out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to + 1 - from}\r\nContent-Range: bytes $from-$to/${files[i].len()}\r\n\r\n")
-                    if reply is .Wrong(_) { for b in files[i].view_of()[from..to + 1] { out.push_bytes([b ^ 255]) } } else { out.push_bytes(files[i].view_of()[from..to + 1]) }
-                },
-            }
-            if (try std.sys.Net.send(fd, out)) is .Err(_) { break }
+            let n = try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }
+            if n == 0 { break }
         }
     }
     heads
+}
+
+/// A root, the certificate it gave `webseed.example.com` for a hundred years, and that one's key.
+priv const SIM_ROOT: str = "3082016130820113a003020102021458e1dc4e19263d12a9ca0472655438120e2e8f18300506032b6570301d311b301906035504030c1262746f7272656e74207465737420726f6f743020170d3236313232333035333033395a180f32313236313132393035333033395a301d311b301906035504030c1262746f7272656e74207465737420726f6f74302a300506032b6570032100745a92d5372affd3efe893741b072d8c33684980940fd46ab00a02fd9710de15a3633061301d0603551d0e04160414771d6212eb1584a2fd9d3c35bc0f53978cb64b86301f0603551d23041830168014771d6212eb1584a2fd9d3c35bc0f53978cb64b86300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300506032b6570034100574887df858fce34678a4145bf823513378d808be08218972cdec20e1b6ccc2755ccc1c143a1bbd830b707fb08a464d56580a25ca5c975e94226d5187e77b702"
+priv const SIM_LEAF: str = "3082019630820148a00302010202146af693bc7d63781e84dd3698c7f5ba46be286559300506032b6570301d311b301906035504030c1262746f7272656e74207465737420726f6f743020170d3236313232333035333034305a180f32313236313132393035333034305a301e311c301a06035504030c13776562736565642e6578616d706c652e636f6d302a300506032b657003210091d65b7185b2379feabd0d8cf5bb885517d786080ee86f2e71921cf375268dbba38196308193301e0603551d11041730158213776562736565642e6578616d706c652e636f6d300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e04160414b3e7dcb533e64ab693e93305300b80727491a6c2301f0603551d23041830168014771d6212eb1584a2fd9d3c35bc0f53978cb64b86300506032b6570034100b88cd0a37f6e75821ec0ff161c67c333053026a5b61198f1f2ac5e14f6b0514529ad4d34e0ab06e8e3a4970abe85ecb337318e622c18f33dbe570ca4207d3d0e"
+priv const SIM_KEY: str = "4c8e9a6bea33e22a22570e569f01b8fe40eb519fe29df9bd6bee7be2698148db"
+
+/// The certificates that the machine of a simulation trusts.
+priv layer Trusting(root: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Der { certs: if root.is_empty() { [] } else { [std.text.from_hex(root) ?? []] } } }
+}
+
+priv fn sim_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let key = tls.ServerKey.ed25519(tls.array32(std.text.from_hex(SIM_KEY) ?? []))
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [tls.ServerIdentity { chain: [std.text.from_hex(SIM_LEAF) ?? []], key, names: ["webseed.example.com"] }], fallback: .Some(0), alpn: [] })?
+}
+
+/// Reads more of a connection. False when it ended.
+priv fn hear_more(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch { _ => 0 }
+    n > 0
+}
+
+/// Sends what is in `tx`. False when the connection broke.
+priv fn say_all(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if tx.len() == 0 { return true }
+    let sent = try std.sys.Net.send(fd, tx)
+    tx.clear()
+    sent is .Ok(_)
+}
+
+/// One HTTPS connection, from the handshake to its end.
+priv fn talk_securely(move fd: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, mut heads: Vec<str>) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let server = match move (try sim_server()) { .Ok(x) => move x, .Err(_) => return }
+    defer server.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let opened: Option<tls.Session> = loop (hs: tls.ServerHandshake = server.handshake([7; 32])) {
+        let went = try hs.step(mut rx, mut tx)
+        let sent = say_all(fd, mut tx)
+        match move went {
+            .Ok(.Established { session, .. }) => break .Some(move session),
+            .Ok(.NeedMore { hs: next }) => {
+                if !sent || !hear_more(fd, mut rx) {
+                    let _ = next.abort()
+                    break .None
+                }
+                continue(next)
+            },
+            .Err(_) => break .None,
+        }
+    }
+    let .Some(session) = move opened else { return }
+    let got = std.bytes.Bytes.new()
+    loop {
+        if answer_for(host, pages, files, mut got, mut heads) is .Some(out) {
+            tx.reserve(tls.sealed_len(out.len()))
+            if session.seal(out, mut tx) is .Err(_) || !say_all(fd, mut tx) { break }
+            continue
+        }
+        let what = try session.open(mut rx, mut got, mut tx)
+        if !say_all(fd, mut tx) { break }
+        match what {
+            .Ok(.NeedMore) => if !hear_more(fd, mut rx) { break },
+            .Ok(.Data) | .Ok(.Handled) => {},
+            .Ok(.PeerClosed) | .Err(_) => break,
+        }
+    }
+    session.abort()
 }
 
 /// Downloads until the torrent is done or nothing more can come of it.
@@ -196,13 +279,13 @@ priv fn Sim.run(sim: Sim) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.
     let out = Outcome {}
     let asked = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move asked)
-    provide { Rerouted(ways), Named(asked) } {
+    provide { Rerouted(ways), Named(asked), Trusting(sim.trusts) } {
         let (s, lanes) = start(Config { settings: set, lanes: 2 })?
         defer lanes.close()
         let over: Atomic<bool> = Atomic.new(false)
         scope {
             let servers = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
-            for i in 0..hosts.len() { servers.push_linear(fork { attend(doors.view_linear()[i], hosts[i], sim.pages, files, over) }) }
+            for i in 0..hosts.len() { servers.push_linear(fork { attend(doors.view_linear()[i], hosts[i], sim.pages, files, sim.secure, over) }) }
             let work = fork { lanes.run() }
             let watched: Result<(), Error> = try follow_sim(mut s, p, sim, mut out)
             s.stop()
@@ -546,5 +629,31 @@ test "web seeds are added once, listed and removed" {
         assert s.web_seeds(t)? == ["https://test.com/test", "http://b.com/"]
         s.remove(t, false)?
         assert (try s.add_web_seed(t, "http://a.com/")).is_err() && (try s.remove_web_seed(t, "http://b.com/")).is_err() && (try s.web_seeds(t)).is_err()
+    }
+}
+
+/// An HTTPS server at this name, for a session that trusts `root`.
+priv fn from_https(name: str, root: str) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    Sim {
+        files: [("big", 0x90000)], pages: [page("2.2.2.2:8443", "/big", .File(0))], seeds: [("https://$name:8443/", "")], secure: true, trusts: root.clone(), patience: 6,
+        settings: Settings { urlseed_max_request_bytes: 0x20000 },
+    }.run()?
+}
+
+test "a torrent comes from an HTTPS server that proves its name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = from_https("webseed.example.com", SIM_ROOT)?
+        assert o.finished && o.right && o.clean() && o.heads.len() >= 5
+    }
+}
+
+test "an HTTPS server that does not prove its name gets no request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // Another name than the certificate has, and a root nobody knows.
+        for (name, root) in [("2.server.com", SIM_ROOT), ("webseed.example.com", "")] {
+            let o = from_https(name, root)?
+            assert !o.finished && o.heads.is_empty()
+            assert o.said.any({ a => a is .PeerDisconnected { operation, .. } && operation == .SslHandshake })
+        }
     }
 }
