@@ -1,8 +1,8 @@
-/// Reaching a peer that may or may not speak uTP. uTP starts, and TCP joins it when uTP fails or takes
-/// too long. The first to connect says hello, and the other is closed before it said anything.
+/// Reaching a peer that may or may not speak uTP. One of uTP and TCP starts, and the other joins when that
+/// fails or takes too long. The first to connect says hello, and the other is closed before it said anything.
 namespace btorrent.lane
 
-/// A connection whose TCP attempt starts at `at`, if uTP is still not there.
+/// A connection whose second attempt starts at `at`, if the first is still not there.
 @derive(Copy)
 priv struct Race { slot: u64, turn: u32, at: u64 }
 
@@ -16,23 +16,58 @@ pub fn Lane.enter(mut l: Lane, slot: u64, wait: u64) {
     if wait < std.u64.MAX - l.b.now { l.races.push(Race { slot, turn: l.conns[slot].turn, at: l.b.now + wait }) }
 }
 
+/// Has uTP join a connection that began over TCP, after `wait` nanoseconds.
+fn Lane.await_utp(mut l: Lane, slot: u64, wait: u64) {
+    l.conns[slot].utp_joins = true
+    if wait < std.u64.MAX - l.b.now { l.races.push(Race { slot, turn: l.conns[slot].turn, at: l.b.now + wait }) }
+}
+
+/// Starts uTP beside TCP, whose socket becomes the rival. Without a way for uTP, TCP goes on alone.
+priv fn Lane.join_utp(mut l: Lane, slot: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    l.conns[slot].utp_joins = false
+    if l.offline() is .Some(_) || !l.connect_utp(slot) { return }
+    l.conns[slot].came_over = true
+    l.conns[slot].transport = over_utp(l.conns[slot].transport)
+    l.conns[slot].may_fall_back = true
+    l.conns[slot].rival = std.mem.replace(mut l.conns[slot].fd, -1)
+    l.recount(slot)
+    let went = try { std.sys.Poll.modify(mut poller, l.conns[slot].rival, std.sys.Token { raw: RIVAL | token(l, slot).raw }, std.sys.Interest.of(.Writable))? }
+    if went is .Err(_) { l.drop_rival(slot, mut poller) }
+}
+
+/// TCP failed before uTP joined, so uTP goes on alone. False when it may not or has no way.
+fn Lane.turn_to_utp(mut l: Lane, slot: u64, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !l.conns[slot].utp_joins { return false }
+    l.join_utp(slot, mut poller)
+    if l.conns[slot].utp is .None { return false }
+    l.drop_rival(slot, mut poller)
+    l.conns[slot].may_fall_back = false
+    // TCP used up time that uTP should have.
+    l.conns[slot].opened = l.b.now
+    l.conns[slot].p = btorrent.wire.Peer.new(true, l.rules, l.b.now)
+    true
+}
+
+/// Whether the connection still waits for its second attempt.
+priv fn Lane.awaits_utp(l: Lane, slot: u64) -> bool { l.conns[slot].live && l.conns[slot].phase == .Connecting && l.conns[slot].utp_joins }
+
 /// Whether the connection still waits for uTP.
 priv fn Lane.races_on(l: Lane, slot: u64) -> bool { l.conns[slot].live && l.conns[slot].phase == .Connecting && l.conns[slot].utp is .Some(_) }
 
-/// When the next TCP attempt starts.
+/// When the next second attempt starts.
 pub fn Lane.next_race(l: Lane) -> Option<u64> {
     let first: Option<u64> = .None
     for r in l.races { if r.at < (first ?? std.u64.MAX) { first = .Some(r.at) } }
     first
 }
 
-/// Starts the TCP attempts that are due.
+/// Starts the second attempts that are due.
 pub fn Lane.run_races(mut l: Lane, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
     if l.races.is_empty() { return }
     let waiting: Vec<Race> = []
     for r in std.mem.take(mut l.races) {
-        if l.conns[r.slot].turn != r.turn || !l.races_on(r.slot) { continue }
-        if r.at > l.b.now { waiting.push(r) } else { l.start_rival(r.slot, mut poller) }
+        if l.conns[r.slot].turn != r.turn || !(l.races_on(r.slot) || l.awaits_utp(r.slot)) { continue }
+        if r.at > l.b.now { waiting.push(r) } else if l.conns[r.slot].utp_joins { l.join_utp(r.slot, mut poller) } else { l.start_rival(r.slot, mut poller) }
     }
     l.races = move waiting
 }
@@ -76,14 +111,18 @@ pub fn Lane.rival_ready(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std
     let _ = std.os.into_raw(move own)
     if !open {
         l.drop_rival(slot, mut poller)
+        // It was called over TCP first, and once is enough.
+        if l.conns[slot].came_over { l.conns[slot].may_fall_back = false }
         return
     }
     l.leave_utp(slot)
     if l.promote(slot, false, held, mut poller) && l.connected(slot, held, mut poller) { l.push(slot, held, mut poller) }
 }
 
-/// Gives up on uTP for a connection that may use TCP too. False when it may not.
+/// Gives up on uTP for a connection that may use TCP too, or on TCP that has had no uTP beside it yet. False when
+/// there is no other way.
 pub fn Lane.fall_back(mut l: Lane, slot: u64, fault: btorrent.Fault, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if l.turn_to_utp(slot, mut poller) { return true }
     if !l.conns[slot].may_fall_back || !l.races_on(slot) { return false }
     if l.conns[slot].rival < 0 {
         l.start_rival(slot, mut poller)
