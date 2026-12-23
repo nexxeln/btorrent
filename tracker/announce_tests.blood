@@ -1165,3 +1165,266 @@ test "a UDP tracker inside I2P is refused without looking it up" {
     assert refused
     assert w.lookups == 0
 }
+
+/// Dead trackers of tier 0, and one after them that works.
+priv fn past_dead(dead: u64, race: i64, private: bool) -> World {
+    let w = World.new()
+    w.settings.tracker_race_delay = race
+    let trackers: Vec<btorrent.Tracker> = []
+    for i in 0..dead {
+        w.web("9.0.0.$i", "/announce", [STALL])
+        trackers.push(plain("http://9.0.0.$i:8080/announce", 0))
+    }
+    w.web("3.0.0.1", "/announce", [ok("d8:intervali1800e5:peers6:aaaaaae")])
+    trackers.push(plain("http://3.0.0.1:8080/announce", 1))
+    let t = w.torrent_with(.V1(sha1_of(b"abababababababababab")), Traits { private }, trackers)
+    w.start(t)
+    w.run(200 * SECOND)
+    w
+}
+
+priv fn wait_of(w: World) -> u64 { if w.first_peers == 0 { std.u64.MAX } else { (w.first_peers - 1000 * SECOND) / MS } }
+
+/// Every request, by when it came and to whom.
+priv fn log_of(w: World) -> Vec<(u64, std.sys.SocketAddr)> {
+    let out: Vec<(u64, std.sys.SocketAddr)> = []
+    for s in w.seen { out.push((s.time, s.host)) }
+    out
+}
+
+test "silent trackers hold up the first peers for less than a second" {
+    assert wait_of(past_dead(1, 500, false)) < 700
+    assert wait_of(past_dead(3, 500, false)) < 1000
+    assert wait_of(past_dead(30, 500, false)) < 2000
+}
+
+test "without a race one silent tracker after another is waited for" {
+    assert wait_of(past_dead(1, 0, false)) > 10_000
+    assert wait_of(past_dead(3, 0, false)) > 30_000
+}
+
+test "a private torrent never races" {
+    let private = past_dead(3, 500, true)
+    let public = past_dead(3, 0, false)
+    assert log_of(private).len() > 3
+    assert log_of(private) == log_of(public)
+}
+
+test "a race waits for no more than 32 trackers" {
+    let w = past_dead(100, 500, false)
+    let most: u64 = 0
+    for a in w.seen {
+        if a.time > 1060 * SECOND { continue }
+        let open: u64 = 0
+        for b in w.seen { if b.time <= a.time && a.time < b.time + 9 * SECOND { open += 1 } }
+        most = std.num.max(most, open)
+    }
+    assert most == 32
+    assert w.first_peers != 0
+}
+
+test "a race ends when a tracker answers" {
+    let w = World.new()
+    let trackers: Vec<str> = []
+    for i in 0u64..20 {
+        w.web("9.0.0.$i", "/announce", [if i == 1 { ok(NO_PEERS) } else { STALL }])
+        trackers.push("http://9.0.0.$i:8080/announce")
+    }
+    let t = w.torrent(trackers)
+    w.start(t)
+    w.run(5 * SECOND)
+    assert w.seen.len() == 2
+}
+
+test "a tracker that answers in time is the only one asked" {
+    let w = World.new()
+    w.web("3.0.0.1", "/announce", [ok(NO_PEERS)])
+    w.web("3.0.0.2", "/announce", [ok(NO_PEERS)])
+    let t = w.torrent(["http://3.0.0.1:8080/announce", "http://3.0.0.2:8080/announce"])
+    w.start(t)
+    w.run(1000 * SECOND)
+    assert w.count("3.0.0.1") == 1
+    assert w.count("3.0.0.2") == 0
+}
+
+test "after a race every tracker that heard us start hears us stop" {
+    let w = World.new()
+    let urls: Vec<str> = []
+    for i in 1u64..4 {
+        let u = w.udp("3.0.0.$i", 80)
+        w.udps[u].slow = 2 * SECOND
+        urls.push("udp://3.0.0.$i:80")
+    }
+    let t = w.torrent(urls)
+    w.start(t)
+    w.run(10 * SECOND)
+    for i in 1u64..4 { assert w.count("3.0.0.$i") == 2 }
+    w.stop(t)
+    w.run(10 * SECOND)
+    for i in 1u64..4 {
+        let last: Vec<u8> = []
+        for s in w.seen { if s.host.ip() == ip_of("3.0.0.$i") { last = s.packet.clone() } }
+        assert std.bytes.load_u32_be(last, 80) == 3
+    }
+}
+
+/// A pseudorandom number below n.
+priv fn draw(mut seed: u64, n: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % n
+}
+
+/// Runs a torrent through random trackers and settings, and looks for an announce that came before
+/// the tracker's own interval was over. Those at the end of a download and when stopping are allowed.
+priv fn too_early(start: u64) -> Option<str> {
+    let seed = start
+    let w = World.new()
+    w.settings.tracker_race_delay = draw(mut seed, 3).to_i64() * 300
+    w.settings.announce_to_all_tiers = draw(mut seed, 2) == 0
+    w.settings.announce_to_all_trackers = draw(mut seed, 2) == 0
+    w.apply()
+    if draw(mut seed, 2) == 0 { w.sockets.push(socket(2, "123.0.0.4", 6882)) }
+    let trackers: Vec<btorrent.Tracker> = []
+    let intervals: Vec<u64> = []
+    for i in 0..1 + draw(mut seed, 8) {
+        let interval = 300 + draw(mut seed, 3000)
+        intervals.push(interval)
+        let good = ok("d8:intervali${interval}e12:min intervali${interval}e5:peers0:e")
+        let bad = match draw(mut seed, 4) { 0 => STALL.clone(), 1 => "", 2 => http_reply("500 Oops", ""), _ => ok("d14:failure reason2:noe") }
+        let kind = draw(mut seed, 3)
+        let replies: Vec<str> = []
+        if kind == 0 { replies.push(good) } else if kind == 1 { replies.push(bad) } else { for r in [bad.clone(), good.clone(), bad, good] { replies.push(r.clone()) } }
+        w.web("9.0.0.$i", "/announce", replies)
+        trackers.push(plain("http://9.0.0.$i:8080/announce", draw(mut seed, 3).to_u8()))
+    }
+    let t = w.torrent_with(if draw(mut seed, 2) == 0 { HYBRID } else { .V1(sha1_of(b"abababababababababab")) }, Traits { private: draw(mut seed, 4) == 0 }, trackers)
+    w.start(t)
+    for _ in 0u64..6 {
+        w.run(draw(mut seed, 3000) * SECOND)
+        w.reannounce(t, if draw(mut seed, 2) == 0 { .All } else { .Index(0) }, false, draw(mut seed, 2) == 0)
+    }
+    w.run(4000 * SECOND)
+    for a in w.alerts {
+        let .TrackerReply { url, local, v2, .. } = a.alert else { continue }
+        let i = 0u64
+        for n in 0..trackers.len() { if trackers[n].url == url { i = n } }
+        for b in w.alerts {
+            if !(b.alert is .TrackerAnnounce { url: again, local: from, v2: hash, .. }) || again != url || from != local || hash != v2 { continue }
+            if b.time > a.time && b.time < a.time + intervals[i] * SECOND { return .Some("seed $start: $url again after ${(b.time - a.time) / SECOND} of ${intervals[i]} seconds") }
+        }
+    }
+    .None
+}
+
+test "no tracker is asked again before its interval is over" {
+    for seed in 0u64..30 {
+        if too_early(seed) is .Some(why) { assert why == "" }
+    }
+}
+
+test "the race setting comes after all of libtorrent's" {
+    let names = btorrent.Settings.names()
+    assert names[names.len() - 1].name == "tracker_race_delay"
+}
+
+test "torrents share one connection to a UDP tracker until it runs out" {
+    let w = World.new()
+    let u = w.udp("3.0.0.1", 80)
+    for i in 0u64..5 {
+        let t = w.torrent_of(HYBRID, Traits {}, ["udp://3.0.0.1:80/announce"])
+        w.start(t)
+    }
+    w.run(SECOND)
+    assert udp_announces(w) == 10
+    assert w.udps[u].connects == 1
+    let t = w.torrent(["udp://3.0.0.1:80/announce"])
+    w.run(30 * SECOND)
+    w.start(t)
+    w.run(SECOND)
+    assert w.udps[u].connects == 1
+    w.run(60 * SECOND)
+    w.stop(t)
+    w.run(SECOND)
+    assert udp_announces(w) == 12
+    assert w.udps[u].connects == 2
+}
+
+test "a UDP tracker that forgot the connection is asked for a new one" {
+    let w = World.new()
+    let u = w.udp("3.0.0.1", 80)
+    let t = w.torrent(["udp://3.0.0.1:80"])
+    w.start(t)
+    w.run(SECOND)
+    w.udps[u].connections = []
+    w.stop(t)
+    w.run(SECOND)
+    assert w.udps[u].connects == 2
+    for a in w.alerts { assert !(a.alert is .TrackerError { .. }) }
+}
+
+test "a UDP tracker's refusal is kept with its reason" {
+    let w = World.new()
+    let u = w.udp("3.0.0.1", 80)
+    w.udps[u].refusal = "torrent not registered"
+    let t = w.torrent(["udp://3.0.0.1:80"])
+    w.start(t)
+    w.run(SECOND)
+    let s = v1_states(w, t)[0].clone()
+    assert s.message == "torrent not registered"
+    assert code_in(s) == number(.TrackerFailure)
+    assert s.fails == 1
+}
+
+test "a UDP scrape keeps the counts" {
+    let w = World.new()
+    let _ = w.udp("3.0.0.1", 80)
+    let t = w.torrent(["udp://3.0.0.1:80/announce"])
+    w.start(t)
+    w.run(SECOND)
+    assert v1_states(w, t)[0].incomplete == .Some(5)
+    assert v1_states(w, t)[0].complete == .Some(6)
+    w.scrape(t, false)
+    w.run(SECOND)
+    let s = v1_states(w, t)[0].clone()
+    assert s.complete == .Some(4)
+    assert s.downloaded == .Some(5)
+    assert s.incomplete == .Some(6)
+}
+
+test "a UDP tracker with a silent address is reached at its next one" {
+    let w = World.new()
+    w.name("two.com", 100 * MS, ["3.0.0.1", "3.0.0.2"])
+    let dead = w.udp("3.0.0.1", 80)
+    w.udps[dead].silent = true
+    let alive = w.udp("3.0.0.2", 80)
+    w.udps[alive].peers = owned(b"\x01\x02\x03\x04\x30\x10")
+    let t = w.torrent(["udp://two.com:80"])
+    w.start(t)
+    w.run(5 * SECOND)
+    assert w.peers == [address("1.2.3.4", 0x3010)]
+    assert wait_of(w) == 100 + 250 + 40
+}
+
+test "a silent tracker is given up after the time in the settings" {
+    let w = World.new()
+    w.settings.tracker_receive_timeout = 7
+    w.apply()
+    w.web("3.0.0.1", "/announce", [STALL])
+    let u = w.udp("3.0.0.2", 80)
+    w.udps[u].silent = true
+    let a = w.torrent(["http://3.0.0.1:8080/announce"])
+    let b = w.torrent(["udp://3.0.0.2:80"])
+    w.start(a)
+    w.start(b)
+    w.run(100 * SECOND)
+    let http: u64 = 0
+    let udp: u64 = 0
+    for x in w.alerts {
+        let .TrackerError { torrent, error, .. } = x.alert else { continue }
+        assert error.code == number(.TimedOut)
+        if torrent.number == 0 && http == 0 { http = x.time - 1000 * SECOND }
+        if torrent.number == 1 && udp == 0 { udp = x.time - 1000 * SECOND }
+    }
+    assert udp >= 7 * SECOND && udp < 8 * SECOND
+    assert http >= 30 * SECOND && http < 31 * SECOND
+}
