@@ -83,26 +83,13 @@ priv struct Link {
     blocked: bool = false
 }
 
-/// TLS on the connection in slot `link`. One of the lists holds one item.
-priv struct Shield {
-    link: u64
-    handshake: Vec<btorrent.tls.Handshake>
-    conn: Vec<btorrent.tls.Conn>
-    /// Received, and not opened yet.
-    sealed: std.bytes.Bytes
-}
-
 /// Every fetch under way. End it with `close`, which wipes the keys of its connections.
 pub struct Fetches {
     priv names: Names
     priv links: Vec<Link> = []
     priv free: Vec<u64> = []
     priv input: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv shields: Vec<Shield>
-    priv roots: tls.TrustStore
-    priv secret: [u8; 32]
-    /// Counts what is drawn from `secret`.
-    priv drawn: u64 = 0
+    priv shields: Shields
     /// The way into I2P, while the bridge is up.
     pub i2p: Option<I2pRouter> = .None
 }
@@ -110,22 +97,11 @@ pub struct Fetches {
 /// `secret` is 32 random bytes. `roots` are the certificates web servers are checked against, which
 /// `tls.TrustStore.system` reads. `keep` is the `resolver_cache_timeout` setting in nanoseconds.
 pub fn Fetches.new(secret: [u8; 32], move roots: tls.TrustStore, keep: u64) -> Fetches {
-    let drawn: u64 = 0
-    let bytes = draw_from(secret, mut drawn)
+    let shields = Shields.new(secret, move roots)
+    let bytes = shields.draw()
     let half: [u8; 16] = [0; 16]
     for i in 0u64..16 { half[i] = bytes[i] }
-    let key = std.crypto.SipKey.from_bytes(half)
-    Fetches { names: Names.new(key, keep), shields: Vec.new_linear<Shield>(), roots: move roots, secret, drawn }
-}
-
-/// 32 bytes nobody can guess, others on every call.
-priv fn Fetches.draw(mut f: Fetches) -> [u8; 32] { draw_from(f.secret, mut f.drawn) }
-priv fn draw_from(secret: [u8; 32], mut drawn: u64) -> [u8; 32] {
-    drawn += 1
-    let b = std.bytes.Bytes.with_capacity(40)
-    b.push_bytes(secret)
-    b.push_u64_le(drawn)
-    std.crypto.sha256(b)
+    Fetches { names: Names.new(std.crypto.SipKey.from_bytes(half), keep), shields: move shields }
 }
 
 pub fn Fetches.set_keep(mut f: Fetches, keep: u64) { f.names.keep = keep }
@@ -175,19 +151,7 @@ pub fn Fetches.cancel(mut f: Fetches, id: FetchId, mut poller: std.sys.Poller) n
 pub fn Fetches.close(move f: Fetches, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     for i in 0..f.links.len() { if f.links[i].used { f.leave(i, mut poller) } }
     let Fetches { shields, .. } = move f
-    shields.drain_with({ move x => x.end() })
-}
-
-priv fn Shield.end(move x: Shield) {
-    let Shield { handshake, conn, .. } = move x
-    handshake.drain_with({ move h => h.abort() })
-    conn.drain_with({ move c => c.end() })
-}
-
-priv fn Fetches.shield(f: Fetches, i: u64) -> Option<u64> {
-    let all = f.shields.view_linear()
-    for k in 0..all.len() { if all[k].link == i { return .Some(k) } }
-    .None
+    shields.close()
 }
 
 /// What a `LookUp` found.
@@ -253,10 +217,7 @@ priv fn Fetches.hang_up(mut f: Fetches, i: u64, mut poller: std.sys.Poller) need
         let _ = try { std.sys.Poll.deregister(mut poller, f.links[i].fd)? } catch { _ => () }
         std.sys.Net.close_quiet(std.os.from_raw(f.links[i].fd))
     }
-    if f.shield(i) is .Some(k) {
-        let taken = try { f.shields.swap_remove(k)? }
-        match move taken { .Ok(x) => x.end(), .Err(_) => {} }
-    }
+    f.shields.drop(i)
     f.links[i].fd = -1
     f.links[i].turn = (f.links[i].turn + 1) & 0x0fff_ffff
     f.links[i].phase = .Idle
@@ -278,7 +239,7 @@ priv fn Fetches.tell(mut f: Fetches, i: u64, move heard: Vec<Heard>, screen: |Fe
         }
         match h {
             .Resolved(result) => {
-                let random = std.bytes.load_u64_le(f.draw(), 0)
+                let random = std.bytes.load_u64_le(f.shields.draw(), 0)
                 match result {
                     .Ok(all) => {
                         let left = screen(id, all.clone())
@@ -460,70 +421,39 @@ priv fn Fetches.secure(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut h
         return
     }
     f.links[i].phase = .Securing
-    let seed = f.draw()
-    let made = try { btorrent.tls.Handshake.web(dial.host, seed, std.sys.Clock.wall().ns / 1_000_000_000)? }
-    match move made {
-        .Err(e) => f.broke(i, e, mut poller, mut heard),
-        .Ok(hs) => {
-            let handshake = Vec.new_linear<btorrent.tls.Handshake>()
-            handshake.push_linear(move hs)
-            f.shields.push_linear(Shield { link: i, handshake: move handshake, conn: Vec.new_linear<btorrent.tls.Conn>(), sealed: std.bytes.Bytes.new() })
-            f.unseal(i, [], mut poller, mut heard)
-        },
-    }
+    try { f.shields.start(i, dial.host, std.sys.Clock.wall().ns / 1_000_000_000, mut f.links[i].out)? } catch { e => f.broke(i, e, mut poller, mut heard) }
 }
 
-/// Takes bytes that came in under TLS: finishes the handshake, then opens what is sealed.
+/// Takes bytes that came in under TLS.
 priv fn Fetches.unseal(mut f: Fetches, i: u64, bytes: [u8], mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
-    let .Some(k) = f.shield(i) else { return }
-    f.shields[k].sealed.push_bytes(bytes)
-    while (try f.shields[k].handshake.pop_linear()) is .Ok(hs) {
-        let went = try { hs.step(mut f.shields[k].sealed, mut f.links[i].out)? }
-        match move went {
-            .Ok(.More { hs: next }) => { f.shields[k].handshake.push_linear(move next); return },
-            .Ok(.Check { hs: next }) => { next.check(f.roots); f.shields[k].handshake.push_linear(move next) },
-            .Ok(.Asked { hs: next, .. }) => { next.abort(); return f.broke(i, btorrent.Fault.of(.InvalidSslCert), mut poller, mut heard) },
-            .Ok(.Done { conn }) => {
-                f.shields[k].conn.push_linear(move conn)
-                f.links[i].phase = .Open
-                heard.push(.Connected)
-            },
-            .Err(e) => {
-                let none: Vec<Heard> = []
-                f.push(i, mut poller, mut none)
-                return f.broke(i, e.reason.fault(), mut poller, mut heard)
-            },
-        }
-    }
     let plain = std.bytes.Bytes.new()
-    let opened = try { f.shields[k].conn[0].open(mut f.shields[k].sealed, mut plain, mut f.links[i].out)? }
+    let went = try { f.shields.take(i, bytes, mut plain, mut f.links[i].out)? }
+    if went is .Ok(x) && x.ready {
+        f.links[i].phase = .Open
+        heard.push(.Connected)
+    }
     if !plain.is_empty() { heard.push(.Feed(move plain)) }
-    if opened is .Err(e) { return f.broke(i, e.reason.fault(), mut poller, mut heard) }
-    // The server's goodbye ends the answer, whether or not it closes the connection as well.
-    if f.shields[k].conn[0].is_closed() {
-        f.hang_up(i, mut poller)
-        heard.push(.Closed)
+    match went {
+        .Err(e) => {
+            let none: Vec<Heard> = []
+            f.push(i, mut poller, mut none)
+            f.broke(i, e.clone(), mut poller, mut heard)
+        },
+        .Ok(x) => if x.closed {
+            f.hang_up(i, mut poller)
+            heard.push(.Closed)
+        },
     }
 }
 
 /// Puts bytes in the queue, sealed when the connection has TLS.
 priv fn Fetches.send(mut f: Fetches, i: u64, bytes: [u8], mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
-    let .Some(k) = f.shield(i) else {
-        if f.links[i].fd >= 0 { f.links[i].out.push_bytes(bytes) }
+    if f.links[i].fd < 0 { return }
+    if !f.shields.has(i) {
+        f.links[i].out.push_bytes(bytes)
         return
     }
-    if f.shields[k].conn.len_linear() == 0 { return }
-    let sealed = try { f.shields[k].conn[0].seal(bytes, mut f.links[i].out)? }
-    if sealed is .Err(e) { f.broke(i, e.reason.fault(), mut poller, mut heard) }
-}
-
-/// What a closed connection means. Under TLS a server says goodbye first, and without that somebody
-/// may have cut the answer short.
-priv fn Fetches.ending(f: Fetches, i: u64) -> Heard {
-    let .Some(k) = f.shield(i) else { return .Closed }
-    let x = f.shields.view_linear()[k]
-    if x.conn.len_linear() == 1 && x.conn.view_linear()[0].is_closed() { return .Closed }
-    .Failed(btorrent.Fault { category: "asio.ssl.stream", code: 1, message: "stream truncated" })
+    try { f.shields.seal(i, bytes, mut f.links[i].out)? } catch { e => f.broke(i, e, mut poller, mut heard) }
 }
 
 priv fn Fetches.broke(mut f: Fetches, i: u64, move fault: btorrent.Fault, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
@@ -545,7 +475,7 @@ priv fn Fetches.receive(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut 
             },
         }
         if n == 0 {
-            heard.push(f.ending(i))
+            heard.push(match f.shields.cut(i) { .Some(e) => .Failed(e), .None => .Closed })
             f.hang_up(i, mut poller)
             return
         }
@@ -560,7 +490,7 @@ priv fn Fetches.receive(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut 
             f.links[i].sam.clear()
             f.secure(i, mut poller, mut heard)
         } else { plain.push_bytes(f.input) }
-        if f.shield(i).is_some() { f.unseal(i, plain, mut poller, mut heard) }
+        if f.shields.has(i) { f.unseal(i, plain, mut poller, mut heard) }
         else if !plain.is_empty() && f.links[i].fd >= 0 { heard.push(.Feed(move plain)) }
         if f.links[i].fd < 0 { return }
         if n < FETCH_READ { return }
