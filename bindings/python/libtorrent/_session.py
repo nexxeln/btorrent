@@ -269,7 +269,7 @@ def _peer(p):
         "read_state": _WAITING[p.reading], "write_state": _WAITING[p.writing], "receive_quota": p.read_quota or 0, "send_quota": p.write_quota or 0,
         "receive_buffer_size": p.read_room, "send_buffer_size": p.send_room, "used_send_buffer": p.unsent, "used_receive_buffer": p.unread,
         "downloading_piece_index": p.arriving.piece if p.arriving else -1, "downloading_block_index": p.arriving.start // 16384 if p.arriving else -1,
-        "downloading_progress": p.arrived, "downloading_total": p.arriving.length if p.arriving else 0,
+        "pending_disk_bytes": p.to_disk, "downloading_progress": p.arrived, "downloading_total": p.arriving.length if p.arriving else 0,
         "download_rate_peak": p.download_peak, "upload_rate_peak": p.upload_peak,
     }
     return x
