@@ -35,5 +35,5 @@ Compiling alone is not enough for Windows. Blood accepts a call to a C function 
 - **`send_not_sent_low_watermark` does nothing on Windows,** which has no such limit. libtorrent sets none there either.
 - **A refused connection is known after two seconds on Windows.** It tries again by itself before it says so.
 - **`no_atime_storage` works on Linux only,** as in libtorrent.
-- **Links that a torrent contains are left out on Windows,** as in libtorrent.
+- **Links that a torrent contains are made on Windows where Windows allows it:** for administrators, and for everyone while the developer mode is on. Elsewhere they are left out, as libtorrent always does there.
 - **macOS may keep a program out of the local network.** On one Mac, sending to a multicast group failed with "No route to host" for a normal user and worked as root. It looks like the system's permission for the local network, which an app has to ask its user for. Without it, local discovery and UPnP find nobody.
