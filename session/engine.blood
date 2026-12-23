@@ -40,9 +40,9 @@ fn Session.turn(mut s: Session, now: u64) needs { std.sys.Fs, std.sys.Clock } {
     for batch in s.fabric.with({ f => f.reports() }) { for e in batch { s.heed(e, now) } }
     if now - s.ticked >= TICK { s.tick(now) }
     for i in 0..s.torrents.len() {
-        s.dial(i, now)
         if s.pickers[i].next_deadline() is .Some(at) && at <= now { s.rush(i, now) }
     }
+    s.dial(now)
     s.flush()
 }
 
@@ -72,7 +72,10 @@ fn Session.bar_i2p(mut s: Session) needs { std.sys.Fs } {
 }
 
 fn Session.unlisten(mut s: Session) {
-    for l in std.mem.take(mut s.listeners) { s.links.all(.Unlisten { address: l.0, transport: .Tcp }) }
+    for l in std.mem.take(mut s.listeners) {
+        s.links.all(.Unlisten { address: l.0, transport: .Tcp })
+        if s.utp { s.links.all(.Unlisten { address: l.0, transport: .Utp }) }
+    }
 }
 
 /// Finds a free port for each address in `listen_interfaces` and has every lane listen there.
@@ -90,6 +93,7 @@ fn Session.listen(mut s: Session) needs { std.sys.Net } {
             .Ok(address) => {
                 s.listeners.push((address, false))
                 s.links.all(.Listen { address, transport: .Tcp })
+                if s.utp { s.links.all(.Listen { address, transport: .Utp }) }
             },
             .Err(e) => s.alerts.post(.ListenFailed { interface: name.clone(), address: wanted, transport: .Tcp, operation: .SockBind, error: Fault.system(e) }),
         }
@@ -278,17 +282,6 @@ fn Session.let_go(mut s: Session, torrent: TorrentId) needs { std.sys.Fs } {
     }
 }
 
-/// Connects to peers that are due, up to the session's limit.
-fn Session.dial(mut s: Session, i: u64, now: u64) {
-    if s.offline || !s.torrents[i].attached { return }
-    for n in 0..s.torrents[i].known.len() {
-        let k = s.torrents[i].known[n]
-        if k.banned || k.link is .Some(_) || k.next > now || k.fails.to_i64() > s.config.settings.max_failcount { continue }
-        if s.config.settings.connections_limit >= 0 && s.links.len() >= s.config.settings.connections_limit.to_u64() { return }
-        s.torrents[i].known[n].link = .Some(s.links.connect(s.torrents[i].id, k.address, .Tcp, s.config.settings.out_enc_policy == .Forced))
-    }
-}
-
 fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sys.Fs } {
     match e {
         .Listening { address, transport } => {
@@ -302,10 +295,7 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
         .ListenFailed { address, transport, operation, fault } => s.alerts.post(.ListenFailed { interface: "$address", address, transport, operation, error: fault.clone() }),
         .Detached { torrent } => s.let_go(torrent),
         .Incoming { peer, address, transport, hash } => {
-            let torrent = s.find(hash)
-            if s.offline || (torrent is .Some(t) && s.spot(t) is .Some(i) && !s.torrents[i].attached) { torrent = .None }
-            s.links.open(peer, torrent, address, transport, false)
-            s.links.send(peer, .Accept { peer, torrent })
+            s.came_in(peer, address, transport, hash, now)
         },
         .Ready { peer, id, encrypted, rc4, v2, .. } => {
             let .Some(k) = s.links.index(peer) else { return }
@@ -315,10 +305,12 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
             s.links.list[k].v2 = v2
             let link = s.links.list[k]
             if link.torrent is .Some(torrent) { s.alerts.post(.PeerConnect { torrent, peer: link.address, peer_id: id, outgoing: link.outgoing, transport: link.transport }) }
+            s.shook_hands(k, now)
         },
         .Pieces { peer, pieces } => {
             let .Some(k) = s.links.index(peer) else { return }
             s.links.list[k].pieces = pieces.clone()
+            s.note_seed(k)
             let .Some(i) = s.torrent_of(k) else { return }
             let _ = s.pickers[i].peer_joined(peer, pieces)
             s.ask_hashes_of(k, i, now)
@@ -332,6 +324,7 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
                 s.links.list[k].pieces.insert(p.to_u64())
                 let _ = s.pickers[i].peer_has(peer, p)
             }
+            s.note_seed(k)
             if !s.links.list[k].interesting || s.links.list[k].hungry is .Some(_) { s.weigh(k, now) }
         },
         .Choked { peer, on } => {
@@ -387,8 +380,9 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
             s.counters.add(why, request.length.to_i64())
             if s.links.index(peer) is .Some(k) { s.links.list[k].cause = .IncomingRedundantPiecePicks }
         },
-        .Passed { torrent, piece, .. } => {
+        .Passed { torrent, piece, from } => {
             let .Some(i) = s.spot(torrent) else { return }
+            s.credit(i, from)
             s.passed(i, piece, now)
         },
         .Failed { torrent, piece, from } => {
@@ -602,34 +596,20 @@ fn Session.failed(mut s: Session, i: u64, piece: u32, from: Vec<btorrent.lane.Pe
     s.alerts.post(.HashFailed { torrent, piece })
     if s.torrents[i].metainfo is .Some(m) { s.counters.add(.RecvFailedBytes, m.layout.piece_size(piece).to_i64()) }
     s.pickers[i].failed(piece, from)
-    for peer in from {
-        let .Some(k) = s.links.index(peer) else { continue }
-        s.links.list[k].hash_failures += 1
-        if from.len() > 1 { continue }
-        let address = s.links.list[k].address
-        for x in mut s.torrents[i].known { if x.link == .Some(peer) { x.banned = true } }
-        s.counters.add(.BannedForHashFailure, 1)
-        s.alerts.post(.PeerBan { torrent, peer: address, peer_id: s.links.list[k].id ?? PeerId { bytes: [0; 20] } })
-        s.links.send(peer, .Close { peer, fault: Fault.of(.TooManyCorruptPieces), operation: .Bittorrent })
-    }
+    s.blame(i, from, now)
     s.feed_all(i, now)
 }
 
 fn Session.closed(mut s: Session, peer: btorrent.lane.Peer, fault: Fault, operation: Operation, now: u64) {
+    if s.links.index(peer) is .Some(k) {
+        let how = s.verdict(k, fault, operation)
+        s.unlist(k, how, now)
+    }
     let .Some(link) = s.links.closed(peer) else { return }
     let .Some(torrent) = link.torrent else { return }
     let .Some(i) = s.spot(torrent) else { return }
     s.pickers[i].peer_left(peer)
     s.torrents[i].search.left(peer)
-    let wait = std.num.max(s.config.settings.min_reconnect_time, 1).to_u64() * 1_000_000_000
-    for x in mut s.torrents[i].known {
-        if x.link != .Some(peer) { continue }
-        x.link = .None
-        if s.torrents[i].attached {
-            x.fails += 1
-            x.next = now + wait * x.fails.to_u64()
-        }
-    }
     s.alerts.post(.PeerDisconnected { torrent, peer: link.address, peer_id: link.id ?? PeerId { bytes: [0; 20] }, transport: link.transport, operation, error: fault.clone(), reason: 0 })
     if s.torrents[i].attached { s.feed_all(i, now) }
     if !link.remote_choked { s.unchoke() }
@@ -672,8 +652,9 @@ fn Session.full_status(s: Session, i: u64) -> TorrentStatus {
         out.payload_download_rate += k.rate.payload_down
         out.payload_upload_rate += k.rate.payload_up
     }
-    out.known_peers = s.torrents[i].known.len().to_u32()
-    for k in s.torrents[i].known { if k.link is .None && !k.banned { out.connect_candidates += 1 } }
+    out.known_peers = s.torrents[i].peers.len().to_u32()
+    out.known_seeds = s.torrents[i].peers.seeds().to_u32()
+    out.connect_candidates = s.torrents[i].peers.candidates().to_u32()
     out
 }
 
@@ -681,13 +662,14 @@ fn Session.peer_list(s: Session, i: u64) -> Vec<PeerInfo> {
     let out: Vec<PeerInfo> = []
     for k in s.links.list {
         if k.torrent != .Some(s.torrents[i].id) { continue }
+        let entry = s.entry_of(i, k)
         out.push(PeerInfo {
             address: k.address, local: std.sys.SocketAddr.unspecified(0), id: k.id ?? PeerId { bytes: [0; 20] }, client: "", transport: k.transport,
-            source: PeerSource { incoming: !k.outgoing }, outgoing: k.outgoing, handshaking: k.id is .None, encrypted: k.encrypted, rc4: k.rc4, i2p_destination: "",
+            source: entry.source, outgoing: k.outgoing, handshaking: k.id is .None, encrypted: k.encrypted, rc4: k.rc4, i2p_destination: "",
             interesting: k.interesting, choked: k.choked, remote_interested: k.remote_interested, remote_choked: k.remote_choked,
-            seed: k.pieces.len() > 0 && k.pieces.is_full(), upload_only: false, snubbed: k.snubbed, optimistic_unchoke: false, on_parole: false, endgame: s.pickers[i].in_end_game(k.peer), holepunched: false,
+            seed: k.pieces.len() > 0 && k.pieces.is_full(), upload_only: entry.upload_only, snubbed: k.snubbed, optimistic_unchoke: false, on_parole: entry.parole, endgame: s.pickers[i].in_end_game(k.peer), holepunched: false,
             pieces: k.pieces.clone(), download_rate: k.rate.down, upload_rate: k.rate.up, payload_download_rate: k.rate.payload_down, payload_upload_rate: k.rate.payload_up,
-            total_download: k.payload_down, total_upload: k.payload_up, requests_out: 0, requests_in: 0, hash_failures: k.hash_failures, failures: 0, round_trip_ms: 0,
+            total_download: k.payload_down, total_upload: k.payload_up, requests_out: 0, requests_in: 0, hash_failures: k.hash_failures, failures: entry.failures, round_trip_ms: 0,
         })
     }
     out

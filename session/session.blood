@@ -37,6 +37,10 @@ pub linear struct Session {
     /// Addresses the lanes were told to listen on, and whether one said that it does.
     priv listeners: Vec<(std.sys.SocketAddr, bool)>
     priv ticked: u64
+    /// Spreads the attempts to connect over time.
+    priv dialer: btorrent.policy.Dialer
+    /// Whether uTP is used. Only tests turn it on for now.
+    priv utp: bool
     /// The settings ask for a way to the network that is not built, so nothing may be contacted.
     priv offline: bool
 }
@@ -107,7 +111,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     let s = Session {
         config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(), offline: false,
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()), utp: false, offline: false,
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
     s.listen()
@@ -146,7 +150,7 @@ pub fn Session.stop(move s: Session) needs { std.sys.Poll, std.sys.Fs } {
         for t in s.torrents { if t.loading { f.stop_check(t.id) } }
         f.jobs.stop()
     })
-    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _, offline: _ } = move s
+    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _, dialer: _, utp: _, offline: _ } = move s
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
     disk.close()
     waker.release()
@@ -207,6 +211,8 @@ pub fn Session.add(mut s: Session, move params: AddTorrent) -> Added needs { std
     t.search = btorrent.wire.Metadata.new(hash, std.num.clamp(s.config.settings.max_metadata_size, 0, 2147483647).to_u32())
     s.pickers.push(s.picker_for(t, [])?)
     s.torrents.push(move t)
+    s.dialer.add(torrent, s.config.settings)
+    s.recall(s.torrents.len() - 1)
     s.alerts.answer(.AddTorrent { torrent, info_hash: hash, error: .None })
     Added { torrent, existed: false }
 }
@@ -235,6 +241,7 @@ pub fn Session.remove(mut s: Session, id: TorrentId, delete_files: bool) needs {
     let held = s.withdraw(i, Leaving { torrent: id, name: name.clone(), hash, lanes: 0, removed: true, delete, quiet: false })
     let _ = try s.torrents.remove(i)
     let _ = try s.pickers.remove(i)
+    s.dialer.remove(id)
     if !held {
         s.alerts.answer(.TorrentRemoved { torrent: id, info_hash: hash })
         if delete { s.delete_files(id, name, hash) } else { s.close_files(id) }
@@ -284,7 +291,7 @@ pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) fai
 /// Announces now to every tracker, or to one.
 pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
 pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
-pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { s.torrents[s.index(id)?].meet(address) }
+pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { s.meet(s.index(id)?, address, PeerSource {}, btorrent.policy.Hints {}) }
 
 /// Does nothing when the torrent already has the web seed.
 pub fn Session.add_web_seed(mut s: Session, id: TorrentId, url: str) fails { Error } {
@@ -465,6 +472,7 @@ pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Posted> needs { 
         if !s.alerts.is_empty() || now >= end { break }
         if s.waker.asked.with({ a => a.swap(false, .AcqRel) }) { break }
         let wait = std.num.min(end - now, TICK)
+        if s.next_dial() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }
         let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(wait))? } catch { e => fail Error.native(Fault.system(e)) }
     }
     s.alerts.rest()

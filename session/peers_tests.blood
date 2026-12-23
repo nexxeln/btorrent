@@ -1,0 +1,186 @@
+/// Whole sessions finding, trusting and leaving peers.
+namespace btorrent
+
+/// Has two sessions download the sample over uTP. Answers how the leech saw its peer, and what went wrong.
+priv fn over_utp() -> (Vec<PeerInfo>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .Hybrid)?
+    let seen: Vec<PeerInfo> = []
+    let wrong: Vec<str> = []
+    let set = quiet()
+    // Only uTP can bring anything across.
+    set.settings.enable_outgoing_tcp = false
+    set.settings.enable_incoming_tcp = false
+    let (seed, lanes) = start(set.clone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        seed.allow_utp()
+        let _ = seed.add(p.clone())?
+        while seed.listen_port() == 0 { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(set.clone())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            leech.allow_utp()
+            let fresh = p.clone()
+            fresh.have_pieces = .None
+            fresh.save_path = to.path().clone()
+            fresh.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            let t = leech.add(fresh)?.torrent
+            let said = finish(mut seed, mut leech, t)?
+            if !said.any({ a => a is .TorrentFinished { .. } }) { wrong.push("not finished") }
+            if said.any({ a => a is .HashFailed { .. } }) { wrong.push("a hash failed") }
+            seen = leech.peers(t)?
+            if leech.status(t)?.known_seeds != 1 { wrong.push("the seed is not known as one") }
+        }
+    }
+    for i in 0u64..3 { if std.sys.Fs.read(to.join("t/$i"))? != std.sys.Fs.read(from.join("t/$i"))? { wrong.push("file $i differs") } }
+    (move seen, move wrong)
+}
+
+test "sessions download over uTP when TCP is off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (seen, wrong) = over_utp()?
+        assert wrong.is_empty()
+        assert seen.len() == 1
+        assert seen[0].transport == .Utp && seen[0].outgoing && seen[0].source.resume_data
+        assert seen[0].failures == 0 && !seen[0].on_parole
+    }
+}
+
+/// Answers how often a peer was connected to in `time`, and the status after it.
+priv fn call_on(settings: Settings, time: u64) -> (u32, TorrentStatus) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let peer = door()?
+    defer std.sys.Net.close_quiet(move peer)
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+    let (s, lanes) = start(Config { settings: settings.clone(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [9; 20] })), save_path: "/tmp", peers: [at] })?.torrent
+        let calls: u32 = 0
+        let end = std.sys.Clock.now() + time
+        while std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(5_000_000)?
+            // Hangs up on every call.
+            if knocked(peer) { calls += 1 }
+        }
+        (calls, s.status(t)?)
+    }
+}
+
+test "a peer that hangs up is left alone after max_failcount failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = direct()
+        set.min_reconnect_time = 0
+        set.max_failcount = 2
+        let (calls, status) = call_on(set, 2_000_000_000)?
+        assert calls == 2
+        assert status.known_peers == 1 && status.connect_candidates == 0
+    }
+}
+
+test "nobody is called while enable_outgoing_tcp and enable_outgoing_utp leave no way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = direct()
+        set.enable_outgoing_tcp = false
+        let (calls, status) = call_on(set, 700_000_000)?
+        assert calls == 0 && status.connect_candidates == 1
+    }
+}
+
+/// A seed and a leech that knows its address, each with its own settings.
+priv struct Meeting { seed: Settings, leech: Settings, spoil: bool = false }
+
+/// Lets the two run until the leech is done or `time` has passed, and answers what it said and its status.
+priv fn meet_for(m: Meeting, time: u64) -> (Vec<Alert>, TorrentStatus) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    if m.spoil { std.sys.Fs.write(from.join("t/0"), body(3_000_001, 99))? }
+    let (seed, lanes) = start(Config { settings: m.seed.clone(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(Config { settings: m.leech.clone(), lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            let t = leech.add(q)?.torrent
+            let said: Vec<Alert> = []
+            let end = std.sys.Clock.now() + time
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(1_000_000)?
+                for a in leech.wait_alerts(1_000_000)? { said.push(a.alert.clone()) }
+            }
+            (move said, leech.status(t)?)
+        }
+    }
+}
+
+test "a peer that takes only encrypted connections is reached at the second try" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let seed = direct()
+        seed.in_enc_policy = .Forced
+        let (said, status) = meet_for(Meeting { seed, leech: direct() }, 20_000_000_000)?
+        assert status.state == .Seeding
+        let closed: u32 = 0
+        for a in said { if a is .PeerDisconnected { .. } { closed += 1 } }
+        assert closed == 1
+    }
+}
+
+test "a peer that sends bad pieces is banned and not called again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (said, status) = meet_for(Meeting { seed: direct(), leech: direct(), spoil: true }, 3_000_000_000)?
+        assert said.any({ a => a is .HashFailed { .. } })
+        let banned: u32 = 0
+        for a in said { if a is .PeerBan { .. } { banned += 1 } }
+        assert banned == 1
+        let told = false
+        for a in said { if a is .PeerDisconnected { error, .. } { if error == Fault.of(.TooManyCorruptPieces) { told = true } } }
+        assert told
+        assert status.connections == 0 && status.known_peers == 1 && status.connect_candidates == 0
+    }
+}
+
+test "a session that finds its own address hangs up and does not call again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = direct()
+        set.max_failcount = 3
+        let (s, lanes) = start(Config { settings: set, lanes: 2 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [4; 20] })), save_path: "/tmp", peers: [std.sys.SocketAddr.localhost(s.listen_port())] })?.torrent
+            run_for(mut s, 1_500_000_000)?
+            let status = s.status(t)?
+            assert status.connections == 0 && status.connect_candidates == 0
+        }
+    }
+}
