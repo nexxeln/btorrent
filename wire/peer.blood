@@ -160,6 +160,8 @@ pub struct Peer {
     priv requests: Fifo<btorrent.Request>
     priv offers: Vec<Offer>
     priv super_seeded: (Option<u32>, Option<u32>)
+    /// Requests for metadata that the peer has not answered.
+    priv metadata_out: u32
     priv metadata_asks: Fifo<i64>
     priv hashes: Vec<HashRequest>
 
@@ -188,7 +190,7 @@ pub fn Peer.new(outgoing: bool, settings: PeerSettings, now: u64) -> Peer {
         introduced: false, offered: false, hungry: false, slow_start: true, wanted: false, later: .None
         asks: Fifo.new(), urgent: Fifo.new(), leases: Fifo.new(), leased: 0, target: FIRST_TARGET, max_out: settings.max_out
         allowed: [], suggested: [], requests: Fifo.new(), offers: [], super_seeded: (.None, .None)
-        metadata_asks: Fifo.new(), hashes: [], address: .None, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_piece: now, last_request: now
+        metadata_asks: Fifo.new(), metadata_out: 0, hashes: [], address: .None, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_piece: now, last_request: now
         last_payload_out: now, choked_at: 0, unchoked_at: now, lost_interest: now, left_us: now, ticked: now
     }
 }
@@ -312,7 +314,7 @@ pub fn Peer.learned(mut p: Peer, t: Swarm, now: u64, mut out: std.bytes.Bytes, m
     p.judged = false
     p.allowed = p.allowed.filter { i => i < t.pieces }
     p.suggested = p.suggested.filter { i => i < t.pieces }
-    if !t.sharing { let _ = write_switch(mut out, p.extensions, .UploadOnly, t.upload_only && !t.super_seeding) }
+    if !t.sharing { if write_switch(mut out, p.extensions, .UploadOnly, t.upload_only && !t.super_seeding) { desk.counters.add(.NumOutgoingExtended, 1) } }
     p.introduce(t, mut out, mut desk)
     p.last_out = now
     p.check_use(t)?
@@ -482,9 +484,16 @@ priv fn Peer.take(mut p: Peer, t: Swarm, m: Message, input: [u8], now: u64, mut 
             desk.counters.add(.NumIncomingExtended, 1)
             p.extended(t, n, input, mut out, mut desk)?
         },
-        .HashRequest => if HashRequest.read(p.reader.body(input)) is .Some(r) { .Some(.HashRequest(r)) } else { .None },
-        .Hashes => p.hashes_came(p.reader.body(input))?,
+        .HashRequest => {
+            desk.counters.add(.NumIncomingExtended, 1)
+            if HashRequest.read(p.reader.body(input)) is .Some(r) { .Some(.HashRequest(r)) } else { .None }
+        },
+        .Hashes => {
+            desk.counters.add(.NumIncomingExtended, 1)
+            p.hashes_came(p.reader.body(input))?
+        },
         .HashReject => {
+            desk.counters.add(.NumIncomingExtended, 1)
             let .Some(r) = HashRequest.read(p.reader.body(input)) else { return .None }
             if p.asked_hashes(r) { .Some(.HashReject(r)) } else { .None }
         },
@@ -991,8 +1000,14 @@ priv fn Peer.extended(mut p: Peer, t: Swarm, number: u8, input: [u8], mut out: s
         .Known(.Holepunch) => if p.extensions.number(.Holepunch).is_some() { .Some(.Extended(.Holepunch)) } else { .None },
         .Known(.Metadata) => {
             let .Some(id) = p.extensions.number(.Metadata) else { fail btorrent.Fault.of(.InvalidMessage) }
-            desk.counters.add(.NumIncomingMetadata, 1)
-            let .Ask(block) = MetadataMessage.read(body)? else { return .Some(.Extended(.Metadata)) }
+            let .Ask(block) = MetadataMessage.read(body)? else {
+                if p.metadata_out > 0 {
+                    p.metadata_out -= 1
+                    desk.counters.add(.NumIncomingMetadata, 1)
+                }
+                return .Some(.Extended(.Metadata))
+            }
+            if block >= 0 && block < (t.hello.metadata_size.to_i64() + 16383) / 16384 { desk.counters.add(.NumIncomingMetadata, 1) }
             if p.metadata_asks.len() < MAX_METADATA_ASKS { p.metadata_asks.push(block) } else {
                 write_metadata(mut out, id, [], block, true)
                 desk.counters.add(.NumOutgoingMetadata, 1)
@@ -1030,7 +1045,10 @@ pub fn Peer.extend(mut p: Peer, e: Extension, payload: [u8], now: u64, mut out: 
     write_extended(mut out, n, payload)
     desk.counters.add(.NumOutgoingExtended, 1)
     if e == .Pex { desk.counters.add(.NumOutgoingPex, 1) }
-    if e == .Metadata { desk.counters.add(.NumOutgoingMetadata, 1) }
+    if e == .Metadata {
+        desk.counters.add(.NumOutgoingMetadata, 1)
+        p.metadata_out += 1
+    }
     p.last_out = now
     true
 }
@@ -1045,6 +1063,18 @@ pub fn Peer.ask_hashes(mut p: Peer, r: HashRequest, now: u64, mut out: std.bytes
     desk.counters.add(.NumOutgoingHashRequest, 1)
     p.last_out = now
     true
+}
+
+/// Answers a request for hashes. None means a refusal, for what is not here or does not exist.
+pub fn Peer.give_hashes(mut p: Peer, r: HashRequest, hashes: [btorrent.Sha256Hash], now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
+    if hashes.is_empty() {
+        write_hash_reject(mut out, r)
+        desk.counters.add(.NumOutgoingHashReject, 1)
+    } else {
+        write_hashes(mut out, r, hashes)
+        desk.counters.add(.NumOutgoingHashes, 1)
+    }
+    p.last_out = now
 }
 
 priv fn Peer.asked_hashes(mut p: Peer, r: HashRequest) -> bool {
