@@ -1,0 +1,227 @@
+/// How fast new connections are made, which torrent gets the next one, and which peers make way
+/// when there are too many.
+namespace btorrent.policy
+
+/// Connections a torrent gets before others once its first peers are known.
+priv const HEAD_START: u32 = 10
+
+@derive(Copy)
+priv struct Wanting { finished: bool, at: u64 }
+
+/// Hands out connection attempts to the torrents that want peers, in turn. It keeps to
+/// connection_speed for each second, but does not wait for a second to pass: attempts come evenly,
+/// and a peer found after a quiet moment is tried at once.
+pub struct Dialer {
+    /// Attempts to give, in billionths. Below zero after a boost, which later ones make up for.
+    priv tokens: i64
+    priv last: u64
+    priv downloading: Vec<btorrent.TorrentId>
+    priv finished: Vec<btorrent.TorrentId>
+    priv wanting: Map<btorrent.TorrentId, Wanting>
+    priv next_downloading: u64
+    priv next_finished: u64
+    /// Attempts for downloads since one went to a finished torrent.
+    priv since_finished: i64
+    /// Boost each torrent has left, and the torrents that use it now.
+    priv boosts: Map<btorrent.TorrentId, u32>
+    priv boosting: Vec<btorrent.TorrentId>
+    priv ahead: Vec<(btorrent.TorrentId, u32)>
+}
+
+priv const ATTEMPT: i64 = 1_000_000_000
+
+pub fn Dialer.new(now: u64) -> Dialer {
+    Dialer {
+        tokens: ATTEMPT * 1000, last: now, downloading: [], finished: [], wanting: Map.new(),
+        next_downloading: 0, next_finished: 0, since_finished: 0, boosts: Map.new(), boosting: [], ahead: [],
+    }
+}
+
+/// Lets a new torrent have its torrent_connect_boost.
+pub fn Dialer.add(mut d: Dialer, t: btorrent.TorrentId, s: btorrent.Settings) {
+    d.boosts.insert(t, std.num.clamp(s.torrent_connect_boost, 0, 255).to_u32())
+}
+
+pub fn Dialer.remove(mut d: Dialer, t: btorrent.TorrentId) {
+    d.rest(t)
+    let _ = d.boosts.remove(t)
+}
+
+/// Puts a torrent among those that want peers: it runs, has room for connections, and its peer
+/// list has candidates. finished is true when it only seeds.
+pub fn Dialer.want(mut d: Dialer, t: btorrent.TorrentId, finished: bool) {
+    if d.wanting.get_cloned(t) is .Some(w) {
+        if w.finished == finished { return }
+        d.rest(t)
+    }
+    if finished {
+        d.wanting.insert(t, Wanting { finished, at: d.finished.len() })
+        d.finished.push(t)
+    } else {
+        d.wanting.insert(t, Wanting { finished, at: d.downloading.len() })
+        d.downloading.push(t)
+    }
+}
+
+/// The torrent wants no peers for now.
+pub fn Dialer.rest(mut d: Dialer, t: btorrent.TorrentId) {
+    if d.wanting.remove(t) is .Some(w) {
+        let moved: Option<btorrent.TorrentId> = if w.finished { take_at(mut d.finished, w.at) } else { take_at(mut d.downloading, w.at) }
+        if moved is .Some(m) { d.wanting.insert(m, w) }
+    }
+}
+
+/// Removes an entry, and answers which one took its place.
+priv fn take_at(mut list: Vec<btorrent.TorrentId>, at: u64) -> Option<btorrent.TorrentId> {
+    let last = list.len() - 1
+    list[at] = list[last]
+    list.truncate(last)
+    if at < last { .Some(list[at]) } else { .None }
+}
+
+/// The first tracker answer for a torrent is in: it gets its boost at once and then a head start.
+pub fn Dialer.boost(mut d: Dialer, t: btorrent.TorrentId) {
+    if (d.boosts.get_cloned(t) ?? 0) > 0 && !d.boosting.contains(t) { d.boosting.push(t) }
+}
+
+/// Attempts for each second, with this many connections open. Close to the limit smooth_connects
+/// makes it half of what is free, so they do not all come at once.
+priv fn speed(s: btorrent.Settings, connections: u64) -> i64 {
+    let free = std.num.clamp(s.connections_limit, 0, 1 << 30) - std.num.min(connections, 1 << 30).to_i64()
+    if free <= 0 { return 0 }
+    let most = if s.connection_speed < 0 { 200 } else { std.num.min(s.connection_speed, 1_000_000) }
+    if s.smooth_connects { std.num.min(most, (free + 1) / 2) } else { most }
+}
+
+/// The torrent that may connect to a peer now. When its peer list has none, call Dialer.missed.
+/// None when it is too soon, no torrent wants peers or there is no room.
+pub fn Dialer.next(mut d: Dialer, s: btorrent.Settings, connections: u64, now: u64) -> Option<btorrent.TorrentId> {
+    let speed = speed(s, connections)
+    let passed = if now > d.last { std.num.min(now - d.last, SECOND) } else { 0 }
+    d.last = std.num.max(d.last, now)
+    d.tokens = std.num.min(d.tokens + passed.to_i64() * speed, speed * ATTEMPT)
+    if connections.to_i64() >= s.connections_limit { return .None }
+    while d.boosting.len() > 0 {
+        let t = d.boosting[0]
+        let left = d.boosts.get_cloned(t) ?? 0
+        if left > 0 && d.wanting.contains(t) {
+            d.boosts.insert(t, left - 1)
+            d.tokens -= ATTEMPT
+            return .Some(t)
+        }
+        d.boosting.drop_front(1)
+        if d.wanting.contains(t) { d.ahead.push((t, HEAD_START)) }
+    }
+    if d.tokens < ATTEMPT { return .None }
+    let t = if d.pick(s) is .Some(t) { t } else { return .None }
+    d.tokens -= ATTEMPT
+    .Some(t)
+}
+
+priv fn Dialer.pick(mut d: Dialer, s: btorrent.Settings) -> Option<btorrent.TorrentId> {
+    while d.ahead.len() > 0 {
+        let (t, left) = d.ahead[0]
+        if left > 0 && d.wanting.contains(t) {
+            d.ahead[0] = (t, left - 1)
+            return .Some(t)
+        }
+        d.ahead.drop_front(1)
+    }
+    if d.finished.len() > 0 && (d.downloading.is_empty() || d.since_finished >= s.connect_seed_every_n_download) {
+        d.since_finished = 0
+        if d.next_finished >= d.finished.len() { d.next_finished = 0 }
+        d.next_finished += 1
+        return .Some(d.finished[d.next_finished - 1])
+    }
+    if d.downloading.is_empty() { return .None }
+    d.since_finished += 1
+    if d.next_downloading >= d.downloading.len() { d.next_downloading = 0 }
+    d.next_downloading += 1
+    .Some(d.downloading[d.next_downloading - 1])
+}
+
+/// The torrent Dialer.next named has no peer that is due. It rests until Dialer.want, which should
+/// come when its PeerList.next_deadline has passed or it learned of peers, and the attempt goes to
+/// another.
+pub fn Dialer.missed(mut d: Dialer, t: btorrent.TorrentId) {
+    d.tokens += ATTEMPT
+    d.rest(t)
+}
+
+/// When Dialer.next may have a torrent. None while no torrent wants peers or there is no room.
+pub fn Dialer.next_deadline(d: Dialer, s: btorrent.Settings, connections: u64) -> Option<u64> {
+    let speed = speed(s, connections)
+    if d.wanting.len() == 0 || connections.to_i64() >= s.connections_limit { return .None }
+    if d.boosting.len() > 0 || d.tokens >= ATTEMPT { return .Some(d.last) }
+    if speed == 0 { return .None }
+    .Some(d.last + ((ATTEMPT - d.tokens + speed - 1) / speed).to_u64())
+}
+
+/// One torrent for Turnover.tick.
+@derive(Copy)
+pub struct Occupied { pub torrent: btorrent.TorrentId, pub connections: u64, pub limit: u64, pub candidates: u64 }
+
+/// Every few minutes some of the worst connections make way for peers not tried yet, when there is
+/// no room for more.
+pub struct Turnover { priv due: u64 }
+
+pub fn Turnover.new(now: u64) -> Turnover { Turnover { due: now } }
+pub fn Turnover.next_deadline(t: Turnover) -> Option<u64> { .Some(t.due) }
+
+/// Adds the torrents that should close connections to out, with how many. worst_peers says which,
+/// and they close with OptimisticDisconnect. A limit of 0 is none.
+pub fn Turnover.tick(mut t: Turnover, torrents: [Occupied], connections: u64, s: btorrent.Settings, now: u64, mut out: Vec<(btorrent.TorrentId, u64)>) {
+    if now < t.due { return }
+    t.due = now + seconds(s.peer_turnover_interval)
+    // With this few connections it would do more harm than good.
+    if s.connections_limit <= 5 { return }
+    let cutoff = std.num.clamp(s.peer_turnover_cutoff, 0, 100).to_u64()
+    if connections >= std.num.min(s.connections_limit, 21474836).to_u64() * cutoff / 100 {
+        let largest: Option<Occupied> = .None
+        for x in torrents { if x.connections > (if largest is .Some(l) { l.connections } else { 0 }) { largest = .Some(x) } }
+        if largest is .Some(x) { x.release(s, mut out) }
+        return
+    }
+    for x in torrents {
+        let limit = if x.limit == 0 { 16777215 } else { x.limit }
+        if limit >= 6 && x.connections >= limit * cutoff / 100 { x.release(s, mut out) }
+    }
+}
+
+priv fn Occupied.release(x: Occupied, s: btorrent.Settings, mut out: Vec<(btorrent.TorrentId, u64)>) {
+    let share = x.connections * std.num.clamp(s.peer_turnover, 0, 100).to_u64() / 100
+    let n = std.num.min(std.num.max(share, 1), x.candidates)
+    if n > 0 { out.push((x.torrent, n)) }
+}
+
+/// One connection for worst_peers.
+@derive(Copy)
+pub struct Rated {
+    pub peer: btorrent.lane.Peer
+    pub closing: bool = false
+    /// It has something we want.
+    pub interesting: bool = false
+    pub seed: bool = false
+    pub parole: bool = false
+    /// It does not send to us.
+    pub choked: bool = true
+    /// Payload bytes from it, the seconds it is connected, and when it last sent anything.
+    pub down: u64 = 0
+    pub connected_for: u64 = 0
+    pub last_received: u64 = 0
+}
+
+priv fn bit(on: bool, value: u8) -> u8 { if on { value } else { 0 } }
+
+/// The connections that are worth the least to us, worst first.
+pub fn worst_peers(peers: [Rated], count: u64) -> Vec<btorrent.lane.Peer> {
+    let all: Vec<((u8, u64, u8, u64), btorrent.lane.Peer)> = []
+    for p in peers {
+        let kind = bit(!p.closing, 8) | bit(p.interesting, 4) | bit(p.seed, 2) | bit(!p.parole, 1)
+        all.push(((kind, p.down / (p.connected_for + 1), bit(!p.choked, 1), p.last_received), p.peer))
+    }
+    all.sort_by_key(|x| x.0)
+    let out: Vec<btorrent.lane.Peer> = []
+    for i in 0..std.num.min(count, all.len()) { out.push(all[i].1) }
+    out
+}

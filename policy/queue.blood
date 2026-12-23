@@ -1,0 +1,238 @@
+/// Which torrents run. Torrents still downloading wait in a line people can reorder. Torrents that
+/// are finished are ranked by how much their swarm needs them.
+namespace btorrent.policy
+
+/// The line of torrents still downloading. The first is at 0.
+pub struct Queue { priv line: Vec<btorrent.TorrentId>, priv places: Map<btorrent.TorrentId, u32> }
+
+pub fn Queue.new() -> Queue { Queue { line: [], places: Map.new() } }
+
+pub fn Queue.len(q: Queue) -> u64 { q.line.len() }
+
+/// None for a torrent that is not in the line, such as a finished one.
+pub fn Queue.position(q: Queue, t: btorrent.TorrentId) -> Option<u32> { q.places.get_cloned(t) }
+
+/// Puts a torrent at the end of the line. Nothing happens when it is in it.
+pub fn Queue.add(mut q: Queue, t: btorrent.TorrentId) {
+    if q.places.contains(t) { return }
+    q.places.insert(t, q.line.len().to_u32())
+    q.line.push(t)
+}
+
+/// Takes a torrent out, because it is finished or removed. Everyone behind it moves up.
+pub fn Queue.remove(mut q: Queue, t: btorrent.TorrentId) {
+    if q.places.remove(t) is .Some(at) {
+        let last = q.line.len() - 1
+        q.line.copy_within(at.to_u64(), at.to_u64() + 1, last - at.to_u64())
+        q.line.truncate(last)
+        q.number(at.to_u64(), last)
+    }
+}
+
+/// Moves a torrent, or adds it, so that it stands at a place. Past the end is the end.
+pub fn Queue.move_to(mut q: Queue, t: btorrent.TorrentId, to: u32) {
+    q.add(t)
+    let from = (q.places.get_cloned(t) ?? 0).to_u64()
+    let at = std.num.min(to.to_u64(), q.line.len() - 1)
+    if at < from { q.line.copy_within(at + 1, at, from - at) } else { q.line.copy_within(from, from + 1, at - from) }
+    q.line[at] = t
+    q.number(std.num.min(at, from), std.num.max(at, from) + 1)
+}
+
+pub fn Queue.up(mut q: Queue, t: btorrent.TorrentId) { if q.position(t) is .Some(at) { if at > 0 { q.move_to(t, at - 1) } } }
+pub fn Queue.down(mut q: Queue, t: btorrent.TorrentId) { if q.position(t) is .Some(at) { q.move_to(t, at + 1) } }
+pub fn Queue.top(mut q: Queue, t: btorrent.TorrentId) { if q.position(t).is_some() { q.move_to(t, 0) } }
+pub fn Queue.bottom(mut q: Queue, t: btorrent.TorrentId) { if q.position(t).is_some() { q.move_to(t, std.u32.MAX) } }
+
+priv fn Queue.number(mut q: Queue, from: u64, to: u64) { for i in from..to { q.places.insert(q.line[i], i.to_u32()) } }
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Checking, Downloading, Finished }
+
+/// One auto-managed torrent, for Queue.manage.
+@derive(Copy)
+pub struct Managed {
+    pub torrent: btorrent.TorrentId
+    pub stage: Stage
+    /// From Idle.is_idle.
+    pub idle: bool = false
+    /// Its files are ready to be checked. One that is not does not use up a place.
+    pub checkable: bool = true
+    /// From seed_rank.
+    pub rank: u32 = 0
+}
+
+/// What an auto-managed torrent should do. One that stops while downloading or finished should do
+/// so gracefully: it completes the requests it has.
+@derive(Copy, Eq, Show)
+pub struct Standing {
+    pub torrent: btorrent.TorrentId
+    pub run: bool
+    pub check: bool = false
+    pub dht: bool = false
+    pub trackers: bool = false
+    pub lsd: bool = false
+}
+
+/// Places left of each kind.
+priv struct Places { all: i64, dht: i64, trackers: i64, lsd: i64 }
+
+priv fn allowed(limit: i64) -> i64 { if limit < 0 { std.i64.MAX } else { limit } }
+
+/// Decides for every auto-managed torrent whether it runs and where it announces. Call it when a
+/// torrent changed its stage, its place or its idleness, and every auto_manage_interval seconds.
+pub fn Queue.manage(q: Queue, torrents: [Managed], s: btorrent.Settings, mut out: Vec<Standing>) {
+    let checking: Vec<(u64, Managed)> = []
+    let downloading: Vec<(u64, Managed)> = []
+    let finished: Vec<(u64, Managed)> = []
+    for t in torrents {
+        let place = if q.position(t.torrent) is .Some(at) { at.to_u64() + 1 } else { 0 }
+        match t.stage {
+            .Checking => checking.push((place, t)),
+            .Downloading => downloading.push((place, t)),
+            .Finished => finished.push(((std.u32.MAX - t.rank).to_u64(), t)),
+        }
+    }
+    checking.sort_by_key(|x| (x.0, x.1.torrent.number))
+    downloading.sort_by_key(|x| (x.0, x.1.torrent.number))
+    finished.sort_by_key(|x| (x.0, x.1.torrent.number))
+
+    let checks = allowed(s.active_checking)
+    for x in checking {
+        let run = checks > 0
+        let check = run && x.1.checkable
+        if check { checks -= 1 }
+        out.push(Standing { torrent: x.1.torrent, run, check })
+    }
+    let left = Places { all: allowed(s.active_limit), dht: allowed(s.active_dht_limit), trackers: allowed(s.active_tracker_limit), lsd: allowed(s.active_lsd_limit) }
+    if s.auto_manage_prefer_seeds {
+        fill(finished, allowed(s.active_seeds), mut left, mut out)
+        fill(downloading, allowed(s.active_downloads), mut left, mut out)
+    } else {
+        fill(downloading, allowed(s.active_downloads), mut left, mut out)
+        fill(finished, allowed(s.active_seeds), mut left, mut out)
+    }
+}
+
+priv fn fill(torrents: Vec<(u64, Managed)>, most: i64, mut left: Places, mut out: Vec<Standing>) {
+    let kind = most
+    for x in torrents {
+        // Idle torrents run without using up a place of their kind.
+        if left.all <= 0 || (!x.1.idle && kind <= 0) {
+            out.push(Standing { torrent: x.1.torrent, run: false })
+            continue
+        }
+        if !x.1.idle { kind -= 1 }
+        left.all -= 1
+        out.push(Standing { torrent: x.1.torrent, run: true, dht: left.dht > 0, trackers: left.trackers > 0, lsd: left.lsd > 0 })
+        left.dht -= 1
+        left.trackers -= 1
+        left.lsd -= 1
+    }
+}
+
+/// Whether a torrent moves too little data to count against the limits. It has to be slow for a
+/// while first, and one fast moment ends it.
+@derive(Copy, Eq)
+pub struct Idle { priv idle: bool, priv slow_since: Option<u64> }
+
+pub fn Idle.new() -> Idle { Idle { idle: false, slow_since: .None } }
+pub fn Idle.is_idle(i: Idle) -> bool { i.idle }
+
+/// Takes the torrent's payload rate, the way it wants to move data, about once a second while it
+/// runs. True when it became idle or stopped being so, and Queue.manage should be called.
+pub fn Idle.update(mut i: Idle, finished: bool, rate: u64, s: btorrent.Settings, now: u64) -> bool {
+    let least = if finished { s.inactive_up_rate } else { s.inactive_down_rate }
+    let was = i.idle
+    if !s.dont_count_slow_torrents || least <= 0 || rate >= least.to_u64() {
+        i.slow_since = .None
+        i.idle = false
+        return was
+    }
+    let since = i.slow_since ?? now
+    i.slow_since = .Some(since)
+    i.idle = was || now >= since + std.num.clamp(s.auto_manage_startup, 0, 1000000).to_u64() * SECOND
+    i.idle != was
+}
+
+/// What seed_rank needs to know of a torrent.
+@derive(Copy)
+pub struct Seeding {
+    pub finished: bool = true
+    /// It has every piece, not only the wanted ones.
+    pub seed: bool = true
+    pub paused: bool = false
+    /// Seconds it ran, and ran while finished.
+    pub active: u64 = 0
+    pub finished_for: u64 = 0
+    pub uploaded: u64 = 0
+    pub downloaded: u64 = 0
+    pub size: u64 = 0
+    /// What trackers say, when they do.
+    pub complete: Option<u32> = Option.None
+    pub incomplete: Option<u32> = Option.None
+    /// From the peer list.
+    pub known_seeds: u64 = 0
+    pub known_peers: u64 = 0
+}
+
+/// How much a finished torrent should be seeded: first the ones that have not met the share limits,
+/// then the ones without another seed, then ones started in the last half hour, so torrents do not
+/// take turns too fast, and then by peers for each seed.
+pub fn seed_rank(t: Seeding, s: btorrent.Settings) -> u32 {
+    if !t.finished { return 0 }
+    let low: u64 = 0x0fffffff
+    let rank: u64 = 0
+    let before = if t.active > t.finished_for { t.active - t.finished_for } else { 0 }
+    let size = std.num.max(t.downloaded, t.size)
+    if t.finished_for.to_i64() < s.seed_time_limit && before > 1 && (t.finished_for * 100 / before).to_i64() < s.seed_time_ratio_limit
+        && size > 0 && percent(t.uploaded, size) < s.share_ratio_limit { rank |= 0x40000000 }
+    if !t.paused && t.active < 30 * 60 { rank |= 0x10000000 }
+    let ourselves: u64 = if t.seed && !t.paused { 1 } else { 0 }
+    let seeds = if t.complete is .Some(n) { if n > ourselves { n.to_u64() - ourselves } else { 0 } } else { t.known_seeds }
+    let others = if t.incomplete is .Some(n) { n.to_u64() } else { t.known_peers - std.num.min(t.known_seeds, t.known_peers) }
+    if seeds == 0 {
+        rank |= 0x20000000 | others & low
+    } else {
+        rank |= (1 + others) * (if t.seed { 1000 } else { 500 }) / seeds & low
+    }
+    rank.to_u32()
+}
+
+priv fn percent(part: u64, whole: u64) -> i64 {
+    let p = if part > 1 << 56 { part / std.num.max(whole / 100, 1) } else { part * 100 / whole }
+    std.num.min(p, std.i64.MAX.to_u64()).to_i64()
+}
+
+@derive(Copy)
+priv struct Stopwatch { total: u64 = 0, since: Option<u64> = Option.None }
+
+priv fn Stopwatch.run(mut w: Stopwatch, on: bool, now: u64) {
+    w.total = w.read(now)
+    w.since = if on { .Some(now) } else { .None }
+}
+
+priv fn Stopwatch.read(w: Stopwatch, now: u64) -> u64 { w.total + (if w.since is .Some(t) { if now > t { now - t } else { 0 } } else { 0 }) }
+
+/// How long a torrent has run, been finished and been a seed, not counting time it was paused.
+@derive(Copy)
+pub struct Clocks { priv active: Stopwatch, priv finished: Stopwatch, priv seeding: Stopwatch }
+
+/// Goes on from the seconds in resume data.
+pub fn Clocks.new(active: u64, finished: u64, seeding: u64) -> Clocks {
+    Clocks { active: stopwatch(active), finished: stopwatch(finished), seeding: stopwatch(seeding) }
+}
+
+priv fn stopwatch(s: u64) -> Stopwatch { Stopwatch { total: std.num.min(s, 1 << 32) * SECOND } }
+
+/// Call it whenever one of these may have changed. A torrent does not run while it or the whole
+/// session is paused, also when it finishes requests first.
+pub fn Clocks.update(mut c: Clocks, running: bool, finished: bool, seed: bool, now: u64) {
+    c.active.run(running, now)
+    c.finished.run(running && finished, now)
+    c.seeding.run(running && seed, now)
+}
+
+pub fn Clocks.active_seconds(c: Clocks, now: u64) -> u64 { c.active.read(now) / SECOND }
+pub fn Clocks.finished_seconds(c: Clocks, now: u64) -> u64 { c.finished.read(now) / SECOND }
+pub fn Clocks.seeding_seconds(c: Clocks, now: u64) -> u64 { c.seeding.read(now) / SECOND }
