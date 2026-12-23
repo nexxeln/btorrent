@@ -1,0 +1,172 @@
+/// Magnet links.
+namespace btorrent
+
+/// The highest file number a magnet link may select.
+const MAX_SELECTED: u32 = 10_000
+
+/// Reads a torrent file into something `Session.add` takes. A file without an info dictionary may
+/// hold a magnet link instead.
+pub fn AddTorrent.from_torrent(bytes: [u8], save_path: str) -> AddTorrent fails { Fault } {
+    AddTorrent.from_torrent_with(bytes, save_path, TorrentLimits {})?
+}
+
+pub fn AddTorrent.from_torrent_with(bytes: [u8], save_path: str, limits: TorrentLimits) -> AddTorrent fails { Fault } {
+    let doc = codec.Node.parse(bytes, codec.Limits { depth: limits.depth, tokens: limits.tokens })?
+    if doc.kind() == .Some(.Dict) && doc.get_dict("info").is_none() {
+        if doc.get_text("magnet-uri") is .Some(uri) { return AddTorrent.from_magnet(uri, save_path)? }
+    }
+    let m = read_torrent(doc.root(), limits)?
+    let p = AddTorrent {
+        info_hash: .Some(m.info_hash), save_path: save_path.clone(),
+        comment: m.comment.clone(), created_by: m.created_by.clone(), created: m.created,
+        renamed_files: m.layout.duplicates(limits.duplicates)?,
+    }
+    for t in m.trackers { if codec.is_i2p_url(t.url) { p.flags.i2p_torrent = true } }
+    p.metainfo = .Some(move m)
+    p
+}
+
+/// Reads a magnet link.
+pub fn AddTorrent.from_magnet(uri: [u8], save_path: str) -> AddTorrent fails { Fault } {
+    if !std.bytes.starts_with(uri, "magnet:?") { fail Fault.of(.UnsupportedUrlProtocol) }
+    let p = AddTorrent { save_path: save_path.clone() }
+    let v1: Option<Sha1Hash> = .None
+    let v2: Option<Sha256Hash> = .None
+    let rest = uri[8..]
+    while rest.len() > 0 {
+        let (name, after) = codec.split(rest, '=')
+        let (value, more) = codec.split(after, '&')
+        rest = more
+        // `tr.1` and `tr` mean the same.
+        let (stem, number) = codec.split(name, '.')
+        if std.slice.all(number, { c => c >= '0' && c <= '9' }) { name = stem }
+        if codec.same_but_case(name, "xt") {
+            let text = value.to_vec()
+            if codec.index_of(value, '%').is_some() {
+                let .Some(t) = codec.unescape(value) else { fail Fault.of(.InvalidEscapedString) }
+                text = t
+            }
+            let t = text.view_of()
+            if std.bytes.starts_with(t, "urn:btih:") {
+                let digits = t[9..]
+                let raw = if digits.len() == 40 { codec.from_hex(digits) } else if digits.len() == 32 { codec.from_base32(digits) } else { Option<Vec<u8>>.None }
+                let .Some(b) = raw else { fail Fault.of(.InvalidInfoHash) }
+                if b.len() != 20 { fail Fault.of(.InvalidInfoHash) }
+                v1 = Sha1Hash.read(b)
+            } else if std.bytes.starts_with(t, "urn:btmh:") {
+                if t.len() != 77 || t[9..13] != b"1220" { fail Fault.of(.InvalidInfoHash) }
+                let .Some(b) = codec.from_hex(t[13..]) else { fail Fault.of(.InvalidInfoHash) }
+                v2 = Sha256Hash.read(b)
+            }
+        } else if codec.same_but_case(name, "dn") {
+            let (text, _) = codec.unescape_start(value)
+            p.name = codec.repair(text)
+        } else if codec.same_but_case(name, "tr") {
+            if codec.unescape(value) is .Some(url) {
+                if codec.is_tracker_url(url) {
+                    if codec.is_i2p_url(url) { p.flags.i2p_torrent = true }
+                    let tier = p.trackers.len()
+                    p.trackers.push(Tracker { url: codec.url_text(url), tier: if tier < 255 { tier.to_u8() } else { 255 } })
+                }
+            }
+        } else if codec.same_but_case(name, "ws") {
+            if codec.unescape(value) is .Some(url) { p.web_seeds.push(codec.url_text(url)) }
+        } else if codec.same_but_case(name, "so") {
+            read_selected(mut p, value)
+        } else if codec.same_but_case(name, "x.pe") {
+            if codec.read_endpoint(value) is .Some(a) { p.peers.push(a) }
+        } else if codec.same_but_case(name, "dht") {
+            if std.bytes.rfind_byte(value, ':') is .Some(i) {
+                let port = codec.read_number(value[i + 1..]) ?? 0
+                if port > 0 && port < 65535 { p.dht_nodes.push((codec.repair(value[..i]), port.to_u16())) }
+            }
+        }
+    }
+    p.info_hash = if v1 is .Some(a) {
+        if v2 is .Some(b) { .Some(.Hybrid { v1: a, v2: b }) } else { .Some(.V1(a)) }
+    } else if v2 is .Some(b) {
+        .Some(.V2(b))
+    } else {
+        fail Fault.of(.MissingInfoHashInUri)
+    }
+    p
+}
+
+/// Reads the numbers of the files to download, such as `0,2,4-6`. All others are skipped.
+priv fn read_selected(mut p: AddTorrent, list: [u8]) {
+    for c in list { if !(c >= '0' && c <= '9') && c != '-' && c != ',' { return } }
+    p.flags.default_dont_download = true
+    let rest = list
+    while rest.len() > 0 {
+        let (part, more) = codec.split(rest, ',')
+        rest = more
+        let dash = codec.index_of(part, '-')
+        let (low, high) = if dash is .Some(i) { (codec.read_number(part[..i]), codec.read_number(part[i + 1..])) } else { (codec.read_number(part), codec.read_number(part)) }
+        let .Some(first) = low else { continue }
+        let .Some(last) = high else { continue }
+        if first > last || last > MAX_SELECTED { continue }
+        while p.file_priorities.len() <= last.to_u64() { p.file_priorities.push(Priority.SKIP) }
+        for i in first..last + 1 { p.file_priorities[i.to_u64()] = Priority.NORMAL }
+    }
+}
+
+/// The magnet link of a torrent, or nothing when it has no hash yet.
+pub fn AddTorrent.to_magnet(p: AddTorrent) -> str {
+    let hash = p.info_hash
+    if hash.is_none() { if p.metainfo is .Some(m) { hash = .Some(m.info_hash) } }
+    let .Some(h) = hash else { return "" }
+    let out = "magnet:?"
+    if h.v1() is .Some(a) {
+        out.push("xt=urn:btih:")
+        out.push(a.hex())
+        if h.v2().is_some() { out.push("&") }
+    }
+    if h.v2() is .Some(b) {
+        out.push("xt=urn:btmh:1220")
+        out.push(b.hex())
+    }
+    if p.name.len() > 0 { push_argument(mut out, "dn", p.name) }
+    if p.metainfo is .Some(m) { if !p.replaces_trackers { for t in m.trackers { push_argument(mut out, "tr", t.url) } } }
+    for t in p.trackers { push_argument(mut out, "tr", t.url) }
+    if p.metainfo is .Some(m) { if !p.replaces_web_seeds { for s in m.web_seeds { push_argument(mut out, "ws", s) } } }
+    for s in p.web_seeds { push_argument(mut out, "ws", s) }
+    if p.metainfo is .Some(m) { for n in m.dht_nodes { push_node(mut out, n) } }
+    for n in p.dht_nodes { push_node(mut out, n) }
+    for a in p.peers {
+        out.push("&x.pe=")
+        out.push(a.text())
+    }
+    push_selected(mut out, p.file_priorities)
+    out
+}
+
+priv fn push_argument(mut out: str, name: str, value: str) {
+    out.push("&")
+    out.push(name)
+    out.push("=")
+    out.push(codec.escape(value))
+}
+
+priv fn push_node(mut out: str, n: (str, u16)) {
+    push_argument(mut out, "dht", n.0)
+    out.push(":${n.1}")
+}
+
+/// Names the files that are wanted, if any is not.
+priv fn push_selected(mut out: str, wanted: Vec<Priority>) {
+    if !wanted.contains(Priority.SKIP) { return }
+    out.push("&so=")
+    let some = false
+    let i: u64 = 0
+    while i < wanted.len() {
+        if wanted[i] == Priority.SKIP {
+            i += 1
+            continue
+        }
+        let first = i
+        while i < wanted.len() && wanted[i] != Priority.SKIP { i += 1 }
+        if some { out.push(",") }
+        out.push(if i - first == 1 { "${first}" } else { "${first}-${i - 1}" })
+        some = true
+    }
+}

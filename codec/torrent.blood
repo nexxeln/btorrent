@@ -1,0 +1,497 @@
+/// Torrent files.
+namespace btorrent
+
+/// How much a torrent file may ask for before it is refused.
+@derive(Copy)
+pub struct TorrentLimits {
+    /// Whoever reads the file stops here.
+    pub bytes: u64 = 10_000_000
+    pub pieces: u32 = 0x200000
+    /// Lists and dictionaries inside each other.
+    pub depth: u32 = 100
+    /// Values in the whole file.
+    pub tokens: u32 = 3_000_000
+    /// Names that had to change because another file had them.
+    pub duplicates: u32 = 500
+    /// Folders inside each other.
+    pub folders: u32 = 100
+}
+
+/// The byte after the last one a torrent may have.
+const MAX_TOTAL: u64 = (1 << 48) - 1
+const MAX_FILE: u64 = 1073741823 * 16384
+const MAX_PIECE_LENGTH: i64 = 32767 * 16384
+const MAX_PIECES: u64 = (1 << 30) - 1
+
+/// Reads a torrent file.
+pub fn Metainfo.parse(bytes: [u8]) -> Metainfo fails { Fault } { Metainfo.parse_with(bytes, TorrentLimits {})? }
+
+pub fn Metainfo.parse_with(bytes: [u8], limits: TorrentLimits) -> Metainfo fails { Fault } {
+    let doc = codec.Node.parse(bytes, codec.Limits { depth: limits.depth, tokens: limits.tokens })?
+    read_torrent(doc.root(), limits)?
+}
+
+/// Reads an info dictionary that came from peers. It is refused unless `hash` is its hash; the
+/// answer may know the other half of a hybrid torrent's hash as well.
+pub fn Metainfo.from_info(info: [u8], hash: InfoHash, limits: TorrentLimits) -> Metainfo fails { Fault } {
+    if hash.v1() is .Some(h) { if std.crypto.sha1(info) != h.bytes { fail Fault.of(.MismatchingInfoHash) } }
+    if hash.v2() is .Some(h) { if std.crypto.sha256(info) != h.bytes { fail Fault.of(.MismatchingInfoHash) } }
+    let doc = codec.Node.parse(info, codec.Limits { depth: limits.depth, tokens: limits.tokens })?
+    if doc.raw().len() != info.len() { fail Fault.of(.InvalidBencoding) }
+    read_info(doc.root(), limits)?
+}
+
+priv fn read_torrent(n: codec.Node, limits: TorrentLimits) -> Metainfo fails { Fault } {
+    if n.kind() != .Some(.Dict) { fail Fault.of(.TorrentIsNoDict) }
+    let .Some(info) = n.get_dict("info") else { fail Fault.of(.TorrentMissingInfo) }
+    let m = read_info(info, limits)?
+    if m.info_hash.v2().is_some() {
+        if n.get_dict("piece layers") is .Some(layers) { m.piece_layers = read_layers(layers, m.layout)? }
+    }
+    if n.get_list("similar") is .Some(l) { read_similar(l, mut m.similar) }
+    if n.get_list("collections") is .Some(l) { read_collections(l, mut m.collections) }
+    if n.get_list("announce-list") is .Some(tiers) {
+        let tier: u64 = 0
+        let at = tiers.first()
+        while at is .Some(t) {
+            let url = if t.kind() == .Some(.List) { t.first() } else { Option<codec.Node>.None }
+            while url is .Some(u) {
+                push_tracker(mut m.trackers, u.text() ?? [], tier)
+                url = u.after()
+            }
+            tier += 1
+            at = t.after()
+        }
+    }
+    if m.trackers.len() == 0 { push_tracker(mut m.trackers, n.get_text("announce") ?? [], 0) }
+    if n.get_list("nodes") is .Some(nodes) {
+        let at = nodes.first()
+        while at is .Some(node) {
+            if node.kind() == .Some(.List) {
+                let host = if node.first() is .Some(h) { h.text() } else { Option<[u8]>.None }
+                let port = if node.list(1) is .Some(p) { p.int() ?? 0 } else { 0 }
+                if host is .Some(h) { if port > 0 && port < 65536 { m.dht_nodes.push((codec.repair(h), port.to_u16())) } }
+            }
+            at = node.after()
+        }
+    }
+    let created = n.get_int("creation date") ?? 0
+    if created > 0 { m.created = created }
+    if n.get("url-list") is .Some(seeds) { read_web_seeds(mut m.web_seeds, seeds, m.layout.files.len() > 1) }
+    m.comment = read_words(n, "comment.utf-8", "comment")
+    m.created_by = read_words(n, "created by.utf-8", "created by")
+    m
+}
+
+/// The text of the first key that has some.
+priv fn read_words(n: codec.Node, first: [u8], second: [u8]) -> str {
+    let t = n.get_text(first) ?? []
+    codec.repair(if t.len() > 0 { t } else { n.get_text(second) ?? [] })
+}
+
+priv fn push_tracker(mut to: Vec<Tracker>, url: [u8], tier: u64) {
+    let u = codec.trim_start(url)
+    if codec.is_tracker_url(u) { to.push(Tracker { url: codec.url_text(u), tier: if tier < 255 { tier.to_u8() } else { 255 } }) }
+}
+
+priv fn read_web_seeds(mut to: Vec<str>, seeds: codec.Node, folder: bool) {
+    if seeds.text() is .Some(url) {
+        if url.len() > 0 { to.push(web_seed(url, folder)) }
+        return
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let at = seeds.first()
+    while at is .Some(s) {
+        let url = s.text() ?? []
+        if url.len() > 0 && seen.insert(codec.url_text(url)) { to.push(web_seed(url, folder)) }
+        at = s.after()
+    }
+}
+
+/// A web seed's URL. With more than one file it names a folder, so it ends in `/`.
+priv fn web_seed(url: [u8], folder: bool) -> str {
+    let out = codec.repair_url(url)
+    if folder && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+priv fn read_similar(l: codec.Node, mut to: Vec<InfoHash>) {
+    let at = l.first()
+    while at is .Some(x) {
+        let t = x.text() ?? []
+        if t.len() == 20 { if Sha1Hash.read(t) is .Some(h) { to.push(.V1(h)) } }
+        at = x.after()
+    }
+}
+
+priv fn read_collections(l: codec.Node, mut to: Vec<str>) {
+    let at = l.first()
+    while at is .Some(x) {
+        if x.text() is .Some(t) { to.push(codec.repair(t)) }
+        at = x.after()
+    }
+}
+
+/// How many pieces or blocks of `unit` bytes hold `size` bytes.
+priv fn parts(size: u64, unit: u64) -> u64 { (size + unit - 1) / unit }
+
+/// The piece layers of every file larger than a piece, each checked against the file's root.
+priv fn read_layers(n: codec.Node, l: FileLayout) -> Vec<Vec<Sha256Hash>> fails { Fault } {
+    let out: Vec<Vec<Sha256Hash>> = Vec.with_capacity(l.files.len())
+    let roots: Vec<(Sha256Hash, u32)> = []
+    for i in 0..l.files.len() {
+        out.push([])
+        if l.files[i].size <= l.piece_length.to_u64() { continue }
+        if l.files[i].root is .Some(r) { roots.push((r, i.to_u32())) }
+    }
+    roots.sort()
+    let blocks = l.piece_length / BLOCK
+    let filler = codec.merkle.pad(blocks.trailing_zeros())
+    let row: Vec<Sha256Hash> = []
+    let at = n.first_pair()
+    while at is .Some(p) {
+        let data = p.value.text() ?? []
+        let .Some(root) = Sha256Hash.read(p.name()) else { fail Fault.of(.TorrentInvalidPieceLayer) }
+        if p.name().len() != 32 || data.len() == 0 || data.len() % 32 != 0 { fail Fault.of(.TorrentInvalidPieceLayer) }
+        let i = roots.view_of().partition_point { r => r.0 < root }
+        if i >= roots.len() || roots[i].0 != root { fail Fault.of(.TorrentInvalidPieceLayer) }
+        let file = roots[i].1.to_u64()
+        let size = l.files[file].size
+        let pieces = parts(size, l.piece_length.to_u64())
+        if data.len() != pieces * 32 || out[file].len() > 0 { fail Fault.of(.TorrentInvalidPieceLayer) }
+        let layer: Vec<Sha256Hash> = Vec.with_capacity(pieces)
+        for j in 0..pieces { if Sha256Hash.read(data[j * 32..]) is .Some(h) { layer.push(h) } }
+        if codec.merkle.root_with(layer, codec.merkle.width(pieces), filler, mut row) != root { fail Fault.of(.TorrentInvalidPieceLayer) }
+        i += 1
+        while i < roots.len() && roots[i].0 == root {
+            let twin = roots[i].1.to_u64()
+            if l.files[twin].size == size { out[twin] = layer.clone() }
+            i += 1
+        }
+        out[file] = layer
+        at = p.after()
+    }
+    out
+}
+
+priv fn read_title(n: codec.Node) -> Option<[u8]> {
+    let t = n.get_text("name.utf-8")
+    if t.is_some() { t } else { n.get_text("name") }
+}
+
+/// Reads and checks an info dictionary.
+priv fn read_info(n: codec.Node, limits: TorrentLimits) -> Metainfo fails { Fault } {
+    let info = n.raw()
+    if info.len() == 0 || info[info.len() - 1] != 'e' { fail Fault.of(.InvalidBencoding) }
+    let version = n.get_int("meta version") ?? -1
+    if version > 0 && n.flaw().is_some() { fail Fault.of(.InvalidBencoding) }
+    if version > 2 { fail Fault.of(.TorrentUnknownVersion) }
+    let list = n.get_list("files")
+    let has_v1 = version < 2 || list.is_some() || n.get("length").is_some()
+    let v1: Option<Sha1Hash> = if has_v1 { .Some(Sha1Hash { bytes: std.crypto.sha1(info) }) } else { .None }
+    let size = n.get_int("piece length") ?? -1
+    if size <= 0 || size > MAX_PIECE_LENGTH { fail Fault.of(.TorrentMissingPieceLength) }
+    if version == 2 && (size < 16384 || size & (size - 1) != 0) { fail Fault.of(.TorrentMissingPieceLength) }
+    let piece_length = size.to_u32()
+
+    let .Some(title) = read_title(n) else { fail Fault.of(.TorrentMissingName) }
+    let name = std.bytes.Bytes.new()
+    codec.push_part(mut name, title, false)
+    if name.len() == 0 {
+        let h = v1 ?? Sha1Hash { bytes: std.crypto.sha1(info) }
+        name.push_str(h.hex())
+    }
+
+    let tree = n.get_dict("file tree")
+    if version < 2 && tree.is_some() { fail Fault.of(.TorrentMissingMetaVersion) }
+    let b = Builder { layout: FileLayout.new("", piece_length), path: std.bytes.Bytes.new(), links: false, pads: version == 2 }
+    if version == 2 {
+        let .Some(t) = tree else { fail Fault.of(.TorrentMissingFileTree) }
+        let alone = list.is_none() && only_file(t).is_some()
+        if !alone { b.path.push_bytes(name.view_of()) }
+        read_tree(mut b, t, 0, limits)?
+        if b.links { check_links(mut b.layout) }
+        if has_v1 {
+            let old = Builder { layout: FileLayout.new("", piece_length), path: std.bytes.Bytes.new(), links: false, pads: false }
+            read_v1(mut old, n, list, name.view_of(), limits)?
+            if old.layout.files.len() > 0 {
+                if b.layout.files.len() == old.layout.files.len() + 1 { drop_tail_pad(mut b.layout) }
+                if b.layout.files.len() > 0 && !compatible(b.layout, old.layout) { fail Fault.of(.TorrentInconsistentFiles) }
+            }
+        }
+    } else {
+        read_v1(mut b, n, list, name.view_of(), limits)?
+    }
+    let layout = b.layout.clone()
+    if layout.files.len() == 0 { fail Fault.of(.NoFilesInTorrent) }
+    if layout.name.len() == 0 { fail Fault.of(.TorrentMissingName) }
+    if layout.total / size.to_u64() > MAX_PIECES || layout.pieces() > limits.pieces { fail Fault.of(.TooManyPiecesInTorrent) }
+
+    let pieces_at: Option<u32> = .None
+    if n.get("pieces") is .Some(p) {
+        if p.text() is .Some(t) {
+            if t.len() != layout.pieces().to_u64() * 20 { fail Fault.of(.TorrentInvalidHashes) }
+            if has_v1 { pieces_at = .Some(((p.text_offset() ?? 0) - n.offset()).to_u32()) }
+        }
+    }
+    if has_v1 && pieces_at.is_none() { fail Fault.of(.TorrentMissingPieces) }
+    if layout.total == 0 { fail Fault.of(.TorrentInvalidLength) }
+    let info_hash: InfoHash = if version == 2 {
+        let v2 = Sha256Hash { bytes: std.crypto.sha256(info) }
+        match v1 { .Some(h) => .Hybrid { v1: h, v2 }, .None => .V2(v2) }
+    } else {
+        .V1(v1 ?? Sha1Hash.zero())
+    }
+    let m = Metainfo {
+        info_hash, layout: move layout, info: info.to_vec(), pieces_at, piece_layers: [],
+        private: (n.get_int("private") ?? 0) != 0,
+        trackers: [], web_seeds: [], dht_nodes: [], collections: [], similar: [],
+        ssl_cert: codec.repair(n.get_text("ssl-cert") ?? []),
+    }
+    if n.get_list("similar") is .Some(l) { read_similar(l, mut m.similar) }
+    if n.get_list("collections") is .Some(l) { read_collections(l, mut m.collections) }
+    m
+}
+
+/// A file list as it is read. `path` holds the folders above the file at hand.
+priv struct Builder {
+    layout: FileLayout
+    path: std.bytes.Bytes
+    /// Whether a symbolic link was among the files.
+    links: bool
+    /// Whether every file is filled up to a whole piece, as v2 has it.
+    pads: bool
+}
+
+/// What a torrent says about one file, before any of it is checked.
+priv struct Fields {
+    attr: [u8]
+    length: i64
+    modified: i64
+    path: Option<codec.Node>
+    target: Option<codec.Node>
+    root: [u8]
+}
+
+/// The first value of each key that says something about a file.
+priv fn read_fields(n: codec.Node) -> Fields {
+    let f = Fields { attr: [], length: -1, modified: 0, path: .None, target: .None, root: [] }
+    let seen: u32 = 0
+    let better = false
+    let at = n.first_pair()
+    while at is .Some(p) {
+        let k = p.name()
+        let v = p.value
+        let bit: u32 = match k.len() {
+            4 => if k == b"path" { 1 } else if k == b"attr" { 2 } else { 0 },
+            5 => if k == b"mtime" { 4 } else { 0 },
+            6 => if k == b"length" { 8 } else { 0 },
+            10 => if k == b"path.utf-8" { 16 } else { 0 },
+            11 => if k == b"pieces root" { 32 } else { 0 },
+            12 => if k == b"symlink path" { 64 } else { 0 },
+            _ => 0,
+        }
+        if bit != 0 && seen & bit == 0 {
+            seen |= bit
+            if bit == 1 { if !better && v.kind() == .Some(.List) { f.path = .Some(v) } }
+            else if bit == 2 { f.attr = v.text() ?? [] }
+            else if bit == 4 { f.modified = v.int() ?? 0 }
+            else if bit == 8 { f.length = v.int() ?? -1 }
+            else if bit == 16 { if v.kind() == .Some(.List) { f.path = .Some(v); better = true } }
+            else if bit == 32 { f.root = v.text() ?? [] }
+            else if v.kind() == .Some(.List) { f.target = .Some(v) }
+        }
+        at = p.after()
+    }
+    f
+}
+
+priv fn only_file(tree: codec.Node) -> Option<codec.Node> {
+    let .Some(p) = tree.first_pair() else { return .None }
+    if p.after().is_some() || p.value.kind() != .Some(.Dict) { return .None }
+    leaf(p.value)
+}
+
+/// What stands under the empty name, which is what makes an entry of a file tree a file.
+priv fn leaf(n: codec.Node) -> Option<codec.Node> {
+    let .Some(p) = n.first_pair() else { return .None }
+    if p.name().len() > 0 || p.after().is_some() { return .None }
+    .Some(p.value)
+}
+
+/// Adds the files under `n`, whose folder is in `b.path`.
+priv fn read_tree(mut b: Builder, n: codec.Node, depth: u32, limits: TorrentLimits) fails { Fault } {
+    let folder = b.path.len()
+    let at = n.first_pair()
+    while at is .Some(p) {
+        if p.value.kind() != .Some(.Dict) || p.name().len() == 0 { fail Fault.of(.TorrentFileParseFailed) }
+        codec.push_part(mut b.path, p.name(), true)
+        if leaf(p.value) is .Some(f) {
+            read_v2_file(mut b, f, limits)?
+        } else {
+            if depth >= limits.folders { fail Fault.of(.TorrentDirectoryTooDeep) }
+            read_tree(mut b, p.value, depth + 1, limits)?
+        }
+        b.path.truncate(folder)
+        at = p.after()
+    }
+}
+
+/// The file a link points at, as parts below the torrent's own folder. `.` and `..` are left out.
+priv fn read_target(n: codec.Node, limits: TorrentLimits) -> str fails { Fault } {
+    if n.count() > limits.folders.to_u64() { fail Fault.of(.TorrentDirectoryTooDeep) }
+    let out = std.bytes.Bytes.new()
+    let at = n.first()
+    while at is .Some(x) {
+        let .Some(t) = x.text() else { fail Fault.of(.TorrentInvalidName) }
+        if t != b"." && t != b".." { codec.push_part(mut out, t, true) }
+        at = x.after()
+    }
+    out.into_str_lossy()
+}
+
+priv struct Marks { link: bool, executable: bool, hidden: bool, pad: bool }
+
+priv fn read_marks(attr: [u8]) -> Marks {
+    let m = Marks { link: false, executable: false, hidden: false, pad: false }
+    for c in attr {
+        match c { 'l' => { m.link = true }, 'x' => { m.executable = true }, 'h' => { m.hidden = true }, 'p' => { m.pad = true }, _ => {} }
+    }
+    m
+}
+
+priv fn read_v2_file(mut b: Builder, n: codec.Node, limits: TorrentLimits) fails { Fault } {
+    if n.kind() != .Some(.Dict) { fail Fault.of(.TorrentFileParseFailed) }
+    let f = read_fields(n)
+    let marks = read_marks(f.attr)
+    if marks.pad { fail Fault.of(.TorrentInvalidPadFile) }
+    let size = file_size(f, marks)?
+    let target = ""
+    if marks.link { if f.target is .Some(t) { target = read_target(t, limits)? } }
+    let root: Option<Sha256Hash> = .None
+    if target.len() == 0 && size > 0 {
+        if f.root.len() == 32 { root = Sha256Hash.read(f.root) }
+        if root.is_none() || root == .Some(Sha256Hash.zero()) { fail Fault.of(.TorrentMissingPiecesRoot) }
+    }
+    push_file(mut b, size, marks, f.modified, move target, root)?
+}
+
+/// A link takes no room, whatever length it gives.
+priv fn file_size(f: Fields, marks: Marks) -> u64 fails { Fault } {
+    let size = if marks.link { 0 } else { f.length }
+    if size < 0 || size.to_u64() >= MAX_FILE { fail Fault.of(.TorrentInvalidLength) }
+    size.to_u64()
+}
+
+/// Adds the file whose path is in `b.path`, and what fills up its last piece.
+priv fn push_file(mut b: Builder, size: u64, marks: Marks, modified: i64, move target: str, root: Option<Sha256Hash>) fails { Fault } {
+    if MAX_TOTAL - b.layout.total < size { fail Fault.of(.TorrentInvalidLength) }
+    if b.layout.files.len() == 0 {
+        let whole = b.path.view_of()
+        let (first, rest) = codec.split_first(whole)
+        b.layout.name = codec.repair(if rest.len() > 0 { first } else { whole })
+    }
+    let link = target.len() > 0
+    if link { b.links = true }
+    b.layout.push(FileEntry {
+        path: codec.repair(b.path.view_of()), size, offset: 0, pad: marks.pad,
+        executable: marks.executable, hidden: marks.hidden,
+        symlink: if link { .Some(target) } else { .None },
+        modified, root,
+    })
+    let over = b.layout.total % b.layout.piece_length.to_u64()
+    if b.pads && over != 0 {
+        let fill = b.layout.piece_length.to_u64() - over
+        if MAX_TOTAL - b.layout.total < fill { fail Fault.of(.TorrentInvalidLength) }
+        b.layout.push(FileEntry { path: "${b.layout.name}/.pad/${fill}", size: fill, offset: 0, pad: true })
+    }
+}
+
+/// Adds the files as v1 torrents list them: one, named by the torrent, or a list below its folder.
+priv fn read_v1(mut b: Builder, n: codec.Node, list: Option<codec.Node>, name: [u8], limits: TorrentLimits) fails { Fault } {
+    let .Some(files) = list else {
+        let f = read_fields(n)
+        let marks = read_marks(f.attr)
+        let size = file_size(f, marks)?
+        let title = read_title(n) ?? []
+        if title.len() == 0 { fail Fault.of(.TorrentMissingName) }
+        codec.push_part(mut b.path, title, false)
+        if b.path.len() == 0 { fail Fault.of(.TorrentMissingName) }
+        push_v1_file(mut b, f, marks, size, limits)?
+        return
+    }
+    b.path.push_bytes(name)
+    let folder = b.path.len()
+    let at = files.first()
+    while at is .Some(x) {
+        if x.kind() != .Some(.Dict) { fail Fault.of(.TorrentFileParseFailed) }
+        let f = read_fields(x)
+        let marks = read_marks(f.attr)
+        let size = file_size(f, marks)?
+        let parts = if f.path is .Some(p) { p.count() } else { 0 }
+        if parts > 0 {
+            if parts > limits.folders.to_u64() { fail Fault.of(.TorrentDirectoryTooDeep) }
+            let part = if f.path is .Some(p) { p.first() } else { Option<codec.Node>.None }
+            while part is .Some(e) {
+                let .Some(t) = e.text() else { fail Fault.of(.TorrentInvalidName) }
+                codec.push_part(mut b.path, t, true)
+                part = e.after()
+            }
+        } else if marks.pad {
+            b.path.clear()
+            b.path.push_str(".pad/")
+            b.path.push_u64(size)
+        } else {
+            fail Fault.of(.TorrentMissingName)
+        }
+        push_v1_file(mut b, f, marks, size, limits)?
+        if parts > 0 {
+            b.path.truncate(folder)
+        } else {
+            b.path.clear()
+            b.path.push_bytes(name)
+        }
+        at = x.after()
+    }
+    if b.links { check_links(mut b.layout) }
+}
+
+priv fn push_v1_file(mut b: Builder, f: Fields, marks: Marks, size: u64, limits: TorrentLimits) fails { Fault } {
+    let path = b.path.view_of()
+    // BitComet marks its filler by name.
+    let filler = std.bytes.find(path, 0, path.len(), "_____padding_file_") < path.len()
+    let target = ""
+    if marks.link { if f.target is .Some(t) { target = read_target(t, limits)? } }
+    push_file(mut b, size, Marks { link: marks.link, executable: marks.executable, hidden: marks.hidden, pad: marks.pad || filler }, f.modified, move target, .None)?
+}
+
+/// Older hybrid torrents lack the filler after the last file. Takes it away, so that both lists agree.
+priv fn drop_tail_pad(mut l: FileLayout) {
+    let i = l.files.len()
+    while i > 0 {
+        i -= 1
+        if l.files[i].size == 0 { continue }
+        if !l.files[i].pad { return }
+        l.total -= l.files[i].size
+        let _ = try l.files.remove(i)
+        while i < l.files.len() {
+            l.files[i].offset = l.total
+            i += 1
+        }
+        return
+    }
+}
+
+/// Whether the v1 and v2 lists of a hybrid torrent hold the same files. Attributes, empty files
+/// and filler may differ.
+priv fn compatible(a: FileLayout, b: FileLayout) -> bool {
+    if a.files.len() != b.files.len() || a.total != b.total { return false }
+    for i in 0..a.files.len() {
+        let x = a.files[i]
+        let y = b.files[i]
+        let counts = !x.pad && x.size > 0
+        if counts != (!y.pad && y.size > 0) { return false }
+        if counts && (x.size != y.size || x.offset != y.offset || x.path != y.path || x.symlink != y.symlink) { return false }
+    }
+    true
+}
