@@ -187,16 +187,19 @@ test "a skipped piece can get a deadline, and keeps the lowest priority after it
             let id = s.add(p)?.torrent
             s.resume(id)?
             while s.status(id)?.state != .Finished { let _ = s.wait_alerts(1_000_000_000)? }
-            s.set_piece_deadline(id, 0, 0)?
+            s.set_piece_deadline(id, 0, 0, true)?
             assert s.piece_priority(id, 0)? == Priority.TOP && s.status(id)?.state == .Downloading
-            s.set_piece_deadline(id, 4, 1_000_000_000)?
+            s.set_piece_deadline(id, 4, 1_000_000_000, false)?
             s.clear_piece_deadline(id, 0)?
             s.clear_piece_deadline(id, 5)?
             assert s.piece_priority(id, 0)? == Priority.LOW && s.piece_priority(id, 5)? == Priority.SKIP
             assert s.pickers[0].deadlines().len() == 1
             s.clear_piece_deadlines(id)?
             assert s.piece_priority(id, 4)? == Priority.LOW && s.pickers[0].deadlines().is_empty()
-            assert (try s.set_piece_deadline(id, 10, 0)).is_err()
+            assert (try s.set_piece_deadline(id, 10, 0, false)).is_err()
+            let gone: Option<(u32, i32)> = .None
+            while gone is .None { for a in s.wait_alerts(5_000_000_000)? { if a.alert is .ReadPiece { piece, error, .. } { if error is .Some(e) { gone = .Some((piece, e.code)) } } } }
+            assert gone == .Some((0, canceled().code))
         }
     }
 }
@@ -346,5 +349,207 @@ test "the sequential flag is kept from the start, and can be set and cleared lat
                 assert s.pickers[0].rules.sequential == on
             }
         }
+    }
+}
+
+test "a piece that is here is read when asked for, and at once when it gets a deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = sample_torrent(dir.path(), .V1)?
+        p.have_pieces = .None
+        let whole = std.sys.Fs.read(dir.join("t/0"))?
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(p)?.torrent
+            while s.status(id)?.state != .Seeding { let _ = s.wait_alerts(100_000_000)? }
+            s.read_piece(id, 1)?
+            s.set_piece_deadline(id, 1, 0, true)?
+            s.read_piece(id, 1000000)?
+            let got: Vec<(u32, Vec<u8>, bool)> = []
+            while got.len() < 3 { for a in s.wait_alerts(5_000_000_000)? { if a.alert is .ReadPiece { piece, data, error, .. } { got.push((piece, data.clone(), error is .None)) } } }
+            let good = got.filter { x => x.2 }
+            assert good.len() == 2
+            for x in good { assert x.0 == 1 && x.1 == whole.view_of()[65536..131072].to_vec() }
+            assert got.any({ x => x.0 == 1000000 && !x.2 && x.1.is_empty() })
+        }
+    }
+}
+
+test "every piece due at once arrives, and each is read as it does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = sample_torrent(from.path(), .V1)?
+        let (seed, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let first = seed.add(p.clone())?.torrent
+            while seed.listen_port() == 0 || seed.status(first)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+            let (leech, others) = start(quiet())?
+            defer others.close()
+            scope {
+                let work = fork { others.run() }
+                defer work.join_ok()
+                defer leech.stop()
+                p.have_pieces = .None
+                p.save_path = to.path()
+                let t = leech.add(p.clone())?.torrent
+                let pieces = leech.layout(t)?.pieces()
+                for i in 0..pieces { leech.set_piece_deadline(t, i, (i.to_u64() + 2) * 1_000_000, true)? }
+                leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let read: Vec<u32> = []
+                let end = std.sys.Clock.now() + 20_000_000_000
+                while read.len() < pieces.to_u64() && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    for a in leech.wait_alerts(1_000_000)? {
+                        if a.alert is .ReadPiece { piece, data, error, .. } { if error is .None && data.len() > 0 { read.push(piece) } }
+                    }
+                }
+                read.sort()
+                assert read == [i for i in 0..pieces]
+                assert leech.status(t)?.state == .Seeding
+            }
+        }
+    }
+}
+
+/// The next answer to a read, for 10 seconds at most.
+priv fn next_read(mut s: Session) -> Option<(u32, Vec<u8>, Option<Fault>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    let got: Option<(u32, Vec<u8>, Option<Fault>)> = .None
+    while got is .None && std.sys.Clock.now() < end {
+        for a in s.wait_alerts(100_000_000)? { if a.alert is .ReadPiece { piece, data, error, .. } { got = .Some((piece, data.clone(), error.clone())) } }
+    }
+    got
+}
+
+test "a seed reads a piece when asked, and when the piece gets a deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("t"))?
+        let whole = body(110_000, 9)
+        std.sys.Fs.write(dir.join("t/a"), whole.view_of()[0..100_000].to_vec())?
+        std.sys.Fs.write(dir.join("t/b"), whole.view_of()[100_000..110_000].to_vec())?
+        let made = NewTorrent.new([FileEntry { path: "t/a", size: 100_000, offset: 0 }, FileEntry { path: "t/b", size: 10_000, offset: 0 }], CreateOptions { format: .V1, piece_length: 16384 })?
+        for i in 0..made.layout.pieces() {
+            let from = i.to_u64() * 16384
+            made.set_piece(i, made.hash_piece(i, whole.view_of()[from..from + made.layout.piece_size(i).to_u64()].to_vec()))?
+        }
+        let file = made.write()?
+        for due in [false, true] {
+            let (s, lanes) = start(local())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let p = AddTorrent.from_torrent(file, dir.path())?
+                let id = s.add(p)?.torrent
+                while s.status(id)?.state != .Seeding { let _ = s.wait_alerts(100_000_000)? }
+                if due { s.set_piece_deadline(id, 1, 0, true)? } else { s.read_piece(id, 1)? }
+                let .Some(got) = next_read(mut s)? else { assert false; return }
+                assert got.0 == 1 && got.2 is .None && got.1 == whole.view_of()[16384..32768].to_vec()
+                s.read_piece(id, NEVER)?
+                let .Some(none) = next_read(mut s)? else { assert false; return }
+                assert none.0 == NEVER && none.2 == .Some(Fault.of(.InvalidPieceIndex))
+            }
+        }
+    }
+}
+
+test "a piece can't be read before the metadata is here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(AddTorrent.from_magnet("magnet:?xt=urn:btih:abababababababababababababababababababab", "/tmp")?)?.torrent
+            s.read_piece(id, NEVER)?
+            let .Some(got) = next_read(mut s)? else { assert false; return }
+            assert got.0 == NEVER && got.1.is_empty() && got.2 == .Some(Fault.of(.NoMetadata))
+        }
+    }
+}
+
+/// Has `b` and `c` download from `a` and from each other, with deadlines for three pieces of `b`. False
+/// when they don't finish in 25 seconds or a piece fails its check.
+priv fn share(mut a: Session, mut b: Session, mut c: Session, file: [u8], folders: [str]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error, Fault } {
+    let t1 = a.add(AddTorrent.from_torrent(file, folders[0])?)?.torrent
+    let t2 = b.add(AddTorrent.from_torrent(file, folders[1])?)?.torrent
+    let t3 = c.add(AddTorrent.from_torrent(file, folders[2])?)?.torrent
+    let end = std.sys.Clock.now() + 25_000_000_000
+    let failed = false
+    let met = false
+    while std.sys.Clock.now() < end && (b.status(t2)?.state != .Seeding || c.status(t3)?.state != .Seeding) {
+        let _ = a.wait_alerts(1_000_000)?
+        for x in b.wait_alerts(1_000_000)? { if x.alert is .HashFailed { .. } { failed = true } }
+        for x in c.wait_alerts(1_000_000)? { if x.alert is .HashFailed { .. } { failed = true } }
+        if met || a.status(t1)?.state != .Seeding || b.status(t2)?.state != .Downloading || c.status(t3)?.state != .Downloading { continue }
+        if a.listen_port() == 0 || b.listen_port() == 0 { continue }
+        met = true
+        b.set_piece_deadline(t2, 2, 0, false)?
+        b.set_piece_deadline(t2, 5, 1_000_000_000, false)?
+        b.set_piece_deadline(t2, 8, 2_000_000_000, false)?
+        b.connect_peer(t2, std.sys.SocketAddr.localhost(a.listen_port()))?
+        c.connect_peer(t3, std.sys.SocketAddr.localhost(a.listen_port()))?
+        c.connect_peer(t3, std.sys.SocketAddr.localhost(b.listen_port()))?
+    }
+    !failed && b.status(t2)?.state == .Seeding && c.status(t3)?.state == .Seeding
+}
+
+test "three sessions share a torrent while one of them has pieces with deadlines" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let one = std.r#test.TempDir.with_prefix("btorrent-one")?
+        defer std.r#test.TempDir.close_quiet(move one)
+        let two = std.r#test.TempDir.with_prefix("btorrent-two")?
+        defer std.r#test.TempDir.close_quiet(move two)
+        let three = std.r#test.TempDir.with_prefix("btorrent-three")?
+        defer std.r#test.TempDir.close_quiet(move three)
+        let whole = body(9 * 16384, 5)
+        std.sys.Fs.write(one.join("temporary"), whole.clone())?
+        let made = NewTorrent.new([FileEntry { path: "temporary", size: whole.len(), offset: 0 }], CreateOptions { format: .V1, piece_length: 16384 })?
+        for i in 0u32..9 { made.set_piece(i, made.hash_piece(i, whole.view_of()[i.to_u64() * 16384..(i.to_u64() + 1) * 16384].to_vec()))? }
+        let file = made.write()?
+        let usual = Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", allow_multiple_connections_per_ip: true, upload_rate_limit: 100_000 }
+        let slower = usual.clone()
+        slower.download_rate_limit = 50_000
+        let done = false
+        let (a, lanes) = start(Config { settings: usual, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer a.stop()
+            let (b, lanes) = start(Config { settings: slower.clone(), lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer b.stop()
+                let (c, lanes) = start(Config { settings: slower.clone(), lanes: 1 })?
+                defer lanes.close()
+                scope {
+                    let work = fork { lanes.run() }
+                    defer work.join_ok()
+                    defer c.stop()
+                    done = share(mut a, mut b, mut c, file, [one.path(), two.path(), three.path()])?
+                }
+            }
+        }
+        assert done
+        assert std.sys.Fs.read(two.join("temporary"))? == whole && std.sys.Fs.read(three.join("temporary"))? == whole
     }
 }

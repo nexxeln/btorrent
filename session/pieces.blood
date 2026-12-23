@@ -22,6 +22,7 @@ pub fn Session.set_piece_priorities(mut s: Session, id: TorrentId, changes: [(u3
         s.torrents[i].set_piece(c.0, c.1)
         s.pickers[i].set_priority(c.0, c.1)
     }
+    s.drop_awaited(i)
     s.wishes_changed(i)
 }
 
@@ -52,16 +53,73 @@ pub fn Session.post_file_priorities(mut s: Session, id: TorrentId) fails { Error
     s.alerts.answer(.FilePriorities { torrent: id, priorities })
 }
 
+/// Asks for the bytes of a piece that passed its check. `Alert.ReadPiece` brings them, or an error.
+pub fn Session.read_piece(mut s: Session, id: TorrentId, piece: u32) needs { std.sys.Fs } fails { Error } {
+    let i = s.index(id)?
+    if !s.torrents[i].done.has(piece.to_u64()) {
+        let why = Fault.of(if s.torrents[i].metainfo is .None { .NoMetadata } else { .InvalidPieceIndex })
+        s.alerts.answer(.ReadPiece { torrent: id, piece, data: [], error: .Some(why) })
+        return
+    }
+    let _ = s.need_files(id)?
+    s.start_read(i, piece)
+}
+
+fn Session.start_read(mut s: Session, i: u64, piece: u32) {
+    s.torrents[i].reads.push(piece)
+    s.send_job(s.torrents[i].id, .Read { piece })
+}
+
+/// The disk read a piece, or could not.
+fn Session.heed_read(mut s: Session, torrent: TorrentId, done: btorrent.disk.Done) needs { std.sys.Fs } {
+    let .Some(i) = s.spot(torrent) else { return }
+    let .Some(piece) = s.torrents[i].reads.try_remove(0) else { return }
+    match done {
+        .Piece { bytes, .. } => s.alerts.answer(.ReadPiece { torrent, piece, data: bytes.clone(), error: .None }),
+        .Failed { failure } => {
+            s.alerts.answer(.ReadPiece { torrent, piece, data: [], error: .Some(failure.fault.clone()) })
+            s.disk_failed(i, failure)
+        },
+        _ => {},
+    }
+}
+
+/// Reads a piece that just came in, if it had a deadline that asked for it.
+fn Session.read_awaited(mut s: Session, i: u64, piece: u32) {
+    if s.torrents[i].awaited.contains(piece) {
+        s.torrents[i].awaited = s.torrents[i].awaited.filter { x => x != piece }
+        s.start_read(i, piece)
+    }
+}
+
+/// Says of awaited pieces whose deadline is gone that they will not be read.
+fn Session.drop_awaited(mut s: Session, i: u64) {
+    if s.torrents[i].awaited.is_empty() { return }
+    let due = s.pickers[i].deadlines()
+    let torrent = s.torrents[i].id
+    let kept: Vec<u32> = []
+    for piece in std.mem.take(mut s.torrents[i].awaited) {
+        if due.any({ d => d.0 == piece }) { kept.push(piece); continue }
+        s.alerts.answer(.ReadPiece { torrent, piece, data: [], error: .Some(canceled()) })
+    }
+    s.torrents[i].awaited = move kept
+}
+
 /// Wants a piece `within` some nanoseconds and before everything else, also when it was skipped. Its
-/// blocks go to the peers that would send them soonest.
-pub fn Session.set_piece_deadline(mut s: Session, id: TorrentId, piece: u32, within: u64) needs { std.sys.Clock } fails { Error } {
+/// blocks go to the peers that would send them soonest. With `read`, `Alert.ReadPiece` brings its bytes
+/// as soon as it is here, or an error if its deadline is dropped first.
+pub fn Session.set_piece_deadline(mut s: Session, id: TorrentId, piece: u32, within: u64, read: bool) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let i = s.known(id)?
     if piece.to_u64() >= s.torrents[i].done.len() { fail Error.invalid("the torrent has no piece $piece") }
-    if s.torrents[i].done.has(piece.to_u64()) { return }
+    if s.torrents[i].done.has(piece.to_u64()) {
+        if read { s.read_piece(id, piece)? }
+        return
+    }
     let now = std.sys.Clock.now()
     let skipped = s.torrents[i].pieces[piece.to_u64()].level == 0
     s.torrents[i].set_piece(piece, Priority.TOP)
     let _ = s.pickers[i].set_deadline(piece, now + within)
+    if !read { s.torrents[i].awaited = s.torrents[i].awaited.filter { x => x != piece } } else if !s.torrents[i].awaited.contains(piece) { s.torrents[i].awaited.push(piece) }
     if skipped { s.wishes_changed(i) }
     s.rush(i, now)
 }
@@ -72,12 +130,14 @@ pub fn Session.clear_piece_deadline(mut s: Session, id: TorrentId, piece: u32) f
     let i = s.known(id)?
     for d in s.pickers[i].deadlines() { if d.0 == piece { s.torrents[i].set_piece(piece, Priority.LOW) } }
     s.pickers[i].clear_deadline(piece)
+    s.drop_awaited(i)
 }
 
 pub fn Session.clear_piece_deadlines(mut s: Session, id: TorrentId) fails { Error } {
     let i = s.known(id)?
     for d in s.pickers[i].deadlines() { s.torrents[i].set_piece(d.0, Priority.LOW) }
     s.pickers[i].clear_deadlines()
+    s.drop_awaited(i)
 }
 
 /// Fetches the pieces from `first` to `last` in order, and the others by how rare they are.
