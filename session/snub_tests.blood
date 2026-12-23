@@ -70,3 +70,78 @@ test "a peer that lets us wait is snubbed, and forgiven at its second block" {
         }
     }
 }
+
+/// Takes every request that comes within `time`, and answers those of `gives` at once.
+priv fn hear(mut s: Session, fd: std.os.Fd, mut got: std.bytes.Bytes, time: u64, gives: u64) -> Vec<Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error, std.sys.IoError } {
+    let out: Vec<Request> = []
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(2_000_000)?
+        while (try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }) > 0 {}
+        for r in take_requests(mut got) {
+            if out.len() < gives { give_block(fd, r)? }
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// A reader waits for a whole file. One peer sends quickly, and the other gives back all it was asked for, either because
+/// it chokes us for a moment or just so. Answers how many of those blocks it is asked for again meanwhile.
+priv fn asked_again(chokes: bool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-refuse")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        for piece in 0u32..20 { s.set_piece_deadline(t, piece, 0)? }
+        let (all, open) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        btorrent.wire.write_have_all(mut all)
+        btorrent.wire.write_unchoke(mut open)
+        // Both are there before either sends, or the first would be asked for the whole file.
+        let (quick, _) = call_in(s.listen_port(), hash, 8, false)?
+        defer std.sys.Net.close_quiet(move quick)
+        let (other, _) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Net.send(quick, all)?
+        std.sys.Net.send(other, all)?
+        let (from_quick, from_other) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        while from_quick.len() < 68 || from_other.len() < 68 {
+            let _ = s.wait_alerts(2_000_000)?
+            let _ = try { std.sys.Net.recv_upto(quick, mut from_quick, 65536)? } catch { _ => 0 }
+            let _ = try { std.sys.Net.recv_upto(other, mut from_other, 65536)? } catch { _ => 0 }
+        }
+        from_quick.consume(68)
+        from_other.consume(68)
+        std.sys.Net.send(quick, open)?
+        let _ = hear(mut s, quick, mut from_quick, 200_000_000, 6)?
+        std.sys.Net.send(other, open)?
+        let asked = hear(mut s, other, mut from_other, 100_000_000, 0)?
+        let back = std.bytes.Bytes.new()
+        if chokes { btorrent.wire.write_choke(mut back) }
+        for r in asked { btorrent.wire.write_reject(mut back, r) }
+        std.sys.Net.send(other, back)?
+        let more = hear(mut s, other, mut from_other, 100_000_000, 0)?
+        if chokes { std.sys.Net.send(other, open)? }
+        for r in hear(mut s, other, mut from_other, 300_000_000, 0)? { more.push(r) }
+        if asked.is_empty() { 1000 } else { more.count({ r => asked.any({ x => x == r }) }) }
+    }
+}
+
+test "a peer that refuses blocks a reader waits for leaves them to a quick one, and one that choked us gets them again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let n = asked_again(false)?
+        assert n == 0
+        let again = asked_again(true)?
+        assert again > 0 && again < 1000
+    }
+}
