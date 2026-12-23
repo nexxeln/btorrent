@@ -1,0 +1,110 @@
+/// Which of the auto-managed torrents run. `policy.Queue` keeps the line of unfinished torrents and decides.
+/// Here is what it is told of each, and what follows from its answer.
+namespace btorrent.session
+
+pub struct Line {
+    pub queue: btorrent.policy.Queue
+    /// When the torrents are gone through next, and when they were last.
+    pub due: u64 = 0
+    pub ran: u64 = 0
+}
+
+pub fn Line.new() -> Line { Line { queue: btorrent.policy.Queue.new() } }
+
+/// Where the queue lets a running torrent announce.
+@derive(Copy, Eq)
+pub struct Announces { pub dht: bool = true, pub trackers: bool = true, pub lsd: bool = true }
+
+namespace btorrent
+
+/// The least time from one look at the torrents to the next, in nanoseconds for each of them. Thousands
+/// that are added one after the other would otherwise be sorted again for each.
+priv const SPACING: u64 = 20_000
+
+/// Something changed that may start or stop a torrent.
+fn Session.sort_soon(mut s: Session) { s.line.due = std.num.min(s.line.due, s.line.ran + s.torrents.len() * SPACING) }
+
+/// Whether the queue starts and stops a torrent.
+fn Session.is_managed(s: Session, i: u64) -> bool { s.torrents[i].flags.auto_managed && s.torrents[i].fault is .None }
+
+/// A torrent is in another state. Those that are finished leave the line, and those that want more get in it.
+fn Session.follow_state(mut s: Session, i: u64) {
+    let id = s.torrents[i].id
+    match s.torrents[i].state {
+        .Finished | .Seeding => s.line.queue.remove(id),
+        .Downloading | .DownloadingMetadata => s.line.queue.add(id),
+        _ => {},
+    }
+    if s.is_managed(i) { s.sort_soon() }
+}
+
+/// How long the session may sleep before the torrents are gone through.
+fn Session.line_wait(s: Session, now: u64) -> u64 { if s.paused { std.u64.MAX } else { s.line.due.saturating_sub(now) } }
+
+fn Session.seed_rank(s: Session, i: u64) -> u32 {
+    let t = s.torrents[i]
+    let second: u64 = 1_000_000_000
+    btorrent.policy.seed_rank(btorrent.policy.Seeding {
+        finished: t.state == .Finished || t.state == .Seeding, seed: t.state == .Seeding, paused: t.flags.paused, active: t.times.active / second, finished_for: t.times.finished / second
+        uploaded: t.origin.total_uploaded + t.payload_up, downloaded: t.origin.total_downloaded + t.payload_down, size: if t.metainfo is .Some(m) { m.layout.total } else { 0 }
+        complete: btorrent.session.counted(t.origin.tracker_complete), incomplete: btorrent.session.counted(t.origin.tracker_incomplete), known_seeds: t.peers.seeds(), known_peers: t.peers.len()
+    }, s.config.settings)
+}
+
+/// Starts and stops auto-managed torrents, when it is time to.
+fn Session.run_line(mut s: Session, now: u64) needs { std.sys.Fs } {
+    if s.paused || now < s.line.due { return }
+    s.line.ran = now
+    s.line.due = now + std.num.clamp(s.config.settings.auto_manage_interval, 1, 1_000_000).to_u64() * 1_000_000_000
+    let all: Vec<btorrent.policy.Managed> = []
+    for i in 0..s.torrents.len() {
+        if !s.is_managed(i) { continue }
+        let stage: btorrent.policy.Stage = match s.torrents[i].state {
+            .CheckingResumeData => continue,
+            .CheckingFiles => .Checking,
+            .Finished | .Seeding => .Finished,
+            _ => .Downloading,
+        }
+        all.push(btorrent.policy.Managed { torrent: s.torrents[i].id, stage, idle: s.torrents[i].idle.is_idle(), rank: if stage == .Finished { s.seed_rank(i) } else { 0 } })
+    }
+    let out: Vec<btorrent.policy.Standing> = []
+    s.line.queue.manage(all, s.config.settings, mut out)
+    for x in out {
+        let .Some(i) = s.spot(x.torrent) else { continue }
+        if !x.run {
+            // A check stops where it is.
+            if !s.torrents[i].flags.paused { s.rest(i, s.torrents[i].state != .CheckingFiles) }
+            continue
+        }
+        if s.torrents[i].flags.paused { s.unrest(i) }
+        if s.torrents[i].state != .CheckingFiles { s.torrents[i].announces = btorrent.session.Announces { dht: x.dht, trackers: x.trackers, lsd: x.lsd } }
+    }
+}
+
+/// Notes about once a second whether a torrent moves too little to count against the limits.
+fn Session.watch_idle(mut s: Session, i: u64, now: u64) {
+    if s.is_still(i) || !s.torrents[i].attached { return }
+    let finished = s.torrents[i].is_finished()
+    let rate = if finished { s.torrents[i].rate.payload_up } else { s.torrents[i].rate.payload_down }
+    if s.torrents[i].idle.update(finished, rate, s.config.settings, now) && s.is_managed(i) { s.sort_soon() }
+}
+
+/// Where the torrent stands in the line of those that still download, or none once it is finished. The first
+/// is at 0.
+pub fn Session.queue_position(s: Session, id: TorrentId) -> Option<u32> fails { Error } {
+    let _ = s.index(id)?
+    s.line.queue.position(id)
+}
+
+/// Moves the torrent to a place in the line. Past the end is the end. A finished torrent stays out of it.
+pub fn Session.set_queue_position(mut s: Session, id: TorrentId, to: u32) fails { Error } {
+    if s.queue_position(id)? is .None { return }
+    s.line.queue.move_to(id, to)
+    s.sort_soon()
+}
+
+/// Moves the torrent one place towards the front.
+pub fn Session.queue_up(mut s: Session, id: TorrentId) fails { Error } { if s.queue_position(id)? is .Some(at) { s.set_queue_position(id, at.saturating_sub(1))? } }
+pub fn Session.queue_down(mut s: Session, id: TorrentId) fails { Error } { if s.queue_position(id)? is .Some(at) { s.set_queue_position(id, at.saturating_add(1))? } }
+pub fn Session.queue_top(mut s: Session, id: TorrentId) fails { Error } { s.set_queue_position(id, 0)? }
+pub fn Session.queue_bottom(mut s: Session, id: TorrentId) fails { Error } { s.set_queue_position(id, std.u32.MAX)? }

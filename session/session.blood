@@ -66,6 +66,7 @@ pub linear struct Session {
     /// The rate limits, when bytes were last shared out, and when packet headers were last charged.
     priv classes: btorrent.policy.PeerClasses
     priv choker: btorrent.policy.Choker
+    priv line: btorrent.session.Line
     /// The ports no peer is connected to.
     priv ports: btorrent.policy.PortFilter
     priv shared: u64
@@ -168,6 +169,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
         inbox: Inbox.new(),
         ports: btorrent.policy.PortFilter.new(),
         choker: btorrent.policy.Choker.new(std.sys.Clock.now()),
+        line: btorrent.session.Line.new(),
         links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], gates: btorrent.session.Gates.new(), turns: btorrent.nat.LsdTurns.new(), listened: 0, opening: [], closing: 0, watch: -1, trackers: move trackers, proxy: move proxy, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
         classes: btorrent.policy.PeerClasses.new(std.sys.Clock.now()), shared: 0, charged: 0, early: [], offline: false, rerouting: false, here, counted: std.sys.Clock.now(),
     }
@@ -245,6 +247,7 @@ pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.
     let Session {
         ports: _,
         choker: _,
+        line: _,
         dht: _, block_hashes: _, extensions: _,
         config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, named: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, gates, turns: _, listened: _, opening: _, closing: _, watch: _, trackers, proxy, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, offline: _, rerouting: _, here: _, counted: _,
     } = move s
@@ -351,6 +354,8 @@ priv fn Session.admit(mut s: Session, move params: AddTorrent) -> Added needs { 
             s.torrents[i].flags.paused = true
         }
     }
+    s.line.queue.add(torrent)
+    s.sort_soon()
     Added { torrent, existed: false }
 }
 
@@ -396,6 +401,8 @@ priv fn Session.take_out(mut s: Session, id: TorrentId, what: Wipe) needs { std.
     let _ = try s.pickers.remove(i)
     s.fabric.with({ f => f.homes.uncertify(id) })
     s.dialer.remove(id)
+    s.line.queue.remove(id)
+    s.sort_soon()
     if what != .Nothing && !can { s.alerts.answer(.TorrentDeleteFailed { torrent: id, info_hash: hash, error: Fault.of(.NoMetadata) }) }
     if !held && can { s.delete_files(id, name, hash, what) }
     if !held && !can {
@@ -410,28 +417,22 @@ priv fn Session.take_out(mut s: Session, id: TorrentId, what: Wipe) needs { std.
 pub fn Session.pause(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails { Error } {
     let i = s.index(id)?
     s.torrents[i].flags.auto_managed = false
+    s.sort_soon()
     s.rest(i, false)
 }
 
 /// Starts the torrent, and forgets the error that stopped it.
 pub fn Session.resume(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails { Error } {
     let i = s.index(id)?
-    let was = s.torrents[i].flags.paused
-    s.torrents[i].flags.paused = false
     s.torrents[i].flags.auto_managed = false
+    s.sort_soon()
     s.torrents[i].fault = .None
     s.torrents[i].fault_file = .None
     if s.torrents[i].disk_full is .Some(_) {
         s.torrents[i].disk_full = .None
         s.weigh_all(i, s.ticked)
     }
-    s.torrents[i].unsaved.state = true
-    if was && !s.paused { s.rouse(i) }
-    if s.torrents[i].graceful {
-        s.torrents[i].graceful = false
-        s.choker.hurry(false)
-        s.weigh_all(i, s.ticked)
-    }
+    s.unrest(i)
 }
 
 /// Replaces the torrent's switches. `paused` changes only through `pause` and `resume`.
@@ -457,6 +458,7 @@ pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) nee
     was.super_seeding = now.super_seeding
     was.seed_mode = now.seed_mode
     if was != now { s.torrents[i].unsaved.config = true }
+    if was.auto_managed != now.auto_managed { s.sort_soon() }
     if now.apply_ip_filter && !was.apply_ip_filter { s.sift(i) }
     if s.torrents[i].metainfo is .Some(_) && was_seeding && !now.seed_mode { s.recheck(id)? }
     s.set_order(i)
@@ -665,6 +667,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     s.watch_addresses()
     s.limit_session()
     s.choker.hurry(true)
+    s.sort_soon()
     let news: Vec<btorrent.session.ProxyNews> = []
     s.proxy.configure(if s.offline { Settings {} } else { s.config.settings.clone() }, mut s.poller, mut news)
     if slots { s.check_slots() }
@@ -771,7 +774,7 @@ pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Posted> needs { 
         s.turn(now)
         if !s.alerts.is_empty() || !s.inbox.waiting.is_empty() || !s.dht.queries.is_empty() || !s.dht.shelved.is_empty() || s.dht.node.wants_tending() || now >= end { break }
         if s.waker.asked.with({ a => a.swap(false, .AcqRel) }) { break }
-        let wait = std.num.min(end - now, std.num.min(s.tracker_wait(now), s.dht_wait(now)))
+        let wait = std.num.min(end - now, std.num.min(s.line_wait(now), std.num.min(s.tracker_wait(now), s.dht_wait(now))))
         if s.next_share() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }
         if s.next_gate() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }
         if s.next_dial() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }

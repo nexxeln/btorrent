@@ -1,0 +1,186 @@
+/// Sessions with more torrents than may run at once.
+namespace btorrent
+
+priv fn queued(downloads: i64, seeds: i64) -> Settings {
+    let s = direct()
+    s.active_downloads = downloads
+    s.active_seeds = seeds
+    s
+}
+
+/// Which torrents run, one letter for each: `r`, or `-` for one that is paused.
+priv fn running(s: Session, all: [TorrentId]) -> str fails { Error } {
+    let out = ""
+    for t in all { out.push(if s.status(t)?.paused { "-" } else { "r" }) }
+    out
+}
+
+/// Runs the session until its torrents stand as they should, for 5 seconds at most, and answers how they stand.
+priv fn becomes(mut s: Session, all: [TorrentId], want: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while running(s, all)? != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+    // Nothing else may follow.
+    run_for(mut s, 100_000_000)?
+    running(s, all)?
+}
+
+/// Adds torrents without metadata, which want everything and never get anything.
+priv fn add_empty(mut s: Session, n: u8) -> Vec<TorrentId> needs { std.sys.Clock } fails { Error } {
+    let out: Vec<TorrentId> = []
+    for i in 0u8..n { out.push(s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [i + 1; 20] })), save_path: "/tmp" })?.torrent) }
+    out
+}
+
+test "the first torrents in line download, and moving, stopping and removing them starts others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: queued(2, 5), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let all = add_empty(mut s, 5)?
+            assert becomes(mut s, all, "rr---")? == "rr---"
+            assert s.queue_position(all[4])? == .Some(4) && s.status(all[4])?.queue_position == .Some(4)
+            s.queue_top(all[4])?
+            assert becomes(mut s, all, "r---r")? == "r---r"
+            s.queue_down(all[0])?
+            assert becomes(mut s, all, "-r--r")? == "-r--r"
+            s.queue_up(all[0])?
+            assert becomes(mut s, all, "r---r")? == "r---r"
+            s.queue_bottom(all[4])?
+            assert becomes(mut s, all, "rr---")? == "rr---"
+            s.set_queue_position(all[3], 0)?
+            assert becomes(mut s, all, "r--r-")? == "r--r-"
+            // One that the caller starts or stops is no longer the queue's.
+            s.resume(all[4])?
+            assert becomes(mut s, all, "r--rr")? == "r--rr"
+            s.pause(all[3])?
+            assert becomes(mut s, all, "rr--r")? == "rr--r"
+            s.remove(all[0], false)?
+            let left = all[1..]
+            assert becomes(mut s, left, "rr-r")? == "rr-r"
+            let more = queued(-1, 5)
+            s.apply(more)?
+            assert becomes(mut s, left, "rr-r")? == "rr-r"
+            let given = s.status(all[3])?.flags
+            given.auto_managed = true
+            s.set_flags(all[3], given)?
+            assert becomes(mut s, left, "rrrr")? == "rrrr"
+        }
+    }
+}
+
+test "a paused session starts nothing, and goes on with the same torrents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: queued(1, 5), paused: true, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let all = add_empty(mut s, 3)?
+            run_for(mut s, 300_000_000)?
+            assert running(s, all)? == "---"
+            s.resume_session()
+            assert becomes(mut s, all, "r--")? == "r--"
+        }
+    }
+}
+
+test "only so many running torrents may announce in each way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = queued(5, 5)
+        set.active_limit = 3
+        set.active_tracker_limit = 2
+        set.active_dht_limit = 1
+        set.active_lsd_limit = 0
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let all = add_empty(mut s, 4)?
+            assert becomes(mut s, all, "rrr-")? == "rrr-"
+            let seen = ""
+            for t in all {
+                let x = s.status(t)?
+                for on in [x.announcing_to_trackers, x.announcing_to_dht, x.announcing_to_lsd] { seen.push(if on { "1" } else { "0" }) }
+                seen.push(" ")
+            }
+            assert seen == "110 100 000 000 "
+        }
+    }
+}
+
+/// Adds torrents whose files are here but that nobody has checked, and answers how many were checked at once at
+/// most, how many had to wait, and how they stood in the end.
+priv fn check_in_turn(checks: i64) -> (u64, bool, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-line")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let set = queued(5, 2)
+    set.active_checking = checks
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    let (most, waited): (u64, bool) = (0, false)
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let all: Vec<TorrentId> = []
+        for n in 0..4 {
+            let p = torrent_of("${dir.path()}/$n", [("t$n/a", 4_000_000 + n * 16384), ("t$n/b", 9)], CreateOptions { format: .V1, piece_length: 16384 })?
+            p.have_pieces = .None
+            all.push(s.add(p)?.torrent)
+        }
+        let end = std.sys.Clock.now() + 10_000_000_000
+        let done = false
+        while !done && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(200_000)?
+            let now: u64 = 0
+            done = true
+            for t in all {
+                let x = s.status(t)?
+                if x.state == .CheckingFiles { if x.paused { waited = true } else { now += 1 } }
+                if x.state != .Seeding { done = false }
+            }
+            most = std.num.max(most, now)
+        }
+        run_for(mut s, 100_000_000)?
+        let left: u64 = 0
+        for t in all { if !s.status(t)?.paused { left += 1 } }
+        (most, waited, "$left run, line ${s.line.queue.len()}")
+    }
+}
+
+test "files are checked one torrent after the other, and only so many seed after that" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert check_in_turn(1)? == (1, true, "2 run, line 0")
+        let (most, _, stand) = check_in_turn(-1)?
+        assert most >= 2 && stand == "2 run, line 0"
+    }
+}
+
+test "a peer that connects starts a queued torrent when the settings say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for starts in [false, true] {
+            let set = queued(1, 5)
+            set.incoming_starts_queued_torrents = starts
+            let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let all = add_empty(mut s, 2)?
+                assert becomes(mut s, all, "r-")? == "r-"
+                let (peer, _) = call_in(s.listen_port(), Sha1Hash { bytes: [2; 20] }, 1, false)?
+                defer std.sys.Net.close_quiet(move peer)
+                let want = if starts { "rr" } else { "r-" }
+                run_for(mut s, 500_000_000)?
+                assert running(s, all)? == want && s.status(all[1])?.connections == (if starts { 1u32 } else { 0 })
+            }
+        }
+    }
+}
