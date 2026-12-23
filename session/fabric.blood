@@ -4,9 +4,9 @@ namespace btorrent.session
 pub struct Fabric {
     priv commands: Vec<std.sync.Channel<Vec<btorrent.lane.Command>>>
     priv events: std.sync.Channel<Vec<btorrent.lane.Event>>
-    /// One poller for each lane, on its way to the lane's task.
-    priv pollers: std.sync.Channel<LanePoller>
-    priv wakers: Vec<std.sys.Waker>
+    /// The poller of the task that has all lanes at first, on its way there.
+    priv pollers: std.sync.Channel<std.sys.Poller>
+    priv together: btorrent.lane.Together
     priv session: std.sys.Waker
     pub homes: btorrent.lane.Homes
     /// What the disk is asked to do beside the lanes, and how it went.
@@ -19,42 +19,63 @@ pub struct Fabric {
     priv found: std.sync.Channel<btorrent.http.NameFound>
 }
 
-priv struct LanePoller { lane: u32, poller: std.sys.Poller }
-
 /// `workers` is how many disk jobs may run at once.
 pub fn Fabric.new(lanes: u32, workers: u32, move session: std.sys.Waker) -> Fabric needs { std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let own = move session
+    let got = first_poller()
+    let mine = match move got {
+        .Ok(x) => move x,
+        .Err(e) => {
+            own.release()
+            fail e
+        },
+    }
+    let First { poller: first, waker: wake } = move mine
     let f = Fabric {
         commands: Vec.new_linear<std.sync.Channel<Vec<btorrent.lane.Command>>>(), events: std.sync.Channel.unbounded(),
-        pollers: std.sync.Channel.unbounded(), wakers: Vec.new_linear<std.sys.Waker>(), session: move session, homes: btorrent.lane.Homes.new(),
+        pollers: std.sync.Channel.unbounded(), together: btorrent.lane.Together.new(move wake), session: move own, homes: btorrent.lane.Homes.new(),
         jobs: btorrent.disk.Jobs.new(workers), done: std.sync.Channel.unbounded(), seats: std.sync.Channel.unbounded(),
         names: std.sync.Channel.unbounded(), found: std.sync.Channel.unbounded(),
     }
     for i in 0u32..workers { let _ = f.seats.send(i) }
-    let failure: Option<std.sys.IoError> = .None
-    for lane in 0u32..lanes {
-        try { f.add_lane(lane)? } catch { e => { failure = .Some(e) } }
-        if failure is .Some(_) { break }
-    }
-    if failure is .Some(e) {
-        f.close()
-        fail e
-    }
+    for _ in 0u32..lanes { f.commands.push_linear(std.sync.Channel.unbounded()) }
+    let _ = f.pollers.send(move first)
     f
 }
 
-priv fn Fabric.add_lane(mut f: Fabric, lane: u32) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    f.wakers.push_linear(poller.waker(std.sys.WAKE_TOKEN)?)
-    f.commands.push_linear(std.sync.Channel.unbounded())
-    let _ = f.pollers.send(LanePoller { lane, poller: move poller })
+priv linear struct First { poller: std.sys.Poller, waker: std.sys.Waker }
+
+priv fn first_poller() -> Result<First, std.sys.IoError> needs { std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        let w = p.waker(std.sys.WAKE_TOKEN)?
+        First { poller: move p, waker: move w }
+    }
 }
 
-/// Runs one lane, whichever comes next, until it is told to stop.
-pub fn Fabric.serve(f: Fabric, lanes: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
-    let LanePoller { lane, poller } = try { f.pollers.recv()? } catch { _ => return }
-    btorrent.lane.run(mut poller, lane, lanes, f.commands.view_linear()[lane.to_u64()], f.events, f.session, f.homes)
+/// Runs all lanes until they are told to stop. Those that need a task of their own get one that runs `serve_apart`.
+pub fn Fabric.serve(f: Fabric) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    let poller = try { f.pollers.recv()? } catch { _ => return }
+    if f.commands.len_linear() == 1 {
+        btorrent.lane.run(mut poller, 0, 1, f.commands.view_linear()[0], f.events, f.session, f.homes)
+        f.together.over()
+    } else { f.together.run(mut poller, f.commands.view_linear(), f.events, f.session, f.homes) }
     let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
 }
+
+/// Waits until a lane needs a task. False once all lanes have ended.
+pub fn Fabric.wants_task(f: Fabric) -> bool { f.together.called() }
+
+pub fn Fabric.lanes(f: Fabric) -> view btorrent.lane.Together { f.together }
+
+/// How many tasks the lanes have.
+pub fn Fabric.lane_tasks(f: Fabric) -> u32 { 1 + f.together.away() }
+
+/// Whether this many of those tasks have all ended since the last yes.
+pub fn Fabric.all_ended(f: Fabric, tasks: u32) -> bool { f.together.all_ended(tasks) }
+
+/// Runs one lane for as long as it needs a task of its own.
+pub fn Fabric.serve_apart(f: Fabric) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { f.together.apart(f.commands.view_linear(), f.events, f.session, f.homes) }
 
 /// Lets lanes read pieces that were checked in an earlier session.
 pub fn Fabric.vouch(f: Fabric, torrent: btorrent.TorrentId, pieces: btorrent.Bitfield) needs { std.sys.Fs } {
@@ -214,7 +235,7 @@ pub fn Fabric.take_homes(f: Fabric, mut homes: Vec<btorrent.lane.Home>) needs { 
 
 pub fn Fabric.tell(f: Fabric, lane: u64, move batch: Vec<btorrent.lane.Command>) {
     let _ = f.commands.view_linear()[lane].send(move batch)
-    f.wakers.view_linear()[lane].wake()
+    f.homes.wake(lane.to_u32())
 }
 
 /// Everything the lanes reported since the last call, in the order each lane said it.
@@ -225,11 +246,11 @@ pub fn Fabric.reports(f: Fabric) -> Vec<Vec<btorrent.lane.Event>> {
 }
 
 pub fn Fabric.close(move f: Fabric) needs { std.sys.Fs } {
-    let Fabric { commands, events, pollers, wakers, session, homes, jobs, done, seats, names, found } = move f
+    let Fabric { commands, events, pollers, together, session, homes, jobs, done, seats, names, found } = move f
     commands.drain_with({ move c => std.sync.Channel.release(move c) })
     std.sync.Channel.release(move events)
     pollers.close_drain({ move p => drop_poller(move p) })
-    wakers.drain_with({ move w => w.release() })
+    together.close()
     session.release()
     jobs.close()
     std.sync.Channel.release(move done)
@@ -239,4 +260,4 @@ pub fn Fabric.close(move f: Fabric) needs { std.sys.Fs } {
     homes.close()
 }
 
-priv fn drop_poller(move p: LanePoller) {}
+priv fn drop_poller(move p: std.sys.Poller) {}
