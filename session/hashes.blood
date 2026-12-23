@@ -1,0 +1,110 @@
+/// The piece hashes of a v2 torrent, which its metadata leaves out: asked of peers and given to them.
+namespace btorrent
+
+/// How many hash requests a peer may have unanswered.
+priv const ASKS_OUT: u32 = 2
+
+/// Asks peers for the piece hashes that are still missing.
+fn Session.ask_hashes(mut s: Session, i: u64, now: u64) {
+    if !s.torrents[i].attached || s.torrents[i].trees.is_empty() { return }
+    for k in 0..s.links.list.len() {
+        if s.torrent_of(k) == .Some(i) { s.ask_hashes_of(k, i, now) }
+    }
+}
+
+fn Session.ask_hashes_of(mut s: Session, k: u64, i: u64, now: u64) {
+    if !s.links.list[k].v2 || s.torrents[i].trees.is_empty() { return }
+    let peer = s.links.list[k].peer
+    while s.links.list[k].hash_asks < ASKS_OUT {
+        let trees = std.mem.take(mut s.torrents[i].trees)
+        let picked = s.pickers[i].pick_hashes(mut s.torrents[i].hashes, trees, peer, now)
+        s.torrents[i].trees = move trees
+        let .Some(a) = picked else { return }
+        s.links.list[k].hash_asks += 1
+        let request = btorrent.wire.HashRequest { root: s.torrents[i].trees[a.file].root(), base: a.base, index: a.index, count: a.count, proof_layers: a.proof_layers }
+        s.links.send(peer, .AskHashes { peer, request })
+    }
+}
+
+fn Session.heard_hashes(mut s: Session, peer: btorrent.lane.Peer, r: btorrent.wire.HashRequest, body: Vec<u8>, now: u64) needs { std.sys.Fs } {
+    let .Some(k) = s.links.index(peer) else { return }
+    s.links.list[k].hash_asks -= std.num.min(s.links.list[k].hash_asks, 1)
+    let .Some(i) = s.torrent_of(k) else { return }
+    let hashes: Vec<Sha256Hash> = []
+    let at: u64 = 48
+    while at + 32 <= body.len() {
+        if Sha256Hash.read(body.view_of()[at..at + 32]) is .Some(h) { hashes.push(h) }
+        at += 32
+    }
+    let answer = match s.torrents[i].ask_of(r) {
+        .Some(a) => (a, s.torrents[i].hashes.add_hashes(mut s.torrents[i].trees, a, hashes)),
+        .None => return,
+    }
+    if answer.1 is .None {
+        s.torrents[i].hashes.rejected(answer.0)
+        s.links.send(peer, .Close { peer, fault: Fault.of(.InvalidHashes), operation: .Bittorrent })
+        return
+    }
+    if s.torrents[i].hashes.has_pieces() { s.torrents[i].keep_layers() }
+    s.torrents[i].changed = true
+    s.teach(i, answer.0.file.to_u64(), now)
+    if s.links.index(peer) is .Some(k) { s.ask_hashes_of(k, i, now) }
+}
+
+fn Session.heard_hash_reject(mut s: Session, peer: btorrent.lane.Peer, r: btorrent.wire.HashRequest) {
+    let .Some(k) = s.links.index(peer) else { return }
+    s.links.list[k].hash_asks -= std.num.min(s.links.list[k].hash_asks, 1)
+    let .Some(i) = s.torrent_of(k) else { return }
+    if s.torrents[i].ask_of(r) is .Some(a) { s.torrents[i].hashes.rejected(a) }
+}
+
+/// Gives a peer the hashes it asks for, or says that we don't have them.
+fn Session.give_hashes(mut s: Session, peer: btorrent.lane.Peer, r: btorrent.wire.HashRequest) {
+    let .Some(i) = s.peer_torrent(peer) else { return }
+    let hashes: Vec<Sha256Hash> = match s.torrents[i].ask_of(r) {
+        .Some(a) => s.torrents[i].trees[a.file].hashes(a.base, a.index.to_u64(), a.count.to_u64(), a.proof_layers),
+        .None => [],
+    }
+    let out = std.bytes.Bytes.new()
+    if hashes.is_empty() { btorrent.wire.write_hash_reject(mut out, r) } else { btorrent.wire.write_hashes(mut out, r, hashes) }
+    s.links.send(peer, .Send { peer, messages: out })
+}
+
+/// Tells the lanes the hashes of a file's pieces that came after its metadata, and hears about the
+/// pieces that waited for them.
+fn Session.teach(mut s: Session, i: u64, file: u64, now: u64) needs { std.sys.Fs } {
+    let torrent = s.torrents[i].id
+    let first: u64 = 0
+    let known: Vec<(u32, Sha256Hash)> = []
+    if s.torrents[i].metainfo is .Some(m) {
+        let f = m.layout.files[file]
+        if f.pad || f.size <= m.layout.piece_length.to_u64() { return }
+        first = f.offset / m.layout.piece_length.to_u64()
+        let t = s.torrents[i].trees[file]
+        for j in 0..t.pieces() {
+            if s.torrents[i].done.has(first + j) || !t.has(t.first_piece() + j) { continue }
+            known.push(((first + j).to_u32(), t.node(t.first_piece() + j)))
+        }
+    }
+    let said: Vec<(u32, btorrent.lane.Verdict)> = []
+    let home = s.fabric.with({ f => f.homes.get(torrent) })
+    if move home is .Some(h) {
+        h.with({ h =>
+            if h.files() is .Some(c) {
+                for x in known {
+                    let v = c.learn(x.0, x.1)
+                    if v != .Waiting { said.push((x.0, move v)) }
+                }
+            }
+        })
+        std.sync.Shared.release_with(move h, { move h => h.close() })
+    }
+    for x in said {
+        match x.1 {
+            .Passed { .. } => s.passed(i, x.0, now),
+            .Failed { from } => s.failed(i, x.0, from, now),
+            .Inconsistent => s.fail_torrent(i, Fault.of(.TorrentInconsistentHashes), .None),
+            .Waiting => {},
+        }
+    }
+}
