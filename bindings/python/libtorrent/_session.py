@@ -1254,8 +1254,9 @@ class session:
         pass
 
     def set_ip_filter(self, filter, /):
-        instance(ip_filter)(filter)
-        _unbuilt("change the address filter")
+        kept = instance(ip_filter)(filter)._copy()
+        self._ask("set_ip_filter", kept._wire())
+        self._core.filter = kept
 
     def get_ip_filter(self):
         return self._core.filter._copy()
