@@ -768,11 +768,11 @@ test "a download of many files keeps to file_pool_size, and the counters tell wh
                 }
                 assert leech.status(t)?.state == .Seeding && most <= 5
                 let c = leech.counters()
-                assert c.get(.NumBlocksWritten) == 9 && c.get(.NumWriteOps) >= 144 && c.get(.FilePoolMisses) >= 144 && c.get(.DiskWriteTime) > 0 && c.get(.DiskJobTime) >= c.get(.DiskWriteTime)
+                assert c.get(.NumBlocksWritten) == 9 && c.get(.NumBlocksHashed) == 9 && c.get(.NumWriteOps) >= 144 && c.get(.FilePoolMisses) >= 144 && c.get(.DiskWriteTime) > 0 && c.get(.DiskJobTime) >= c.get(.DiskWriteTime)
                 assert c.get(.NumRunningThreads) > 0
                 let c = seed.counters()
                 // It hashed each piece before it gave it away.
-                assert c.get(.NumBlocksRead) == 9 && c.get(.NumReadBack) == 9 && c.get(.NumReadOps) == 288 && c.get(.FilePoolHits) >= 144
+                assert c.get(.NumBlocksRead) == 9 && c.get(.NumReadBack) == 9 && c.get(.NumBlocksHashed) == 9 && c.get(.NumReadOps) == 288 && c.get(.FilePoolHits) >= 144
                 assert c.get(.DiskReadTime) > 0 && c.get(.DiskHashTime) > 0
                 let reads: i64 = 0
                 for m in [Metric.DiskReadLatency1, .DiskReadLatency2, .DiskReadLatency3, .DiskReadLatency4, .DiskReadLatency5] { reads += c.get(m) }
@@ -1325,6 +1325,93 @@ test "a v1 torrent can be laid out over other files than its own" {
             s.recheck(t)?
             assert until(mut s, "torrent_checked")? is .Some(_)
             assert s.status(t)?.state == .Seeding
+        }
+    }
+}
+
+test "a piece is in its file once it is said to be finished, and jobs that end are counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-waits")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-waits")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = one_file(from.path(), 400)?
+        let data = body(400 * 8192, 9)
+        let (seed, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let there = seed.add(p.clone())?.torrent
+            while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+            let (s, others) = start(alone())?
+            defer others.close()
+            scope {
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer s.stop()
+                p.save_path = to.path()
+                let t = s.add(p)?.torrent
+                s.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let (found, absent) = (0u64, 0u64)
+                let end = std.sys.Clock.now() + 20_000_000_000
+                while (found < 400 || s.status(t)?.state != .Seeding) && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    for a in s.wait_alerts(1_000_000)? {
+                        if a.alert is .PieceFinished { piece, .. } {
+                            found += 1
+                            let at = piece.to_u64() * 8192
+                            if std.sys.Fs.read(to.join("temporary"))?.view_of()[at..at + 8192] != data.view_of()[at..at + 8192] { absent += 1 }
+                        }
+                    }
+                }
+                assert found == 400 && absent == 0
+                // Jobs that end are heard of.
+                assert s.counters().get(.OnDiskCounter) > 0 && seed.counters().get(.OnDiskCounter) > 0
+            }
+        }
+    }
+}
+
+test "num_blocks_hashed counts every block that was hashed, as it came or read back, in v1, v2 and hybrid torrents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .V2, .Hybrid] {
+            let from = std.r#test.TempDir.with_prefix("btorrent-hashed")?
+            defer std.r#test.TempDir.close_quiet(move from)
+            let to = std.r#test.TempDir.with_prefix("btorrent-hashed")?
+            defer std.r#test.TempDir.close_quiet(move to)
+            // Pieces of one block, so that none is hashed out of its turn and then once more.
+            let p = torrent_of(from.path(), [("t/a", 40 * 16384 - 5), ("t/b", 20000)], CreateOptions { format, piece_length: 16384 })?
+            p.have_pieces = .None
+            let (seed, lanes) = start(alone())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer seed.stop()
+                p.flags.paused = false
+                p.flags.auto_managed = false
+                let there = seed.add(p.clone())?.torrent
+                while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+                assert seed.counters().get(.NumBlocksHashed) == 42 && seed.counters().get(.NumReadBack) == 42
+                let (s, others) = start(alone())?
+                defer others.close()
+                scope {
+                    let more = fork { others.run() }
+                    defer more.join_ok()
+                    defer s.stop()
+                    p.save_path = to.path()
+                    let t = s.add(p)?.torrent
+                    s.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                    let end = std.sys.Clock.now() + 20_000_000_000
+                    while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                        let _ = seed.wait_alerts(1_000_000)?
+                        let _ = s.wait_alerts(1_000_000)?
+                    }
+                    assert s.status(t)?.state == .Seeding && s.counters().get(.NumBlocksHashed) == 42
+                }
+            }
         }
     }
 }

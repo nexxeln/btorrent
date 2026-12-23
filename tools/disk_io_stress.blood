@@ -1,0 +1,345 @@
+/// Writes, reads and hashes a torrent's files from many tasks at once, and looks for a wrong byte.
+namespace btorrent.tools.disk_io_stress_test
+
+priv const USAGE: [str; 35] = [
+    "USAGE: disk_io_stress_test <options>\n",
+    "If no options are specified, the default suite of tests are run\n",
+    "If the single argument \"smoke\" is given, a small subset of the\n",
+    "default suite is run with orders of magnitude fewer blocks (for CI)\n",
+    "\n",
+    "OPTIONS:\n",
+    "   alloc\n",
+    "      open files in pre-allocate mode\n",
+    "   even-size\n",
+    "      make test files even multiples of 1 kB\n",
+    "   random-read\n",
+    "      instead of reading blocks back in the same order they were written,\n",
+    "      read them back in random order\n",
+    "   flush\n",
+    "      issue a 'release-files' disk job every 500 jobs\n",
+    "   clear\n",
+    "      issue a 'clear_piece' disk job every 300 jobs\n",
+    "   unaligned-read\n",
+    "      read completed pieces back with requests of random offset and\n",
+    "      size (a mix of aligned, unaligned and block-spanning reads),\n",
+    "      exercising the disk back-end's spanning/partial read path\n",
+    "   -f <val>\n",
+    "      specifies the number of files to use in the test torrent\n",
+    "   -q <val>\n",
+    "      specifies the job queue size. i.e. the max number of outstanding\n",
+    "      read jobs to post to the disk I/O subsystem. write jobs depend on\n",
+    "      the disk subsystem's back pressure.\n",
+    "   -t <val>\n",
+    "      specifies the number of disk I/O threads to use\n",
+    "   -r <val>\n",
+    "      specifies the read multiplier. Each block that's written, is read this many times\n",
+    "   -p <val>\n",
+    "      specifies the file pool size. This is the number of files to keep open\n",
+    "   -d <disk-backend>\n",
+    "      Specifies which disk back-end to test. options are: default, mmap, pread, posix, disabled\n",
+]
+
+priv const PIECE: u32 = 0x8000
+priv const AREA: str = "scratch-area"
+/// How often the program says how far it is, in nanoseconds.
+priv const EVERY: u64 = 300_000_000
+
+priv struct Case {
+    files: i32 = 20, queue: i32 = 32, threads: i32 = 16, reads: i32 = 3, pool: i32 = 10
+    alloc: bool = false, even: bool = false, random: bool = false, flush: bool = false, clear: bool = false, unaligned: bool = false
+    disk: str = "default"
+}
+
+@derive(Copy)
+priv struct Part { piece: u32, start: u32, length: u32 }
+
+/// What is still to do, and what goes on now.
+priv struct Work {
+    write: Vec<Part>, read: Vec<Part>
+    /// Blocks of each piece that are not in its file yet.
+    left: Vec<u32>
+    writing: u64, reading: u64, hashing: u64, releasing: u64
+    jobs: u64, released: u64, cleared: u64
+    dice: u64, said: u64
+    wrong: Option<str>
+}
+
+/// A disk that forgets what it is given and has zeros everywhere, over one in memory.
+priv layer Nowhere: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_fd: std.os.Fd, _at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len() }
+    fn read_at(_fd: std.os.Fd, _at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        into.resize(into.len() + len, 0)
+        len
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {}
+    ..
+}
+
+/// The byte that belongs at `at` of a piece: each block repeats a word made of its number.
+priv fn byte_at(piece: u32, at: u32) -> u8 { ((piece << 8 | (at / btorrent.BLOCK & 0xff)) >> (at % 4 * 8)).to_u8() }
+
+priv fn block(p: Part) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..p.length { out.push(byte_at(p.piece, p.start + i)) }
+    out
+}
+
+/// A number below `n`.
+priv fn Work.below(mut w: Work, n: u64) -> u64 {
+    w.dice = w.dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    if n == 0 { 0 } else { (w.dice >> 33) % n }
+}
+
+priv fn layout_of(c: Case) -> btorrent.FileLayout {
+    let l = btorrent.FileLayout.new("test", PIECE)
+    let size: u64 = if c.even { 0x1000 } else { 1337 }
+    for i in 0..std.num.clamp(c.files, 0, 36) {
+        l.push(btorrent.FileEntry { path: "test/$i", size, offset: 0 })
+        size *= 2
+    }
+    l
+}
+
+/// Whether what is written can be read again.
+priv fn Case.keeps(c: Case) -> bool { c.disk != "disabled" }
+
+priv fn heading(c: Case) -> str {
+    let out = "RUNNING: -f ${c.files} -q ${c.queue} -t ${c.threads} -r ${c.reads} -p ${c.pool}"
+    for (on, name) in [(c.alloc, " alloc"), (c.even, " even-size"), (c.random, " random-read"), (c.flush, " flush"), (c.clear, " clear"), (c.unaligned, " unaligned-read")] { if on { out.push(name) } }
+    "$out -d ${c.disk}\n"
+}
+
+priv fn run_case(c: Case) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    let known: Vec<str> = ["default", "mmap", "posix", "pread", "disabled"]
+    if !known.contains(c.disk) { btorrent.tools.warn("unknown disk-io subsystem: \"${c.disk}\". Using default.\n") }
+    btorrent.tools.warn(heading(c))
+    let l = layout_of(c)
+    let end = if !c.keeps() { provide { std.sys.MemFs } { provide { Nowhere } { exercise(c, l) } } } else { exercise(c, l) }
+    match end {
+        .Ok(jobs) => {
+            btorrent.tools.warn("OK ($jobs jobs)   \n")
+            0
+        },
+        .Err(why) => {
+            btorrent.tools.warn("FAILED WITH EXCEPTION: $why\n")
+            let size = PIECE.to_u64()
+            for i in 0..l.files.len() {
+                let f = l.files[i]
+                btorrent.tools.say(" test/${btorrent.tools.right("$i", 2)} size: ${btorrent.tools.right("${f.size}", 10)} first piece: (${f.offset / size} offset: ${f.offset % size})\n")
+            }
+            btorrent.tools.say("                           last piece: (${l.total / size} offset: ${l.total % size})\nnum pieces: ${l.pieces()}\n")
+            1
+        },
+    }
+}
+
+/// Does all the work of one case, and answers how many jobs that took or what went wrong.
+priv fn exercise(c: Case, l: btorrent.FileLayout) -> Result<u64, str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } {
+    let _ = try std.sys.Fs.remove_tree(AREA)
+    if l.total == 0 { return .Ok(0) }
+    let disk = btorrent.disk.Disk.new(btorrent.Settings { aio_threads: c.threads.to_i64(), file_pool_size: c.pool.to_i64() })
+    defer btorrent.disk.Disk.close(move disk)
+    let options = btorrent.disk.Options { mode: if c.alloc { .Allocate } else { .Sparse } }
+    let s = match move (try btorrent.disk.Store.open(disk, l.clone(), AREA, move options)) { .Ok(s) => move s, .Err(e) => return .Err(e.fault.message.clone()) }
+    defer { let _ = try s.finish() }
+    if (try s.prepare(btorrent.disk.Resume {})) is .Err(e) { return .Err(e.fault.message.clone()) }
+    let seed = try { std.sys.Random.bytes(8)? } catch { _ => [1u8; 8].to_vec() }
+    let w = Work { write: [], read: [], left: [], writing: 0, reading: 0, hashing: 0, releasing: 0, jobs: 0, released: 0, cleared: 0, dice: std.bytes.load_u64_le(seed, 0), said: std.perf.now_ns(), wrong: .None }
+    for p in 0..l.pieces() {
+        let (at, n) = (0u32, 0u32)
+        while at < l.piece_size(p) {
+            w.write.push(Part { piece: p, start: at, length: std.num.min(btorrent.BLOCK, l.piece_size(p) - at) })
+            at += btorrent.BLOCK
+            n += 1
+        }
+        w.left.push(n)
+    }
+    for i in 1..w.write.len() {
+        let j = w.below(i + 1)
+        let x = w.write[i]
+        w.write[i] = w.write[j]
+        w.write[j] = x
+    }
+    let shared = std.sync.Mutex.new(move w)
+    std.tasks.parallel_for(std.num.clamp(c.threads, 1, 256).to_u64(), |_| { while step(c, s, shared) {} })
+    let w = std.sync.Mutex.into_inner(move shared)
+    if w.wrong is .Some(why) { .Err(why.clone()) } else { .Ok(w.jobs) }
+}
+
+priv enum Next { Done, Pause, Write { part: Part, clear: bool }, Read { part: Part, whole: bool }, Release }
+
+/// Does one job. False once there is nothing left, or something was wrong.
+priv fn step(c: Case, s: btorrent.disk.Store, shared: std.sync.Mutex<Work>) -> bool needs { std.sys.Fs, std.sys.Stdio, btorrent.device.Device } {
+    let line = ""
+    let next = shared.with { mut w =>
+        let now = std.perf.now_ns()
+        if now - w.said >= EVERY {
+            w.said = now
+            line = "w: ${w.write.len()} (${w.writing}) r: ${w.read.len()}(${w.reading}) h: ${w.hashing} f: ${w.releasing} c: 0          \r"
+        }
+        choose(c, s, mut w)
+    }
+    if !line.is_empty() { btorrent.tools.say(line) }
+    let wrong: Option<str> = .None
+    match next {
+        .Done => return false,
+        .Pause => { let _ = std.sync.WaitFlag.new().wait_timeout(20_000) },
+        .Release => {
+            wrong = settled(|| (try s.release()).err())
+            shared.with { mut w =>
+                w.releasing -= 1
+                w.jobs += 1
+            }
+        },
+        .Write { part, clear } => {
+            if clear { s.forget(part.piece) }
+            let data = block(part)
+            wrong = settled(|| (try s.write(part.piece, part.start, data)).err())
+            let last = shared.with { mut w =>
+                w.writing -= 1
+                w.jobs += 1
+                w.left[part.piece] -= 1
+                for i in 0..std.num.max(c.reads, 1) {
+                    if i == 0 && !c.random { w.read.push(part) } else {
+                        let at = w.below(w.read.len() + 1)
+                        let _ = try w.read.insert(at, part)
+                    }
+                }
+                if w.left[part.piece] == 0 { w.hashing += 1 }
+                w.left[part.piece] == 0
+            }
+            if last {
+                let size = s.layout().piece_size(part.piece)
+                let got = std.bytes.Bytes.new()
+                let bad = settled(|| { got.clear(); (try s.read_back(part.piece, 0, size, mut got)).err() })
+                if bad.is_none() && c.keeps() && !std.slice.eq(std.crypto.sha1(got), std.crypto.sha1(block(Part { piece: part.piece, start: 0, length: size }))) { bad = .Some("async_hash failed") }
+                if bad.is_none() { s.passed(part.piece) } else if wrong.is_none() { wrong = bad }
+                shared.with { mut w =>
+                    w.hashing -= 1
+                    w.jobs += 1
+                }
+            }
+        },
+        .Read { part, whole } => {
+            let got = std.bytes.Bytes.new()
+            wrong = settled(|| { got.clear(); if whole { (try s.read(part.piece, part.start, part.length, mut got)).err() } else { (try s.read_back(part.piece, part.start, part.length, mut got)).err() } })
+            if wrong.is_none() && c.keeps() {
+                for i in 0..part.length {
+                    if i.to_u64() < got.len() && got.view_of()[i.to_u64()] == byte_at(part.piece, part.start + i) { continue }
+                    btorrent.tools.say("buffer diverged at offset: $i\n")
+                    btorrent.tools.warn("read buffer mismatch: (${part.piece}, ${part.start})\n")
+                    wrong = .Some("read buffer mismatch!")
+                    break
+                }
+            }
+            shared.with { mut w =>
+                w.reading -= 1
+                w.jobs += 1
+            }
+        },
+    }
+    if wrong is .Some(why) { shared.with { mut w => { if w.wrong.is_none() { w.wrong = .Some(why.clone()) } } } }
+    true
+}
+
+/// What a task does next. For each block that is written, `c.reads` are read.
+priv fn choose(c: Case, s: btorrent.disk.Store, mut w: Work) -> Next {
+    if w.wrong.is_some() { return .Done }
+    if c.flush && w.jobs / 500 > w.released {
+        w.released = w.jobs / 500
+        w.releasing += 1
+        return .Release
+    }
+    let reads = !w.read.is_empty() && w.reading < std.num.max(c.queue, 1).to_u64()
+    if reads && (w.write.is_empty() || w.below(std.num.max(c.reads, 1).to_u64() + 1) > 0) {
+        let .Some(part) = (try w.read.pop()).ok() else { return .Pause }
+        w.reading += 1
+        // A piece whose hash was right can be read from any byte on.
+        let whole = s.has(part.piece)
+        if whole && c.unaligned {
+            let size = s.layout().piece_size(part.piece)
+            part.start = w.below(size.to_u64()).to_u32()
+            part.length = w.below(std.num.min(btorrent.BLOCK, size - part.start).to_u64()).to_u32() + 1
+        }
+        return .Read { part, whole }
+    }
+    if (try w.write.pop()).ok() is .Some(part) {
+        let clear = c.clear && w.jobs / 300 > w.cleared
+        if clear {
+            w.cleared = w.jobs / 300
+            w.jobs += 1
+        }
+        w.writing += 1
+        return .Write { part, clear }
+    }
+    if w.writing + w.reading + w.hashing + w.releasing > 0 || !w.read.is_empty() { .Pause } else { .Done }
+}
+
+/// Does `f` again while a job has the files to itself, and answers what went wrong.
+priv fn settled(f: || -> Option<btorrent.disk.Failure>) -> Option<str> {
+    loop {
+        let .Some(e) = f() else { return .None }
+        if !e.is_busy() { return .Some(e.fault.message.clone()) }
+        let _ = std.sync.WaitFlag.new().wait_timeout(100_000)
+    }
+}
+
+/// The cases that run when none is asked for. `smoke` has few blocks.
+priv fn suite(smoke: bool) -> Vec<Case> {
+    let all: Vec<Case> = []
+    for disk in ["mmap", "posix", "pread"] {
+        let some: Vec<Case> = if smoke { [
+            Case { files: 7, threads: 4 }, Case { files: 7, threads: 4, random: true, even: true }, Case { files: 7, threads: 4, flush: true, random: true },
+            Case { files: 7, threads: 8, pool: 1, random: true }, Case { files: 13, threads: 4, random: true, unaligned: true },
+        ] } else { [
+            Case { even: true }, Case {}, Case { random: true }, Case { random: true, even: true }, Case { flush: true, random: true, even: true },
+            Case { random: true, unaligned: true }, Case { files: 10, pool: 1, random: true }, Case { files: 10, threads: 64, pool: 9, random: true },
+        ] }
+        for c in some { all.push(Case { disk: disk.clone(), ..c.clone() }) }
+    }
+    all
+}
+
+priv fn usage() needs { std.sys.Stdio } { for line in USAGE { btorrent.tools.warn(line) } }
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    if args.len() < 2 || (args.len() == 2 && args[1] == "smoke") {
+        let code: u8 = 0
+        for c in suite(args.len() == 2) { code = code | run_case(c) }
+        return code
+    }
+    let c = Case {}
+    let valued: Vec<str> = ["-f", "-q", "-t", "-r", "-p", "-d"]
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "-h" || word == "--help" {
+            usage()
+            return 0
+        }
+        if valued.contains(word) {
+            if i == args.len() {
+                btorrent.tools.warn("missing value associated with \"$word\"\n")
+                usage()
+                return 1
+            }
+            let n = btorrent.tools.atoi(args[i])
+            match word { "-f" => { c.files = n }, "-q" => { c.queue = n }, "-t" => { c.threads = n }, "-r" => { c.reads = n }, "-p" => { c.pool = n }, _ => { c.disk = args[i].clone() } }
+            i += 1
+            continue
+        }
+        match word {
+            "alloc" => { c.alloc = true }, "even-size" => { c.even = true }, "random-read" => { c.random = true },
+            "flush" => { c.flush = true }, "clear" => { c.clear = true }, "unaligned-read" => { c.unaligned = true },
+            _ => {
+                btorrent.tools.warn("unknown option \"$word\"\n")
+                usage()
+                return 1
+            },
+        }
+    }
+    run_case(c)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, btorrent.device.System } { run(btorrent.tools.arguments()) } }

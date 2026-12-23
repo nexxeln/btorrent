@@ -24,6 +24,10 @@ priv struct Files {
     ascii: Atomic<bool>
     /// The setting `disable_hash_checks`.
     unchecked: Atomic<bool>
+    /// The setting `checking_mem_usage`, in bytes.
+    checking: Atomic<u64>
+    /// How long a read for others takes, in microseconds, blended as libtorrent blends it.
+    waits: Atomic<u64>
     /// The settings `no_atime_storage` and `disk_disable_copy_on_write`.
     keep_times: Atomic<bool>
     in_place: Atomic<bool>
@@ -78,6 +82,8 @@ pub struct Stats {
     pub bytes_read_back: u64 = 0
     pub blocks_read_back: u64 = 0
     pub read_back_time: u64 = 0
+    /// Blocks that were hashed, each time they were: those read back, and those hashed as they came.
+    pub blocks_hashed: u64 = 0
 }
 
 /// Why bytes are read or written.
@@ -85,9 +91,10 @@ pub struct Stats {
 priv enum Work { Read, Write, Hash }
 
 /// Calls, bytes and time of each kind of work, kept apart by stripe so that lanes don't share them.
-priv struct Tally { calls: Atomic<u64>, bytes: Atomic<u64>, time: Atomic<u64>, blocks: Atomic<u64> }
+/// `fresh` are blocks that were hashed as they came, without reading them.
+priv struct Tally { calls: Atomic<u64>, bytes: Atomic<u64>, time: Atomic<u64>, blocks: Atomic<u64>, fresh: Atomic<u64> }
 
-priv fn Tally.new() -> Tally { Tally { calls: Atomic.new(0), bytes: Atomic.new(0), time: Atomic.new(0), blocks: Atomic.new(0) } }
+priv fn Tally.new() -> Tally { Tally { calls: Atomic.new(0), bytes: Atomic.new(0), time: Atomic.new(0), blocks: Atomic.new(0), fresh: Atomic.new(0) } }
 
 /// Notes a call that began at `from`, a time of `std.perf.now_ns`.
 priv fn files_note(f: Files, store: u64, file: u32, work: Work, bytes: u64, from: u64) {
@@ -112,9 +119,19 @@ priv fn files_note_call(f: Files, piece: u32, size: u32, work: Work, start: u32,
     count(all[stripe * 3 + work_index(work)].blocks, end / 16384 - start.to_u64() / 16384 + short)
     if work is .Read {
         let slots: [Atomic<u64>] = f.latency
-        count(slots[stripe * SLOTS + slot_of_time(std.perf.now_ns().saturating_sub(from))], 1)
+        let took = std.perf.now_ns().saturating_sub(from)
+        count(slots[stripe * SLOTS + slot_of_time(took)], 1)
+        // Another read at the same time may be left out, as no one can tell in a blend of a hundred.
+        f.waits.store(blended(f.waits.load(.Relaxed), took / 1000), .Relaxed)
     }
 }
+
+priv fn files_note_fresh(f: Files, piece: u32, blocks: u32) {
+    let all: [Tally] = f.tallies
+    count(all[piece.to_u64() % STRIPES * 3 + work_index(.Hash)].fresh, blocks.to_u64())
+}
+
+priv fn blended(old: u64, new: u64) -> u64 { (old * 95 + new * 5) / 100 }
 
 priv fn slot_of_time(took: u64) -> u64 { std.num.min(took / SLOT, SLOTS - 1) }
 priv fn work_index(w: Work) -> u64 { match w { .Read => 0, .Write => 1, .Hash => 2 } }
@@ -130,10 +147,12 @@ pub fn Disk.new(settings: btorrent.Settings) -> Disk {
     for _ in 0..STRIPES { oldest.push(Atomic.new(std.u64.MAX)) }
     let folders: Vec<Mutex<Option<Kept>>> = []
     for _ in 0..KEPT { folders.push(Mutex.new(.None)) }
-    Disk { files: Shared.new(Files { oldest: move oldest, folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), unchecked: Atomic.new(settings.disable_hash_checks), keep_times: Atomic.new(settings.no_atime_storage), in_place: Atomic.new(settings.disk_disable_copy_on_write), drops: Atomic.new(settings.disk_io_read_mode is .NoOsCache), writes_out: Atomic.new(settings.disk_io_write_mode is .WriteThrough), tallies: move tallies, latency: move latency }) }
+    Disk { files: Shared.new(Files { oldest: move oldest, folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), unchecked: Atomic.new(settings.disable_hash_checks), checking: Atomic.new(checking_bytes(settings)), waits: Atomic.new(0), keep_times: Atomic.new(settings.no_atime_storage), in_place: Atomic.new(settings.disk_disable_copy_on_write), drops: Atomic.new(settings.disk_io_read_mode is .NoOsCache), writes_out: Atomic.new(settings.disk_io_write_mode is .WriteThrough), tallies: move tallies, latency: move latency }) }
 }
 
 priv fn pool_size(s: btorrent.Settings) -> u64 { if s.file_pool_size < 1 { 1 } else { s.file_pool_size.to_u64() } }
+
+priv fn checking_bytes(s: btorrent.Settings) -> u64 { std.num.clamp(s.checking_mem_usage, 1, 1 << 20).to_u64() * btorrent.BLOCK.to_u64() }
 
 /// Takes over changed settings. A lower `file_pool_size` closes files at once. `ascii_names` counts for
 /// the stores opened from then on.
@@ -142,6 +161,7 @@ pub fn Disk.apply(d: Disk, settings: btorrent.Settings) needs { std.sys.Fs } {
         f.limit.store(pool_size(settings), .Relaxed)
         f.ascii.store(settings.ascii_names, .Relaxed)
         f.unchecked.store(settings.disable_hash_checks, .Relaxed)
+        f.checking.store(checking_bytes(settings), .Relaxed)
         f.keep_times.store(settings.no_atime_storage, .Relaxed)
         f.in_place.store(settings.disk_disable_copy_on_write, .Relaxed)
         f.drops.store(settings.disk_io_read_mode is .NoOsCache, .Relaxed)
@@ -185,6 +205,7 @@ priv fn files_sum(f: Files) -> Stats {
         s.bytes_read_back += all[i * 3 + 2].bytes.load(.Relaxed)
         s.blocks_read_back += all[i * 3 + 2].blocks.load(.Relaxed)
         s.read_back_time += all[i * 3 + 2].time.load(.Relaxed)
+        s.blocks_hashed += all[i * 3 + 2].blocks.load(.Relaxed) + all[i * 3 + 2].fresh.load(.Relaxed)
     }
     s
 }
@@ -194,10 +215,10 @@ pub fn Disk.count(d: Disk, mut c: btorrent.Counters) {
     let s = d.stats()
     let set: Vec<(btorrent.Metric, u64)> = [
         (.FilePoolHits, s.hits), (.FilePoolMisses, s.misses), (.FilePoolThreadStall, s.waits), (.FilePoolSize, d.open_files()),
-        (.NumBlocksRead, s.blocks_read), (.NumBlocksWritten, s.blocks_written), (.NumReadBack, s.blocks_read_back),
+        (.NumBlocksRead, s.blocks_read), (.NumBlocksWritten, s.blocks_written), (.NumReadBack, s.blocks_read_back), (.NumBlocksHashed, s.blocks_hashed),
         (.NumReadOps, s.reads + s.read_backs), (.NumWriteOps, s.writes),
         (.DiskReadTime, s.read_time / 1000), (.DiskWriteTime, s.write_time / 1000), (.DiskHashTime, s.read_back_time / 1000),
-        (.DiskJobTime, (s.read_time + s.write_time + s.read_back_time) / 1000),
+        (.DiskJobTime, (s.read_time + s.write_time + s.read_back_time) / 1000), (.RequestLatency, d.files.with { f => f.waits.load(.Relaxed) }),
     ]
     for (m, n) in set { c.set(m, n.to_i64()) }
     let slots: [btorrent.Metric; 20] = [
