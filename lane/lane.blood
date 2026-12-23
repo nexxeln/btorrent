@@ -13,11 +13,16 @@ priv const LISTENERS: u64 = 1u64 << 62
 /// And from here to there, UDP ports.
 priv const PORTS: u64 = 1u64 << 61
 
-/// A torrent this lane serves.
+/// How long a lane keeps a torrent after its last peer left.
+priv const LINGER: u64 = 60_000_000_000
+
+/// A torrent this lane has peers for, or had a short while ago. Others cost a lane nothing.
 priv struct Held {
     torrent: btorrent.TorrentId
     home: std.sync.Shared<Home>
     swarm: btorrent.wire.Swarm
+    /// When it last had a peer.
+    used: u64
 }
 
 priv struct Listener { address: std.sys.SocketAddr, transport: btorrent.Transport, fd: i32 }
@@ -71,7 +76,7 @@ pub fn run(mut poller: std.sys.Poller, index: u32, lanes: u32, commands: std.syn
         while commands.try_recv() is .Ok(batch) {
             for c in batch { if !l.obey(c, mut poller, mut held, homes) { running = false } }
         }
-        l.tick(held, mut poller)
+        l.tick(mut held, mut poller)
         l.again(held, homes, mut poller)
         l.run_ports(held, homes, mut poller)
         l.report()
@@ -168,13 +173,14 @@ pub fn Lane.mark(mut l: Lane, slot: u64) {
 }
 
 /// Runs every connection's timeouts, about once a second.
-priv fn Lane.tick(mut l: Lane, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+priv fn Lane.tick(mut l: Lane, mut held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
     if l.idle || l.b.now - l.ticked < TICK { return }
     l.ticked = l.b.now
     for slot in 0..l.conns.len() {
         if !l.conns[slot].live { continue }
         let failed: Option<btorrent.Fault> = .None
         if find(held.view_linear(), l.conns[slot].torrent) is .Some(i) {
+            held[i].used = l.b.now
             let load = btorrent.wire.Load { queued: l.conns[slot].queued(), reading: l.conns[slot].may_read() }
             failed = try {
                 l.conns[slot].p.tick(held.view_linear()[i].swarm, load, l.b.now, mut l.conns[slot].out, mut l.b.desk)?
@@ -190,7 +196,8 @@ priv fn Lane.tick(mut l: Lane, held: Vec<Held>, mut poller: std.sys.Poller) need
     }
     for p in 0..l.ports.len() { l.ports[p].u.count(mut l.b.desk.counters) }
     l.b.events.push(.Counted { counters: std.mem.replace(mut l.b.desk.counters, btorrent.Counters.new()) })
-    let open = l.slots.len()
+    l.drop_unused(mut held)
+    let open = l.slots.len() + held.len_linear()
     for p in l.ports { open += p.u.len() }
     l.idle = open == 0
 }
@@ -279,14 +286,7 @@ priv fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held:
         },
         .Attach { torrent, done } => l.attach(torrent, done, mut held, homes, mut poller),
         .Shape { torrent, profile } => {
-            if find(held.view_linear(), .Some(torrent)) is .Some(i) {
-                held[i].swarm.hello = profile.hello.clone()
-                held[i].swarm.port = profile.port
-                held[i].swarm.dht_port = profile.dht_port
-                held[i].swarm.upload_only = profile.upload_only
-                held[i].swarm.super_seeding = profile.super_seeding
-                held[i].swarm.sharing = profile.sharing
-            }
+            if find(held.view_linear(), .Some(torrent)) is .Some(i) { profile.show(mut held[i].swarm) }
         },
         .Detach { torrent } => {
             for i in 0..l.conns.len() {
@@ -298,8 +298,14 @@ priv fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held:
             }
             l.b.events.push(.Detached { torrent })
         },
-        .Connect { peer, torrent, address, transport, encrypt } => l.connect(peer, torrent, address, transport, encrypt, mut poller),
-        .Accept { peer, torrent } => if l.slots.lookup(peer) is .Some(slot) { l.admit(slot, torrent, held, mut poller) },
+        .Connect { peer, torrent, address, transport, encrypt } => {
+            l.hold(torrent, mut held, homes)
+            l.connect(peer, torrent, address, transport, encrypt, mut poller)
+        },
+        .Accept { peer, torrent } => if l.slots.lookup(peer) is .Some(slot) {
+            if torrent is .Some(t) { l.hold(t, mut held, homes) }
+            l.admit(slot, torrent, held, mut poller)
+        },
         .Close { peer, fault, operation } => if l.slots.lookup(peer) is .Some(slot) { l.close(slot, fault, operation, held, mut poller) },
         .Request { peer, leases } => l.lease(peer, leases, false, held, mut poller),
         .RequestNow { peer, leases } => l.lease(peer, leases, true, held, mut poller),
@@ -397,28 +403,45 @@ priv fn Lane.lease(mut l: Lane, peer: Peer, leases: Vec<Lease>, urgent: bool, he
     l.push(slot, held, mut poller)
 }
 
+/// Takes up a torrent that gets a peer here.
+priv fn Lane.hold(l: Lane, torrent: btorrent.TorrentId, mut held: Vec<Held>, homes: Homes) {
+    if find(held.view_linear(), .Some(torrent)) is .Some(_) { return }
+    match move homes.get(torrent) {
+        .None => {},
+        .Some(home) => {
+            let swarm = home.with({ h => h.swarm(l.rules) })
+            held.push_linear(Held { torrent, home: move home, swarm: move swarm, used: l.b.now })
+        },
+    }
+}
+
+/// Lets go of torrents that have had no peer for a while.
+priv fn Lane.drop_unused(l: Lane, mut held: Vec<Held>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < held.len_linear() {
+        let h = held.view_linear()[i]
+        let keep = l.b.now - h.used < LINGER
+        for o in l.b.owed { if o.torrent == h.torrent { keep = true } }
+        if keep {
+            i += 1
+            continue
+        }
+        match move (try held.swap_remove(i)) { .Ok(x) => let_go(move x), .Err(_) => return }
+    }
+}
+
+/// Starts over with a torrent whose metadata or files changed, if it has peers here.
 priv fn Lane.attach(mut l: Lane, torrent: btorrent.TorrentId, done: btorrent.Bitfield, mut held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let .Some(i) = find(held.view_linear(), .Some(torrent)) else { return }
     match move homes.get(torrent) {
         .None => {},
         .Some(home) => {
             let swarm = home.with({ h =>
-                let t = btorrent.wire.Swarm.new(h.info, h.id, l.rules, btorrent.wire.Hello {})
+                let t = h.swarm(l.rules)
                 if h.files() is .Some(c) { t.set_layout(c.store.layout(), done.clone()) }
                 t
             })
-            let place = find(held.view_linear(), .Some(torrent))
-            let .Some(i) = place else {
-                held.push_linear(Held { torrent, home: move home, swarm: move swarm })
-                return
-            }
-            let old = held.view_linear()[i].swarm
-            swarm.hello = old.hello.clone()
-            swarm.port = old.port
-            swarm.dht_port = old.dht_port
-            swarm.upload_only = old.upload_only
-            swarm.super_seeding = old.super_seeding
-            swarm.sharing = old.sharing
-            let_go(std.mem.replace(mut held[i], Held { torrent, home: move home, swarm: move swarm }))
+            let_go(std.mem.replace(mut held[i], Held { torrent, home: move home, swarm: move swarm, used: l.b.now }))
             for slot in 0..l.conns.len() {
                 if !l.conns[slot].live || l.conns[slot].phase != .Open || l.conns[slot].torrent != .Some(torrent) { continue }
                 let failed: Option<btorrent.Fault> = try {
