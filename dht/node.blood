@@ -1,0 +1,705 @@
+/// The DHT: one node for each socket, one store, and the lookups callers start.
+///
+/// It does no IO. Give it packets and the time, send what it puts in `Output`, and read its events.
+namespace btorrent.dht
+
+/// `S` is where other nodes' data is kept. `Node.new` makes one with the usual `Store`.
+pub struct Node<S> {
+    priv core: Core
+    priv store: S
+    priv store_at: u64
+    /// Room to parse in, kept so that reading a packet allocates nothing.
+    priv table: btorrent.codec.Table
+    /// Nodes from the last run that no socket has started from yet.
+    priv state: State
+}
+
+/// Makes a node that is off until `start`. `random` has to be secret and new each time.
+pub fn Node.new(move state: State, settings: btorrent.Settings, random: [u8; 32]) -> Node<Store> {
+    let r = Random.new(random)
+    let store = Store.new(mut r)
+    Node.with_store(move state, settings, r.seed_for(), move store)
+}
+
+/// Like `Node.new` with a store of your own.
+pub fn Node.with_store<S: Storage>(move state: State, settings: btorrent.Settings, random: [u8; 32], move store: S) -> Node<S> {
+    let r = Random.new(random)
+    let options = Options.of(settings)
+    let secrets: [[u8; 32]; 2] = [new_secret(mut r), new_secret(mut r)]
+    let by_tid: std.SecureMap<u32, u32> = std.SecureMap.with_key(r.map_key())
+    Node {
+        core: Core {
+            options, filter: btorrent.policy.IpFilter.new(), random: move r, parts: [], routers: [], blocker: Blocker.new(), running: false, hooks: [],
+            quota: options.upload_rate.to_i64(), quota_at: 0, secrets, key_at: 0, refresh_at: 0,
+            lookups: [], free_lookups: [], calls: [], free_calls: [], waiting: [], next_number: 0,
+            pending: [], free_pending: [], by_tid: move by_tid, next_serial: 0,
+            slots: std.VecDeque.new(), fails: std.VecDeque.new(), ends: std.VecDeque.new(), trip: 0, spread: 0,
+            counts: [0; 35], told: [0; 35], near: [], found: [], answer: PeersAnswer.new(),
+        },
+        store: move store,
+        store_at: 0,
+        table: btorrent.codec.Table.new(),
+        state: move state,
+    }
+}
+
+pub fn Random.seed_for(mut r: Random) -> [u8; 32] { new_secret(mut r) }
+
+/// Opens our node on a socket. `external` is the address the internet sees, when it is known.
+/// `number` is the caller's name for the socket. False when that is in use.
+pub fn Node.add_socket<S: Storage>(mut n: Node<S>, number: u32, local: std.sys.SocketAddr, external: Option<std.sys.IpAddr>, now: u64, mut out: Output) -> bool {
+    if part_of(n.core, number) is .Some(_) { return false }
+    let v6 = !local.is_v4()
+    let ip = seen_from_outside(external)
+    let id = ID_ZERO
+    for x in n.state.ids { if id.is_zero() && x.0 == local.ip() { id = Id.of(x.1) } }
+    let fits = if ip is .Some(a) { !id.is_zero() && verify_id(id, a) } else { !id.is_zero() }
+    if !fits { id = n.core.random.node_id(ip) }
+    let known: Vec<(Id, Endpoint)> = []
+    for k in n.state.known {
+        let e = Endpoint.of(k.1)
+        if e.v6 == v6 { known.push((Id.of(k.0), e)) }
+    }
+    let table = Table.new(id, v6, BUCKET_SIZE, mut n.core.random)
+    for r in n.core.routers { table.add_router(r) }
+    let part = Part { open: true, socket: number, local, external: ip, v6, table: move table, refreshed_at: 0, known: move known, bootstraps: 0 }
+    let at = match n.core.parts.find_index({ p => !p.open }) {
+        .Some(i) => {
+            n.core.parts[i] = move part
+            i
+        },
+        .None => {
+            n.core.parts.push(move part)
+            n.core.parts.len() - 1
+        },
+    }
+    tell_store_ids(mut n)
+    if out.log { say(mut out, "tracker", "starting DHT on ${local.text()} with node id: $id") }
+    if n.core.running { bootstrap(mut n.core, at.to_u32(), [], true, now, mut out) }
+    true
+}
+
+priv fn seen_from_outside(ip: Option<std.sys.IpAddr>) -> Option<Ip> {
+    let .Some(a) = ip else { return .None }
+    let x = Ip.of(a)
+    if x.is_unspecified() { .None } else { .Some(x) }
+}
+
+/// Closes our node on a socket. Its lookups end where they are.
+pub fn Node.remove_socket<S: Storage>(mut n: Node<S>, number: u32, now: u64, mut out: Output) {
+    let .Some(at) = part_of(n.core, number) else { return }
+    for i in 0..n.core.pending.len() {
+        let p = n.core.pending[i]
+        if !p.live || p.part.to_u64() != at { continue }
+        n.core.pending[i].lookup = NONE
+        drop_pending(mut n.core, i.to_u32())
+        if p.what == .Direct { out.events.push(.Response { lookup: p.number, address: p.to.socket(), response: [] }) }
+    }
+    n.core.parts[at].open = false
+    for i in 0..n.core.lookups.len() {
+        if !n.core.lookups[i].live || n.core.lookups[i].part.to_u64() != at { continue }
+        let call = n.core.lookups[i].call
+        for j in 0..n.core.lookups[i].candidates.len() { n.core.lookups[i].candidates[j].request = NONE }
+        close_lookup(mut n.core, i.to_u32())
+        if call < FIRST { leave_call(mut n.core, call.to_u64(), mut out) }
+    }
+    drop_waiting(mut n.core, at.to_u32(), 0, mut out)
+    n.core.parts[at].known = []
+    n.core.parts[at].bootstraps = 0
+    tell_store_ids(mut n)
+}
+
+priv fn tell_store_ids<S: Storage>(mut n: Node<S>) {
+    let ids: Vec<Id> = []
+    for p in n.core.parts { if p.open { ids.push(p.table.id()) } }
+    n.store.set_ids(ids)
+}
+
+/// Ends mutable puts whose caller never gave a value: those of `part`, or those due at `now`.
+priv fn drop_waiting(mut c: Core, part: u32, now: u64, mut out: Output) {
+    let i: u64 = 0
+    while i < c.waiting.len() {
+        if c.waiting[i].part != part && c.waiting[i].until > now {
+            i += 1
+            continue
+        }
+        let call = c.waiting[i].number
+        let _ = c.waiting.swap_remove(i) ?? return
+        leave_call(mut c, call.to_u64(), mut out)
+    }
+}
+
+/// Starts looking for other nodes. Queries are answered before this too.
+pub fn Node.start<S: Storage>(mut n: Node<S>, now: u64, mut out: Output) {
+    if n.core.running { return }
+    n.core.running = true
+    n.core.quota_at = now
+    n.core.key_at = now + KEY_TIME
+    n.core.refresh_at = now + REFRESH_TIME
+    n.store_at = now + STORE_TIME
+    for i in 0..n.core.parts.len() {
+        if !n.core.parts[i].open { continue }
+        let nodes: Vec<Endpoint> = []
+        let v6 = n.core.parts[i].v6
+        // Nodes of the other family can still tell us about ours, but come last.
+        for own in [true, false] { for s in n.state.nodes { if s.is_v4() == (v6 != own) { nodes.push(Endpoint.of(s)) } } }
+        bootstrap(mut n.core, i.to_u32(), nodes, true, now, mut out)
+    }
+    n.state.nodes = []
+    n.state.known = []
+}
+
+/// Whether `start` was called.
+pub fn Node.is_running<S: Storage>(n: Node<S>) -> bool { n.core.running }
+
+/// Takes new settings.
+pub fn Node.set_settings<S: Storage>(mut n: Node<S>, settings: btorrent.Settings) { n.core.options = Options.of(settings) }
+
+/// Addresses not to talk to, which count while `apply_filter_to_dht` is on.
+pub fn Node.set_filter<S: Storage>(mut n: Node<S>, move filter: btorrent.policy.IpFilter) { n.core.filter = move filter }
+
+/// Queries the caller answers itself. They come as `Event.Query`; answer them with `respond`.
+pub fn Node.set_hooks<S: Storage>(mut n: Node<S>, move queries: Vec<str>) { n.core.hooks = move queries }
+
+/// The address the internet sees a socket at. Our id follows it, as BEP 42 asks.
+pub fn Node.set_external<S: Storage>(mut n: Node<S>, socket: u32, ip: std.sys.IpAddr, now: u64, mut out: Output) {
+    let .Some(at) = part_of(n.core, socket) else { return }
+    let .Some(x) = seen_from_outside(.Some(ip)) else { return }
+    n.core.parts[at].external = .Some(x)
+    if verify_id(n.core.parts[at].table.id(), x) { return }
+    if out.log { say(mut out, "node", "updating node ID (because external IP address changed)") }
+    let id = n.core.random.node_id(.Some(x))
+    n.core.parts[at].table.set_id(id, n.core.options, n.core.filter, now, mut out)
+    tell_store_ids(mut n)
+}
+
+/// Adds a well known node, such as `dht.libtorrent.org`, to start from when we know no others.
+pub fn Node.add_router<S: Storage>(mut n: Node<S>, address: std.sys.SocketAddr, now: u64, mut out: Output) {
+    let e = Endpoint.of(address)
+    if n.core.routers.contains(e) { return }
+    n.core.routers.push(e)
+    if out.log { say(mut out, "node", "adding router node: ${address.text()}") }
+    for i in 0..n.core.parts.len() {
+        if !n.core.parts[i].open { continue }
+        n.core.parts[i].table.add_router(e)
+        if !n.core.running { continue }
+        // Its name took longer to look up than the rest of the start, so go again if that found nobody.
+        if n.core.parts[i].bootstraps == 0 && n.core.parts[i].table.size().0 == 0 { bootstrap(mut n.core, i.to_u32(), [], false, now, mut out) }
+    }
+}
+
+/// Says hello to a node, which puts it in the table if it answers.
+pub fn Node.add_node<S: Storage>(mut n: Node<S>, address: std.sys.SocketAddr, now: u64, mut out: Output) {
+    for i in 0..n.core.parts.len() { if n.core.parts[i].open { greet(mut n.core, i.to_u32(), Endpoint.of(address), now, mut out) } }
+}
+
+/// Networks that never had public hosts. Messages from them are forged.
+priv const DARK: [u8; 17] = [3, 6, 7, 9, 11, 19, 21, 22, 25, 26, 28, 29, 30, 33, 34, 48, 56]
+
+priv fn is_dark(first: u8) -> bool {
+    for d in DARK { if d == first { return true } }
+    false
+}
+
+/// Takes a datagram that came in on `socket`. False when it is not for the DHT, so that something else
+/// on the socket can have it.
+pub fn Node.packet<S: Storage>(mut n: Node<S>, socket: u32, from: std.sys.SocketAddr, data: [u8], now: u64, mut out: Output) -> bool {
+    if data.len() <= 20 || data[0] != 'd' || data[data.len() - 1] != 'e' { return false }
+    let e = Endpoint.of(from)
+    let ip = e.ip()
+    count(mut n.core, .DhtMessagesIn)
+    n.core.counts[btorrent.Metric.DhtBytesIn.index() - FIRST_METRIC] += data.len().to_i64()
+    n.core.counts[OVERHEAD_IN] += if e.v6 { 48 } else { 28 }
+    let dark = n.core.options.ignore_dark && !e.v6 && is_dark((ip.lo >> 24).to_u8())
+    if dark || filtered(n.core, ip) {
+        count(mut n.core, .DhtMessagesInDropped)
+        return true
+    }
+    let hit = false
+    if !n.core.blocker.allows(ip, now, n.core.options.block_rate, n.core.options.block_seconds, mut hit) {
+        count(mut n.core, .DhtMessagesInDropped)
+        if hit && out.log { say(mut out, "tracker", "BANNING PEER [ ip: ${ip.text()} ]") }
+        return true
+    }
+    if out.datagrams { out.events.push(.Datagram { incoming: true, address: from, bytes: data.to_vec() }) }
+    let table = btorrent.codec.Table.new()
+    std.mem.swap(mut table, mut n.table)
+    let read = match read_message(data, mut table) {
+        .Some(m) => {
+            take_message(mut n.core, mut n.store, socket, e, m, data, now, mut out)
+            true
+        },
+        .None => {
+            count(mut n.core, .DhtMessagesInDropped)
+            false
+        },
+    }
+    std.mem.swap(mut table, mut n.table)
+    read
+}
+
+priv fn read_message(data: [u8], mut table: btorrent.codec.Table) -> Option<btorrent.codec.Node> from { data, table } {
+    let m = btorrent.codec.Node.parse_with(data, MESSAGE_LIMITS, mut table) ?? return .None
+    if m.kind() == .Some(.Dict) { .Some(m) } else { .None }
+}
+
+priv fn take_message<S: Storage>(mut c: Core, mut store: S, socket: u32, from: Endpoint, m: btorrent.codec.Node, data: [u8], now: u64, mut out: Output) {
+    // Broken messages get no answer, or we could be used to flood someone.
+    let .Some(y) = m.get_text("y") else { return }
+    let .Some(at) = part_of(c, socket) else { return }
+    if m.get_text("ip") is .Some(t) {
+        if t.len() >= 4 { out.events.push(.ExternalAddress { socket, address: Ip.at(t, 0, t.len() >= 16).address(), source: from.ip().address() }) }
+    }
+    if std.slice.eq(y, b"q") {
+        if c.options.read_only { return }
+        if !has_quota(mut c, now) {
+            count(mut c, .DhtMessagesInDropped)
+            return
+        }
+        if c.hooks.len() > 0 && m.get_text("q") is .Some(q) {
+            if hooked(c.hooks, q) {
+                out.events.push(.Query { socket, address: from.socket(), message: data.to_vec() })
+                return
+            }
+        }
+        answer(mut c, mut store, at, from, m, now, mut out)
+    } else if std.slice.eq(y, b"r") {
+        take_answer(mut c, from, m, data, false, now, mut out)
+    } else if std.slice.eq(y, b"e") {
+        if out.log { say(mut out, "node", "INCOMING ERROR: ${refusal_text(m)}") }
+        take_answer(mut c, from, m, data, true, now, mut out)
+    }
+}
+
+priv fn hooked(hooks: [str], query: [u8]) -> bool {
+    for h in hooks {
+        let name: [u8] = h
+        if std.slice.eq(name, query) { return true }
+    }
+    false
+}
+
+priv fn refusal_text(m: btorrent.codec.Node) -> str {
+    let .Some(list) = m.get_list("e") else { return "(malformed)" }
+    let .Some(code) = list.list(0) else { return "(malformed)" }
+    let .Some(why) = list.list(1) else { return "(malformed)" }
+    let .Some(number) = code.int() else { return "(malformed)" }
+    let .Some(words) = why.text() else { return "(malformed)" }
+    "($number) ${std.text.from_utf8_lossy(words)}"
+}
+
+/// Takes an answer or an error to a request of ours.
+priv fn take_answer(mut c: Core, from: Endpoint, m: btorrent.codec.Node, data: [u8], refused: bool, now: u64, mut out: Output) {
+    let .Some(t) = m.get_text("t") else { return }
+    if t.len() != 2 { return }
+    let .Some(slot) = c.by_tid.get_cloned(std.bytes.load_u16_be(t, 0).to_u32()) else {
+        if out.log { say(mut out, "rpc_manager", "reply with unknown transaction id from ${from.text()}") }
+        return
+    }
+    let p = c.pending[slot.to_u64()]
+    if p.to != from { return }
+    let r = m.get_dict("r")
+    let id: Option<Id> = if r is .Some(d) { reply_id(d) } else { .None }
+    let fine = !refused && (if id is .Some(x) { !c.options.enforce_ids || verify_id(x, from.ip()) } else { false })
+    drop_pending(mut c, slot)
+    if !fine {
+        give_up(mut c, slot, p, now, mut out)
+        return
+    }
+    let .Some(d) = r else { return }
+    let .Some(x) = id else { return }
+    let trip = now - std.num.min(p.sent, now)
+    learn_trip(mut c, trip)
+    if out.log { say(mut out, "rpc_manager", "round trip time(ms): ${trip / 1_000_000} from ${from.text()}") }
+    match p.what {
+        .Lookup => { if p.lookup != NONE { candidate_answered(mut c, p.lookup, slot, from, d, x, now, mut out) } },
+        .Refresh => take_nodes(mut c, p.part, NONE, d, now, mut out),
+        .Announce => {},
+        .Direct => { out.events.push(.Response { lookup: p.number, address: from.socket(), response: data.to_vec() }) },
+        .Sample => {
+            if !take_samples(c, p, from, d, x, mut out) {
+                give_up(mut c, slot, p, now, mut out)
+                return
+            }
+        },
+    }
+    // It answered a question only it got, so its address is real.
+    let _ = c.parts[p.part.to_u64()].table.seen(x, from, std.num.min(trip / 1_000_000, 0xfffe).to_u16(), c.options, c.filter, now, mut out)
+}
+
+/// Reads an answer to `sample_infohashes`, BEP 51.
+priv fn take_samples(c: Core, p: Pending, from: Endpoint, r: btorrent.codec.Node, id: Id, mut out: Output) -> bool {
+    let interval = r.get_int("interval") ?? -1
+    let total = r.get_int("num") ?? -1
+    let .Some(samples) = r.get_text("samples") else { return false }
+    if interval < 0 || interval > 21600 || total < 0 || total > std.i32.MAX.to_i64() || samples.len() % 20 != 0 { return false }
+    let v6 = c.parts[p.part.to_u64()].v6
+    let nodes: Vec<(btorrent.Sha1Hash, std.sys.SocketAddr)> = []
+    if r.get_text(nodes_key(v6)) is .Some(t) {
+        let size = node_size(v6)
+        for i in 0..t.len() / size { nodes.push((Id.at(t, i * size).hash(), Endpoint.at(t, i * size + 20, v6).socket())) }
+    }
+    let hashes: Vec<btorrent.Sha1Hash> = []
+    for i in 0..samples.len() / 20 { hashes.push(Id.at(samples, i * 20).hash()) }
+    out.events.push(.Samples { lookup: p.number, node: id.hash(), address: from.socket(), interval: interval.to_u64() * SECOND, total: total.to_u32(), samples: move hashes, nodes: move nodes })
+    true
+}
+
+/// A request will get no answer. Its slot is free already.
+priv fn give_up(mut c: Core, slot: u32, p: Pending, now: u64, mut out: Output) {
+    if p.what == .Direct { out.events.push(.Response { lookup: p.number, address: p.to.socket(), response: [] }) }
+    if p.what == .Lookup {
+        if p.lookup == NONE { return }
+        blame(mut c, p, mut out)
+        candidate_failed(mut c, p.lookup, slot, now, mut out)
+        return
+    }
+    blame(mut c, p, mut out)
+}
+
+/// Tells the table that a node did not answer.
+priv fn blame(mut c: Core, p: Pending, mut out: Output) { c.parts[p.part.to_u64()].table.failed(p.id, p.to, c.options, mut out) }
+
+/// The socket could not reach `address`, so do not wait for it any longer.
+pub fn Node.unreachable<S: Storage>(mut n: Node<S>, address: std.sys.SocketAddr, now: u64, mut out: Output) {
+    let to = Endpoint.of(address)
+    let .Some(i) = n.core.pending.find_index({ p => p.live && p.to == to }) else { return }
+    let p = n.core.pending[i]
+    drop_pending(mut n.core, i.to_u32())
+    give_up(mut n.core, i.to_u32(), p, now, mut out)
+}
+
+/// Does what is due by `now`.
+pub fn Node.tick<S: Storage>(mut n: Node<S>, now: u64, mut out: Output) {
+    while next_due(mut n.core.ends, now) is .Some(d) {
+        if !stands(n.core, d) { continue }
+        let p = n.core.pending[d.slot.to_u64()]
+        if out.log { say(mut out, "rpc_manager", "timing out transaction id: ${p.tid} from: ${p.to.text()}") }
+        drop_pending(mut n.core, d.slot)
+        give_up(mut n.core, d.slot, p, now, mut out)
+    }
+    while next_due(mut n.core.fails, now) is .Some(d) {
+        if !stands(n.core, d) { continue }
+        let p = n.core.pending[d.slot.to_u64()]
+        if p.what != .Lookup || p.lookup != NONE { blame(mut n.core, p, mut out) }
+    }
+    while next_due(mut n.core.slots, now) is .Some(d) {
+        if !stands(n.core, d) { continue }
+        let p = n.core.pending[d.slot.to_u64()]
+        if p.lookup != NONE { candidate_slow(mut n.core, p.lookup, d.slot, now, mut out) }
+    }
+    drop_waiting(mut n.core, NONE, now, mut out)
+    if !n.core.running { return }
+    if now >= n.core.key_at {
+        n.core.key_at = now + KEY_TIME
+        n.core.secrets[1] = n.core.secrets[0]
+        n.core.secrets[0] = new_secret(mut n.core.random)
+    }
+    if now >= n.core.refresh_at {
+        n.core.refresh_at = now + REFRESH_TIME
+        for i in 0..n.core.parts.len() { if n.core.parts[i].open { refresh_part(mut n.core, i.to_u32(), now, mut out) } }
+    }
+    if now >= n.store_at {
+        n.store_at = now + STORE_TIME
+        n.store.tick(n.core.options, now)
+    }
+}
+
+/// Keeps a table fresh: looks for neighbours while it is small, and otherwise asks the node we have
+/// not heard from the longest.
+priv fn refresh_part(mut c: Core, part: u32, now: u64, mut out: Output) {
+    let at = part.to_u64()
+    if c.parts[at].refreshed_at + SELF_REFRESH_TIME < now && c.parts[at].table.depth() < 4 {
+        bootstrap(mut c, part, [], false, now, mut out)
+        return
+    }
+    let .Some(e) = c.parts[at].table.next_refresh(c.options, now) else { return }
+    let bucket = 159 - distance_exp(c.parts[at].table.id(), e.id).to_u64()
+    refresh(mut c, part, e.endpoint, e.id, bucket, now, mut out)
+}
+
+/// When `tick` has something to do, or `None` while nothing runs.
+pub fn Node.next_deadline<S: Storage>(mut n: Node<S>) -> Option<u64> {
+    let at = std.num.min(front_time(mut n.core, 0), std.num.min(front_time(mut n.core, 1), front_time(mut n.core, 2)))
+    for w in n.core.waiting { at = std.num.min(at, w.until) }
+    if n.core.running { at = std.num.min(at, std.num.min(n.core.key_at, std.num.min(n.core.refresh_at, n.store_at))) }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+/// Starts a call's lookup on each of our nodes. Without any the call is over at once.
+priv fn launch(mut c: Core, call: u32, kind: Kind, now: u64, mut out: Output) -> u32 {
+    let s = call.to_u64()
+    let number = c.calls[s].number
+    let target = c.calls[s].target
+    // Holds the call open until every lookup has begun.
+    c.calls[s].active += 1
+    for i in 0..c.parts.len() {
+        if !c.parts[i].open { continue }
+        let slot = new_lookup(mut c, kind, i.to_u32(), call, target)
+        begin(mut c, slot, now, mut out)
+    }
+    leave_call(mut c, s, mut out)
+    number
+}
+
+/// How to announce a torrent.
+@derive(Copy, Eq, Default)
+pub struct AnnounceOptions {
+    /// We have all of it, so other seeds are of no use to us.
+    pub seed: bool = false
+    /// Tell nodes to use the port our packets come from, for when a router changes it.
+    pub implied_port: bool = false
+}
+
+/// Looks for a torrent's peers. They come as `Event.Peers` until `Event.PeersDone`. Answers the
+/// number those events carry.
+pub fn Node.get_peers<S: Storage>(mut n: Node<S>, hash: btorrent.Sha1Hash, now: u64, mut out: Output) -> u32 { find_peers(mut n.core, Id.of(hash), .None, now, mut out) }
+
+/// Like `get_peers`, and tells the closest nodes that we have the torrent on `port`.
+pub fn Node.announce<S: Storage>(mut n: Node<S>, hash: btorrent.Sha1Hash, port: u16, options: AnnounceOptions, now: u64, mut out: Output) -> u32 {
+    if out.log { say(mut out, "node", "announcing [ ih: ${hash.hex()} p: $port ]") }
+    find_peers(mut n.core, Id.of(hash), .Some(Announcing { port, seed: options.seed, implied: options.implied_port }), now, mut out)
+}
+
+priv fn find_peers(mut c: Core, target: Id, announce: Option<Announcing>, now: u64, mut out: Output) -> u32 {
+    let call = new_call(mut c, .Peers, target)
+    c.calls[call.to_u64()].announce = announce
+    if announce is .Some(a) { c.calls[call.to_u64()].no_seeds = a.seed }
+    launch(mut c, call, if c.options.private { .Hidden } else { .Peers }, now, mut out)
+}
+
+/// Fetches an immutable value by its hash. It comes as `Event.ImmutableItem`.
+pub fn Node.get_item<S: Storage>(mut n: Node<S>, target: btorrent.Sha1Hash, now: u64, mut out: Output) -> u32 {
+    let call = new_call(mut n.core, .Immutable, Id.of(target))
+    launch(mut n.core, call, .Item, now, mut out)
+}
+
+/// Fetches the newest value a key signed. Versions come as `Event.MutableItem`, newer ones later.
+pub fn Node.get_signed<S: Storage>(mut n: Node<S>, key: [u8; 32], salt: [u8], now: u64, mut out: Output) -> u32 {
+    let call = new_call(mut n.core, .Mutable, key_target(key, salt))
+    n.core.calls[call.to_u64()].key = key
+    n.core.calls[call.to_u64()].salt = salt.to_vec()
+    launch(mut n.core, call, .Item, now, mut out)
+}
+
+/// Stores a bencoded value of at most 1000 bytes under its hash. `Event.Put` tells how that went.
+/// `None` when the value is too long or not bencoding.
+pub fn Node.put_item<S: Storage>(mut n: Node<S>, value: [u8], now: u64, mut out: Output) -> Option<u32> {
+    if !storable(value) { return .None }
+    let call = new_call(mut n.core, .PutImmutable, value_target(value))
+    n.core.calls[call.to_u64()].version = .Some(Version { value: value.to_vec(), sequence: 0, signature: [0; 64] })
+    .Some(launch(mut n.core, call, .Item, now, mut out))
+}
+
+/// Starts storing a value under a key. First it looks for the newest version. Each socket then posts
+/// `Event.ItemWanted` with what it found, to be answered with `write_item`.
+pub fn Node.put_signed<S: Storage>(mut n: Node<S>, key: [u8; 32], salt: [u8], now: u64, mut out: Output) -> Option<u32> {
+    if salt.len() > MAX_SALT { return .None }
+    let call = new_call(mut n.core, .PutMutable, key_target(key, salt))
+    n.core.calls[call.to_u64()].key = key
+    n.core.calls[call.to_u64()].salt = salt.to_vec()
+    .Some(launch(mut n.core, call, .Item, now, mut out))
+}
+
+/// Whether other nodes would take a value.
+priv fn storable(value: [u8]) -> bool {
+    if value.len() > MAX_VALUE { return false }
+    let (doc, stop) = btorrent.codec.Node.parse_partly(value, MESSAGE_LIMITS)
+    stop is .None && doc.raw().len() == value.len() && doc.flaw() is .None
+}
+
+/// Gives the version to store after `Event.ItemWanted`. `sign_item` makes the signature. False when
+/// nothing waits for it, or the value or signature is no good.
+pub fn Node.write_item<S: Storage>(mut n: Node<S>, lookup: u32, socket: u32, value: [u8], sequence: i64, signature: [u8; 64], now: u64, mut out: Output) -> bool {
+    let .Some(part) = part_of(n.core, socket) else { return false }
+    let .Some(call) = n.core.calls.find_index({ x => x.live && x.number == lookup }) else { return false }
+    if !storable(value) || sequence < 0 { return false }
+    if !verify_item(n.core.calls[call].key, signature, value, n.core.calls[call].salt, sequence) { return false }
+    let .Some(i) = n.core.waiting.find_index({ w => w.number.to_u64() == call && w.part.to_u64() == part }) else { return false }
+    let Waiting { targets, .. } = n.core.waiting.swap_remove(i) ?? return false
+    let v = Version { value: value.to_vec(), sequence, signature }
+    n.core.calls[call].version = .Some(v.clone())
+    put_to(mut n.core, part.to_u32(), call.to_u32(), targets, .Some(move v), now, mut out)
+    leave_call(mut n.core, call, mut out)
+    true
+}
+
+/// Asks one node which torrents it knows, BEP 51. `Event.Samples` has the answer. `None` when no
+/// socket can reach it.
+pub fn Node.sample<S: Storage>(mut n: Node<S>, address: std.sys.SocketAddr, target: btorrent.Sha1Hash, now: u64, mut out: Output) -> Option<u32> {
+    let to = Endpoint.of(address)
+    let .Some(at) = part_for(n.core, to.v6) else { return .None }
+    let number = next_number(mut n.core)
+    let start = open_query(mut out)
+    put_our_id(n.core, at, mut out)
+    put_hash(mut out, "6:target", Id.of(target))
+    count(mut n.core, .DhtSampleInfohashesOut)
+    let _ = close_query(mut n.core, start, "sample_infohashes", single(.Sample, at.to_u32(), ID_ZERO, to, number, now), now, mut out) ?? return .None
+    .Some(number)
+}
+
+/// Sends a query of your own to one node. `message` is a bencoded dictionary with `q` and `a`; our id,
+/// the transaction and the version are filled in. `Event.Response` has the answer.
+pub fn Node.request<S: Storage>(mut n: Node<S>, address: std.sys.SocketAddr, message: [u8], now: u64, mut out: Output) -> Option<u32> {
+    let to = Endpoint.of(address)
+    let .Some(at) = part_for(n.core, to.v6) else { return .None }
+    let (doc, stop) = btorrent.codec.Node.parse_partly(message, MESSAGE_LIMITS)
+    if stop is .Some(_) || doc.kind() != .Some(.Dict) { return .None }
+    let args: Vec<(Vec<u8>, Vec<u8>)> = []
+    if doc.get_dict("a") is .Some(a) { copy_pairs(a, [b"id"], mut args) }
+    let id = std.bytes.Bytes.new()
+    put_id(mut id, n.core.parts[at].table.id())
+    args.push((b"id".to_vec(), id.view_of().to_vec()))
+    let tid = fresh_tid(mut n.core)
+    let top: Vec<(Vec<u8>, Vec<u8>)> = []
+    copy_pairs(doc.root(), [b"a", b"t", b"v", b"y"], mut top)
+    top.push((b"a".to_vec(), dictionary(mut args)))
+    top.push((b"t".to_vec(), ['2', ':', (tid >> 8).to_u8(), (tid & 0xff).to_u8()]))
+    if n.core.options.read_only && doc.get("ro") is .None { top.push((b"ro".to_vec(), b"i1e".to_vec())) }
+    let start = out.bytes.len()
+    let whole = dictionary(mut top)
+    out.bytes.push_bytes(whole[0..whole.len() - 1])
+    if !send(mut n.core, at, to, start, "q", mut out) { return .None }
+    let number = next_number(mut n.core)
+    let _ = keep(mut n.core, single(.Direct, at.to_u32(), ID_ZERO, to, number, now), tid, now)
+    .Some(number)
+}
+
+/// Copies the entries of a dictionary, leaving out some.
+priv fn copy_pairs(d: btorrent.codec.Node, without: [[u8]], mut out: Vec<(Vec<u8>, Vec<u8>)>) {
+    let p = d.first_pair()
+    while p is .Some(x) {
+        if !without.any({ w => std.slice.eq(w, x.name()) }) { out.push((x.name().to_vec(), x.value.raw().to_vec())) }
+        p = x.after()
+    }
+}
+
+/// Writes a dictionary with its keys in order.
+priv fn dictionary(mut pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    pairs.sort_by { a, b => std.slice.cmp(a.0, b.0) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('d')
+    for p in pairs {
+        put_text(mut b, p.0)
+        b.push_bytes(p.1)
+    }
+    b.push_byte('e')
+    b.into_vec()
+}
+
+/// Answers an `Event.Query`. `message` is the whole answer, bencoded.
+pub fn Node.respond<S: Storage>(mut n: Node<S>, socket: u32, address: std.sys.SocketAddr, message: [u8], mut out: Output) -> bool {
+    if part_of(n.core, socket) is .None || message.len() == 0 { return false }
+    let start = out.bytes.len()
+    out.bytes.push_bytes(message)
+    out.packets.push(Packet { socket, to: address, start: start.to_u32(), length: message.len().to_u32() })
+    n.core.quota -= message.len().to_i64()
+    count(mut n.core, .DhtMessagesOut)
+    n.core.counts[btorrent.Metric.DhtBytesOut.index() - FIRST_METRIC] += message.len().to_i64()
+    n.core.counts[OVERHEAD_OUT] += if address.is_v4() { 28 } else { 48 }
+    true
+}
+
+/// What to save for the next run.
+pub fn Node.state<S: Storage>(n: Node<S>) -> State {
+    let s = State.empty()
+    for p in n.core.parts {
+        if !p.open { continue }
+        s.ids.push((p.local.ip(), p.table.id().hash()))
+        for b in p.table.buckets() {
+            for e in b.live {
+                s.nodes.push(e.endpoint.socket())
+                s.known.push((e.id.hash(), e.endpoint.socket()))
+            }
+        }
+        for b in p.table.buckets() { for e in b.spare { s.nodes.push(e.endpoint.socket()) } }
+    }
+    s
+}
+
+/// How one of our nodes is doing.
+pub struct Status {
+    pub socket: u32
+    pub local: std.sys.SocketAddr
+    pub id: btorrent.Sha1Hash
+    pub nodes: u64
+    pub spare: u64
+    /// A guess at the size of the whole network.
+    pub global: u64
+    pub lookups: Vec<btorrent.DhtLookup>
+    pub buckets: Vec<btorrent.DhtBucket>
+}
+
+pub fn Node.status<S: Storage>(n: Node<S>, now: u64) -> Vec<Status> {
+    let out: Vec<Status> = []
+    for i in 0..n.core.parts.len() {
+        if !n.core.parts[i].open { continue }
+        let (live, spare, _) = n.core.parts[i].table.size()
+        let buckets: Vec<btorrent.DhtBucket> = []
+        for b in n.core.parts[i].table.buckets() {
+            let last: u64 = 0
+            for e in b.live { last = std.num.max(last, e.last_queried) }
+            buckets.push(btorrent.DhtBucket { nodes: b.live.len().to_u32(), replacements: b.spare.len().to_u32(), last_active: last })
+        }
+        let lookups: Vec<btorrent.DhtLookup> = []
+        for l in n.core.lookups { if l.live && l.part.to_u64() == i { lookups.push(describe(n.core, l, now)) } }
+        out.push(Status { socket: n.core.parts[i].socket, local: n.core.parts[i].local, id: n.core.parts[i].table.id().hash(), nodes: live, spare, global: n.core.parts[i].table.global_nodes(), lookups: move lookups, buckets: move buckets })
+    }
+    out
+}
+
+priv fn describe(c: Core, l: Lookup, now: u64) -> btorrent.DhtLookup {
+    let left: u32 = 0
+    let late: u32 = 0
+    let last: u64 = 0
+    for k in l.candidates {
+        if k.flags & QUERIED == 0 { left += 1 }
+        if k.flags & SLOW != 0 { late += 1 }
+        if k.request != NONE { last = std.num.max(last, c.pending[k.request.to_u64()].sent) }
+    }
+    btorrent.DhtLookup { kind: kind_name(l.kind).clone(), target: l.target.hash(), outstanding: l.in_flight, timeouts: l.timeouts, responses: l.responses, branch_factor: l.branch, nodes_left: left, last_sent: last, first_timeout: late }
+}
+
+/// The nodes in the table of the one of ours whose id this is.
+pub fn Node.live_nodes<S: Storage>(n: Node<S>, id: btorrent.Sha1Hash) -> Vec<(btorrent.Sha1Hash, std.sys.SocketAddr)> {
+    let out: Vec<(btorrent.Sha1Hash, std.sys.SocketAddr)> = []
+    for p in n.core.parts {
+        if !p.open || p.table.id() != Id.of(id) { continue }
+        for b in p.table.buckets() { for e in b.live { out.push((e.id.hash(), e.endpoint.socket())) } }
+        break
+    }
+    out
+}
+
+/// What is in the store.
+pub fn Node.stored<S: Storage>(n: Node<S>) -> StoreCounts { n.store.counts() }
+
+/// Adds what changed since the last call to the session's counters.
+pub fn Node.count<S: Storage>(mut n: Node<S>, mut into: btorrent.Counters) {
+    let live: u64 = 0
+    let spare: u64 = 0
+    for p in n.core.parts {
+        if !p.open { continue }
+        let (a, b, _) = p.table.size()
+        live += a
+        spare += b
+    }
+    let s = n.store.counts()
+    let gauges = [live, spare, s.torrents, s.peers, s.immutable, s.mutable, n.core.pending.len() - n.core.free_pending.len()]
+    for i in 0u64..7 { n.core.counts[i] = gauges[i].to_i64() }
+    for i in 0u64..35 {
+        let change = n.core.counts[i] - n.core.told[i]
+        n.core.told[i] = n.core.counts[i]
+        if change == 0 { continue }
+        if i == OVERHEAD_IN { into.add(.RecvIpOverheadBytes, change) } else if i == OVERHEAD_OUT { into.add(.SentIpOverheadBytes, change) } else { into.add(METRICS[i], change) }
+    }
+}
+
+/// The DHT's metrics in the order of `Metric`.
+priv const METRICS: [btorrent.Metric; 33] = [
+    .DhtNodes, .DhtNodeCache, .DhtTorrents, .DhtPeers, .DhtImmutableData, .DhtMutableData, .DhtAllocatedObservers,
+    .DhtMessagesIn, .DhtMessagesOut, .DhtMessagesInDropped, .DhtMessagesOutDropped, .DhtBytesIn, .DhtBytesOut,
+    .DhtPingIn, .DhtPingOut, .DhtFindNodeIn, .DhtFindNodeOut, .DhtGetPeersIn, .DhtGetPeersOut, .DhtAnnouncePeerIn, .DhtAnnouncePeerOut,
+    .DhtGetIn, .DhtGetOut, .DhtPutIn, .DhtPutOut, .DhtSampleInfohashesIn, .DhtSampleInfohashesOut,
+    .DhtInvalidAnnounce, .DhtInvalidGetPeers, .DhtInvalidFindNode, .DhtInvalidPut, .DhtInvalidGet, .DhtInvalidSampleInfohashes,
+]
