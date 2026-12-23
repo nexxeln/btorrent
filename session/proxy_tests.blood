@@ -752,3 +752,96 @@ test "a proxy is reached only by the interfaces that connections may leave by" {
         }
     }
 }
+
+/// A connection that a tracker or a peer got, and whether the proxy made it.
+priv struct Visit { raw: i32, hidden: bool, web: bool, got: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// The names we give ourselves in an announce or a handshake, once it is all here.
+priv fn Visit.names(c: Visit) -> Vec<str> {
+    if !c.web { return if c.got.len() < 68 { [] } else { ["peer ${std.enc.hex_str(c.got.view_range(48, 68))}"] } }
+    let text = std.text.from_utf8_lossy(c.got)
+    if !text.contains("\r\n\r\n") { return [] }
+    let out: Vec<str> = []
+    for part in text.split(" ")[1].split("&") { if part.starts_with("peer_id=") || part.starts_with("key=") || part.starts_with("trackerid=") { out.push(part.clone()) } }
+    out
+}
+
+/// What a tracker and a peer learn of us before and after the proxy is switched on, or off.
+priv fn names_told(switch_on: bool) -> (Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let gate = proxy_door()?
+    defer std.sys.Net.close_quiet(move gate)
+    let web = door()?
+    defer std.sys.Net.close_quiet(move web)
+    let peer = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(peer, true)?
+    let port = std.sys.Net.local_port(peer)?
+    let plain = quiet().settings
+    plain.enable_outgoing_utp = false
+    plain.out_enc_policy = .Disabled
+    let hidden = plain.clone()
+    hidden.proxy_type = .Socks5
+    hidden.proxy_hostname = "127.0.0.2"
+    hidden.proxy_port = std.sys.Net.local_port(gate)?.to_i64()
+    let over = std.sync.Atomic.new(false)
+    let hang_up = std.sync.Atomic.new(false)
+    let told: (Vec<str>, Vec<str>) = ([], [])
+    let (s, lanes) = start(Config { settings: if switch_on { plain.clone() } else { hidden.clone() }, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let proxy = fork { serve_proxy(gate, .Socks5, false, hang_up, over) }
+        let went: Result<(), Error> = try {
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", trackers: [Tracker { url: "http://127.0.0.1:${std.sys.Net.local_port(web) catch { _ => 0 }}/announce" }] })?.torrent
+            let callers: Vec<Visit> = []
+            for later in [false, true] {
+                if later { s.apply(if switch_on { hidden.clone() } else { plain.clone() })? }
+                // Another address, because the first peer hung up and has to wait.
+                s.connect_peer(t, .V4 { ip: std.sys.Ipv4Addr { addr: if later { 0x7f000005 } else { 0x7f000004 } }, port })?
+                let end = std.sys.Clock.now() + 10_000_000_000
+                // Both a peer id for the peer and what the tracker hears.
+                while std.sys.Clock.now() < end && (if later == switch_on { told.1.len() } else { told.0.len() }) < 3 {
+                    let _ = s.wait_alerts(2_000_000)?
+                    for is_web in [true, false] {
+                        while (try { if is_web { std.sys.Net.accept_nonblocking(web)? } else { std.sys.Net.accept_nonblocking(peer)? } }) is .Ok(fd) {
+                            let _ = try std.sys.Net.set_nonblocking(fd, true)
+                            let from = (try btorrent.device.Device.remote(fd)).ok() ?? std.sys.SocketAddr.unspecified(0)
+                            callers.push(Visit { hidden: from.ip() == PROXY_SIDE.ip(), web: is_web, raw: std.os.into_raw(move fd) })
+                        }
+                    }
+                    for c in mut callers {
+                        if c.raw < 0 { continue }
+                        let open = pull(c.raw, mut c.got)
+                        let names = c.names()
+                        if names.is_empty() && open { continue }
+                        for n in names { if c.hidden { if !told.1.contains(n) { told.1.push(n.clone()) } } else if !told.0.contains(n) { told.0.push(n.clone()) } }
+                        if c.web {
+                            let b = std.bytes.Bytes.new()
+                            b.push_str("HTTP/1.1 200 OK\r\nContent-Length: 47\r\n\r\nd8:intervali1800e5:peers0:10:tracker id5:knowne")
+                            let _ = pour(c.raw, mut b)
+                        }
+                        shut_raw(c.raw)
+                        c.raw = -1
+                    }
+                }
+            }
+            for c in callers { shut_raw(c.raw) }
+        }
+        over.store(true, .Release)
+        let _ = proxy.join_ok()
+        went?
+    }
+    told
+}
+
+test "a tracker and a peer can't tell that a session was there before its proxy changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for switch_on in [true, false] {
+            let (direct, proxied) = names_told(switch_on)?
+            assert direct.len() == 3 && proxied.len() == 3
+            for n in direct { assert !proxied.contains(n) }
+        }
+    }
+}
