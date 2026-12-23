@@ -81,12 +81,14 @@ def plain(a):
 
 
 class Node:
-    def __init__(self, library, **settings):
+    """A session of `library`, on this machine or on another one of the check's network."""
+
+    def __init__(self, library, machine=None, **settings):
         self.library = library
         self.log = tempfile.TemporaryFile()
         path = os.environ["LIBTORRENT_MODULE" if library == THEIRS else "BTORRENT_MODULE"]
         self.process = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, "node.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            (["nsenter", "--net=/run/netns/" + machine] if machine else []) + [sys.executable, os.path.join(HERE, "node.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=self.log, env=dict(os.environ, PYTHONPATH=path),
         )
         self._ask(settings)

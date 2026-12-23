@@ -11,6 +11,20 @@ if [ "${1:-}" = --inside ]; then
   ip link set lo up
   for i in $(seq 9); do ip addr add 5.6.7.$i/32 dev lo; ip addr add 2a01::$i/128 dev lo nodad; done
   for a in 23.45.67.89 5.6.200.1 5.99.1.1 198.41.0.4 5.6.201.7; do ip addr add $a/32 dev lo; done
+  # A network with routers, which routers.py plays on a machine of their own.
+  mount -t tmpfs none /run && ip netns add far && ip link add near type veth peer name near netns far
+  ip addr add 7.7.7.1/24 dev near && ip link set near up && ip route add default via 7.7.7.200
+  for i in {200..210}; do ip -n far addr add 7.7.7.$i/24 dev near; done
+  ip -n far link set near up && ip -n far route add 239.0.0.0/8 dev near
+  # Two machines behind firewalls that let nothing in but answers, with this one in the middle.
+  echo 1 > /proc/sys/net/ipv4/ip_forward
+  for n in 1 2; do
+    ip netns add wall$n && ip link add wall$n type veth peer name out netns wall$n
+    ip addr add 7.8.$n.1/24 dev wall$n && ip link set wall$n up
+    ip -n wall$n link set lo up && ip -n wall$n addr add 7.8.$n.2/24 dev out && ip -n wall$n link set out up && ip -n wall$n route add default via 7.8.$n.1
+    wall="ip netns exec wall$n iptables"
+    $wall -A INPUT -i lo -j ACCEPT && $wall -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT && $wall -P INPUT DROP
+  done
   exec python3 harness/check/beside.py "$@"
 fi
 there=$(realpath -m "${LIBTORRENT:-.blood/libtorrent-2.1.2}")

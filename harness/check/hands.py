@@ -31,9 +31,10 @@ def port(h):
 
 
 def call(h, name, *arguments, of=None):
-    """Calls the session, or torrent number `of`."""
+    """Calls the session, or torrent number `of`. A pair of a type's name and a value makes one of that type."""
     from node import value
 
+    arguments = [getattr(h.lt, a[0])(a[1]) if isinstance(a, tuple) and a[0] in ("sha1_hash", "sha256_hash") else a for a in arguments]
     return value(getattr(h.session if of is None else h.torrents[of], name)(*arguments))
 
 
@@ -104,3 +105,58 @@ def make(h, folder, names, piece, version):
 def gone(h, of=0):
     """Waits until a torrent has no peers."""
     return h.wait(lambda _: not h.torrents[of].get_peer_info(), 5)
+
+
+def has(h, count, of=0, limit=20):
+    """Waits until a torrent has so many pieces."""
+    return h.wait(lambda _: h.torrents[of].status().num_pieces >= count, limit)
+
+
+def doors(h):
+    """The TCP ports this process listens on."""
+    own = {os.readlink("/proc/self/fd/" + x) for x in os.listdir("/proc/self/fd") if os.path.lexists("/proc/self/fd/" + x)}
+    out = set()
+    for name in ("tcp", "tcp6"):
+        with open("/proc/self/net/" + name) as f:
+            for line in list(f)[1:]:
+                x = line.split()
+                if x[3] == "0A" and "socket:[%s]" % x[9] in own:
+                    out.add(int(x[1].rsplit(":", 1)[1], 16))
+    return sorted(out)
+
+
+def busy(h):
+    """Processor time that each thread of this process has used, in ticks."""
+    out = []
+    for name in os.listdir("/proc/self/task"):
+        with open("/proc/self/task/%s/stat" % name) as f:
+            x = f.read().rsplit(")", 1)[1].split()
+        out.append(int(x[11]) + int(x[12]))
+    return sorted(out, reverse=True)
+
+
+def checking(h, limit):
+    """How many torrents had their files checked at the same time at most, by the order of the alerts, and whether
+    all of them are done. A torrent that waits for its turn is paused."""
+    h.wait(lambda alerts: sum(a["what"] == "torrent_checked" for a in alerts) >= len(h.torrents), limit)
+    most, ready, over = 0, {}, set()
+    for a in h.alerts:
+        name = a.get("torrent_name")
+        if a["what"] == "torrent_resumed" or (a["what"] == "state_changed" and a["message"].endswith(": checking")):
+            ready.setdefault(name, set()).add(a["what"])
+        elif a["what"] == "torrent_checked":
+            over.add(name)
+        most = max(most, sum(len(x) == 2 and n not in over for n, x in ready.items()))
+    return most, all(t.status().is_seeding for t in h.torrents)
+
+
+def nodes(h, count, limit=10):
+    """Waits until the DHT knows so many nodes."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        h.session.post_session_stats()
+        h.wait(lambda alerts: alerts and alerts[-1]["what"] == "session_stats", 0.3)
+        told = [a["values"]["dht.dht_nodes"] for a in h.alerts if a["what"] == "session_stats" and "values" in a]
+        if told and told[-1] >= count:
+            return True
+    return False
