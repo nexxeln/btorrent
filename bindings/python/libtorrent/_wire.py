@@ -36,6 +36,7 @@ STRUCTS = {
 }
 
 CHOICES = {
+    "AlertCategory": ["Error", "Peer", "PortMapping", "Storage", "Tracker", "Connect", "Status", "IpBlock", "PerformanceWarning", "Dht", "Stats", "SessionLog", "TorrentLog", "PeerLog", "IncomingRequest", "DhtLog", "DhtOperation", "PortMappingLog", "PickerLog", "FileProgress", "PieceProgress", "Upload", "BlockProgress"],
     "AnnounceEvent": ["None", "Completed", "Started", "Stopped", "Paused"],
     "BlockReason": ["IpFilter", "PortFilter", "I2pMixed", "PrivilegedPorts", "UtpDisabled", "TcpDisabled", "InvalidLocalInterface", "SsrfMitigation"],
     "BlockState": ["Open", "Requested", "Writing", "Finished"],

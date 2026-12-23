@@ -916,6 +916,7 @@ SURE = {
     "torrent_removed_alert": "info_hash info_hashes", "url_seed_alert": "error", "tracker_error_alert": "error times_in_row version",
     "tracker_announce_alert": "event version", "add_torrent_alert": "error", "torrent_delete_failed_alert": "error info_hash info_hashes", "torrent_conflict_alert": "handle",
     "invalid_request_alert": "request handle", "peer_error_alert": "error op handle", "peer_ban_alert": "handle",
+    "unwanted_block_alert": "block_index piece_index handle",
 }
 CALLS = {"url_seed_alert": "server_url error_message", "tracker_error_alert": "tracker_url", "tracker_announce_alert": "tracker_url"}
 EXPECTED = (
@@ -1128,14 +1129,14 @@ def crooked(folder):
     # Takes requests and never answers.
     p = ready(b"-XX0001-waits")
     had = sees(["peer_snubbed_alert", "block_timeout_alert"], p.hear)
-    OUT.extend(had.get("peer_snubbed_alert", []))
-    # Only whether it came, and not what it says, while btorrent never posts it. The same goes for unwanted_block_alert.
-    note("block_timeout_alert", lambda: "block_timeout_alert" in had)
+    for name in ("peer_snubbed_alert", "block_timeout_alert"):
+        note(name, lambda: name in had)
+        OUT.extend(had.get(name, []))
     p.s.close()
     # A piece without a byte.
     p = ready(b"-XX0001-empty")
     p.tell(7, *p.asked[0][:2])
-    note("empty_piece", lambda: "peer_error_alert" in sees(["peer_error_alert"], p.hear))
+    compare("peer_error_alert", p.hear)
     p.s.close()
     # A message that is not one.
     p = Crook(s, digest, b"-XX0001-bent")
@@ -1163,7 +1164,7 @@ def crooked(folder):
     p.tell(14)
     until(lambda: p.hear() or p.shaken)
     p.tell(7, 0, 16384, tail=data[16384:])
-    note("unwanted_block_alert", lambda: "unwanted_block_alert" in sees(["unwanted_block_alert"], p.hear))
+    compare("unwanted_block_alert", p.hear)
     p.s.close()
 
 
