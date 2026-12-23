@@ -1,0 +1,408 @@
+/// A small network for tests: trackers, a name server and a clock that only moves when nothing is
+/// left to do.
+namespace btorrent.tracker
+
+priv const MS: u64 = 1_000_000
+/// One way between any two hosts.
+priv const HOP: u64 = 10_000_000
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b { out.push(x) }
+    out
+}
+
+priv struct Name { host: str, delay: u64, addresses: Vec<std.sys.IpAddr> }
+
+/// An HTTP server. It gives the first of `replies` first, and the last of them for ever. An empty
+/// one closes the connection, and `STALL` never answers.
+priv struct Web { at: std.sys.SocketAddr, path: str, replies: Vec<str>, count: u64 }
+priv const STALL: str = "stall"
+
+/// A UDP tracker. `silent` ones never answer.
+priv struct UdpServer { at: std.sys.SocketAddr, silent: bool, slow: u64, refusal: str, peers: Vec<u8>, connections: Vec<u64>, forgets: bool, connects: u64 }
+
+/// A request a tracker got.
+priv struct Seen { time: u64, host: std.sys.SocketAddr, from: std.sys.SocketAddr, socket: u32, url: str, agent: str, packet: Vec<u8> }
+
+priv enum What {
+    Resolved { job: u64, host: str }
+    HttpResolved { job: u64, host: str }
+    HttpConnected { job: u64, turn: u64 }
+    HttpRefused { job: u64, turn: u64 }
+    HttpSent { job: u64, turn: u64, bytes: Vec<u8> }
+    HttpData { job: u64, turn: u64, bytes: Vec<u8> }
+    Packet { socket: u32, from: std.sys.SocketAddr, bytes: Vec<u8> }
+    Received { socket: u32, to: std.sys.SocketAddr, bytes: Vec<u8> }
+}
+
+priv struct Planned { time: u64, order: u64, what: What }
+
+priv struct Browser { job: u64, turn: u64, client: btorrent.http.Client, to: std.sys.SocketAddr, from: std.sys.SocketAddr, socket: u32, done: bool, answered: Option<std.sys.IpAddr> }
+
+priv struct Told { time: u64, alert: btorrent.Alert, asked: bool }
+
+priv struct World {
+    now: u64
+    order: u64
+    plan: Vec<Planned>
+    names: Vec<Name>
+    webs: Vec<Web>
+    udps: Vec<UdpServer>
+    seen: Vec<Seen>
+    sockets: Vec<Socket>
+    settings: btorrent.Settings
+    progress: Progress
+    torrents: Vec<Announcer>
+    manager: Manager
+    browsers: Vec<Browser>
+    alerts: Vec<Told>
+    peers: Vec<std.sys.SocketAddr>
+    first_peers: u64
+    named: Vec<NamedPeer>
+    external: Vec<std.sys.IpAddr>
+    signals: Vec<Request>
+    lookups: u64
+    blocked: Vec<std.sys.IpAddr>
+}
+
+priv fn socket(id: u32, text: str, port: u16) -> Socket { Socket { id, local: address(text, port), port } }
+
+priv fn World.new() -> World {
+    let settings = btorrent.Settings {}
+    World {
+        now: 1000 * SECOND, order: 0, plan: [], names: [], webs: [], udps: [], seen: [], sockets: [socket(1, "123.0.0.3", 6881)],
+        manager: Manager.new(b"0123456789abcdef", settings), settings, progress: Progress {}, torrents: [], browsers: [],
+        alerts: [], peers: [], first_peers: 0, named: [], external: [], signals: [], lookups: 0, blocked: [],
+    }
+}
+
+priv fn World.apply(mut w: World) { w.manager.configure(w.settings) }
+
+priv fn World.name(mut w: World, host: str, delay: u64, addresses: [str]) {
+    let all: Vec<std.sys.IpAddr> = []
+    for a in addresses { all.push(ip_of(a)) }
+    w.names.push(Name { host: host.clone(), delay, addresses: move all })
+}
+
+priv fn http_reply(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+priv fn ok(body: str) -> str { http_reply("200 OK", body) }
+priv const NO_PEERS: str = "d8:intervali1800e5:peers0:e"
+
+priv fn World.web(mut w: World, ip: str, path: str, replies: [str]) {
+    let all: Vec<str> = []
+    for r in replies { all.push(r.clone()) }
+    w.webs.push(Web { at: address(ip, 8080), path: path.clone(), replies: move all, count: 0 })
+}
+
+priv fn World.udp(mut w: World, ip: str, port: u16) -> u64 {
+    w.udps.push(UdpServer { at: address(ip, port), silent: false, slow: 0, refusal: "", peers: [], connections: [], forgets: false, connects: 0 })
+    w.udps.len() - 1
+}
+
+/// A torrent with the hash `abababababababababab` and these trackers, all of tier 0.
+priv fn World.torrent(mut w: World, trackers: [str]) -> u64 { w.torrent_of(.V1(sha1_of(b"abababababababababab")), Traits {}, trackers) }
+
+priv fn World.torrent_of(mut w: World, hash: btorrent.InfoHash, traits: Traits, trackers: [str]) -> u64 {
+    let all: Vec<btorrent.Tracker> = []
+    for t in trackers { all.push(plain(t, 0)) }
+    w.torrent_with(hash, traits, all)
+}
+
+priv fn World.torrent_with(mut w: World, hash: btorrent.InfoHash, traits: Traits, trackers: [btorrent.Tracker]) -> u64 {
+    let n = w.torrents.len()
+    let a = Announcer.new(btorrent.TorrentId { number: n.to_u32() }, hash, btorrent.PeerId { bytes: b"-BL0100-abcdefghijkl" }, 0x1234abcd, traits)
+    a.load(trackers, btorrent.TrackerSource { torrent: true }, Rules.of(w.settings))
+    w.torrents.push(move a)
+    n
+}
+
+priv fn World.start(mut w: World, t: u64) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].start(false, m, mut out); w.carry(t, move out) }
+priv fn World.stop(mut w: World, t: u64) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].stop(m, mut out); w.carry(t, move out) }
+priv fn World.completed(mut w: World, t: u64) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].completed(m, mut out); w.carry(t, move out) }
+priv fn World.scrape(mut w: World, t: u64, manual: bool) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].scrape(.All, manual, m, mut out); w.carry(t, move out) }
+priv fn World.reannounce(mut w: World, t: u64, which: Which, ignore: bool, urgent: bool) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].reannounce(which, ignore, urgent, m, mut out); w.carry(t, move out) }
+priv fn World.replace(mut w: World, t: u64, trackers: [btorrent.Tracker]) { let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].replace(trackers, m, mut out); w.carry(t, move out) }
+
+priv fn World.pause_session(mut w: World) {
+    let out: Vec<Action> = []
+    w.manager.abort(w.now, mut out)
+    w.act(move out)
+    for t in 0..w.torrents.len() { w.stop(t) }
+}
+
+priv fn World.at(mut w: World, delay: u64, move what: What) {
+    w.order += 1
+    w.plan.push(Planned { time: w.now + delay, order: w.order, what: move what })
+}
+
+/// Does what a torrent wants done.
+priv fn World.carry(mut w: World, t: u64, move events: Vec<Event>) {
+    for e in move events {
+        match move e {
+            .Ask(r) => { let out: Vec<Action> = []; w.manager.ask(r.clone(), w.now, mut out); w.act(move out) },
+            .Post(a) => w.alerts.push(Told { time: w.now, alert: a.clone(), asked: false }),
+            .Answer(a) => w.alerts.push(Told { time: w.now, alert: a.clone(), asked: true }),
+            .Peers { peers, .. } => {
+                if w.first_peers == 0 { w.first_peers = w.now }
+                for p in peers { w.peers.push(p) }
+            },
+            .Named { peer, .. } => w.named.push(peer.clone()),
+            .External { address, .. } => w.external.push(address),
+            _ => {},
+        }
+    }
+}
+
+/// Does what the manager wants done.
+priv fn World.act(mut w: World, move actions: Vec<Action>) {
+    for a in move actions {
+        match move a {
+            .Resolve { job, host, .. } => { let d = w.delay_of(host); w.at(d, .Resolved { job, host: host.clone() }) },
+            .Fetch(f) => w.fetch(move f),
+            .Cancel { job } => { for b in mut w.browsers { if b.job == job { b.done = true } } },
+            .Send { socket, to, packet } => w.at(HOP, .Received { socket, to, bytes: packet.clone() }),
+            .SendNamed { .. } => {},
+            .Signal(r) => w.signals.push(r.clone()),
+            .Warned { request, message } => { let t = request.torrent.number.to_u64(); let out: Vec<Event> = []; w.torrents[t].warned(request, message, mut out); w.carry(t, move out) },
+            .Answered { request, answer } => { let t = request.torrent.number.to_u64(); let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].answered(request, answer.clone(), m, mut out); w.carry(t, move out) },
+            .Scraped { request, answer } => { let t = request.torrent.number.to_u64(); let out: Vec<Event> = []; w.torrents[t].scraped(request, answer, mut out); w.carry(t, move out) },
+            .Failed { request, failure } => { let t = request.torrent.number.to_u64(); let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }; let out: Vec<Event> = []; w.torrents[t].failed(request, failure, m, mut out); w.carry(t, move out) },
+        }
+    }
+}
+
+priv fn World.delay_of(mut w: World, host: str) -> u64 {
+    w.lookups += 1
+    for n in w.names { if n.host == host { return n.delay } }
+    100 * MS
+}
+
+priv fn World.addresses_of(w: World, host: str) -> Vec<std.sys.IpAddr> {
+    for n in w.names { if n.host == host { return n.addresses.clone() } }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return [ip] }
+    []
+}
+
+priv fn World.fetch(mut w: World, move f: Fetch) {
+    let steps: Vec<btorrent.http.Step> = []
+    let Fetch { job, request, socket, .. } = move f
+    let from = if socket is .Some(s) { s.local } else { std.sys.SocketAddr.unspecified(0) }
+    let id = if socket is .Some(s) { s.id } else { 0 }
+    let client = btorrent.http.Client.start(move request, w.now, mut steps)
+    w.browsers.push(Browser { job, turn: 0, client: move client, to: from, from, socket: id, done: false, answered: .None })
+    w.browse(w.browsers.len() - 1, move steps)
+}
+
+priv fn World.browser(w: World, job: u64) -> Option<u64> {
+    for i in 0..w.browsers.len() { if w.browsers[i].job == job && !w.browsers[i].done { return .Some(i) } }
+    .None
+}
+
+/// Does what an HTTP client wants done.
+priv fn World.browse(mut w: World, i: u64, move steps: Vec<btorrent.http.Step>) {
+    let job = w.browsers[i].job
+    for s in move steps {
+        match move s {
+            .Resolve(host) => { let d = w.delay_of(host); w.at(d, .HttpResolved { job, host: host.clone() }) },
+            .Connect(d) => {
+                w.browsers[i].turn += 1
+                let turn = w.browsers[i].turn
+                let ip = d.address ?? ip_of("0.0.0.0")
+                let to = std.sys.SocketAddr.from_ip(ip, d.port)
+                w.browsers[i].to = to
+                w.browsers[i].answered = .Some(ip)
+                let there = false
+                for s in w.webs { if s.at == to { there = true } }
+                w.at(HOP * 2, if there { .HttpConnected { job, turn } } else { .HttpRefused { job, turn } })
+            },
+            .Send(b) => { let turn = w.browsers[i].turn; w.at(HOP, .HttpSent { job, turn, bytes: std.bytes.Bytes.into_vec(b.clone()) }) },
+            .Close => { w.browsers[i].turn += 1 },
+            .Done(r) => {
+                w.browsers[i].done = true
+                let out: Vec<Action> = []
+                w.manager.fetched(job, r, w.browsers[i].answered, w.now, mut out)
+                w.act(move out)
+            },
+        }
+    }
+}
+
+priv fn text_between(s: str, from: str, to: str) -> str {
+    let a = s.find(from) catch { std.NotFound { .. } => return "" }
+    let start = a + from.len()
+    let end = s.find_from(to, start) catch { std.NotFound { .. } => s.len() }
+    s[start..end].clone()
+}
+
+/// The HTTP server a request reached, and what it says to it.
+priv fn World.serve(mut w: World, i: u64, request: str) -> str {
+    let url = text_between(request, "GET ", " HTTP/1.1")
+    let agent = text_between(request, "User-Agent: ", "\r\n")
+    let to = w.browsers[i].to
+    let path = text_between("GET $url?", "GET ", "?")
+    w.seen.push(Seen { time: w.now, host: to, from: w.browsers[i].from, socket: w.browsers[i].socket, url, agent, packet: [] })
+    for s in mut w.webs {
+        if s.at != to || s.path != path { continue }
+        let n = std.num.min(s.count, s.replies.len() - 1)
+        s.count += 1
+        return s.replies[n].clone()
+    }
+    http_reply("404 Not Found", "")
+}
+
+priv fn World.udp_reply(mut w: World, socket: u32, to: std.sys.SocketAddr, p: [u8]) {
+    for u in 0..w.udps.len() {
+        if w.udps[u].at != to { continue }
+        let from = to
+        for s in w.sockets { if s.id == socket { from = s.local } }
+        w.seen.push(Seen { time: w.now, host: to, from, socket, url: "", agent: "", packet: owned(p) })
+        if w.udps[u].silent || p.len() < 16 { return }
+        let action = std.bytes.load_u32_be(p, 8)
+        let out = std.bytes.Bytes.new()
+        if action == 0 {
+            w.udps[u].connects += 1
+            let id = 77 + w.udps[u].connects
+            w.udps[u].connections.push(id)
+            out.push_u32_be(0)
+            out.push_bytes(p[12..16])
+            out.push_u64_be(id)
+        } else if !w.udps[u].connections.contains(std.bytes.load_u64_be(p, 0)) {
+            out.push_u32_be(3)
+            out.push_bytes(p[12..16])
+            out.push_str("Connection ID missmatch.\0")
+        } else if !w.udps[u].refusal.is_empty() {
+            out.push_u32_be(3)
+            out.push_bytes(p[12..16])
+            out.push_str(w.udps[u].refusal)
+        } else {
+            out.push_u32_be(action)
+            out.push_bytes(p[12..16])
+            out.push_u32_be(if action == 1 { 1800 } else { 4 })
+            out.push_u32_be(5)
+            out.push_u32_be(6)
+            if action == 1 { out.push_bytes(w.udps[u].peers) }
+        }
+        let slow = w.udps[u].slow
+        w.at(HOP + slow, .Packet { socket, from: to, bytes: std.bytes.Bytes.into_vec(move out) })
+        return
+    }
+}
+
+priv fn World.happen(mut w: World, move what: What) {
+    let out: Vec<Action> = []
+    let steps: Vec<btorrent.http.Step> = []
+    match move what {
+        .Resolved { job, host } => {
+            let found = w.addresses_of(host)
+            let blocked = w.blocked.clone()
+            if found.is_empty() { w.manager.resolve_failed(job, btorrent.http.host_not_found(), w.now, mut out) }
+            else { w.manager.resolved(job, found, |a| !blocked.contains(a), w.now, mut out) }
+        },
+        .HttpResolved { job, host } => {
+            let .Some(i) = w.browser(job) else { return }
+            let found = w.addresses_of(host)
+            if found.is_empty() { w.browsers[i].client.resolved(.Err(btorrent.http.host_not_found()), 0, w.now, mut steps) }
+            else {
+                let blocked = w.blocked.clone()
+                let screened = try w.manager.screen(job, found, |a| !blocked.contains(a))
+                match screened {
+                    .Ok(good) => w.browsers[i].client.resolved(.Ok(good.clone()), 0, w.now, mut steps),
+                    .Err(f) => {
+                        w.browsers[i].done = true
+                        w.manager.fetch_failed(job, f.clone(), w.now, mut out)
+                    },
+                }
+            }
+            w.browse(i, move steps)
+        },
+        .HttpConnected { job, turn } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            w.browsers[i].client.connected(w.now, mut steps)
+            w.browse(i, move steps)
+        },
+        .HttpRefused { job, turn } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            w.browsers[i].client.failed(btorrent.Fault { category: "system", code: 111, message: "Connection refused" }, w.now, mut steps)
+            w.browse(i, move steps)
+        },
+        .HttpSent { job, turn, bytes } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            let reply = w.serve(i, std.text.from_utf8_lossy(bytes))
+            if reply != STALL { w.at(HOP, .HttpData { job, turn, bytes: std.bytes.of_str(reply) }) }
+        },
+        .HttpData { job, turn, bytes } => {
+            let .Some(i) = w.browser(job) else { return }
+            if w.browsers[i].turn != turn { return }
+            if bytes.is_empty() { w.browsers[i].client.closed(w.now, mut steps) } else { w.browsers[i].client.feed(bytes, w.now, mut steps) }
+            w.browse(i, move steps)
+        },
+        .Received { socket, to, bytes } => w.udp_reply(socket, to, bytes),
+        .Packet { socket, from, bytes } => { let _ = w.manager.packet(socket, .Some(from), bytes, w.now, mut out) },
+    }
+    w.act(move out)
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    if b is .Some(y) && y < x { b } else { a }
+}
+
+/// Lets `length` nanoseconds pass.
+priv fn World.run(mut w: World, length: u64) {
+    let end = w.now + length
+    let steps: u64 = 0
+    while true {
+        steps += 1
+        assert steps < 200_000
+        let first: Option<u64> = .None
+        for i in 0..w.plan.len() {
+            if first is .Some(f) && (w.plan[f].time < w.plan[i].time || (w.plan[f].time == w.plan[i].time && w.plan[f].order < w.plan[i].order)) { continue }
+            first = .Some(i)
+        }
+        let next: Option<u64> = if first is .Some(f) { .Some(w.plan[f].time) } else { .None }
+        let timer = w.manager.next_deadline()
+        for a in w.torrents { timer = earlier(timer, a.next_deadline()) }
+        for b in w.browsers { if !b.done { timer = earlier(timer, b.client.next_deadline()) } }
+        let .Some(at) = earlier(next, timer) else { break }
+        if at > end { break }
+        w.now = std.num.max(w.now, at)
+        if first is .Some(f) && w.plan[f].time <= w.now {
+            let taken = try w.plan.remove(f)
+            if move taken is .Ok(p) { let Planned { what, .. } = move p; w.happen(move what) }
+            continue
+        }
+        let out: Vec<Action> = []
+        w.manager.tick(w.now, mut out)
+        w.act(move out)
+        for t in 0..w.torrents.len() {
+            let events: Vec<Event> = []
+            let k = w.sockets.clone(); let m = Moment { now: w.now, progress: w.progress, sockets: k, rules: Rules.of(w.settings) }
+            w.torrents[t].due(m, mut events)
+            w.carry(t, move events)
+        }
+        for i in 0..w.browsers.len() {
+            if w.browsers[i].done || !(w.browsers[i].client.next_deadline() is .Some(d) && d <= w.now) { continue }
+            let steps: Vec<btorrent.http.Step> = []
+            w.browsers[i].client.tick(w.now, mut steps)
+            w.browse(i, move steps)
+        }
+    }
+    w.now = end
+}
+
+/// How many requests the host at this address got.
+priv fn World.count(w: World, ip: str) -> u64 {
+    let n: u64 = 0
+    for s in w.seen { if s.host.ip() == ip_of(ip) { n += 1 } }
+    n
+}
+
+priv fn World.seen_with(w: World, part: str) -> u64 {
+    let n: u64 = 0
+    for s in w.seen { if s.url.contains(part) { n += 1 } }
+    n
+}
