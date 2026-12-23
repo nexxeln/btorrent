@@ -1,0 +1,119 @@
+/// A hybrid torrent from a magnet link whose data is here before the v2 hashes of its pieces.
+namespace btorrent
+
+/// What a seed that is asked for hashes does once the data is through.
+@derive(Copy, Eq)
+priv enum Late { Gives, Refuses }
+
+/// What the seed saw before it answered, and how the session ended up.
+priv struct LateEnd { told: u64, upload_only: bool, open: bool, whole: bool }
+
+/// Plays a v2 seed that keeps every request for hashes until the session has all pieces.
+priv fn late(how: Late) -> LateEnd needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-late")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-late")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    let all: Vec<u8> = []
+    let trees: Vec<btorrent.codec.merkle.Tree> = []
+    for f in m.layout.files {
+        if f.pad { for _ in 0..f.size { all.push(0) } } else {
+            all.push_bytes(std.sys.Fs.read(from.join(f.path))?)
+            trees.push(whole_tree(from.join(f.path), m.layout.piece_length)?)
+        }
+    }
+    let o = LateEnd { told: 0, upload_only: false, open: true, whole: false }
+    let (s, lanes) = start(open_to_all())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent.from_magnet(p.to_magnet(), to.path())?)?.torrent
+        let _ = s.set_metadata(t, m.info)?
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100014 }, m.info_hash.best(), PeerId { bytes: [9; 20] })
+        btorrent.wire.write_extended(mut out, 0, b"d1:md11:upload_onlyi3eee")
+        btorrent.wire.write_have_all(mut out)
+        btorrent.wire.write_unchoke(mut out)
+        std.sys.Net.send(fd, out)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        out.clear()
+        let input = std.bytes.Bytes.new()
+        let greeted = false
+        let asks: Vec<btorrent.wire.HashRequest> = []
+        let told = Bitfield.new(m.layout.pieces().to_u64())
+        let since: u64 = 0
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            while o.open {
+                let n = (try std.sys.Net.recv_upto(fd, mut input, 262144)).ok() ?? 1_000_000
+                if n == 0 { o.open = false }
+                if n == 0 || n == 1_000_000 { break }
+            }
+            if !greeted && input.len() >= 68 {
+                input.consume(68)
+                greeted = true
+            }
+            while greeted && input.len() >= 4 {
+                let size = 4 + std.bytes.load_u32_be(input, 0).to_u64()
+                if input.len() < size { break }
+                if size > 4 {
+                    match input.byte(4) {
+                        4 => told.insert(std.bytes.load_u32_be(input, 5).to_u64()),
+                        6 => {
+                            let r = Request { piece: std.bytes.load_u32_be(input, 5), start: std.bytes.load_u32_be(input, 9), length: std.bytes.load_u32_be(input, 13) }
+                            let at = r.piece.to_u64() * m.layout.piece_length.to_u64() + r.start.to_u64()
+                            btorrent.wire.write_piece(mut out, r)
+                            out.push_bytes(all.view_of()[at..at + r.length.to_u64()])
+                        },
+                        20 => if size == 7 && input.byte(5) == 3 && since == 0 { o.upload_only = input.byte(6) != 0 },
+                        21 => if btorrent.wire.HashRequest.read(input.view_range(5, size)) is .Some(r) { asks.push(r) },
+                        _ => {},
+                    }
+                }
+                input.consume(size)
+            }
+            if since == 0 && s.status(t)?.state == .Seeding && !asks.is_empty() {
+                // Time enough to be told of the last piece, and to be left.
+                since = std.sys.Clock.now()
+            }
+            if since > 0 && std.sys.Clock.now() > since + 700_000_000 {
+                if o.told == 0 {
+                    o.told = told.count()
+                    if !o.open { break }
+                }
+                for r in asks {
+                    let hashes: Vec<Sha256Hash> = []
+                    if how == .Gives { for x in trees { if x.root() == r.root { hashes = x.hashes(r.base, r.index.to_u64(), r.count.to_u64(), r.proof_layers) } } }
+                    if hashes.is_empty() { btorrent.wire.write_hash_reject(mut out, r) } else { btorrent.wire.write_hashes(mut out, r, hashes) }
+                }
+                asks.clear()
+            }
+            if out.len() > 0 && o.open {
+                let n = (try std.sys.Net.send_from(fd, out, 0)).ok() ?? 0
+                out.consume(n)
+            }
+            o.whole = (try s.metainfo(t)).is_ok()
+            if since > 0 && !o.open { break }
+        }
+    }
+    o
+}
+
+test "a magnet link gets its v2 hashes even when the data is here first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The torrent has 70 pieces.
+        for how in [Late.Gives, .Refuses] {
+            let o = late(how)?
+            assert o.told == 69 && !o.upload_only && !o.open
+            assert o.whole == (how == .Gives)
+        }
+    }
+}
