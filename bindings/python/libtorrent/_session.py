@@ -615,9 +615,7 @@ class torrent_handle:
         return bool(_unsaved(self._status().needs_save) & _flags(flags))
 
     def force_reannounce(self, seconds=0, tracker_idx=None, flags=0, *, url=None):
-        i32(seconds)
-        which = url if url is not None else tracker_idx
-        self._ask_tracker("reannounce", which, _flags(flags) & 3)
+        self._ask_tracker("reannounce", url if url is not None else tracker_idx, max(i32(seconds), 0), _flags(flags) & 3)
 
     def _ask_tracker(self, what, which, *more):
         """Asks something of one tracker, by place or address, or of all of them. An unknown address does nothing."""

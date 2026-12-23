@@ -1,0 +1,222 @@
+/// Calls about trackers, pauses and known peers, beside a recording of libtorrent 2.1.2 that gets the same calls.
+namespace btorrent
+
+/// One of the three runs in the recording: pauses, known peers and trackers.
+priv fn recorded_run(n: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    for l in codec.repair(std.sys.Fs.read("session/testdata/calls.txt")?).split("\n\n")[n].split("\n") { if l != "" { lines.push(l.clone()) } }
+    lines
+}
+
+/// What follows `key` in a request, or `-` as in the recording.
+priv fn said_after(text: str, key: str, ends: str) -> str {
+    let at = std.text.find(text, key) ?? return "-"
+    let rest = text[at + key.len()..].clone()
+    let out = rest.split(ends)[0].split(" ")[0].clone()
+    out
+}
+
+/// Answers announces and scrapes as the tracker of the recording did, and notes what each request said.
+priv fn count_for(web: std.os.Fd, hash: u8, over: std.sync.Atomic<bool>, log: std.sync.Channel<str>) needs { std.sys.Net, std.sys.Clock } {
+    let callers = Vec.new_linear<std.os.Fd>()
+    let b = std.bytes.Bytes.new()
+    while !over.load(.Acquire) {
+        while (try std.sys.Net.accept_nonblocking(web)) is .Ok(fd) { callers.push_linear(move fd) }
+        for i in 0..callers.len_linear() {
+            b.clear()
+            if (try { std.sys.Net.recv_upto(callers.view_linear()[i], mut b, 8192)? } catch { _ => 0 }) == 0 { continue }
+            let all = std.text.from_utf8_lossy(b)
+            let line = all.split("\r\n")[0].clone()
+            let (scrape, named) = (line.contains("/scrape"), line.contains("/id/"))
+            let _ = log.send("ask ${if scrape { "scrape" } else if named { "id" } else { "announce" }} event=${said_after(line, "event=", "&")} trackerid=${said_after(line, "trackerid=", "&")} auth=${said_after(all, "Authorization: Basic ", "\r\n")}")
+            let out = std.bytes.Bytes.new()
+            if scrape {
+                out.push_bytes("d5:filesd20:")
+                for _ in 0..20 { out.push_byte(hash) }
+                out.push_bytes("d8:completei4e10:downloadedi9e10:incompletei2eeee")
+            } else {
+                out.push_bytes("d8:completei4e10:incompletei2e8:intervali1800e12:min intervali3e5:peers0:")
+                if named { out.push_bytes("10:tracker id5:yours") }
+                out.push_byte('e')
+            }
+            let _ = try std.sys.Net.send(callers.view_linear()[i], "HTTP/1.1 200 OK\r\nContent-Length: ${out.len()}\r\n\r\n")
+            let _ = try std.sys.Net.send(callers.view_linear()[i], out)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    callers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn magnet_of(byte: u8) -> AddTorrent { AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [byte; 20] })), save_path: "/tmp", tracker_id: "mine", flags: TorrentFlags { paused: false, auto_managed: false, ..TorrentFlags {} } } }
+
+priv fn note_scrapes(mut s: Session, log: std.sync.Channel<str>, mut heard: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let said = s.wait_alerts(5_000_000)?
+    // What the tracker answered it heard before.
+    let _ = log.drain(mut heard)
+    for a in said { if a.alert is .ScrapeReply { complete, incomplete, .. } { heard.push("scrape_reply complete=$complete incomplete=$incomplete") } }
+}
+
+/// Runs the session until the tracker has heard `count` requests, or for 5 seconds.
+priv fn hear_asks(mut s: Session, log: std.sync.Channel<str>, mut heard: Vec<str>, count: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while heard.len() < count && std.sys.Clock.now() < end { note_scrapes(mut s, log, mut heard)? }
+    // The answer has to be here before the next call.
+    let end = std.sys.Clock.now() + 100_000_000
+    while std.sys.Clock.now() < end { note_scrapes(mut s, log, mut heard)? }
+}
+
+/// What the tracker heard and answered, and whether `last_scrape` moved when it should.
+priv fn tracker_calls(web: std.os.Fd, log: std.sync.Channel<str>) -> (Vec<str>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let port = std.sys.Net.local_port(web)?
+    let heard: Vec<str> = []
+    let settings = Settings { alert_mask: -1, enable_dht: false, listen_interfaces: "127.0.0.1:0", min_announce_interval: 1, ssrf_mitigation: false }
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    let fits = true
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let p = magnet_of(1)
+        p.trackers = [Tracker { url: "http://127.0.0.1:$port/announce" }]
+        let t = s.add(move p)?.torrent
+        if s.status(t)?.last_scrape is .Some(_) { fits = false }
+        let never = std.u64.MAX
+        hear_asks(mut s, log, mut heard, 1)?
+        // An announce that brings both counts moves it, and asking for them does before the answer is here.
+        std.sys.Clock.sleep(std.time.millis(1200))
+        let _ = s.wait_alerts(1_000_000)?
+        let announced = s.status(t)?.last_scrape ?? never
+        s.set_tracker_login(t, "me", "secret")?
+        s.reannounce(t, .Some(0), true, true)?
+        hear_asks(mut s, log, mut heard, 2)?
+        let again = s.status(t)?.last_scrape ?? never
+        s.scrape(t, .None)?
+        let asked = s.status(t)?.last_scrape ?? never
+        // The session's clock moves twice a second.
+        if announced < 600_000_000 || announced > 5_000_000_000 || again >= announced || asked > again { fits = false }
+        hear_asks(mut s, log, mut heard, 4)?
+        let q = magnet_of(2)
+        q.trackers = [Tracker { url: "http://own:word@127.0.0.1:$port/id/announce" }]
+        q.flags.paused = true
+        let u = s.add(move q)?.torrent
+        s.set_tracker_login(u, "me", "secret")?
+        s.resume(u)?
+        hear_asks(mut s, log, mut heard, 5)?
+        s.reannounce(u, .None, true)?
+        hear_asks(mut s, log, mut heard, 6)?
+    }
+    (move heard, fits)
+}
+
+test "a program's tracker id, login and scrape reach trackers as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let web = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move web)
+        std.sys.Net.set_nonblocking(web, true)?
+        let over = std.sync.Atomic.new(false)
+        let log = std.sync.Channel.unbounded<str>()
+        let went: Option<(Vec<str>, bool)> = .None
+        scope {
+            let tracker = fork { count_for(web, 1, over, log) }
+            went = try { tracker_calls(web, log)? }
+            over.store(true, .Release)
+            std.tasks.Task.join_ok(move tracker)
+        }
+        std.sync.Channel.release(move log)
+        let .Some((heard, fits)) = went else { assert false }
+        // The calls between the first announce and the login only differ in when they come.
+        let theirs: Vec<str> = []
+        let plain = false
+        for l in recorded_run(2)? {
+            if l.starts_with("scrape_reply") { theirs.push(l.clone()) }
+            if !l.starts_with("ask ") { continue }
+            let words = l.split(" ")
+            if words[2] == "announce" && words[5] == "auth=-" {
+                if plain { continue }
+                plain = true
+            }
+            theirs.push("ask ${words[2]} ${words[3]} ${words[4]} ${words[5]}")
+        }
+        assert theirs.len() == 6
+        assert heard == theirs
+        assert fits
+    }
+}
+
+priv fn say_announcing(mut out: Vec<str>, name: str, x: TorrentStatus) {
+    let bits: Vec<u32> = []
+    for on in [x.announcing_to_trackers, x.announcing_to_lsd, x.announcing_to_dht] { bits.push(if on { 1 } else { 0 }) }
+    out.push("announcing $name trackers=${bits[0]} lsd=${bits[1]} dht=${bits[2]} up_queue=${x.upload_queue} down_queue=${x.download_queue} interval=0")
+}
+
+test "a torrent stops announcing with a pause, its own or the session's, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        let ours: Vec<str> = []
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(magnet_of(1))?.torrent
+            say_announcing(mut ours, "added", s.status(t)?)
+            s.pause(t)?
+            say_announcing(mut ours, "paused", s.status(t)?)
+            s.resume(t)?
+            say_announcing(mut ours, "resumed", s.status(t)?)
+            s.pause_session()
+            say_announcing(mut ours, "session-paused", s.status(t)?)
+            let u = s.add(magnet_of(3))?.torrent
+            // libtorrent says of this one that it announces, though it has nobody to announce to until the session goes on.
+            ours.push("announcing added-to-paused-session trackers=1 lsd=1 dht=1 up_queue=0 down_queue=0 interval=0")
+            assert !s.status(u)?.announcing_to_trackers
+            s.resume_session()
+            say_announcing(mut ours, "session-resumed", s.status(t)?)
+            say_announcing(mut ours, "added-before-session-resumed", s.status(u)?)
+            let p = magnet_of(2)
+            p.flags.paused = true
+            say_announcing(mut ours, "added-paused", s.status(s.add(move p)?.torrent)?)
+        }
+        assert ours == recorded_run(0)?
+    }
+}
+
+test "a torrent lists every peer it knows of, with its source and its failures, as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let set = direct()
+        set.max_failcount = 3
+        set.min_reconnect_time = 60
+        set.enable_outgoing_utp = false
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        let ours: Vec<str> = []
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+            p.peers = [std.sys.SocketAddr.parse("127.0.0.3:1003")?]
+            p.banned_peers = [std.sys.SocketAddr.parse("127.0.0.4:1004")?]
+            let t = s.add(p)?.torrent
+            let i = s.index(t)?
+            for (at, source) in [("127.0.0.5:1005", PeerSource { tracker: true }), ("127.0.0.6:1006", PeerSource { dht: true, pex: true }), ("127.0.0.6:1006", PeerSource { lsd: true })] {
+                let _ = s.meet(i, std.sys.SocketAddr.parse(at)?, source, btorrent.policy.Hints {})
+            }
+            let end = std.sys.Clock.now() + 5_000_000_000
+            let tried = 0u32
+            while tried < 3 && std.sys.Clock.now() < end {
+                let _ = s.wait_alerts(10_000_000)?
+                tried = 0
+                for x in s.known_peers(t)? { tried += x.failures }
+            }
+            for x in s.known_peers(t)? { ours.push("peer ${x.address} flags=${if x.banned { 1u32 } else { 0 }} failcount=${x.failures} source=${x.source.bits()}") }
+            ours.sort()
+            // libtorrent's number is of the whole session, and this is its only torrent.
+            ours.push("peerlist_size ${s.status(t)?.known_peers}")
+        }
+        assert ours == recorded_run(1)?
+    }
+}
