@@ -913,7 +913,7 @@ SURE = {
     "piece_finished_alert": "handle", "torrent_finished_alert": "handle", "read_piece_alert": "piece size buffer error", "file_completed_alert": "index",
     "file_progress_alert": "files", "piece_availability_alert": "piece_availability", "torrent_deleted_alert": "info_hash info_hashes",
     "torrent_removed_alert": "info_hash info_hashes", "url_seed_alert": "error", "tracker_error_alert": "error times_in_row version",
-    "tracker_announce_alert": "event version", "add_torrent_alert": "error", "torrent_delete_failed_alert": "error info_hash info_hashes",
+    "tracker_announce_alert": "event version", "add_torrent_alert": "error", "torrent_delete_failed_alert": "error info_hash info_hashes", "torrent_conflict_alert": "handle",
 }
 CALLS = {"url_seed_alert": "server_url error_message", "tracker_error_alert": "tracker_url", "tracker_announce_alert": "tracker_url"}
 EXPECTED = (
@@ -1014,6 +1014,38 @@ def swarm(folder):
     del hidden
 
 
+def conflict(folder):
+    """Two torrents that turn out to be one: a hybrid torrent, added by its v1 and by its v2 hash."""
+    with open(os.path.join(folder, "both.bin"), "wb") as f:
+        f.write(b"both" * 10000)
+    maker = lt.create_torrent([lt.create_file_entry("both.bin", 40000)], 16384)
+    lt.set_piece_hashes(maker, folder)
+    whole = lt.torrent_info(maker.generate())
+    s = lt.session(dict(QUIET, alert_mask=lt.alert_category.all & ~(lt.alert_category.session_log | lt.alert_category.torrent_log)))
+    handles = []
+    for h in (lt.info_hash_t(whole.info_hashes().v1), lt.info_hash_t(whole.info_hashes().v2)):
+        a = lt.add_torrent_params()
+        a.info_hashes, a.save_path = h, folder
+        handles.append(s.add_torrent(a))
+    handles[0].set_metadata(whole.info_section())
+    found = []
+
+    def look():
+        for a in s.pop_alerts():
+            if type(a).__name__ == "torrent_conflict_alert" and not found:
+                found.append(1)
+                note("torrent_conflict_alert.conflicting_torrent", lambda: a.conflicting_torrent == handles[1])
+                note("torrent_conflict_alert.conflicting_torrent", lambda: a.handle == handles[0], "the other one")
+                for n in ("name", "info_hashes", "info_section", "num_files", "num_pieces", "total_size"):
+                    note("torrent_conflict_alert.metadata", lambda: getattr(a.metadata, n)(), n)
+                ask_alert(a)
+        return found
+
+    note("torrent_conflict_alert", lambda: until(look))
+    for i, h in enumerate(handles):
+        note("torrent_conflict_alert", lambda: h.status().errc.value(), "error of %d" % i)
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) == 2 else ""
     if what not in ("record", "check", "names"):
@@ -1022,7 +1054,7 @@ def main():
     folder = tempfile.mkdtemp()
     HIDE[folder] = "FOLDER"
     try:
-        for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder), lambda: swarm(folder)):
+        for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder), lambda: swarm(folder), lambda: conflict(folder)):
             part()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
