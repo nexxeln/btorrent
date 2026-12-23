@@ -35,6 +35,8 @@ pub linear struct Session {
     /// Addresses the lanes were told to listen on, and whether one said that it does.
     priv listeners: Vec<(std.sys.SocketAddr, bool)>
     priv ticked: u64
+    /// The settings ask for a way to the network that is not built, so nothing may be contacted.
+    priv offline: bool
 }
 
 /// Ends `Session.wait_alerts` early, from any task. Whoever got it releases it.
@@ -63,7 +65,12 @@ pub enum SaveIf {
 
 pub struct Added { pub torrent: TorrentId, pub existed: bool }
 
-/// Starts a session. The bytes move in tasks of their own, which `Lanes.run` holds, so give it one:
+priv const I2P_ONLY: str = "the torrent is only for I2P, which sessions cannot use yet"
+
+/// Starts a session. Fails with `NoRoute` before it opens anything when the settings ask for a proxy,
+/// I2P or an interface it cannot use yet.
+///
+/// The bytes move in tasks of their own, which `Lanes.run` holds, so give it one:
 ///
 /// ```blood
 /// let (session, lanes) = btorrent.start(btorrent.Config {})?
@@ -77,6 +84,7 @@ pub struct Added { pub torrent: TorrentId, pub existed: bool }
 /// }
 /// ```
 pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if config.settings.missing_route() is .Some(why) { fail Error.no_route(why) }
     let lanes = if config.lanes > 0 { config.lanes } else { std.tasks.Tasks.width().to_u32() }
     let secret = try { std.sys.Random.bytes(32)? } catch { e => fail Error.native(Fault.system(std.sys.io_of(e.code, ""))) }
     let poller = try { std.sys.Poll.open()? } catch { e => fail Error.native(Fault.system(e)) }
@@ -95,7 +103,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     let s = Session {
         config: move config, torrents: [], pickers: [], leaving: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(),
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(), offline: false,
     }
     s.links.all(.Configure { settings: s.config.settings.clone() })
     s.listen()
@@ -127,7 +135,7 @@ pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
 pub fn Session.stop(move s: Session) needs { std.sys.Poll, std.sys.Fs } {
     s.links.all(.Stop)
     s.flush()
-    let Session { config: _, torrents: _, pickers: _, leaving: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _ } = move s
+    let Session { config: _, torrents: _, pickers: _, leaving: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _, offline: _ } = move s
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
     disk.close()
     waker.release()
@@ -170,6 +178,7 @@ pub fn Session.add(mut s: Session, move params: AddTorrent) -> Added fails { Err
         if params.flags.duplicate_is_error { fail Error.of(.DuplicateTorrent) }
         return Added { torrent, existed: true }
     }
+    if s.config.settings.bars(params.flags) { fail Error.no_route(I2P_ONLY) }
     let torrent = TorrentId { number: s.next }
     s.next += 1
     let t = btorrent.session.Torrent.new(torrent, hash, move params)
@@ -231,6 +240,7 @@ pub fn Session.resume(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails 
 /// Replaces the torrent's switches. `paused` changes only through `pause` and `resume`.
 pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) fails { Error } {
     let i = s.index(id)?
+    if s.config.settings.bars(flags) && !s.torrents[i].flags.i2p_torrent { fail Error.no_route(I2P_ONLY) }
     let paused = s.torrents[i].flags.paused
     s.torrents[i].flags = flags
     s.torrents[i].flags.paused = paused
@@ -365,11 +375,23 @@ pub fn Session.read_piece(mut s: Session, id: TorrentId, piece: u32) fails { Err
 
 pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 
-/// Replaces the settings. Those that changed take effect at once.
-pub fn Session.apply(mut s: Session, move settings: Settings) {
+/// Changes the settings. Fails with `NoRoute` when they ask for a proxy, I2P or an interface the session
+/// cannot use yet. It takes them all the same: it closes every connection and contacts nobody until
+/// it gets settings it can follow.
+pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Net, std.sys.Fs } fails { Error } {
+    let why = settings.missing_route()
+    let moved = settings.listen_interfaces != s.config.settings.listen_interfaces
+    let was = s.offline
+    s.offline = why is .Some(_)
     s.alerts.configure(settings.alert_mask, settings.alert_queue_size)
     s.links.all(.Configure { settings: settings.clone() })
     s.config.settings = move settings
+    if s.offline || moved { s.unlisten() }
+    if s.offline { for i in 0..s.torrents.len() { let _ = s.detach(i, false) } }
+    if !s.offline && (moved || was) { s.listen() }
+    s.bar_i2p()
+    s.flush()
+    if why is .Some(message) { fail Error.no_route(message) }
 }
 
 /// The session's settings and DHT nodes, in libtorrent's format.

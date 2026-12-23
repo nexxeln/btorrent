@@ -1,0 +1,160 @@
+/// A session whose settings ask for a way to the network that is not built contacts nobody.
+namespace btorrent
+
+priv fn direct() -> Settings { Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", min_reconnect_time: 1, max_failcount: 1000 } }
+
+/// Settings that must stop a session. Whatever stands at `port` plays the proxy.
+priv fn hidden(port: u16) -> Vec<Settings> {
+    let proxy = direct()
+    proxy.proxy_type = .Socks5
+    proxy.proxy_hostname = "127.0.0.1"
+    proxy.proxy_port = port.to_i64()
+    let i2p = direct()
+    i2p.i2p_hostname = "127.0.0.1"
+    i2p.i2p_port = port.to_i64()
+    let out = direct()
+    out.outgoing_interfaces = "lo"
+    let device = direct()
+    device.listen_interfaces = "lo:0"
+    [proxy, i2p, out, device]
+}
+
+/// Whether a session starts with the settings.
+priv fn starts(settings: Settings) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    match move (try start(Config { settings: settings.clone(), lanes: 1 })) {
+        .Ok((s, lanes)) => {
+            s.stop()
+            lanes.close()
+            true
+        },
+        .Err(e) => e.kind != .NoRoute,
+    }
+}
+
+test "a session does not start on a way it cannot take" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert starts(direct())
+        for s in hidden(1080) { assert !starts(s) }
+    }
+}
+
+test "a torrent only for I2P is refused, unless other peers are allowed too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [3; 20] })), save_path: "/tmp", flags: TorrentFlags { i2p_torrent: true } }
+            match (try s.add(p.clone())) { .Ok(_) => { assert false }, .Err(e) => { assert e.kind == .NoRoute } }
+            let mixed = direct()
+            mixed.allow_i2p_mixed = true
+            s.apply(mixed)?
+            let t = s.add(p.clone())?.torrent
+            s.apply(direct())?
+            assert s.status(t)?.error is .Some(_)
+        }
+    }
+}
+
+/// Whether someone connected to a listener since the last look.
+priv fn knocked(door: std.os.Fd) -> bool needs { std.sys.Net } {
+    let any = false
+    while (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        any = true
+    }
+    any
+}
+
+priv fn heard(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    (try std.sys.Net.recv_from(fd, mut into, 2048)).is_ok()
+}
+
+priv fn run_for(mut s: Session, time: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+}
+
+priv fn door() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    fd
+}
+
+/// Puts a session among a peer, trackers, a web seed, a DHT node and a proxy that note every contact,
+/// moves it to each of the hidden settings, and answers what it did wrong.
+///
+/// Before and after, on settings it can follow, the peer has to hear from it, or silence would prove
+/// nothing. When sessions use trackers, web seeds and the DHT, expect those there as well.
+priv fn go_dark() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let wrong: Vec<str> = []
+    let peer = door()?
+    defer std.sys.Net.close_quiet(move peer)
+    let web = door()?
+    defer std.sys.Net.close_quiet(move web)
+    let proxy = door()?
+    defer std.sys.Net.close_quiet(move proxy)
+    let udp = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let peer_at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+    let web_at = std.sys.Net.local_port(web)?
+    let udp_at = std.sys.Net.local_port(udp)?
+    let settings = direct()
+    settings.dht_bootstrap_nodes = "127.0.0.1:$udp_at"
+    let (s, lanes) = start(Config { settings: settings.clone(), lanes: 2 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let torrent = AddTorrent {
+            info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", peers: [peer_at], web_seeds: ["http://127.0.0.1:$web_at/"]
+            trackers: [Tracker { url: "udp://127.0.0.1:$udp_at" }, Tracker { url: "http://127.0.0.1:$web_at/announce" }]
+        }
+        let first = s.add(torrent.clone())?.torrent
+        run_for(mut s, 1_000_000_000)?
+        if !knocked(peer) { wrong.push("the peer was not contacted before") }
+        let hash: u8 = 2
+        for h in hidden(std.sys.Net.local_port(proxy)?) {
+            let port = s.listen_port()
+            match (try s.apply(h.clone())) {
+                .Ok(_) => wrong.push("settings $hash were taken"),
+                .Err(e) => if e.kind != .NoRoute { wrong.push(e.message.clone()) },
+            }
+            // What the lanes had begun before they heard of it.
+            run_for(mut s, 100_000_000)?
+            let _ = knocked(peer)
+            torrent.info_hash = .Some(.V1(Sha1Hash { bytes: [hash; 20] }))
+            let _ = s.add(torrent.clone())?
+            s.connect_peer(first, peer_at)?
+            s.pause(first)?
+            s.resume(first)?
+            run_for(mut s, 1_500_000_000)?
+            if knocked(peer) { wrong.push("settings $hash: contacted a peer") }
+            if knocked(web) { wrong.push("settings $hash: contacted a tracker or web seed") }
+            if knocked(proxy) { wrong.push("settings $hash: contacted the proxy") }
+            if heard(udp) { wrong.push("settings $hash: sent a packet to a tracker or the DHT") }
+            if s.listen_port() != 0 { wrong.push("settings $hash: still says it listens") }
+            if port != 0 {
+                if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+                    std.sys.Net.close_quiet(move fd)
+                    wrong.push("settings $hash: still listens")
+                }
+            }
+            hash += 1
+            s.apply(settings.clone())?
+            run_for(mut s, 1_500_000_000)?
+            if !knocked(peer) { wrong.push("settings $hash: did not come back") }
+            if s.listen_port() == 0 { wrong.push("settings $hash: did not listen again") }
+        }
+    }
+    wrong
+}
+
+test "nothing leaves a session that cannot take the way it is told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert go_dark()? == [] }
+}
