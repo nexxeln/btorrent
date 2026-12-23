@@ -162,9 +162,9 @@ def nodes(h, count, limit=10):
     return False
 
 
-def watch(h, seconds):
-    """The time and the bytes received by then, ten times a second, until the torrent is complete."""
-    out, start = [], time.monotonic()
+def watch(h, seconds, start):
+    """The time since `start` and the bytes received by then, ten times a second, until the torrent is complete."""
+    out = []
     while time.monotonic() - start < seconds:
         s = h.torrents[0].status()
         out.append((round(time.monotonic() - start, 2), s.total_download))

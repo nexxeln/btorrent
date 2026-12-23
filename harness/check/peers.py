@@ -201,18 +201,22 @@ LIMIT = 400000
 
 def paced(giver, taker, up={}, down={}):
     """Downloads with a limit on one side. Says when more came than the limit lets through, or when it took longer
-    than it had to. What counts are the bytes with the headers of their packets."""
+    than it had to. The headers of the packets count too, 40 bytes for each 1460, but not in the status."""
     with folder(BIG) as source, folder() as target:
         with Node(giver, **at(SEED), **TCP, **up) as a, Node(taker, **at(LEECH), **TCP, **down) as b:
             a.do(hands.add, BIG.bytes, source)
             assert a.do(hands.seeding)
+            start = time.monotonic()
             b.do(hands.add, BIG.bytes, target, [(SEED, a.do(hands.port))])
-            seen = b.do(hands.watch, 40)
+            seen = b.do(hands.watch, 40, start)
     # Both give out what a limit allows in steps, at most half a second at a time, and a block may be on its way.
-    wrong = ["%.2f s: %d bytes, and the limit allows %d" % (t, n, LIMIT * (t + 0.5) + 16384) for t, n in seen if n > LIMIT * (t + 0.5) + 16384]
-    took, least = seen[-1][0], len(BIG.data) / LIMIT
+    sent = [(t, n * 1500 // 1460) for t, n in seen]
+    wrong = ["%.2f s: %d bytes, and the limit allows %d" % (t, n, LIMIT * (t + 0.5) + 16384) for t, n in sent if n > LIMIT * (t + 0.5) + 16384]
+    took, least = sent[-1][0], sent[-1][1] / LIMIT
+    if not 0 < seen[-1][1] - len(BIG.data) < len(BIG.data) // 100:
+        wrong.append("the status counts %d bytes" % seen[-1][1])
     if took < least - 0.5 or (OURS in (giver, taker) and took > 1.25 * least + 1):
-        wrong.append("it took %.2f s, and %d bytes at %d a second take %.2f s" % (took, len(BIG.data), LIMIT, least))
+        wrong.append("it took %.2f s, and %d bytes at %d a second take %.2f s" % (took, sent[-1][1], LIMIT, least))
     return ["%s to %s: %s" % (giver, taker, x) for x in wrong]
 
 
