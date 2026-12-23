@@ -89,14 +89,36 @@ pub struct Jobs {
     priv open: Vec<Atomic<u64>>
     priv running: Atomic<u64>
     priv serving: Atomic<u64>
+    /// One permit for each task that may work now.
+    priv turns: std.sync.Semaphore
+    priv share: Mutex<Share>
 }
+
+/// `owed` tasks still work and must not go on after that.
+priv struct Share { limit: u64, owed: u64 }
 
 pub fn Jobs.new(tasks: u32) -> Jobs {
     let lines = Vec.new_linear<std.sync.Channel<Vec<Order>>>()
-    for _ in 0..std.num.max(tasks, 1) { lines.push_linear(std.sync.Channel.unbounded<Vec<Order>>()) }
+    let all = std.num.max(tasks, 1).to_u64()
+    for _ in 0..all { lines.push_linear(std.sync.Channel.unbounded<Vec<Order>>()) }
     let open: Vec<Atomic<u64>> = []
     for _ in 0u64..KINDS { open.push(Atomic.new(0)) }
-    Jobs { lines: move lines, open: move open, running: Atomic.new(0), serving: Atomic.new(0) }
+    Jobs { lines: move lines, open: move open, running: Atomic.new(0), serving: Atomic.new(0), turns: std.sync.Semaphore.new(all), share: Mutex.new(Share { limit: all, owed: 0 }) }
+}
+
+/// Lets at most `tasks` of the tasks work at once from now on, and at least one. Jobs that began go on.
+pub fn Jobs.allow(j: Jobs, tasks: u32) {
+    let limit = std.num.clamp(tasks, 1, j.tasks()).to_u64()
+    j.share.with { mut s =>
+        if limit > s.limit {
+            let more = limit - s.limit
+            let kept = std.num.min(s.owed, more)
+            s.owed -= kept
+            j.turns.release(more - kept)
+        } else { s.owed += s.limit - limit }
+        while s.owed > 0 && j.turns.try_acquire_one() { s.owed -= 1 }
+        s.limit = limit
+    }
 }
 
 /// How many tasks have to call [[Jobs.serve]].
@@ -113,7 +135,8 @@ pub fn Jobs.stop(j: Jobs) { for line in j.lines.view_linear() { line.close() } }
 
 /// Gives up the jobs. Those that never ran are dropped.
 pub fn Jobs.close(move j: Jobs) {
-    let Jobs { lines, open: _, running: _, serving: _ } = move j
+    let Jobs { lines, open: _, running: _, serving: _, turns: _, share } = move j
+    let _ = Mutex.into_inner(move share)
     lines.drain_with({ move line => line.release() })
 }
 
@@ -123,6 +146,8 @@ pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, index: u32, sto
     j.came()
     defer j.went()
     while j.next(index) is .Some(orders) {
+        j.enter()
+        defer j.leave()
         for o in orders {
             let found = false
             j.began()
@@ -189,6 +214,11 @@ pub fn Order.gone(o: Order) -> Report {
     Report { torrent: o.torrent, kind: o.job.kind(), done: move done }
 }
 
+/// Call these around the jobs of one [[Jobs.next]]. The first waits until no more tasks work than
+/// [[Jobs.allow]] says.
+pub fn Jobs.enter(j: Jobs) { j.turns.acquire(1) }
+pub fn Jobs.leave(j: Jobs) { j.share.with { mut s => if s.owed > 0 { s.owed -= 1 } else { j.turns.release(1) } } }
+
 /// Call these around a loop over [[Jobs.next]], for the counters.
 pub fn Jobs.came(j: Jobs) { count(j.serving, 1) }
 pub fn Jobs.went(j: Jobs) { uncount(j.serving) }
@@ -219,7 +249,7 @@ pub fn Jobs.count(j: Jobs, mut c: btorrent.Counters) {
     for k in [JobKind.Load, .Check, .Move, .Rename, .Priorities, .Read, .Flush, .Release, .Truncate, .Delete, .ReadBack, .HashBlocks, .HashPieces] { all += j.pending(k) }
     let running = j.running.load(.Relaxed)
     let set: Vec<(btorrent.Metric, u64)> = [
-        (.NumJobs, all), (.NumRunningDiskJobs, running), (.QueuedDiskJobs, all.saturating_sub(running)), (.NumRunningThreads, j.serving.load(.Relaxed)),
+        (.NumJobs, all), (.NumRunningDiskJobs, running), (.QueuedDiskJobs, all.saturating_sub(running)), (.NumRunningThreads, std.num.min(j.serving.load(.Relaxed), j.share.with { mut s => s.limit })),
         (.NumReadJobs, j.pending(.Read)), (.NumFencedMoveStorage, j.pending(.Move)),
         (.NumFencedReleaseFiles, j.pending(.Release)), (.NumFencedDeleteFiles, j.pending(.Delete)),
         (.NumFencedCheckFastresume, j.pending(.Load)), (.NumFencedRenameFile, j.pending(.Rename)),

@@ -1049,3 +1049,279 @@ test "what is in the way of a skipped file matters once the file is wanted" {
         }
     }
 }
+
+priv fn asked_and_stopped(move s: Session) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } {
+    let n = s.torrents().len()
+    s.stop()
+    n
+}
+
+test "a session can be handed to a function that stops it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        let n: u64 = 1
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            n = asked_and_stopped(move s)
+        }
+        assert n == 0
+    }
+}
+
+test "aio_threads can change while the session runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let config = alone()
+        config.lanes = 4
+        config.settings.aio_threads = 2
+        let settings = config.settings.clone()
+        let (s, lanes) = start(config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            for (asked, want) in [(2i64, 2i64), (3, 3), (1, 1), (0, 1), (100, 4)] {
+                settings.aio_threads = asked
+                s.apply(settings.clone())?
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while s.counters().get(.NumRunningThreads) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+                assert s.counters().get(.NumRunningThreads) == want
+            }
+        }
+    }
+}
+
+/// What libtorrent did, by the start of the line. `docs/disk.md` says how that was recorded.
+priv fn libtorrent_did(start: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in std.text.lines(codec.repair(std.sys.Fs.read("disk/testdata/libtorrent.txt")?)) { if line.starts_with(start) { return line.clone() } }
+    ""
+}
+
+/// Seeds files that nobody checked, `spoil`ed or not, and says what happened in libtorrent's recorded words.
+priv fn trusted_seed(format: TorrentFormat, name: str, spoil: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { Error, Fault, std.sys.IoError } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-trust")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-trust")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    p.have_pieces = .None
+    if spoil {
+        let bytes = std.sys.Fs.read(from.join("t/1"))?
+        bytes[100] = bytes[100] ^ 1
+        std.sys.Fs.write(from.join("t/1"), bytes)?
+    }
+    let (seed, lanes) = start(alone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let trusted = p.clone()
+        trusted.flags.seed_mode = true
+        let there = seed.add(move trusted)?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let first = seed.status(there)?
+        let (leech, others) = start(alone())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            p.save_path = to.path()
+            let t = leech.add(p)?.torrent
+            leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+            let (refused, given, done) = (false, false, false)
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while !done && std.sys.Clock.now() < end {
+                for a in seed.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { refused = true } }
+                for a in leech.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { given = true } }
+                done = if spoil { refused && seed.status(there)?.state == .Downloading } else { leech.status(t)?.state == .Seeding && !seed.status(there)?.flags.seed_mode }
+            }
+            let last = seed.status(there)?
+            let state = match last.state { .Seeding => "seeding", .Downloading => "downloading", _ => "${last.state}" }
+            "seed mode $name ${if spoil { "spoiled" } else { "whole" }}: ${if first.flags.seed_mode { "trusted" } else { "checked" }} ${first.verified_pieces.count()} proven, then ${if done { "" } else { "NOT DONE " }}${if last.flags.seed_mode { "in" } else { "out of" }} seed mode, $state, ${last.pieces.len() - last.pieces.count()} missing, bad piece ${if refused { "refused" } else { "never seen" }} by the seed, ${if given { "given" } else { "not given" }} to the peer"
+        }
+    }
+}
+
+test "in seed mode each piece is proven when a peer first asks for it, as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (format, name) in [(TorrentFormat.V1, "v1"), (.V2, "v2"), (.Hybrid, "hybrid")] {
+            for spoil in [false, true] {
+                let said = trusted_seed(format, name, spoil)?
+                assert said == libtorrent_did("seed mode $name ${if spoil { "spoiled" } else { "whole" }}")?
+            }
+        }
+    }
+}
+
+/// Where a torrent of links to one file is checked. On a disk each link would be read anew.
+priv fn long_check() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = if std.sys.Fs.exists("/dev/shm")? { std.r#test.TempDir.new_in("/dev/shm", "btorrent-long")? } else { std.r#test.TempDir.with_prefix("btorrent-long")? }
+    dir
+}
+
+/// A torrent of 256 MB that takes little room.
+priv fn links_to_one(dir: str) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let size: u64 = 16777216
+    std.sys.Fs.make_dir_all(std.path.join(dir, "t"))?
+    let first = std.path.join(dir, "t/0")
+    std.sys.Fs.write(first, Vec.filled(size, 0u8))?
+    let files: Vec<FileEntry> = [FileEntry { path: "t/0", size, offset: 0 }]
+    for i in 1u64..16 {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(first), std.path.OsPath.from_str(std.path.join(dir, "t/$i")))?
+        files.push(FileEntry { path: "t/$i", size, offset: 0 })
+    }
+    let made = NewTorrent.new(files, CreateOptions { format: .V1, piece_length: 262144 })?
+    let h = made.hash_piece(0, Vec.filled(262144, 0u8))
+    for p in 0..made.layout.pieces() { made.set_piece(p, h)? }
+    AddTorrent.from_torrent(made.write()?, dir)?
+}
+
+test "while files are checked a session answers and downloads another torrent, as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = long_check()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = std.r#test.TempDir.with_prefix("btorrent-beside")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-beside")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let big = links_to_one(dir.path())?
+        let p = sample_torrent(from.path(), .V1)?
+        let (seed, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let there = seed.add(p.clone())?.torrent
+            while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+            let config = alone()
+            config.settings.aio_threads = 3
+            config.settings.hashing_threads = 1
+            let (s, others) = start(config)?
+            defer others.close()
+            scope {
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer s.stop()
+                // Neither waits in the queue for the other's check to end.
+                big.flags.paused = false
+                big.flags.auto_managed = false
+                p.flags.paused = false
+                p.flags.auto_managed = false
+                let long = s.add(big)?.torrent
+                p.have_pieces = .None
+                p.save_path = to.path()
+                let end = std.sys.Clock.now() + 60_000_000_000
+                while s.status(long)?.state != .CheckingFiles && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+                let t = s.add(p)?.torrent
+                s.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let (pieces, answers, most) = (0u64, 0u64, 0i64)
+                while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    let before = s.status(long)?.state
+                    if before == .Seeding { s.recheck(long)? }
+                    let got: u64 = 0
+                    for a in s.wait_alerts(1_000_000)? { if a.alert is .PieceFinished { torrent, .. } && torrent == t { got += 1 } }
+                    if before != .CheckingFiles || s.status(long)?.state != before { continue }
+                    answers += 1
+                    pieces += got
+                    most = std.num.max(most, s.counters().get(.NumCheckingTorrents))
+                }
+                while s.status(long)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+                let said = "while files are checked: pieces of another torrent arrive ${if pieces > 0 { "yes" } else { "no" }}, questions are answered ${if answers > 0 { "yes" } else { "no" }}, torrents checking $most, afterwards ${s.counters().get(.NumCheckingTorrents)}"
+                assert said == libtorrent_did("while files are checked")?
+            }
+        }
+    }
+}
+
+/// Whether some piece was found while an earlier one was not, in `rounds` checks.
+priv fn found_out_of_order(p: AddTorrent, tasks: i64, rounds: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { Error, Fault, std.sys.IoError } {
+    let config = alone()
+    config.settings.hashing_threads = tasks
+    let (s, lanes) = start(config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p.clone())?.torrent
+        let odd = false
+        for round in 0..rounds {
+            if odd { break }
+            if round > 0 { s.recheck(t)? }
+            let checked = false
+            let end = std.sys.Clock.now() + 30_000_000_000
+            while !checked && std.sys.Clock.now() < end {
+                for a in s.wait_alerts(1_000_000)? { if a.alert is .TorrentChecked { .. } { checked = true } }
+                let st = s.status(t)?
+                if st.state != .CheckingFiles { continue }
+                let gap = false
+                for i in 0..st.pieces.len() {
+                    if !st.pieces.has(i) { gap = true } else if gap { odd = true }
+                }
+            }
+        }
+        odd
+    }
+}
+
+test "hashing_threads says how many tasks check a torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = long_check()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = links_to_one(dir.path())?
+        // One task finds the pieces in order. Several are in different places at once.
+        let (one, four) = (found_out_of_order(p, 1, 2)?, found_out_of_order(p, 4, 20)?)
+        assert !one && four
+    }
+}
+
+test "a v1 torrent can be laid out over other files than its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-remap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = body(0x18000, 7)
+        let made = NewTorrent.new([FileEntry { path: "t/a", size: 0x10000, offset: 0 }, FileEntry { path: "t/b", size: 0x8000, offset: 0 }], CreateOptions { format: .V1, piece_length: 0x8000 })?
+        for i in 0u32..3 { made.set_piece(i, made.hash_piece(i, data.view_of()[i.to_u64() * 0x8000..(i.to_u64() + 1) * 0x8000]))? }
+        let m = Metainfo.parse(made.write()?)?
+        let l = FileLayout.new("multifile", 0x8000)
+        for (path, size) in [("multifile/0", 0x8000u64), ("multifile/1", 0x10000)] { l.push(FileEntry { path: path.clone(), size, offset: 0 }) }
+        m.layout = move l
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { info_hash: .Some(m.info_hash), metainfo: .Some(m), save_path: dir.path(), flags: TorrentFlags { paused: false, auto_managed: false, ..TorrentFlags {} } })?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(t)?.num_pieces == 0
+            for i in 0u32..3 { s.add_piece(t, i, data.view_of()[i.to_u64() * 0x8000..(i.to_u64() + 1) * 0x8000].to_vec())? }
+            let (pieces, files): (Vec<u32>, Vec<u32>) = ([], [])
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while (pieces.len() < 3 || files.len() < 2) && std.sys.Clock.now() < end {
+                for a in s.wait_alerts(100_000_000)? {
+                    if a.alert is .PieceFinished { piece, .. } { pieces.push(piece) }
+                    if a.alert is .FileCompleted { file, .. } { files.push(file) }
+                }
+            }
+            pieces.sort()
+            files.sort()
+            assert pieces == [0, 1, 2] && files == [0, 1]
+            for i in 0u32..3 {
+                let got = read_one(mut s, t, i)?
+                assert got.1 is .None && got.0.view_of() == data.view_of()[i.to_u64() * 0x8000..(i.to_u64() + 1) * 0x8000]
+            }
+            assert std.sys.Fs.read(dir.join("multifile/0"))?.view_of() == data.view_of()[..0x8000] && std.sys.Fs.read(dir.join("multifile/1"))?.view_of() == data.view_of()[0x8000..]
+            assert s.status(t)?.state == .Seeding
+            s.recheck(t)?
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(t)?.state == .Seeding
+        }
+    }
+}
