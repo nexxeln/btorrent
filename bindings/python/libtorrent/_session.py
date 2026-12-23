@@ -239,6 +239,10 @@ _PEER_FLAGS = (
 )
 
 
+# `bw_idle` with none, `bw_limit`, `bw_network` or `bw_disk`: libtorrent never clears `bw_idle`.
+_WAITING = (1, 3, 5, 17)
+
+
 def _peer(p):
     x = peer_info()
     f = sum(_P[theirs] for ours, theirs in _PEER_FLAGS if getattr(p, ours))
@@ -255,10 +259,11 @@ def _peer(p):
         "total_download": p.total_download, "total_upload": p.total_upload, "pid": sha1_hash(p.id), "pieces": p.pieces,
         "num_hashfails": p.hash_failures, "download_queue_length": p.requests_out, "upload_queue_length": p.requests_in,
         "failcount": p.failures, "client": p.client, "rtt": p.round_trip_ms, "num_pieces": have, "progress": ppm / 1000000,
-        "progress_ppm": ppm, "connection_type": 2 if p.transport in (2, 8) else 1,
+        "progress_ppm": ppm, "connection_type": 1 << p.kind,
         "last_request": p.asked_ago // 10**9, "last_active": p.active_ago // 10**9, "download_queue_time": p.time_out // 10**9,
         "queue_bytes": p.bytes_out, "request_timeout": -1 if p.late_in is None else p.late_in // 10**9,
-        "send_buffer_size": p.send_room, "used_send_buffer": p.unsent, "used_receive_buffer": p.unread,
+        "read_state": _WAITING[p.reading], "write_state": _WAITING[p.writing], "receive_quota": p.read_quota or 0, "send_quota": p.write_quota or 0,
+        "receive_buffer_size": p.read_room, "send_buffer_size": p.send_room, "used_send_buffer": p.unsent, "used_receive_buffer": p.unread,
         "downloading_piece_index": p.arriving.piece if p.arriving else -1, "downloading_block_index": p.arriving.start // 16384 if p.arriving else -1,
         "downloading_progress": p.arrived, "downloading_total": p.arriving.length if p.arriving else 0,
         "download_rate_peak": p.download_peak, "upload_rate_peak": p.upload_peak,

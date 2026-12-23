@@ -1,0 +1,133 @@
+/// Plays the same peer to a session as was played to libtorrent 2.1.2, and compares what both say of it.
+/// The recorded side is `testdata/peer_info.txt`.
+namespace btorrent
+
+/// What the peer does on time, whatever the session does.
+priv fn play(mut s: Session, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    while std.sys.Clock.now() < until { let _ = s.wait_alerts(std.num.min(until.saturating_sub(std.sys.Clock.now()), 5_000_000))? }
+}
+
+/// One field of a recorded line.
+priv fn recorded_field(line: str, name: str) -> str {
+    for f in line.split(" ") { if f.starts_with("$name=") { return f[name.len() + 1..].clone() } }
+    ""
+}
+
+priv fn recorded_count(line: str, name: str) -> i64 { std.num.parse_i64(recorded_field(line, name)) ?? -1000000000 }
+
+/// Within `share` hundredths of the recorded value, or `least`.
+priv fn is_close(ours: i64, theirs: i64, share: i64, least: i64) -> bool { (ours - theirs).abs() <= std.num.max(theirs * share / 100, least) }
+
+/// The flags as libtorrent numbers them. End game and snubbing depend on the order of requests and are left out.
+priv fn flags_of(p: PeerInfo) -> i64 {
+    let n: i64 = 0
+    for (on, bit) in [(p.interesting, 1i64), (p.choked, 2), (p.remote_interested, 4), (p.remote_choked, 8), (p.extends, 16), (p.outgoing, 32), (p.handshaking, 64), (p.connecting, 128), (p.on_parole, 512), (p.seed, 1024), (p.upload_only, 8192), (p.holepunched, 32768)] { if on { n += bit } }
+    n
+}
+
+/// Every field that differs from the recorded line.
+priv fn differ(line: str, p: PeerInfo, at: std.sys.SocketAddr, local: std.sys.SocketAddr) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let stage = line[..line.find(" ") ?? 0].clone()
+    let flags = recorded_count(line, "flags")
+    let pieces = std.bytes.Bytes.new()
+    for i in 0..p.pieces.len() { pieces.push_byte(if p.pieces.has(i) { '1' } else { '0' }) }
+    let have = std.bytes.to_str(pieces) ?? ""
+    for (name, ours, theirs) in [
+        ("flags", flags_of(p), flags & 0xa6ff), ("source", if p.source.incoming { 32 } else { 0 }, recorded_count(line, "source"))
+        ("connection_type", if p.kind == .Peer { 1 } else { 0 }, recorded_count(line, "connection_type")), ("num_pieces", p.pieces.count().to_i64(), recorded_count(line, "num_pieces"))
+        ("used_send_buffer", p.unsent.to_i64(), recorded_count(line, "used_send_buffer")), ("in_buffer", p.requests_unsent.to_i64(), recorded_count(line, "in_buffer"))
+        ("busy", p.requests_shared.to_i64(), recorded_count(line, "busy")), ("hashfails", p.hash_failures.to_i64(), recorded_count(line, "hashfails"))
+        ("read_state", if p.reading == .Network { 5 } else { 0 }, recorded_count(line, "read_state")), ("write_state", if p.writing == .Nothing { 1 } else { 0 }, recorded_count(line, "write_state"))
+    ] { if ours != theirs { wrong.push("$stage $name $ours not $theirs") } }
+    if p.address != at || recorded_field(line, "remote") != "1" { wrong.push("$stage remote") }
+    if p.local != local || recorded_field(line, "local") != "1" { wrong.push("$stage local") }
+    if p.client != recorded_field(line, "client") { wrong.push("$stage client ${p.client}") }
+    let id = PeerId { bytes: ['a'; 20] }
+    if p.id != id || recorded_field(line, "pid") != "61".repeat(20) { wrong.push("$stage pid") }
+    if have != recorded_field(line, "pieces") { wrong.push("$stage pieces $have") }
+    // Times and rates come from the clock, so they only have to be close.
+    for (name, ours, share, least) in [
+        ("last_active", (p.active_ago / 1_000_000).to_i64(), 0i64, 600i64), ("rtt", p.round_trip_ms.to_i64(), 30, 60)
+        ("payload_up_speed", p.payload_upload_rate.to_i64(), 40, 0), ("payload_down_speed", p.payload_download_rate.to_i64(), 40, 0)
+        ("up_speed", p.upload_rate.to_i64(), 40, 1500), ("down_speed", p.download_rate.to_i64(), 40, 1500)
+    ] { if !is_close(ours, recorded_count(line, name), share, least) { wrong.push("$stage $name $ours not ${recorded_count(line, name)}") } }
+    // We ask for more at first, so later on the last request was made sooner.
+    let asked = (p.asked_ago / 1_000_000).to_i64()
+    if (stage == "greeted" || stage == "asked") && !is_close(asked, recorded_count(line, "last_request"), 0, 600) { wrong.push("$stage last_request $asked") }
+    wrong
+}
+
+priv const STEP: u64 = 200_000_000
+
+priv fn peer_infos_differ() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let recorded = std.sys.Fs.read("session/testdata/peer_info.txt")?.into_str()?
+    let lines: Vec<str> = []
+    for l in recorded.trim().split("\n") { lines.push(l.clone()) }
+    let dir = std.r#test.TempDir.with_prefix("btorrent-scripted")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let wrong: Vec<str> = []
+    let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        let local = std.sys.SocketAddr.localhost(s.listen_port())
+        let now = std.sys.Clock.now() + 700_000_000
+        play(mut s, now)?
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100005 }, hash, PeerId { bytes: ['a'; 20] })
+        out.push_bytes(b"\x00\x00\x00\x04\x05\xff\xf0\x00")
+        btorrent.wire.write_extended(mut out, 0, "d1:mde1:v5:testee")
+        let input = std.bytes.Bytes.new()
+        let asked: Vec<Request> = []
+        let answered: u64 = 0
+        let next: u64 = 0
+        let send = 0u32
+        // How long each stage lasts, in steps, and how often it is compared.
+        for (stage, steps) in [("greeted", 6u32), ("asked", 7), ("down", 20), ("wants", 5), ("up", 10)] {
+            if stage == "asked" { btorrent.wire.write_unchoke(mut out) }
+            if stage == "wants" { btorrent.wire.write_interested(mut out) }
+            for step in 0..steps {
+                if stage == "down" && answered < asked.len() {
+                    let r = asked[answered]
+                    answered += 1
+                    btorrent.wire.write_piece(mut out, r)
+                    for i in 0..r.length { out.push_byte(((r.piece.to_u64() * 32768 + r.start.to_u64() + i.to_u64()) * 7 % 251).to_u8()) }
+                }
+                if stage == "up" {
+                    // Only a piece it has whole can be asked for, and which those are is up to its picker.
+                    let whole: Option<u32> = .None
+                    for r in asked[..answered] { if r.start == 0 && asked[..answered].any({ x => x.piece == r.piece && x.start == BLOCK }) { whole = .Some(r.piece) } }
+                    if whole is .Some(piece) { btorrent.wire.write_request(mut out, Request { piece, start: 0, length: BLOCK }) } else { wrong.push("no whole piece") }
+                }
+                if out.len() > 0 { std.sys.Net.send(fd, out)? }
+                out.clear()
+                now += STEP
+                play(mut s, now)?
+                read_requests(fd, mut input, mut asked)
+                if step + 1 == steps || ((stage == "down" || stage == "up") && step % 5 == 4) {
+                    let all = s.peers(t)?
+                    if all.len() != 1 || next >= lines.len() { return ["${all.len()} peers at $stage"] }
+                    for w in differ(lines[next], all[0], at, local) { wrong.push(w.clone()) }
+                    next += 1
+                }
+            }
+        }
+        if next != lines.len() { wrong.push("$next stages") }
+    }
+    wrong
+}
+
+test "a session says of a peer what libtorrent says of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert peer_infos_differ()? == [] }
+}
