@@ -168,3 +168,67 @@ test "a lane that finds a shared socket full doesn't stop the lane that reads it
         assert rest == if std.os.target() is .Windows { .Some(TICK) } else { .None }
     }
 }
+
+/// Every port stays taken until `left` sockets were refused it.
+priv layer Taken(left: std.sync.Shared<std.sync.Atomic<u32>>): std.sys.Net needs { std.sys.Net } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if left.with({ n => n.load(.Acquire) }) > 0 {
+            let _ = left.with({ n => n.fetch_sub(1, .AcqRel) })
+            fail std.sys.io_of(std.os.EADDRINUSE, "")
+        }
+        std.sys.Net.bind(fd, addr)?
+    }
+    ..
+}
+
+/// Two lanes open a port one after the other, and somebody sends a datagram there. With `again` both try a second time
+/// first, once nothing is taken any more. Answers how many tries failed, and whether the first lane, which the datagram
+/// is for, heard of it.
+priv fn both_open(refusals: u32, again: bool) -> (u64, bool) needs { std.sys.Host, btorrent.device.Device } fails { std.sys.IoError } {
+    let left = std.sync.Shared.new_atomic(refusals)
+    defer std.sync.Shared.release_atomic(move left)
+    let own = std.sys.SocketAddr.localhost(free_port()?)
+    let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move other)
+    let poller = std.sys.Poll.open()?
+    let homes = Homes.new()
+    let held = Vec.new_linear<Held>()
+    let (first, second) = (Lane.new(0, 2, 1000), Lane.new(1, 2, 1000))
+    provide { Taken(left) } {
+        for _ in 0u32..if again { 2u32 } else { 1u32 } {
+            first.open_port(own, btorrent.carrier.Post {}, homes, mut poller)
+            second.open_port(own, btorrent.carrier.Post {}, homes, mut poller)
+            left.with({ n => n.store(0, .Release) })
+        }
+    }
+    let failed = first.b.events.count({ e => e is .ListenFailed { .. } }) + second.b.events.count({ e => e is .ListenFailed { .. } })
+    let heard = false
+    for p in 0..first.ports.len() { first.ports[p].open = true }
+    let end = std.sys.Clock.now() + if first.ports.is_empty() { 0 } else { 1_000_000_000 }
+    let _ = try std.sys.Net.send_to(other, own, [1u8, 2, 3])
+    while !heard && std.sys.Clock.now() < end {
+        for p in 0..first.ports.len() { first.read_port(p) }
+        first.run_ports(held, homes, mut poller)
+        for e in std.mem.take(mut first.b.events) { if e is .Datagrams { .. } { heard = true } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for p in 0..first.ports.len() { first.close_port(p, held, homes, mut poller) }
+    for p in 0..second.ports.len() { second.close_port(p, held, homes, mut poller) }
+    held.drain_with({ move h => let_go(move h) })
+    first.end()
+    second.end()
+    homes.close()
+    std.sys.Poll.close(mut poller)?
+    (failed, heard)
+}
+
+test "a UDP port that is still taken for a moment is waited for, and no lane opens one that the first can't read" {
+    provide { std.sys.Host, btorrent.device.System } {
+        assert both_open(0, false)? == (0u64, true)
+        assert both_open(5, false)? == (0u64, true)
+        // The first lane tries until it has no patience left. The second would find the port free by then.
+        let all = 1 + TRIES + 1
+        assert both_open(all, false)? == (2u64, false)
+        assert both_open(all, true)? == (2u64, true)
+    }
+}
