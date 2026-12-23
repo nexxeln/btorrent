@@ -113,8 +113,7 @@ def queued():
                 with open(os.path.join(source, "z%d" % i), "wb") as f:
                     f.truncate(size)
                 a.do(hands.add, bencode({"info": {"name": "z%d" % i, "length": size, "piece length": piece, "pieces": hashes}}), source, (), ("auto_managed", "paused"))
-            seen, done = a.do(hands.checking, 60)
-            return ["at most %d checked at once, and all are whole: %s" % (seen, done)]
+            return ["at most %d checked at once, more for long: %s, on while paused: %s, all whole: %s" % a.do(hands.checking, 60, most)]
 
     return tell.differ(one(THEIRS, 1) + one(THEIRS, 2), one(OURS, 1) + one(OURS, 2))
 

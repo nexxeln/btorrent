@@ -136,19 +136,48 @@ def busy(h):
     return sorted(out, reverse=True)
 
 
-def checking(h, limit):
-    """How many torrents had their files checked at the same time at most, by the order of the alerts, and whether
-    all of them are done. A torrent that waits for its turn is paused."""
-    h.wait(lambda alerts: sum(a["what"] == "torrent_checked" for a in alerts) >= len(h.torrents), limit)
-    most, ready, over = 0, {}, set()
-    for a in h.alerts:
-        name = a.get("torrent_name")
-        if a["what"] == "torrent_resumed" or (a["what"] == "state_changed" and a["message"].endswith(": checking")):
-            ready.setdefault(name, set()).add(a["what"])
-        elif a["what"] == "torrent_checked":
-            over.add(name)
-        most = max(most, sum(len(x) == 2 and n not in over for n, x in ready.items()))
-    return most, all(t.status().is_seeding for t in h.torrents)
+def checking(h, limit, most):
+    """How many torrents had their files checked at once at most, whether more than `most` were for long, whether
+    the check of a paused one went on, and whether all of them are done.
+
+    When a torrent's turn comes before that of one that is checked already, both libraries start it and then pause
+    the other, which first ends the reads it began. So for a moment there is one more. What counts is how many are
+    checked whenever a check ends, and that there are too many for less than a fifth of the time."""
+    end, seen, still, went_on = time.monotonic() + limit, 0, {}, False
+    # Those whose files are to be checked, that may run, and whose check is over.
+    due, free, over, counts, told = set(), set(), set(), [], []
+
+    def follow():
+        """Takes in the new alerts, and names the torrents that were let go on."""
+        nonlocal seen
+        went = set()
+        for a in h.hear()[seen:]:
+            name = a.get("torrent_name")
+            if a["what"] == "torrent_resumed":
+                free.add(name)
+                went.add(name)
+            elif a["what"] == "torrent_paused":
+                free.discard(name)
+            elif a["what"] == "state_changed" and a["message"].endswith(": checking"):
+                due.add(name)
+            elif a["what"] == "torrent_checked":
+                # A torrent that is done is paused before it says so.
+                counts.append(len((due & free) - over | {name}))
+                over.add(name)
+            told.append((a["at"], len((due & free) - over)))
+        seen = len(h.alerts)
+        return went
+
+    while time.monotonic() < end and len(counts) < len(h.torrents):
+        moved = follow()
+        now = {s.name: s.progress for s in (t.status() for t in h.torrents) if s.name not in free | over}
+        # Whoever was let go on in the meantime may have moved.
+        again = follow()
+        went_on = went_on or any(now[n] != still[n] for n in (now.keys() & still.keys()) - moved - again)
+        still = {n: x for n, x in now.items() if n not in again}
+        h.session.wait_for_alert(5)
+    long = sum(b[0] - a[0] for a, b in zip(told, told[1:]) if a[1] > most)
+    return max(counts, default=0), long * 5 > told[-1][0] - told[0][0], went_on, all(t.status().is_seeding for t in h.torrents)
 
 
 def nodes(h, count, limit=10):
