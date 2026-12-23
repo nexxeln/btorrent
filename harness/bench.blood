@@ -1,0 +1,190 @@
+/// The goal benchmarks. They run whole clients as programs of their own, one after the other and in
+/// turns, so that btorrent and libtorrent get the same seeds, network and disk.
+namespace btorrent.harness
+
+/// A client to measure: a command line in which `{torrent}`, `{folder}` and `{peers}` stand for what
+/// the benchmark fills in. It prints one line of JSON with `seconds`, and `first_s` if it was asked
+/// to stream.
+pub struct Client { pub words: Vec<str> }
+
+pub struct Measured {
+    /// From adding the torrent to the end, as the client says.
+    pub seconds: f64
+    /// From adding the torrent to the first bytes asked for, all of them checked.
+    pub first: f64
+    /// The most private memory the process held, and the most of any kind, in KiB. Mapped files
+    /// count only in the second.
+    pub private_kib: u64
+    pub resident_kib: u64
+}
+
+pub struct BenchFailed { pub why: str }
+
+priv fn child(words: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(words[0])
+    for i in 1..words.len() { c.args.push(words[i].clone()) }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// Starts a program that prints `ready` once it serves, and waits for that.
+pub fn start(words: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError, BenchFailed } {
+    let c = child(words)?
+    errdefer std.sys.IoChild.abort(move c)
+    let out = std.bytes.Bytes.new()
+    while !(out.len() >= 6 && out.view_of()[out.len() - 6..].eq(b"ready\n")) {
+        if c.read_stdout_within(mut out, 20_000_000_000)? == 0 { fail BenchFailed { why: "${words[0]} ${words[1]} stopped before it was ready" } }
+    }
+    c
+}
+
+/// The number after `key` in a `/proc/<pid>/status` file.
+priv fn kib(text: str, key: str) -> u64 {
+    for line in std.text.lines(text) {
+        if line.starts_with(key) {
+            let words = std.text.split(line[key.len()..].trim(), " ")
+            return std.num.parse_u64(words[0]) ?? 0
+        }
+    }
+    0
+}
+
+priv fn number_of(line: str, key: str) -> f64 {
+    let at = line.find("\"$key\":") ?? return 0.0
+    let from = at + key.len() + 3
+    let to = from
+    while to < line.len() && line.byte(to) != ',' && line.byte(to) != '}' { to += 1 }
+    std.num.parse_f64(line[from..to]) ?? 0.0
+}
+
+/// Runs a client to its end, watching its memory every 5 ms.
+pub fn measure(words: Vec<str>, limit: u64) -> Measured needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BenchFailed } {
+    let c = child(words)?
+    let status = "/proc/${c.pid()}/status"
+    let private_kib: u64 = 0
+    let resident_kib: u64 = 0
+    let from = std.sys.Clock.now()
+    let late = false
+    loop {
+        // An error here comes back when the output is read.
+        if (c.wait_within(5_000_000) ?? Option.Some(std.sys.Exit.Unknown)) is .Some(_) { break }
+        let text = std.sys.Fs.read_text(status) ?? ""
+        private_kib = std.num.max(private_kib, kib(text, "RssAnon:") + kib(text, "RssShmem:"))
+        resident_kib = std.num.max(resident_kib, kib(text, "VmHWM:"))
+        if std.sys.Clock.now() - from > limit { late = true; break }
+    }
+    if late {
+        std.sys.IoChild.abort(move c)
+        fail BenchFailed { why: "the client took longer than ${limit / 1_000_000_000} s" }
+    }
+    let out = std.sys.IoChild.close(move c)?
+    if out.status != .Code(0) { fail BenchFailed { why: "the client failed: ${out.status} ${out.stdout}" } }
+    let r = Measured { seconds: number_of(out.stdout, "seconds"), first: number_of(out.stdout, "first_s"), private_kib, resident_kib }
+    if r.seconds <= 0.0 { fail BenchFailed { why: "no seconds in: ${out.stdout}" } }
+    r
+}
+
+/// The command line with its gaps filled in.
+pub fn Client.fill(c: Client, torrent: str, folder: str, peers: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in c.words {
+        match w {
+            "{torrent}" => out.push(torrent.clone()),
+            "{folder}" => out.push(folder.clone()),
+            "{peers}" => { for p in peers { out.push("peer=$p") } },
+            _ => out.push(w.clone()),
+        }
+    }
+    out
+}
+
+/// Hashes what a client left on disk. A download only counts when every piece is right.
+pub fn Sample.verify(s: Sample, folder: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let files = Vec.new_linear<std.os.Fd>()
+    defer close_parts(move files)
+    for f in s.files { files.push_linear(std.sys.Fs.open(std.path.join(folder, f.path), .Read)?) }
+    let right = std.tasks.par_map(Vec.from_fn(s.count().to_u64(), { i => i.to_u32() }), { piece => s.right(files, piece) })
+    !right.contains(false)
+}
+
+priv fn Sample.right(s: Sample, files: Vec<std.os.Fd>, piece: u32) -> bool needs { std.sys.Fs } {
+    let each = s.files[0].size
+    let size = s.piece_size(piece).to_u64()
+    let data = std.bytes.Bytes.with_capacity(size)
+    let base = piece.to_u64() * s.piece_length.to_u64()
+    while data.len() < size {
+        let at = base + data.len()
+        let left = std.num.min(size - data.len(), each - at % each)
+        let n = std.sys.Fs.read_at(files.view_linear()[at / each], at % each, left, mut data) ?? 0
+        if n == 0 { return false }
+    }
+    s.pieces.view_of()[piece.to_u64() * 20..piece.to_u64() * 20 + 20].eq(std.crypto.sha1(data))
+}
+
+pub fn median(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    let s = xs.clone()
+    s.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if s.len() % 2 == 1 { s[s.len() / 2] } else { (s[s.len() / 2 - 1] + s[s.len() / 2]) / 2.0 }
+}
+
+priv fn hundredths(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    let cents = n % 100
+    "${n / 100}.${if cents < 10 { "0" } else { "" }}$cents"
+}
+
+/// Downloads the torrent in `data` to `folder` with each client in turn, `runs` times, from `seeds`
+/// seeds that copy nothing. Prints every run, then the middle of each client's and how it compares
+/// with the first client.
+pub fn bench_speed(data: str, folder: str, seeds: u32, runs: u32, clients: Vec<Client>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, BadSample, BenchFailed } {
+    let torrent = "$data/data.torrent"
+    let sample = Sample.read(torrent)?
+    let me = std.sys.Process.self_path()?
+    let running = Vec.new_linear<std.sys.IoChild>()
+    defer running.drain_with({ move c => std.sys.IoChild.abort(move c) })
+    let peers: Vec<str> = []
+    for i in 0..seeds {
+        let at = "127.0.0.1:${7101 + i}"
+        running.push_linear(start([me.clone(), "seed", torrent.clone(), "$data/data.wire", at.clone(), "16"])?)
+        peers.push(at)
+    }
+    let speeds: Vec<Vec<f64>> = []
+    let memory: Vec<Vec<f64>> = []
+    for _ in clients {
+        speeds.push([])
+        memory.push([])
+    }
+    let target = "$folder/bench"
+    for run in 0..runs {
+        for i in 0..clients.len() {
+            let _ = try std.sys.Fs.remove_tree(target)
+            std.sys.Fs.make_dir_all(target)?
+            let r = measure(clients[i].fill(torrent, target, peers), 300_000_000_000)?
+            if !sample.verify(target)? { fail BenchFailed { why: "client $i left wrong bytes behind" } }
+            let speed = sample.total.to_f64() / 1e9 / r.seconds
+            speeds[i].push(speed)
+            memory[i].push(r.private_kib.to_f64() / 1024.0)
+            std.sys.Stdio.write_out("run $run client $i: ${hundredths(speed)} GB/s, private ${r.private_kib / 1024} MiB, resident ${r.resident_kib / 1024} MiB\n")?
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(target)
+    for i in 0..clients.len() {
+        let v = median(speeds[i])
+        let m = median(memory[i])
+        std.sys.Stdio.write_out("client $i: ${hundredths(v)} GB/s (${hundredths(v / median(speeds[0]))}x), private ${hundredths(m)} MiB (${hundredths(m / median(memory[0]))}x)\n")?
+    }
+}
+
+test "a client's command line gets the torrent, the folder and every peer" {
+    let c = Client { words: ["fetch", "{torrent}", "{folder}", "{peers}", "tcp"] }
+    assert std.text.join(c.fill("t", "f", ["a:1", "b:2"]), " ") == "fetch t f peer=a:1 peer=b:2 tcp"
+}
+
+test "a client's numbers are found in its answer" {
+    assert number_of("{\"mb\":1,\"seconds\":2.50,\"first_s\":0.125}", "seconds") == 2.5
+    assert number_of("{\"mb\":1,\"seconds\":2.50,\"first_s\":0.125}", "first_s") == 0.125
+    assert number_of("{}", "seconds") == 0.0
+    assert kib("Name:\tx\nRssAnon:\t   5120 kB\n", "RssAnon:") == 5120
+    assert median([3.0, 1.0, 2.0]) == 2.0
+}
