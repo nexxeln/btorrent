@@ -34,12 +34,15 @@ pub linear struct Session {
     priv disk: btorrent.disk.Disk
     /// Where our peer ids come from.
     priv secret: Vec<u8>
-    /// Addresses the lanes were told to listen on, and whether one said that it does.
-    priv listeners: Vec<(std.sys.SocketAddr, bool)>
+    priv listeners: Vec<Listener>
+    /// Counts the listeners there were, which gives each a number of its own.
+    priv listened: u32
+    priv trackers: btorrent.session.Trackers
     priv ticked: u64
     /// Spreads the attempts to connect over time.
     priv dialer: btorrent.policy.Dialer
-    /// Whether uTP is used. Only tests turn it on for now.
+    /// Whether we connect with uTP. Only tests turn it on for now. The UDP port is open either way, for
+    /// trackers and for peers that connect to us.
     priv utp: bool
     /// The settings ask for a way to the network that is not built, so nothing may be contacted.
     priv offline: bool
@@ -89,7 +92,7 @@ priv const I2P_ONLY: str = "the torrent is only for I2P, which sessions cannot u
 ///     loop { for alert in session.wait_alerts(1_000_000_000)? { print(alert.message()) } }
 /// }
 /// ```
-pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
     if config.settings.missing_route() is .Some(why) { fail Error.no_route(why) }
     let lanes = if config.lanes > 0 { config.lanes } else { std.tasks.Tasks.width().to_u32() }
     // Each waits for a disk most of the time, and the lanes write pieces themselves.
@@ -105,28 +108,39 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
             fail Error.native(Fault.system(e))
         },
     }
+    let key: [u8; 32] = std.crypto.sha256(secret)
+    let trackers = btorrent.session.Trackers.new(key, trusted_roots(), config.settings)
     let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
     let disk = btorrent.disk.Disk.new(config.settings)
     let shared = Lanes { count: lanes, workers, fabric: fabric.share() }
     let s = Session {
         config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()), utp: false, offline: false,
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], listened: 0, trackers: move trackers, ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()), utp: false, offline: false,
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
     s.listen()
     (move s, move shared)
 }
 
+/// The certificates of this machine. Without any, no HTTPS tracker is trusted.
+priv fn trusted_roots() -> tls.TrustStore needs { std.sys.TlsRoots } {
+    match move (try tls.TrustStore.system()) { .Ok(x) => move x, .Err(_) => tls.TrustStore.new() }
+}
+
+/// Host names looked up at once.
+priv const RESOLVERS: u32 = 4
+
 /// The tasks that own connections, files being written and hashing.
 pub struct Lanes { priv count: u32, priv workers: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
 
 /// Moves bytes until `Session.stop`. Run it in a task beside the one that owns the session.
-pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } {
+pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u32..l.count { tasks.push_linear(fork { serve(l) }) }
         for _ in 0u32..l.workers { tasks.push_linear(fork { work(l) }) }
+        for _ in 0u32..RESOLVERS { tasks.push_linear(fork { look_up(l) }) }
         for t in move tasks { t.join_ok() }
     }
 }
@@ -134,6 +148,8 @@ pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sy
 priv fn serve(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { l.fabric.with({ f => f.serve(l.count) }) }
 
 priv fn work(l: Lanes) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } { l.fabric.with({ f => f.work() }) }
+
+priv fn look_up(l: Lanes) needs { std.sys.Dns } { l.fabric.with({ f => f.look_up() }) }
 
 /// Gives up the lanes, once `Lanes.run` has returned.
 pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
@@ -143,14 +159,17 @@ pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
 
 /// Stops the session, and with it `Lanes.run`. Torrents still in it say goodbye to their trackers
 /// first, for at most `Settings.stop_tracker_timeout` seconds.
-pub fn Session.stop(move s: Session) needs { std.sys.Poll, std.sys.Fs } {
+pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } {
+    s.say_goodbye()
     s.links.all(.Stop)
     s.flush()
     s.fabric.with({ f =>
         for t in s.torrents { if t.loading { f.stop_check(t.id) } }
         f.jobs.stop()
+        f.stop_names()
     })
-    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _, dialer: _, utp: _, offline: _ } = move s
+    let Session { config: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, listened: _, trackers, ticked: _, dialer: _, utp: _, offline: _ } = move s
+    trackers.close(mut poller)
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
     disk.close()
     waker.release()
@@ -210,6 +229,7 @@ pub fn Session.add(mut s: Session, move params: AddTorrent) -> Added needs { std
     let t = btorrent.session.Torrent.new(torrent, hash, move params)
     t.search = btorrent.wire.Metadata.new(hash, std.num.clamp(s.config.settings.max_metadata_size, 0, 2147483647).to_u32())
     s.pickers.push(s.picker_for(t, [])?)
+    s.trackers.add(t, s.peer_id(torrent), s.tracker_key(torrent))
     s.torrents.push(move t)
     s.dialer.add(torrent, s.config.settings)
     s.recall(s.torrents.len() - 1)
@@ -239,6 +259,7 @@ pub fn Session.remove(mut s: Session, id: TorrentId, delete_files: bool) needs {
     let name = s.torrents[i].name.clone()
     let delete = delete_files && (s.torrents[i].home || s.torrents[i].loading || (s.torrents[i].metainfo is .Some(_) && s.open_files(i)))
     let held = s.withdraw(i, Leaving { torrent: id, name: name.clone(), hash, lanes: 0, removed: true, delete, quiet: false })
+    s.trackers.remove(s.torrents[i], s.ticked)
     let _ = try s.torrents.remove(i)
     let _ = try s.pickers.remove(i)
     s.dialer.remove(id)
@@ -288,8 +309,18 @@ pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) fai
     s.set_order(i)
 }
 
-/// Announces now to every tracker, or to one.
-pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
+/// Announces now to every tracker, or to one. A tracker that asked us to wait longer is asked then.
+pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } {
+    let _ = s.index(id)?
+    s.trackers.reannounce(id, which_tracker(tracker), false, false, s.torrents, s.ticked)
+}
+
+/// Asks the last tracker that worked for its number of seeds and peers, or the one at this place. The
+/// answer is `Alert.ScrapeReply` or `Alert.ScrapeFailed`.
+pub fn Session.scrape(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } {
+    let _ = s.index(id)?
+    s.trackers.scrape(id, which_tracker(tracker), true, s.torrents, s.ticked)
+}
 pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
 pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { s.meet(s.index(id)?, address, PeerSource {}, btorrent.policy.Hints {}) }
 
@@ -304,8 +335,16 @@ pub fn Session.add_web_seed(mut s: Session, id: TorrentId, url: str) fails { Err
 /// Does nothing when the torrent already has the tracker.
 pub fn Session.add_tracker(mut s: Session, id: TorrentId, tracker: Tracker) fails { Error } {
     let i = s.index(id)?
-    for x in s.torrents[i].trackers { if x.url == tracker.url { return } }
-    s.torrents[i].trackers.push(tracker.clone())
+    if !s.trackers.add_tracker(id, tracker, s.torrents, s.ticked) { return }
+    s.torrents[i].trackers = s.trackers.list(id)
+    s.torrents[i].unsaved.metadata = true
+}
+
+/// Puts these trackers in the place of all the torrent has.
+pub fn Session.replace_trackers(mut s: Session, id: TorrentId, trackers: Vec<Tracker>) fails { Error } {
+    let i = s.index(id)?
+    s.trackers.replace(id, trackers, s.torrents, s.ticked)
+    s.torrents[i].trackers = s.trackers.list(id)
     s.torrents[i].unsaved.metadata = true
 }
 
@@ -383,7 +422,9 @@ pub fn Session.layout(s: Session, id: TorrentId) -> FileLayout fails { Error } {
 }
 pub fn Session.status(s: Session, id: TorrentId) -> TorrentStatus fails { Error } { s.full_status(s.index(id)?) }
 pub fn Session.peers(s: Session, id: TorrentId) -> Vec<PeerInfo> fails { Error } { s.peer_list(s.index(id)?) }
-pub fn Session.trackers(s: Session, id: TorrentId) -> Vec<TrackerStatus> fails { Error } { let _ = s.index(id)?; unbuilt<Vec<TrackerStatus>>()? }
+pub fn Session.trackers(s: Session, id: TorrentId) -> Vec<TrackerStatus> fails { Error } { let _ = s.index(id)?; s.trackers.status(id) }
+/// Asks for the same list as `Alert.TrackerList`.
+pub fn Session.post_trackers(mut s: Session, id: TorrentId) fails { Error } { s.alerts.answer(.TrackerList { torrent: id, trackers: s.trackers(id)? }) }
 
 /// Streams a file: fetches `length` bytes at `offset` first, soonest first, and then goes on in
 /// order from there unless the range ends the file. Answers how many bytes from `offset` are already
@@ -422,14 +463,16 @@ pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 /// Changes the settings. Fails with `NoRoute` when they ask for a proxy, I2P or an interface the session
 /// cannot use yet. It takes them all the same: it closes every connection and contacts nobody until
 /// it gets settings it can follow.
-pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Net, std.sys.Fs } fails { Error } {
+pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Error } {
     let why = settings.missing_route()
     let moved = settings.listen_interfaces != s.config.settings.listen_interfaces
     let was = s.offline
     s.offline = why is .Some(_)
     s.alerts.configure(settings.alert_mask, settings.alert_queue_size)
     s.links.all(.Configure { settings: std.Box.new(settings.clone()) })
+    s.trackers.configure(settings)
     s.config.settings = move settings
+    s.trackers.silence(s.offline, s.torrents, s.ticked, mut s.poller)
     if s.offline || moved { s.unlisten() }
     if s.offline { for i in 0..s.torrents.len() { let _ = s.detach(i, false) } }
     if !s.offline && (moved || was) { s.listen() }
@@ -447,7 +490,7 @@ pub fn Session.restart_dht(mut s: Session) fails { Error } { unbuilt<()>()? }
 
 /// The port peers reach the session on, or 0 while it has no listening socket.
 pub fn Session.listen_port(s: Session) -> u16 {
-    for l in s.listeners { if l.1 { return l.0.port() } }
+    for l in s.listeners { if l.tcp { return l.address.port() } }
     0
 }
 pub fn Session.counters(s: Session) -> Counters {
@@ -458,20 +501,21 @@ pub fn Session.counters(s: Session) -> Counters {
         ending += p.end_game_peers().to_i64()
     }
     c.set(.NumPeersEndGame, ending)
+    s.trackers.count(mut c)
     c
 }
 
 /// Runs the session until an alert waits, `Session.waker` is woken or `timeout` nanoseconds pass,
 /// then hands over the alerts in the order they happened. Torrents only move while a task is in here,
 /// so call it in a loop.
-pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Posted> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Posted> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
     let end = std.sys.Clock.now() + timeout
     loop {
         let now = std.sys.Clock.now()
         s.turn(now)
         if !s.alerts.is_empty() || now >= end { break }
         if s.waker.asked.with({ a => a.swap(false, .AcqRel) }) { break }
-        let wait = std.num.min(end - now, TICK)
+        let wait = std.num.min(end - now, s.tracker_wait(now))
         if s.next_dial() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 1_000_000 }) }
         let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(wait))? } catch { e => fail Error.native(Fault.system(e)) }
     }

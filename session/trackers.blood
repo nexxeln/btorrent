@@ -1,5 +1,8 @@
 /// Joins every torrent's `Announcer` to the one `Manager` that carries requests out: over HTTP with
 /// `Fetches`, and over UDP through the lanes.
+///
+/// Most calls only note what has to be done. `run`, `ready` and `found` do it, and nothing else here
+/// touches the network.
 namespace btorrent.session
 
 /// Marks the fetches of trackers in a `Fetches`.
@@ -17,22 +20,41 @@ pub enum TrackerNews {
     Peers { torrent: btorrent.TorrentId, peers: Vec<std.sys.SocketAddr> }
     /// A tracker at `from` sees our socket at `local` as `address`.
     External { local: std.sys.SocketAddr, address: std.sys.IpAddr, from: std.sys.IpAddr }
+    /// The most seeds, downloaders and downloads that any of the torrent's trackers counted.
+    Counts { torrent: btorrent.TorrentId, complete: Option<u32>, incomplete: Option<u32>, downloaded: Option<u32> }
 }
 
-/// A torrent as its trackers need to know it.
-@derive(Copy)
-pub struct Subject {
-    pub torrent: btorrent.TorrentId
-    pub hash: btorrent.InfoHash
-    pub traits: btorrent.tracker.Traits
-    /// It runs, and what is on disk was checked.
-    pub active: bool
-    /// Every piece is here.
-    pub seed: bool
+/// What of a torrent decides whom to tell what.
+@derive(Copy, Eq)
+priv struct Facts { hash: btorrent.InfoHash, traits: btorrent.tracker.Traits, active: bool = false, seed: bool = false }
+
+priv fn Facts.of(t: Torrent) -> Facts {
+    let traits = btorrent.tracker.Traits { i2p: t.flags.i2p_torrent, apply_ip_filter: t.flags.apply_ip_filter }
+    if t.metainfo is .Some(m) {
+        traits.private = m.private
+        traits.ssl = m.ssl_cert.len() > 0
+    }
+    if t.origin.root_certificate.len() > 0 { traits.ssl = true }
+    // The lanes get a torrent once its files were checked, or while it has no metadata.
+    Facts { hash: t.hash, traits, active: t.attached, seed: t.state == .Seeding }
+}
+
+/// How far a torrent is, with bytes counted from when it was added.
+fn Torrent.progress(t: Torrent) -> btorrent.tracker.Progress {
+    let p = btorrent.tracker.Progress { uploaded: t.payload_up, downloaded: t.payload_down, failed: t.failed_down, redundant: t.redundant_down }
+    let .Some(m) = t.metainfo else { return p }
+    let pieces = m.layout.pieces().to_u64()
+    let left = m.layout.total.saturating_sub(t.done.count() * m.layout.piece_length.to_u64())
+    if pieces > 0 && t.done.has(pieces - 1) { left += (m.layout.piece_length - m.layout.piece_size((pieces - 1).to_u32())).to_u64() }
+    p.left = .Some(if t.done.is_full() { 0 } else { left })
+    p.finished = t.is_finished()
+    p.seed = t.done.is_full()
+    p
 }
 
 priv struct Announced {
-    subject: Subject
+    torrent: btorrent.TorrentId
+    facts: Facts
     a: btorrent.tracker.Announcer
     /// What the torrent had moved when it began to announce, which trackers do not count.
     base: btorrent.tracker.Progress
@@ -42,12 +64,7 @@ priv struct Announced {
     gone: bool
     /// Requests that have not ended.
     under_way: u32
-    counts: ScrapeCounts
 }
-
-/// The most any tracker counted, where one did.
-@derive(Copy, Eq, Show)
-pub struct ScrapeCounts { pub complete: Option<u32> = .None, pub incomplete: Option<u32> = .None, pub downloaded: Option<u32> = .None }
 
 /// Who waits for a host name besides fetches.
 @derive(Copy)
@@ -58,8 +75,6 @@ priv enum Waiter { Job(u64), Peer { torrent: btorrent.TorrentId, port: u16 } }
 pub struct Outlet { pub socket: btorrent.tracker.Socket, pub udp: bool }
 
 /// The trackers of every torrent. End it with `close`.
-///
-/// `progress` answers how far a torrent is, with bytes counted from when it was added.
 pub struct Trackers {
     priv manager: btorrent.tracker.Manager
     priv fetches: btorrent.http.Fetches
@@ -72,6 +87,10 @@ pub struct Trackers {
     priv waiting: Vec<(str, Waiter)> = []
     /// Nothing may be contacted.
     priv silent: bool = false
+    priv turns: btorrent.tracker.ScrapeTurns = btorrent.tracker.ScrapeTurns.new()
+    priv scraped: u64 = 0
+    /// What calls left to do.
+    priv work: Work = Work {}
 }
 
 /// `secret` is 32 random bytes. HTTPS trackers have to prove themselves to `roots`.
@@ -98,11 +117,12 @@ pub fn Trackers.close(move t: Trackers, mut poller: std.sys.Poller) needs { std.
     fetches.close(mut poller)
 }
 
-/// Goodbyes are over, and nothing else is under way.
-pub fn Trackers.is_idle(t: Trackers) -> bool { t.manager.is_idle() }
+/// Nothing is under way, goodbyes included.
+pub fn Trackers.is_idle(t: Trackers) -> bool { t.manager.is_idle() && t.work.is_empty() }
 
-/// When to call `tick`.
+/// When to call `run`. 0 when it has something to do already.
 pub fn Trackers.next_deadline(t: Trackers) -> Option<u64> {
+    if !t.work.is_empty() { return .Some(0) }
     let first = sooner(t.manager.next_deadline(), t.fetches.next_deadline())
     for x in t.all { first = sooner(first, x.a.next_deadline()) }
     first
@@ -119,9 +139,9 @@ priv fn Trackers.at(t: Trackers, torrent: btorrent.TorrentId) -> Option<u64> {
     let high = t.all.len()
     while low < high {
         let mid = (low + high) / 2
-        if t.all[mid].subject.torrent.number < torrent.number { low = mid + 1 } else { high = mid }
+        if t.all[mid].torrent.number < torrent.number { low = mid + 1 } else { high = mid }
     }
-    if low < t.all.len() && t.all[low].subject.torrent == torrent { .Some(low) } else { .None }
+    if low < t.all.len() && t.all[low].torrent == torrent { .Some(low) } else { .None }
 }
 
 /// Things to do that calls to an `Announcer`, the `Manager` and `Fetches` left behind.
@@ -131,6 +151,7 @@ priv struct Work {
     fetched: Vec<btorrent.http.Fetched> = []
 }
 
+priv fn Work.is_empty(w: Work) -> bool { w.events.is_empty() && w.actions.is_empty() && w.fetched.is_empty() }
 priv fn Work.add(mut w: Work, torrent: btorrent.TorrentId, move events: Vec<btorrent.tracker.Event>) { for e in move events { w.events.push((torrent, move e)) } }
 
 /// What trackers count: bytes since the torrent began to announce.
@@ -141,19 +162,29 @@ priv fn since(p: btorrent.tracker.Progress, base: btorrent.tracker.Progress) -> 
     }
 }
 
-/// Calls an announcer at the moment `now`.
-priv fn Trackers.with_moment(mut t: Trackers, i: u64, now: u64, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, mut w: Work, act: |mut btorrent.tracker.Announcer, btorrent.tracker.Moment, mut Vec<btorrent.tracker.Event>|) {
-    let x = t.all[i].subject.torrent
-    let far = if t.all[i].gone { t.all[i].last } else { since(progress(x), t.all[i].base) }
+priv fn progress_in(torrents: [Torrent], id: btorrent.TorrentId) -> btorrent.tracker.Progress {
+    let low: u64 = 0
+    let high = torrents.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if torrents[mid].id.number < id.number { low = mid + 1 } else { high = mid }
+    }
+    if low < torrents.len() && torrents[low].id == id { torrents[low].progress() } else { btorrent.tracker.Progress {} }
+}
+
+/// Calls the announcer of `t.all[i]`, and notes what it wants done.
+priv fn Trackers.with_moment(mut t: Trackers, i: u64, torrents: [Torrent], now: u64, mut w: Work, act: |mut btorrent.tracker.Announcer, btorrent.tracker.Moment, mut Vec<btorrent.tracker.Event>|) {
+    let id = t.all[i].torrent
+    let progress = if t.all[i].gone { t.all[i].last } else { since(progress_in(torrents, id), t.all[i].base) }
     let sockets: Vec<btorrent.tracker.Socket> = []
     for o in t.outlets { sockets.push(o.socket) }
     let out: Vec<btorrent.tracker.Event> = []
-    act(mut t.all[i].a, btorrent.tracker.Moment { now, progress: far, sockets, rules: t.rules }, mut out)
-    w.add(x, move out)
+    act(mut t.all[i].a, btorrent.tracker.Moment { now, progress, sockets, rules: t.rules }, mut out)
+    w.add(id, move out)
 }
 
 /// Carries everything out, and what follows from it, until nothing is left to do now.
-priv fn Trackers.carry(mut t: Trackers, move w: Work, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+priv fn Trackers.carry(mut t: Trackers, move w: Work, torrents: [Torrent], now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
     while !w.events.is_empty() || !w.actions.is_empty() || !w.fetched.is_empty() {
         let events = std.mem.take(mut w.events)
         for x in move events {
@@ -161,7 +192,7 @@ priv fn Trackers.carry(mut t: Trackers, move w: Work, progress: |btorrent.Torren
             t.event(torrent, move e, now, mut w, mut out)
         }
         let actions = std.mem.take(mut w.actions)
-        for a in move actions { t.act(move a, progress, now, mut poller, mut w, mut out) }
+        for a in move actions { t.act(move a, torrents, now, mut poller, mut w, mut out) }
         let fetched = std.mem.take(mut w.fetched)
         for f in move fetched {
             match move f {
@@ -202,7 +233,7 @@ priv fn Trackers.event(mut t: Trackers, torrent: btorrent.TorrentId, move e: bto
         // Sessions have no way to I2P peers yet, so there is nobody to give these to.
         .I2pPeers { .. } | .I2pNamed { .. } => {},
         .External { local, address, from } => out.push(.External { local, address, from }),
-        .Counts { complete, incomplete, downloaded } => if t.at(torrent) is .Some(i) { t.all[i].counts = ScrapeCounts { complete, incomplete, downloaded } },
+        .Counts { complete, incomplete, downloaded } => out.push(.Counts { torrent, complete, incomplete, downloaded }),
     }
 }
 
@@ -215,7 +246,7 @@ priv fn with_port(all: Vec<std.sys.IpAddr>, port: u16) -> Vec<std.sys.SocketAddr
 /// Why a request ends that may not leave.
 priv fn no_contact() -> btorrent.tracker.Failure { btorrent.tracker.Failure { fault: btorrent.Fault.system(std.sys.io_of(std.os.ENETUNREACH, "")), operation: .GetInterface } }
 
-priv fn Trackers.act(mut t: Trackers, move a: btorrent.tracker.Action, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut w: Work, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+priv fn Trackers.act(mut t: Trackers, move a: btorrent.tracker.Action, torrents: [Torrent], now: u64, mut poller: std.sys.Poller, mut w: Work, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
     match move a {
         .Resolve { job, host, cached_only } => {
             if t.silent {
@@ -256,16 +287,16 @@ priv fn Trackers.act(mut t: Trackers, move a: btorrent.tracker.Action, progress:
         .SendNamed { packet, .. } => t.manager.send_failed(packet, no_contact().fault, now, mut w.actions),
         .Signal(r) => w.actions.push(.Failed { request: move r, failure: btorrent.tracker.Failure.of(.UnsupportedUrlProtocol, .ParseAddress) }),
         .Warned { request, message } => {
-            if t.at(request.torrent) is .Some(i) { t.with_moment(i, now, progress, mut w, |mut x, _, mut es| x.warned(request, message, mut es)) }
+            if t.at(request.torrent) is .Some(i) { t.with_moment(i, torrents, now, mut w, |mut x, _, mut es| x.warned(request, message, mut es)) }
         },
         .Answered { request, answer } => {
-            if t.ended(request) is .Some(i) { t.with_moment(i, now, progress, mut w, |mut x, m, mut es| x.answered(request, answer.clone(), m, mut es)) }
+            if t.ended(request) is .Some(i) { t.with_moment(i, torrents, now, mut w, |mut x, m, mut es| x.answered(request, answer.clone(), m, mut es)) }
         },
         .Scraped { request, answer } => {
-            if t.ended(request) is .Some(i) { t.with_moment(i, now, progress, mut w, |mut x, _, mut es| x.scraped(request, answer, mut es)) }
+            if t.ended(request) is .Some(i) { t.with_moment(i, torrents, now, mut w, |mut x, _, mut es| x.scraped(request, answer, mut es)) }
         },
         .Failed { request, failure } => {
-            if t.ended(request) is .Some(i) { t.with_moment(i, now, progress, mut w, |mut x, m, mut es| x.failed(request, failure, m, mut es)) }
+            if t.ended(request) is .Some(i) { t.with_moment(i, torrents, now, mut w, |mut x, m, mut es| x.failed(request, failure, m, mut es)) }
         },
     }
 }
@@ -303,37 +334,118 @@ priv fn tell_fetches(mut f: btorrent.http.Fetches, manager: btorrent.tracker.Man
     f.found(x.host, x.result, |id, all| screen(manager, filter, id, all), now, mut poller, mut out)
 }
 
-/// Takes a torrent in, with the trackers it came with. `key` is a random number.
-pub fn Trackers.add(mut t: Trackers, subject: Subject, peer: btorrent.PeerId, key: u32, trackers: [btorrent.Tracker], source: btorrent.TrackerSource) {
-    let a = btorrent.tracker.Announcer.new(subject.torrent, subject.hash, peer, key, subject.traits)
-    a.load(trackers, source, t.rules)
-    t.all.push(Announced { subject: Subject { active: false, ..subject }, a: move a, base: btorrent.tracker.Progress {}, last: btorrent.tracker.Progress {}, gone: false, under_way: 0, counts: ScrapeCounts {} })
+/// Takes a torrent in. `key` is a random number.
+pub fn Trackers.add(mut t: Trackers, x: Torrent, peer: btorrent.PeerId, key: u32) {
+    let facts = Facts.of(x)
+    let a = btorrent.tracker.Announcer.new(x.id, facts.hash, peer, key, facts.traits)
+    a.load(x.trackers, btorrent.TrackerSource { torrent: x.metainfo is .Some(_), magnet: x.metainfo is .None }, t.rules)
+    t.all.push(Announced { torrent: x.id, facts: Facts { active: false, ..facts }, a: move a, base: btorrent.tracker.Progress {}, last: btorrent.tracker.Progress {}, gone: false, under_way: 0 })
 }
 
-/// Starts or stops announcing as the torrent's state asks, and says so when it completed or got its
-/// metadata. Cheap when nothing changed, so call it for every torrent on each turn.
-pub fn Trackers.follow(mut t: Trackers, subject: Subject, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let .Some(i) = t.at(subject.torrent) else { return }
-    let was = t.all[i].subject
-    let active = subject.active && !t.silent
-    if was.active == active && was.seed == subject.seed && was.hash == subject.hash && was.traits == subject.traits { return }
-    let w = Work {}
-    t.all[i].subject = Subject { active, ..subject }
-    if was.hash != subject.hash || was.traits != subject.traits { t.all[i].a.set_traits(subject.hash, subject.traits) }
-    if active && !was.active {
-        if subject.traits.ssl {
-            for x in t.all[i].a.trackers() { out.push(.Post(refused_tls(subject.torrent, x.url))) }
+/// Lets a torrent go. Its trackers still hear that it stopped.
+pub fn Trackers.remove(mut t: Trackers, x: Torrent, now: u64) {
+    let .Some(i) = t.at(x.id) else { return }
+    let w = std.mem.replace(mut t.work, Work {})
+    t.all[i].last = since(x.progress(), t.all[i].base)
+    t.all[i].gone = true
+    t.with_moment(i, [], now, mut w, |mut a, m, mut es| a.stop(m, mut es))
+    t.work = move w
+}
+
+/// The sockets trackers hear about changed.
+pub fn Trackers.set_outlets(mut t: Trackers, move outlets: Vec<Outlet>, torrents: [Torrent], now: u64) {
+    t.outlets = move outlets
+    let w = std.mem.replace(mut t.work, Work {})
+    for i in 0..t.all.len() { t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.sockets_changed(m, mut es)) }
+    t.work = move w
+}
+
+/// Stops announcing for every torrent.
+priv fn Trackers.stop_all(mut t: Trackers, torrents: [Torrent], now: u64, mut w: Work) {
+    for i in 0..t.all.len() {
+        t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.stop(m, mut es))
+        t.all[i].facts.active = false
+    }
+}
+
+/// Contacts nobody from now on, or may do so again. Every connection closes at once, and no tracker
+/// hears a goodbye. `run` starts the torrents again.
+pub fn Trackers.silence(mut t: Trackers, on: bool, torrents: [Torrent], now: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if t.silent == on { return }
+    t.silent = on
+    if !on { return }
+    t.waiting.clear()
+    t.fetches.clear(mut poller)
+    let w = std.mem.replace(mut t.work, Work {})
+    let rules = t.rules
+    t.rules.stop_timeout = 0
+    t.stop_all(torrents, now, mut w)
+    t.rules = rules
+    t.manager.abort_all(now, mut w.actions)
+    t.work = move w
+}
+
+/// Drops what is under way for one torrent and says no goodbye, because its trackers may not be
+/// contacted any more. Its next start announces again.
+pub fn Trackers.hush(mut t: Trackers, torrent: btorrent.TorrentId, now: u64) {
+    let .Some(i) = t.at(torrent) else { return }
+    let w = std.mem.replace(mut t.work, Work {})
+    let rules = t.rules
+    t.rules.stop_timeout = 0
+    t.with_moment(i, [], now, mut w, |mut a, m, mut es| a.stop(m, mut es))
+    t.rules = rules
+    t.all[i].facts.active = false
+    t.manager.abort_torrent(torrent, now, mut w.actions)
+    t.work = move w
+}
+
+/// Lets every torrent go and drops all requests but the goodbyes, because the session ends. Go on with
+/// `run`, without torrents, until `is_idle`.
+pub fn Trackers.finish(mut t: Trackers, torrents: [Torrent], now: u64) {
+    for x in mut t.all {
+        if x.gone { continue }
+        x.last = since(progress_in(torrents, x.torrent), x.base)
+        x.gone = true
+    }
+    let w = std.mem.replace(mut t.work, Work {})
+    t.stop_all(torrents, now, mut w)
+    t.manager.abort(now, mut w.actions)
+    t.work = move w
+}
+
+/// Starts, stops and completes torrents as they are now, and does what else has to happen.
+pub fn Trackers.run(mut t: Trackers, torrents: [Torrent], now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let w = std.mem.replace(mut t.work, Work {})
+    for x in torrents { t.follow(x, torrents, now, mut w, mut out) }
+    for i in 0..t.all.len() {
+        if t.all[i].a.next_deadline() is .Some(at) && at <= now { t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.due(m, mut es)) }
+    }
+    t.manager.tick(now, mut w.actions)
+    if t.fetches.next_deadline() is .Some(at) && at <= now { tick_fetches(mut t.fetches, t.manager, t.filter, now, mut poller, mut w.fetched) }
+    t.carry(move w, torrents, now, mut poller, mut out)
+}
+
+priv fn Trackers.follow(mut t: Trackers, x: Torrent, torrents: [Torrent], now: u64, mut w: Work, mut out: Vec<TrackerNews>) {
+    let .Some(i) = t.at(x.id) else { return }
+    let was = t.all[i].facts
+    let is = Facts.of(x)
+    if t.silent { is.active = false }
+    if was == is { return }
+    t.all[i].facts = is
+    if was.hash != is.hash || was.traits != is.traits { t.all[i].a.set_traits(is.hash, is.traits) }
+    if is.active && !was.active {
+        if is.traits.ssl {
+            for y in t.all[i].a.trackers() { out.push(.Post(refused_tls(x.id, y.url))) }
             return
         }
-        if subject.seed { t.all[i].a.set_complete_sent() }
-        t.all[i].base = progress(subject.torrent)
-        t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.start(false, m, mut es))
-    } else if was.active && !active {
-        t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.stop(m, mut es))
-    } else if active && subject.seed && !was.seed {
-        t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.completed(m, mut es))
+        if is.seed { t.all[i].a.set_complete_sent() }
+        t.all[i].base = x.progress()
+        t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.start(false, m, mut es))
+    } else if was.active && !is.active {
+        t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.stop(m, mut es))
+    } else if is.active && is.seed && !was.seed {
+        t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.completed(m, mut es))
     }
-    t.carry(move w, progress, now, mut poller, mut out)
 }
 
 /// Says that a tracker of an SSL torrent is not asked. Its certificate would have to be checked
@@ -342,73 +454,16 @@ priv fn refused_tls(torrent: btorrent.TorrentId, url: str) -> btorrent.Alert {
     .TrackerError { torrent, url: url.clone(), local: std.sys.SocketAddr.unspecified(0), v2: false, times: 1, reason: "", operation: .SslHandshake, error: btorrent.Fault.of(.InvalidSslCert) }
 }
 
-/// Lets the torrent go. Its trackers still hear that it stopped.
-pub fn Trackers.remove(mut t: Trackers, torrent: btorrent.TorrentId, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let .Some(i) = t.at(torrent) else { return }
-    let w = Work {}
-    t.all[i].last = since(progress(torrent), t.all[i].base)
-    t.all[i].gone = true
-    t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.stop(m, mut es))
-    t.carry(move w, progress, now, mut poller, mut out)
-}
-
-/// The sockets trackers hear about changed.
-pub fn Trackers.set_outlets(mut t: Trackers, move outlets: Vec<Outlet>, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    t.outlets = move outlets
-    let w = Work {}
-    for i in 0..t.all.len() { t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.sockets_changed(m, mut es)) }
-    t.carry(move w, progress, now, mut poller, mut out)
-}
-
-/// Contacts nobody from now on, or may do so again. Everything under way is dropped, and no tracker
-/// hears a goodbye. `follow` starts the torrents again.
-pub fn Trackers.silence(mut t: Trackers, on: bool, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    if t.silent == on { return }
-    t.silent = on
-    if !on { return }
-    t.waiting.clear()
-    t.fetches.clear(mut poller)
-    let w = Work {}
-    for i in 0..t.all.len() {
-        t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.stop(m, mut es))
-        t.all[i].subject.active = false
-    }
-    t.manager.abort_all(now, mut w.actions)
-    t.carry(move w, progress, now, mut poller, mut out)
-}
-
-/// Drops every request that is not a goodbye, before the session ends.
-pub fn Trackers.finish(mut t: Trackers, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let w = Work {}
-    for i in 0..t.all.len() {
-        t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.stop(m, mut es))
-        t.all[i].subject.active = false
-    }
-    t.manager.abort(now, mut w.actions)
-    t.carry(move w, progress, now, mut poller, mut out)
-}
-
-/// Does what has to happen by now.
-pub fn Trackers.tick(mut t: Trackers, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let w = Work {}
-    for i in 0..t.all.len() {
-        if t.all[i].a.next_deadline() is .Some(at) && at <= now { t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.due(m, mut es)) }
-    }
-    t.manager.tick(now, mut w.actions)
-    if t.fetches.next_deadline() is .Some(at) && at <= now { tick_fetches(mut t.fetches, t.manager, t.filter, now, mut poller, mut w.fetched) }
-    t.carry(move w, progress, now, mut poller, mut out)
-}
-
 /// Takes a poll event whose token `btorrent.http.is_fetch`.
-pub fn Trackers.ready(mut t: Trackers, event: std.sys.PollEvent, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
-    let w = Work {}
+pub fn Trackers.ready(mut t: Trackers, event: std.sys.PollEvent, torrents: [Torrent], now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    let w = std.mem.replace(mut t.work, Work {})
     wake_fetches(mut t.fetches, t.manager, t.filter, event, now, mut poller, mut w.fetched)
-    t.carry(move w, progress, now, mut poller, mut out)
+    t.carry(move w, torrents, now, mut poller, mut out)
 }
 
 /// Takes the answer to a `LookUp`.
-pub fn Trackers.found(mut t: Trackers, x: btorrent.http.NameFound, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let w = Work {}
+pub fn Trackers.found(mut t: Trackers, x: btorrent.http.NameFound, torrents: [Torrent], now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let w = std.mem.replace(mut t.work, Work {})
     tell_fetches(mut t.fetches, t.manager, t.filter, x, now, mut poller, mut w.fetched)
     let waiting = std.mem.take(mut t.waiting)
     for (host, who) in move waiting {
@@ -424,63 +479,68 @@ pub fn Trackers.found(mut t: Trackers, x: btorrent.http.NameFound, progress: |bt
             .Peer { torrent, port } => if x.result is .Ok(all) { out.push(.Peers { torrent, peers: with_port(all, port) }) },
         }
     }
-    t.carry(move w, progress, now, mut poller, mut out)
+    t.carry(move w, torrents, now, mut poller, mut out)
 }
 
 /// Takes a datagram that came to the UDP port at `address`. False when no tracker sent it.
-pub fn Trackers.packet(mut t: Trackers, address: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: [u8], progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) -> bool needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let w = Work {}
-    let taken = false
-    for o in t.outlets { if o.socket.local == address { taken = t.manager.packet(o.socket.id, .Some(from), bytes, now, mut w.actions); break } }
-    t.carry(move w, progress, now, mut poller, mut out)
-    taken
+pub fn Trackers.packet(mut t: Trackers, address: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: [u8], now: u64) -> bool {
+    for o in t.outlets { if o.socket.local == address { return t.manager.packet(o.socket.id, .Some(from), bytes, now, mut t.work.actions) } }
+    false
+}
+
+/// Has the next paused torrent of the queue's scraped when its turn comes, so that the queue knows
+/// which of them to start.
+pub fn Trackers.scrape_in_turn(mut t: Trackers, torrents: [Torrent], settings: btorrent.Settings, now: u64) {
+    if t.silent || now - t.scraped < 1_000_000_000 { return }
+    t.scraped = now
+    let paused: Vec<btorrent.TorrentId> = []
+    for x in torrents { if x.flags.paused && x.flags.auto_managed && !x.attached { paused.push(x.id) } }
+    if t.turns.tick(paused.len(), settings) is .Some(n) { t.scrape(paused[n], .All, false, torrents, now) }
 }
 
 /// Announces now to every tracker or to one, or as soon as they allow it.
-pub fn Trackers.reannounce(mut t: Trackers, torrent: btorrent.TorrentId, which: btorrent.tracker.Which, ignore_interval: bool, urgent: bool, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+pub fn Trackers.reannounce(mut t: Trackers, torrent: btorrent.TorrentId, which: btorrent.tracker.Which, ignore_interval: bool, urgent: bool, torrents: [Torrent], now: u64) {
     let .Some(i) = t.at(torrent) else { return }
-    let w = Work {}
-    t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.reannounce(which, ignore_interval, urgent, m, mut es))
-    t.carry(move w, progress, now, mut poller, mut out)
+    let w = std.mem.replace(mut t.work, Work {})
+    t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.reannounce(which, ignore_interval, urgent, m, mut es))
+    t.work = move w
 }
 
 /// Asks a tracker for its counts. `manual` answers with an alert whatever the mask says.
-pub fn Trackers.scrape(mut t: Trackers, torrent: btorrent.TorrentId, which: btorrent.tracker.Which, manual: bool, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+pub fn Trackers.scrape(mut t: Trackers, torrent: btorrent.TorrentId, which: btorrent.tracker.Which, manual: bool, torrents: [Torrent], now: u64) {
     let .Some(i) = t.at(torrent) else { return }
-    let w = Work {}
-    t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.scrape(which, manual, m, mut es))
-    t.carry(move w, progress, now, mut poller, mut out)
+    let w = std.mem.replace(mut t.work, Work {})
+    t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.scrape(which, manual, m, mut es))
+    t.work = move w
 }
 
 /// Adds a tracker. False when the torrent has it already.
-pub fn Trackers.add_tracker(mut t: Trackers, torrent: btorrent.TorrentId, tracker: btorrent.Tracker, progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) -> bool needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+pub fn Trackers.add_tracker(mut t: Trackers, torrent: btorrent.TorrentId, tracker: btorrent.Tracker, torrents: [Torrent], now: u64) -> bool {
     let .Some(i) = t.at(torrent) else { return false }
-    let w = Work {}
+    let w = std.mem.replace(mut t.work, Work {})
     let added = false
-    t.with_moment(i, now, progress, mut w, |mut a, m, mut es| { added = a.add(tracker, btorrent.TrackerSource { client: true }, m, mut es) })
-    t.carry(move w, progress, now, mut poller, mut out)
+    t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| { added = a.add(tracker, btorrent.TrackerSource { client: true }, m, mut es) })
+    t.work = move w
     added
 }
 
 /// Puts these trackers in the place of all the torrent has.
-pub fn Trackers.replace(mut t: Trackers, torrent: btorrent.TorrentId, trackers: [btorrent.Tracker], progress: |btorrent.TorrentId| -> btorrent.tracker.Progress, now: u64, mut poller: std.sys.Poller, mut out: Vec<TrackerNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+pub fn Trackers.replace(mut t: Trackers, torrent: btorrent.TorrentId, trackers: [btorrent.Tracker], torrents: [Torrent], now: u64) {
     let .Some(i) = t.at(torrent) else { return }
-    let w = Work {}
-    t.with_moment(i, now, progress, mut w, |mut a, m, mut es| a.replace(trackers, m, mut es))
-    t.carry(move w, progress, now, mut poller, mut out)
+    let w = std.mem.replace(mut t.work, Work {})
+    t.with_moment(i, torrents, now, mut w, |mut a, m, mut es| a.replace(trackers, m, mut es))
+    t.work = move w
 }
 
 /// The trackers of a torrent, as resume data keeps them.
 pub fn Trackers.list(t: Trackers, torrent: btorrent.TorrentId) -> Vec<btorrent.Tracker> { if t.at(torrent) is .Some(i) { t.all[i].a.trackers() } else { [] } }
 pub fn Trackers.status(t: Trackers, torrent: btorrent.TorrentId) -> Vec<btorrent.TrackerStatus> { if t.at(torrent) is .Some(i) { t.all[i].a.status() } else { [] } }
 
-/// Fills in what trackers said of a torrent.
+/// Fills in which tracker answers and when it is asked again.
 pub fn Trackers.describe(t: Trackers, mut s: btorrent.TorrentStatus) {
     let .Some(i) = t.at(s.torrent) else { return }
     s.current_tracker = t.all[i].a.current_tracker()
     s.next_announce = t.all[i].a.next_deadline() ?? 0
-    s.scrape_complete = t.all[i].counts.complete
-    s.scrape_incomplete = t.all[i].counts.incomplete
 }
 
 pub fn Trackers.count(t: Trackers, mut c: btorrent.Counters) {

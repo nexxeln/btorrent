@@ -23,7 +23,7 @@ priv fn Session.age(mut s: Session, i: u64, passed: u64) needs { std.sys.Clock }
 }
 
 /// Hears what the lanes reported and sends them their next commands.
-fn Session.turn(mut s: Session, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+fn Session.turn(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } {
     s.alerts.clock(now)
     s.bar_i2p()
     for i in 0..s.torrents.len() {
@@ -39,6 +39,7 @@ fn Session.turn(mut s: Session, now: u64) needs { std.sys.Fs, std.sys.Clock } {
     for r in s.fabric.with({ f => f.finished() }) { s.heed_disk(r, now) }
     for batch in s.fabric.with({ f => f.reports() }) { for e in batch { s.heed(e, now) } }
     if now - s.ticked >= TICK { s.tick(now) }
+    s.run_trackers(now)
     for i in 0..s.torrents.len() {
         if s.pickers[i].next_deadline() is .Some(at) && at <= now { s.rush(i, now) }
     }
@@ -67,15 +68,15 @@ fn Session.is_leaving(s: Session, id: TorrentId) -> bool {
 /// Stops torrents that are only for I2P: their peers must not see where we are.
 fn Session.bar_i2p(mut s: Session) needs { std.sys.Fs } {
     for i in 0..s.torrents.len() {
-        if s.torrents[i].fault is .None && s.config.settings.bars(s.torrents[i].flags) { s.fail_torrent(i, Fault.of(.NoI2pRouter), .None) }
+        if s.torrents[i].fault is .Some(_) || !s.config.settings.bars(s.torrents[i].flags) { continue }
+        s.trackers.hush(s.torrents[i].id, s.ticked)
+        s.fail_torrent(i, Fault.of(.NoI2pRouter), .None)
     }
 }
 
 fn Session.unlisten(mut s: Session) {
-    for l in std.mem.take(mut s.listeners) {
-        s.links.all(.Unlisten { address: l.0, transport: .Tcp })
-        if s.utp { s.links.all(.Unlisten { address: l.0, transport: .Utp }) }
-    }
+    for l in std.mem.take(mut s.listeners) { for transport in [Transport.Tcp, .Utp] { s.links.all(.Unlisten { address: l.address, transport }) } }
+    s.trackers.set_outlets([], s.torrents, s.ticked)
 }
 
 /// Finds a free port for each address in `listen_interfaces` and has every lane listen there.
@@ -91,9 +92,9 @@ fn Session.listen(mut s: Session) needs { std.sys.Net } {
         }
         match s.free_address(wanted) {
             .Ok(address) => {
-                s.listeners.push((address, false))
-                s.links.all(.Listen { address, transport: .Tcp })
-                if s.utp { s.links.all(.Listen { address, transport: .Utp }) }
+                s.listened += 1
+                s.listeners.push(Listener { id: s.listened, address })
+                for transport in [Transport.Tcp, .Utp] { s.links.all(.Listen { address, transport }) }
             },
             .Err(e) => s.alerts.post(.ListenFailed { interface: name.clone(), address: wanted, transport: .Tcp, operation: .SockBind, error: Fault.system(e) }),
         }
@@ -123,9 +124,27 @@ fn Session.free_address(s: Session, wanted: std.sys.SocketAddr) -> Result<std.sy
 }
 
 priv fn probe(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    // The system picks a port that is free for TCP. Somebody may have it for UDP, so draw again.
+    if address.port() == 0 {
+        for _ in 1..DRAWS {
+            match (try take_port(address)) {
+                .Ok(port) => { return port },
+                .Err(e) => if e != std.sys.io_of(std.os.EADDRINUSE, "") { fail e },
+            }
+        }
+    }
+    take_port(address)?
+}
+
+priv const DRAWS: u32 = 64
+
+priv fn take_port(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.local_port(fd)?
+    let port = std.sys.Net.local_port(fd)?
+    let udp = std.sys.bind_udp(address.with_port(port))?
+    std.sys.Net.close_quiet(move udp)
+    port
 }
 
 /// Readies the torrent's files, or goes on at once when there is nothing to look at.
@@ -285,14 +304,14 @@ fn Session.let_go(mut s: Session, torrent: TorrentId) needs { std.sys.Fs } {
 fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sys.Fs } {
     match e {
         .Listening { address, transport } => {
-            for l in mut s.listeners {
-                if l.0 != address || l.1 { continue }
-                l.1 = true
-                s.alerts.post(.ListenSucceeded { address, transport })
-            }
+            s.listening(address, transport)
             for i in 0..s.torrents.len() { if s.torrents[i].attached { s.shape(i) } }
         },
-        .ListenFailed { address, transport, operation, fault } => s.alerts.post(.ListenFailed { interface: "$address", address, transport, operation, error: fault.clone() }),
+        .Datagrams { address, datagrams } => { for d in datagrams { let _ = s.trackers.packet(address, d.peer, d.bytes, now) } },
+        .ListenFailed { address, transport, operation, fault } => {
+            s.not_listening(address, transport)
+            s.alerts.post(.ListenFailed { interface: "$address", address, transport, operation, error: fault.clone() })
+        },
         .Detached { torrent } => s.let_go(torrent),
         .Incoming { peer, address, transport, hash } => {
             s.came_in(peer, address, transport, hash, now)
@@ -383,6 +402,7 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
             let why: Metric = match asked { .Yes => .WastePieceEndGame, .TimedOut => .WastePieceTimedOut, .Cancelled => .WastePieceCancelled, .Never => .WastePieceCancelled }
             s.counters.add(why, request.length.to_i64())
             if s.links.index(peer) is .Some(k) { s.links.list[k].cause = .IncomingRedundantPiecePicks }
+            if s.peer_torrent(peer) is .Some(i) { s.torrents[i].redundant_down += request.length.to_u64() }
         },
         .Passed { torrent, piece, from } => {
             let .Some(i) = s.spot(torrent) else { return }
@@ -599,7 +619,11 @@ fn Session.passed(mut s: Session, i: u64, piece: u32, now: u64) {
 fn Session.failed(mut s: Session, i: u64, piece: u32, from: Vec<btorrent.lane.Peer>, now: u64) {
     let torrent = s.torrents[i].id
     s.alerts.post(.HashFailed { torrent, piece })
-    if s.torrents[i].metainfo is .Some(m) { s.counters.add(.RecvFailedBytes, m.layout.piece_size(piece).to_i64()) }
+    if s.torrents[i].metainfo is .Some(m) {
+        let size = m.layout.piece_size(piece)
+        s.counters.add(.RecvFailedBytes, size.to_i64())
+        s.torrents[i].failed_down += size.to_u64()
+    }
     if !s.accuse(i, piece, from) { s.pickers[i].failed(piece, from) }
     s.blame(i, from, now)
     s.feed_all(i, now)
@@ -645,6 +669,7 @@ priv fn smooth(rate: u64, bytes: u64, time: u64) -> u64 { (rate + bytes * 1_000_
 
 fn Session.full_status(s: Session, i: u64) -> TorrentStatus {
     let out = s.torrents[i].status()
+    s.trackers.describe(mut out)
     for k in s.links.list {
         if k.torrent != .Some(s.torrents[i].id) { continue }
         out.connections += 1

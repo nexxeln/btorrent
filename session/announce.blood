@@ -1,0 +1,108 @@
+/// What the session does for its trackers: which sockets they hear about, and what becomes of their answers.
+namespace btorrent
+
+/// An address the lanes were told to listen on.
+struct Listener {
+    /// Never used for another one.
+    id: u32
+    address: std.sys.SocketAddr
+    /// A lane takes connections there.
+    tcp: bool = false
+    /// Whether the UDP port opened, once a lane said so.
+    udp: Option<bool> = .None
+}
+
+/// A lane listens at this address.
+fn Session.listening(mut s: Session, address: std.sys.SocketAddr, transport: Transport) {
+    for l in mut s.listeners {
+        if l.address != address || (if transport == .Utp { l.udp == .Some(true) } else { l.tcp }) { continue }
+        if transport == .Utp { l.udp = .Some(true) } else { l.tcp = true }
+        s.alerts.post(.ListenSucceeded { address, transport })
+    }
+    s.show_outlets()
+}
+
+fn Session.not_listening(mut s: Session, address: std.sys.SocketAddr, transport: Transport) {
+    for l in mut s.listeners { if l.address == address && transport == .Utp && l.udp is .None { l.udp = .Some(false) } }
+    s.show_outlets()
+}
+
+/// Tells trackers of the sockets peers can reach. One counts once it is known whether its UDP port
+/// opened, or a UDP tracker would be given up for no reason.
+fn Session.show_outlets(mut s: Session) {
+    let out: Vec<btorrent.session.Outlet> = []
+    for l in s.listeners {
+        if !l.tcp { continue }
+        let .Some(udp) = l.udp else { continue }
+        out.push(btorrent.session.Outlet { socket: btorrent.tracker.Socket { id: l.id, local: l.address, port: l.address.port() }, udp })
+    }
+    s.trackers.set_outlets(move out, s.torrents, s.ticked)
+}
+
+fn which_tracker(place: Option<u32>) -> btorrent.tracker.Which { match place { .Some(n) => .Index(n), .None => .All } }
+
+/// A number that stays with the torrent, so that a tracker knows us after our address changed.
+fn Session.tracker_key(s: Session, torrent: TorrentId) -> u32 {
+    let input = s.secret.clone()
+    input.push_bytes(std.bytes.of_str("key ${torrent.number}"))
+    std.bytes.load_u32_be(std.crypto.sha1(input), 0)
+}
+
+/// How long the session may wait before a tracker needs it.
+fn Session.tracker_wait(s: Session, now: u64) -> u64 {
+    let .Some(at) = s.trackers.next_deadline() else { return TICK }
+    std.num.clamp(at.saturating_sub(now), 1_000_000, TICK)
+}
+
+fn Session.run_trackers(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    s.trackers.scrape_in_turn(s.torrents, s.config.settings, now)
+    s.converse(now)
+}
+
+/// Hears and answers trackers.
+priv fn Session.converse(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    let news: Vec<btorrent.session.TrackerNews> = []
+    for e in std.mem.take(mut s.ready) { if btorrent.http.is_fetch(e.token) { s.trackers.ready(e, s.torrents, now, mut s.poller, mut news) } }
+    for x in s.fabric.with({ f => f.found_names() }) { s.trackers.found(x, s.torrents, now, mut s.poller, mut news) }
+    s.trackers.run(s.torrents, now, mut s.poller, mut news)
+    for n in move news {
+        match move n {
+            .LookUp(host) => s.fabric.with({ f => f.ask_name(host) }),
+            .Send { address, to, packet } => s.links.outbox[0].push(.SendDatagrams { address, datagrams: [btorrent.lane.Datagram { peer: to, bytes: move packet }] }),
+            .Post(a) => s.alerts.post(move a),
+            .Answer(a) => s.alerts.answer(move a),
+            .Peers { torrent, peers } => if s.spot(torrent) is .Some(i) { for p in peers { s.meet(i, p, PeerSource { tracker: true }, btorrent.policy.Hints {}) } },
+            .Counts { torrent, complete, incomplete, downloaded } => if s.spot(torrent) is .Some(i) {
+                s.torrents[i].origin.tracker_complete = saved_count(complete)
+                s.torrents[i].origin.tracker_incomplete = saved_count(incomplete)
+                s.torrents[i].origin.tracker_downloaded = saved_count(downloaded)
+                s.torrents[i].unsaved.counters = true
+            },
+            // Nothing in the session votes on its own address yet.
+            .External { .. } => {},
+        }
+    }
+}
+
+/// Resume data writes "nobody said" as -1.
+priv fn saved_count(n: Option<u32>) -> i32 { if n is .Some(x) { std.num.min(x, 2147483647).to_i32() } else { -1 } }
+
+/// Closes every connection to a peer and tells the trackers that we stop, for as long as the settings allow.
+fn Session.say_goodbye(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } {
+    if s.offline { return }
+    let now = std.sys.Clock.now()
+    let end = now + std.num.clamp(s.config.settings.stop_tracker_timeout, 0, 3600).to_u64() * 1_000_000_000
+    s.trackers.finish(s.torrents, now)
+    for t in s.torrents { if t.attached { s.links.all(.Detach { torrent: t.id }) } }
+    s.torrents.clear()
+    loop {
+        for batch in s.fabric.with({ f => f.reports() }) {
+            for e in batch { if e is .Datagrams { address, datagrams } { for d in datagrams { let _ = s.trackers.packet(address, d.peer, d.bytes, now) } } }
+        }
+        s.converse(now)
+        s.flush()
+        if s.trackers.is_idle() || now >= end { return }
+        let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(std.num.min(end - now, s.tracker_wait(now))))? } catch { _ => return }
+        now = std.sys.Clock.now()
+    }
+}

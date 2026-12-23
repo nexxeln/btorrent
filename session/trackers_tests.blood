@@ -37,7 +37,7 @@ priv struct Stage {
     mute: bool
     held: Vec<std.os.Fd>
     tally: Tally
-    moved: btorrent.tracker.Progress
+    torrents: Vec<Torrent>
 }
 
 priv fn Stage.new(settings: btorrent.Settings) -> Stage needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
@@ -57,7 +57,7 @@ priv fn Stage.new(settings: btorrent.Settings) -> Stage needs { std.sys.Net, std
     let t = Trackers.new([7; 32], tls.TrustStore.new(), settings)
     Stage {
         poller: move poller, t: move t, web: move web, web_port, udp: move udp, udp_port, own: move own, own_at,
-        mute: false, held: Vec.new_linear<std.os.Fd>(), tally: Tally {}, moved: btorrent.tracker.Progress { left: .Some(1000) },
+        mute: false, held: Vec.new_linear<std.os.Fd>(), tally: Tally {}, torrents: [],
     }
 }
 
@@ -71,37 +71,24 @@ priv fn Stage.close(move s: Stage) needs { std.sys.Net, std.sys.Poll } {
     let _ = try std.sys.Poll.close(mut poller)
 }
 
-priv fn subject(number: u32, active: bool, seed: bool) -> Subject {
-    Subject { torrent: btorrent.TorrentId { number }, hash: .V1(btorrent.Sha1Hash { bytes: [number.to_u8(); 20] }), traits: btorrent.tracker.Traits {}, active, seed }
+/// Adds a torrent of 45 bytes in three pieces that does not run yet.
+priv fn Stage.add(mut s: Stage, urls: [str]) -> btorrent.TorrentId {
+    let id = btorrent.TorrentId { number: s.torrents.len().to_u32() + 1 }
+    let p = sample_params()
+    for u in urls { p.trackers.push(btorrent.Tracker { url: u.clone() }) }
+    let x = Torrent.new(id, .V1(btorrent.Sha1Hash { bytes: [id.number.to_u8(); 20] }), move p)
+    s.t.add(x, btorrent.PeerId { bytes: [65; 20] }, 9)
+    s.torrents.push(move x)
+    id
 }
 
-priv fn Stage.add(mut s: Stage, x: Subject, urls: [str]) {
-    let all: Vec<btorrent.Tracker> = []
-    for u in urls { all.push(btorrent.Tracker { url: u.clone() }) }
-    s.t.add(x, btorrent.PeerId { bytes: [65; 20] }, 9, all, btorrent.TrackerSource { client: true })
-}
-
-priv fn Stage.open(mut s: Stage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
-    let out: Vec<TrackerNews> = []
-    let moved = s.moved
+/// Takes connections and datagrams from now on.
+priv fn Stage.open(mut s: Stage) needs { std.sys.Clock } {
     let socket = btorrent.tracker.Socket { id: 1, local: s.own_at, port: 6881 }
-    s.t.set_outlets([Outlet { socket, udp: true }], |_| moved, std.sys.Clock.now(), mut s.poller, mut out)
-    s.take(move out)
+    s.t.set_outlets([Outlet { socket, udp: true }], s.torrents, std.sys.Clock.now())
 }
 
-priv fn Stage.follow(mut s: Stage, x: Subject) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
-    let out: Vec<TrackerNews> = []
-    let moved = s.moved
-    s.t.follow(x, |_| moved, std.sys.Clock.now(), mut s.poller, mut out)
-    s.take(move out)
-}
-
-priv fn Stage.silence(mut s: Stage, on: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
-    let out: Vec<TrackerNews> = []
-    let moved = s.moved
-    s.t.silence(on, |_| moved, std.sys.Clock.now(), mut s.poller, mut out)
-    s.take(move out)
-}
+priv fn Stage.set_running(mut s: Stage, on: bool) { for x in mut s.torrents { x.attached = on } }
 
 priv fn Stage.take(mut s: Stage, move news: Vec<TrackerNews>) needs { std.sys.Net } {
     for n in move news {
@@ -110,7 +97,7 @@ priv fn Stage.take(mut s: Stage, move news: Vec<TrackerNews>) needs { std.sys.Ne
             .Send { to, packet, .. } => { let _ = try std.sys.Net.send_to(s.own, to, packet) },
             .Post(a) | .Answer(a) => s.tally.alerts.push(move a),
             .Peers { peers, .. } => { for p in peers { s.tally.peers.push(p) } },
-            .External { .. } => {},
+            .External { .. } | .Counts { .. } => {},
         }
     }
 }
@@ -130,15 +117,14 @@ priv fn Stage.run(mut s: Stage, goal: Goal) -> bool needs { std.sys.Net, std.sys
         if s.has(goal) { return true }
         s.serve()
         let _ = try { std.sys.Poll.wait(mut s.poller, mut events, .Some(2_000_000))? } catch { _ => 0 }
-        let moved = s.moved
         let out: Vec<TrackerNews> = []
-        for e in events { s.t.ready(e, |_| moved, std.sys.Clock.now(), mut s.poller, mut out) }
+        for e in events { s.t.ready(e, s.torrents, std.sys.Clock.now(), mut s.poller, mut out) }
         let got = std.bytes.Bytes.new()
         while (try std.sys.Net.recv_from(s.own, mut got, 2048)) is .Ok(d) {
-            let _ = s.t.packet(s.own_at, d.addr, got, |_| moved, std.sys.Clock.now(), mut s.poller, mut out)
+            let _ = s.t.packet(s.own_at, d.addr, got, std.sys.Clock.now())
             got.clear()
         }
-        s.t.tick(|_| moved, std.sys.Clock.now(), mut s.poller, mut out)
+        s.t.run(s.torrents, std.sys.Clock.now(), mut s.poller, mut out)
         s.take(move out)
     }
     false
@@ -180,36 +166,44 @@ test "an HTTP tracker hears that a torrent starts, completes and stops" {
     provide { std.sys.Host, btorrent.device.Device.None } {
         let s = Stage.new(btorrent.Settings {})?
         defer s.close()
-        s.moved.downloaded = 500
-        s.add(subject(1, false, false), ["http://127.0.0.1:${s.web_port}/announce"])
+        let _ = s.add(["http://127.0.0.1:${s.web_port}/announce"])
+        s.torrents[0].payload_down = 500
         s.open()
         assert !s.run(Goal { contacts: 1 })
-        s.follow(subject(1, true, false))
+        s.set_running(true)
         assert s.run(Goal { peers: 1 })
         assert s.tally.peers[0] == std.sys.SocketAddr.localhost(16705)
-        assert s.tally.asked[0].contains("event=started") && s.tally.asked[0].contains("downloaded=0&left=1000") && s.tally.asked[0].contains("port=6881")
-        s.moved.downloaded = 1500
-        s.moved.left = .Some(0)
-        s.moved.finished = true
-        s.moved.seed = true
-        s.follow(subject(1, true, true))
+        assert s.tally.asked[0].contains("event=started") && s.tally.asked[0].contains("downloaded=0&left=45") && s.tally.asked[0].contains("port=6881")
+        s.torrents[0].payload_down = 565
+        s.torrents[0].failed_down = 16
+        s.torrents[0].done = btorrent.Bitfield.full(3)
+        s.torrents[0].state = .Seeding
         assert s.run(Goal { asked: 2, idle: true })
-        assert s.tally.asked[1].contains("event=completed") && s.tally.asked[1].contains("downloaded=1000&left=0")
-        s.follow(subject(1, false, true))
+        assert s.tally.asked[1].contains("event=completed") && s.tally.asked[1].contains("downloaded=49&left=0")
+        s.set_running(false)
         assert s.run(Goal { asked: 3, idle: true })
         assert s.tally.asked[2].contains("event=stopped")
     }
+}
+
+test "bytes left count the last piece as short as it is" {
+    let t = Torrent.new(btorrent.TorrentId { number: 1 }, .V1(btorrent.Sha1Hash.zero()), sample_params())
+    assert t.progress().left == .Some(45)
+    t.done.insert(2)
+    assert t.progress().left == .Some(32)
+    t.done.insert(0)
+    assert t.progress().left == .Some(16) && !t.progress().seed
 }
 
 test "a UDP tracker is asked through the port of the lanes" {
     provide { std.sys.Host, btorrent.device.Device.None } {
         let s = Stage.new(btorrent.Settings {})?
         defer s.close()
-        s.add(subject(1, false, false), ["udp://127.0.0.1:${s.udp_port}"])
+        let _ = s.add(["udp://127.0.0.1:${s.udp_port}"])
         s.open()
-        s.follow(subject(1, true, false))
+        s.set_running(true)
         assert s.run(Goal { peers: 1 })
-        s.follow(subject(1, false, false))
+        s.set_running(false)
         assert s.run(Goal { events: 2, idle: true })
         assert s.tally.heard == [0, 1, 1] && s.tally.events == [2, 3]
     }
@@ -219,16 +213,13 @@ test "a removed torrent says goodbye and is then forgotten" {
     provide { std.sys.Host, btorrent.device.Device.None } {
         let s = Stage.new(btorrent.Settings {})?
         defer s.close()
-        s.add(subject(1, false, false), ["http://127.0.0.1:${s.web_port}/announce"])
+        let _ = s.add(["http://127.0.0.1:${s.web_port}/announce"])
         s.open()
-        s.follow(subject(1, true, false))
+        s.set_running(true)
         assert s.run(Goal { peers: 1 })
-        s.moved.uploaded = 77
-        let moved = s.moved
-        let out: Vec<TrackerNews> = []
-        s.t.remove(btorrent.TorrentId { number: 1 }, |_| moved, std.sys.Clock.now(), mut s.poller, mut out)
-        s.take(move out)
-        s.moved = btorrent.tracker.Progress {}
+        s.torrents[0].payload_up = 77
+        s.t.remove(s.torrents[0], std.sys.Clock.now())
+        s.torrents.clear()
         assert s.run(Goal { asked: 2, forgotten: true })
         assert s.tally.asked[1].contains("event=stopped") && s.tally.asked[1].contains("uploaded=77")
     }
@@ -240,16 +231,13 @@ test "the IP filter keeps trackers from being contacted, by address and by name"
         defer s.close()
         let home: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
         let _ = s.t.filter.add_rule(home, home, btorrent.policy.BLOCKED)
-        s.add(subject(1, false, false), ["http://127.0.0.1:${s.web_port}/announce"])
-        s.add(subject(2, false, false), ["http://tracker.example:${s.web_port}/announce"])
-        s.add(subject(3, false, false), ["udp://127.0.0.1:${s.udp_port}"])
-        s.add(subject(4, false, false), ["udp://tracker.example:${s.udp_port}"])
+        for url in ["http://127.0.0.1:${s.web_port}/announce", "http://tracker.example:${s.web_port}/announce", "udp://127.0.0.1:${s.udp_port}", "udp://tracker.example:${s.udp_port}"] { let _ = s.add([url.clone()]) }
         s.open()
-        for n in 1u32..5 { s.follow(subject(n, true, false)) }
+        s.set_running(true)
+        assert !s.run(Goal { contacts: 1 })
         assert s.tally.names == ["tracker.example"]
-        let moved = s.moved
         let out: Vec<TrackerNews> = []
-        s.t.found(btorrent.http.NameFound { host: "tracker.example", result: .Ok([home]) }, |_| moved, std.sys.Clock.now(), mut s.poller, mut out)
+        s.t.found(btorrent.http.NameFound { host: "tracker.example", result: .Ok([home]) }, s.torrents, std.sys.Clock.now(), mut s.poller, mut out)
         s.take(move out)
         assert !s.run(Goal { contacts: 1 })
         let blocked: u64 = 0
@@ -263,28 +251,37 @@ test "a session that may contact nobody drops what is under way and says no good
         let s = Stage.new(btorrent.Settings {})?
         defer s.close()
         s.mute = true
-        s.add(subject(1, false, false), ["http://127.0.0.1:${s.web_port}/announce"])
-        s.add(subject(2, false, false), ["udp://127.0.0.1:${s.udp_port}"])
+        let a = s.add(["http://127.0.0.1:${s.web_port}/announce"])
+        let b = s.add(["udp://127.0.0.1:${s.udp_port}"])
         s.open()
-        s.follow(subject(1, true, false))
-        s.follow(subject(2, true, false))
+        s.set_running(true)
         assert s.run(Goal { asked: 1, peers: 1 })
-        s.silence(true)
-        assert s.t.is_idle()
+        s.t.silence(true, s.torrents, std.sys.Clock.now(), mut s.poller)
         s.mute = false
         let (asked, contacts) = (s.tally.asked.len(), s.contacts())
-        s.follow(subject(1, true, false))
-        s.follow(subject(2, true, false))
-        let moved = s.moved
-        let out: Vec<TrackerNews> = []
-        for n in 1u32..3 { s.t.scrape(btorrent.TorrentId { number: n }, .All, true, |_| moved, std.sys.Clock.now(), mut s.poller, mut out) }
-        s.take(move out)
+        for id in [a, b] { s.t.scrape(id, .All, true, s.torrents, std.sys.Clock.now()) }
         assert !s.run(Goal { contacts: contacts + 1 })
-        s.silence(false)
-        s.follow(subject(1, true, false))
-        s.follow(subject(2, true, false))
+        assert s.t.is_idle()
+        s.t.silence(false, s.torrents, std.sys.Clock.now(), mut s.poller)
         assert s.run(Goal { peers: 3 })
         assert s.tally.asked[asked].contains("event=started")
+    }
+}
+
+test "a torrent whose trackers may not be contacted any more says no goodbye" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let s = Stage.new(btorrent.Settings {})?
+        defer s.close()
+        let a = s.add(["http://127.0.0.1:${s.web_port}/announce"])
+        s.open()
+        s.set_running(true)
+        assert s.run(Goal { peers: 1, idle: true })
+        s.t.hush(a, std.sys.Clock.now())
+        s.set_running(false)
+        assert !s.run(Goal { asked: 2 })
+        s.set_running(true)
+        assert s.run(Goal { asked: 2 })
+        assert s.tally.asked[1].contains("event=started")
     }
 }
 
@@ -292,13 +289,12 @@ test "trackers of an SSL torrent are refused, not asked under other certificates
     provide { std.sys.Host, btorrent.device.Device.None } {
         let s = Stage.new(btorrent.Settings {})?
         defer s.close()
-        let x = subject(1, true, false)
-        x.traits.ssl = true
-        s.add(x, ["https://127.0.0.1:${s.web_port}/announce", "http://127.0.0.1:${s.web_port}/announce", "udp://127.0.0.1:${s.udp_port}"])
+        let _ = s.add(["https://127.0.0.1:${s.web_port}/announce", "http://127.0.0.1:${s.web_port}/announce", "udp://127.0.0.1:${s.udp_port}"])
+        s.torrents[0].origin.root_certificate = "a certificate"
         s.open()
-        s.follow(x)
+        s.set_running(true)
+        assert !s.run(Goal { contacts: 1 })
         assert s.tally.alerts.len() == 3
         for a in s.tally.alerts { assert a is .TrackerError { error, .. } && error == btorrent.Fault.of(.InvalidSslCert) }
-        assert !s.run(Goal { contacts: 1 })
     }
 }
