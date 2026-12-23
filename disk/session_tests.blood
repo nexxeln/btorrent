@@ -1,0 +1,221 @@
+/// Whole sessions and what they do to the files on disk.
+namespace btorrent
+
+priv fn alone() -> Config { Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0" }, lanes: 2 } }
+
+test "a move that cannot be made says so, and the torrent goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-blocked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        std.sys.write_text(dir.join("file"), "not a folder")?
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            s.move_storage(t, dir.join("file/new"), .Replace)?
+            let said = until(mut s, "storage_moved_failed")?
+            assert said is .Some(a) && a is .StorageMovedFailed { torrent, error, .. } && torrent == t && error.code != 0
+            assert s.status(t)?.state == .Seeding && std.sys.Fs.exists(dir.join("t/a"))?
+            s.move_storage(t, dir.join("new"), .Replace)?
+            let moved = until(mut s, "storage_moved")?
+            assert moved is .Some(a) && a is .StorageMoved { path, old, .. } && path == dir.join("new")? && old == dir.path()
+        }
+    }
+}
+
+test "a file longer than the torrent says is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-long")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let bytes = std.sys.Fs.read(dir.join("t/b"))?
+        bytes.push(7)
+        std.sys.Fs.write(dir.join("t/b"), bytes)?
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "oversized_file")? is .Some(_)
+            s.flush_cache(t)?
+            assert until(mut s, "cache_flushed")? is .Some(_)
+            assert s.status(t)?.state == .Seeding
+        }
+    }
+}
+
+test "resume data keeps a file's new name, and finds the file by it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-renamed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let saved = p.clone()
+        for round in 0u64..2 {
+            let (s, lanes) = start(alone())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let q = p.clone()
+                if round == 1 {
+                    q = saved.clone()
+                    assert q.renamed_files == [(0u32, "testing_renamed_files")]
+                    q.metainfo = p.metainfo.clone()
+                }
+                let t = s.add(move q)?.torrent
+                assert until(mut s, "torrent_checked")? is .Some(_)
+                if round == 0 {
+                    s.rename_file(t, 0, "testing_renamed_files")?
+                    let said = until(mut s, "file_renamed")?
+                    assert said is .Some(a) && a is .FileRenamed { file, old, new, .. } && file == 0 && old == "t/a" && new == "testing_renamed_files"
+                }
+                assert s.status(t)?.state == .Seeding
+                saved = saved_of(mut s, t)?
+                s.remove(t, false)?
+                assert until(mut s, "torrent_removed")? is .Some(_)
+            }
+            assert !std.sys.Fs.exists(dir.join("t/a"))? && std.sys.Fs.exists(dir.join("testing_renamed_files"))?
+        }
+        assert saved.renamed_files.len() == 1
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Until { Whole, HalfWanted, Midway }
+
+/// A v1 torrent of one file in pieces of 8 KiB, which is written to `dir`.
+priv fn one_file(dir: str, pieces: u64) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let data = body(pieces * 8192, 9)
+    std.sys.Fs.write(std.path.join(dir, "temporary"), data.clone())?
+    let made = NewTorrent.new([FileEntry { path: "temporary", size: pieces * 8192, offset: 0 }], CreateOptions { format: .V1, piece_length: 8192 })?
+    for i in 0..pieces.to_u32() {
+        let h = made.hash_piece(i, data.view_of()[i.to_u64() * 8192..(i.to_u64() + 1) * 8192])
+        made.set_piece(i, h)?
+    }
+    AddTorrent.from_torrent(made.write()?, dir)?
+}
+
+/// Downloads a torrent from one session to another, removes it from both, and answers what is wrong.
+priv fn remove_after(moment: Until, files: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-remove")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-remove")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = one_file(from.path(), if moment == .Midway { 500 } else { 100 })?
+    let wrong: Vec<str> = []
+    let (seed, lanes) = start(alone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let t = seed.add(p.clone())?.torrent
+        if until(mut seed, "torrent_checked")? is .None { wrong.push("the seed was not checked") }
+        while seed.listen_port() == 0 { let _ = seed.wait_alerts(1_000_000)? }
+        for w in fetch_and_remove(mut seed, p, to.path(), moment, files)? { wrong.push(w.clone()) }
+        for w in remove_twice(mut seed, t, files)? { wrong.push(w.clone()) }
+    }
+    for d in [from.join("temporary")?, to.join("temporary")?] {
+        if std.sys.Fs.exists(d)? == files { wrong.push(if files { "$d is still there" } else { "$d is gone" }) }
+    }
+    wrong
+}
+
+priv fn fetch_and_remove(mut seed: Session, p: AddTorrent, to: str, moment: Until, files: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let wrong: Vec<str> = []
+    let (leech, lanes) = start(alone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer leech.stop()
+        let q = p.clone()
+        q.save_path = to.clone()
+        let t = leech.add(move q)?.torrent
+        if moment == .HalfWanted {
+            let half: Vec<(u32, Priority)> = []
+            for i in 0u32..50 { half.push((i, Priority.SKIP)) }
+            leech.set_piece_priorities(t, half)?
+        }
+        if moment == .Midway { leech.set_limits(t, 500 * 8192, 0)? }
+        leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+        let end = std.sys.Clock.now() + 20_000_000_000
+        let enough: u32 = match moment { .Whole => 100, .HalfWanted => 50, .Midway => 2 }
+        loop {
+            let _ = seed.wait_alerts(1_000_000)?
+            let _ = leech.wait_alerts(1_000_000)?
+            let n = leech.status(t)?.num_pieces
+            if n >= enough {
+                if moment == .Midway && n == 500 { wrong.push("the download was over too soon") }
+                break
+            }
+            if std.sys.Clock.now() > end {
+                wrong.push("only $n pieces came")
+                break
+            }
+        }
+        for w in remove_twice(mut leech, t, files)? { wrong.push(w.clone()) }
+    }
+    wrong
+}
+
+/// Removes a torrent and tries it again, which has to fail.
+priv fn remove_twice(mut s: Session, t: TorrentId, files: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let wrong: Vec<str> = []
+    s.remove(t, files)?
+    if (try s.remove(t, files)).is_ok() { wrong.push("a removed torrent was removed again") }
+    if until(mut s, if files { "torrent_deleted" } else { "torrent_removed" })? is .None { wrong.push("no word of the removal") }
+    if (try s.status(t)).is_ok() { wrong.push("the torrent is still there") }
+    wrong
+}
+
+test "removing a torrent leaves its files, or deletes them when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert remove_after(.Whole, false)? == [] && remove_after(.Whole, true)? == []
+    }
+}
+
+test "a torrent of which half is wanted can be removed, files and all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert remove_after(.HalfWanted, false)? == [] && remove_after(.HalfWanted, true)? == []
+    }
+}
+
+test "a torrent can be removed in the middle of its download, files and all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert remove_after(.Midway, false)? == [] && remove_after(.Midway, true)? == []
+    }
+}
+
+test "a torrent in the queue can be removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = one_file(dir.path(), 4)?
+        p.flags.auto_managed = true
+        let config = alone()
+        config.settings.active_downloads = 1
+        config.settings.active_seeds = 1
+        config.settings.active_limit = 1
+        let (s, lanes) = start(move config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            s.remove(t, false)?
+            assert until(mut s, "torrent_removed")? is .Some(_)
+            assert (try s.status(t)).is_err()
+        }
+    }
+}

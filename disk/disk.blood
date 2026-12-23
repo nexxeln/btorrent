@@ -12,6 +12,8 @@ pub struct Disk { priv files: Shared<Files> }
 /// stripe is locked to find or open a file, never while its bytes are read or written.
 priv struct Files {
     stripes: Vec<Mutex<Stripe>>
+    /// The turn of the file used longest ago in each stripe, to find it without a lock.
+    oldest: Vec<Atomic<u64>>
     limit: Atomic<u64>
     open: Atomic<u64>
     /// Counts openings, which is how the files used longest ago are found.
@@ -113,9 +115,11 @@ pub fn Disk.new(settings: btorrent.Settings) -> Disk {
     for _ in 0..STRIPES * 3 { tallies.push(Tally.new()) }
     let latency: Vec<Atomic<u64>> = []
     for _ in 0..STRIPES * SLOTS { latency.push(Atomic.new(0)) }
+    let oldest: Vec<Atomic<u64>> = []
+    for _ in 0..STRIPES { oldest.push(Atomic.new(std.u64.MAX)) }
     let folders: Vec<Mutex<Option<Kept>>> = []
     for _ in 0..KEPT { folders.push(Mutex.new(.None)) }
-    Disk { files: Shared.new(Files { folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), keep_times: Atomic.new(settings.no_atime_storage), in_place: Atomic.new(settings.disk_disable_copy_on_write), tallies: move tallies, latency: move latency }) }
+    Disk { files: Shared.new(Files { oldest: move oldest, folders: move folders, stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), ascii: Atomic.new(settings.ascii_names), keep_times: Atomic.new(settings.no_atime_storage), in_place: Atomic.new(settings.disk_disable_copy_on_write), tallies: move tallies, latency: move latency }) }
 }
 
 priv fn pool_size(s: btorrent.Settings) -> u64 { if s.file_pool_size < 1 { 1 } else { s.file_pool_size.to_u64() } }
@@ -209,7 +213,7 @@ pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
 /// Lets go of the table. The last one to do so finds it empty: a store closes its files first.
 priv fn files_release(move files: Shared<Files>) needs { std.sys.Fs } {
     files.release_with { move f => {
-        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _, ascii: _, keep_times: _, in_place: _, tallies: _, latency: _, folders } = move f
+        let Files { stripes, oldest: _, limit: _, open: _, turn: _, now: _, stores: _, ascii: _, keep_times: _, in_place: _, tallies: _, latency: _, folders } = move f
     for x in move folders { drop_kept(Mutex.into_inner(move x)) }
         Vec.drain_with(move stripes) { move m => {
             let Stripe { open, hits: _, misses: _, waits: _ } = Mutex.into_inner(move m)
@@ -262,8 +266,11 @@ priv fn files_take(f: Files, of: Store, file: u32, write: bool) -> Shared<Handle
         let known = at < s.open.len()
         if known && (s.open[at].write || !write) {
             s.hits += 1
-            s.open[at].turn = turn
             s.open[at].used = now
+            if s.open[at].turn != turn {
+                s.open[at].turn = turn
+                files_age(f, stripe_of(store, file), s)
+            }
             (s.open[at].handle.share(), false)
         } else {
             let fd = open_file(of, file, write)?
@@ -272,6 +279,7 @@ priv fn files_take(f: Files, of: Store, file: u32, write: bool) -> Shared<Handle
             let mine = handle.share()
             let fresh = Open { store, file, write, turn: turn + 1, used: now, handle: move handle }
             if known { Open.release(std.mem.replace(mut s.open[at], move fresh)) } else { s.open.push(move fresh) }
+            files_age(f, stripe_of(store, file), s)
             (move mine, !known)
         }
     })
@@ -293,16 +301,24 @@ priv fn Stripe.find(s: Stripe, store: u64, file: u32) -> u64 {
 /// Closes the files used longest ago until no more than `limit` are open.
 priv fn files_trim(f: Files) needs { std.sys.Fs } {
     while f.open.load(.Relaxed) > f.limit.load(.Relaxed) {
+        let at: u64 = 0
         let oldest: u64 = std.u64.MAX
-        for i in 0..STRIPES { f.stripes[i].with { mut s => { for o in s.open { oldest = std.num.min(oldest, o.turn) } } } }
+        let turns: [Atomic<u64>] = f.oldest
+        for i in 0..STRIPES {
+            let turn = turns[i].load(.Relaxed)
+            if turn < oldest {
+                at = i
+                oldest = turn
+            }
+        }
         if oldest == std.u64.MAX { return }
-        let _ = files_drop_some(f, 1) { o => o.turn <= oldest }
+        let _ = files_drop_some(f, at..at + 1, 1) { o => o.turn <= oldest }
     }
 }
 
 /// Closes the files `which` picks, and all kept folders.
 priv fn files_drop_where(f: Files, which: (Open) -> bool) needs { std.sys.Fs } {
-    let _ = files_drop_some(f, std.u64.MAX) { o => which(o) }
+    let _ = files_drop_some(f, 0..STRIPES, std.u64.MAX) { o => which(o) }
     for i in 0..KEPT { drop_kept(f.folders[i].with { mut k => std.mem.replace(mut k, .None) }) }
 }
 
@@ -335,10 +351,18 @@ priv fn files_keep(f: Files, store: u64, path: str, raw: i32) needs { std.sys.Fs
     drop_kept(move hold)
 }
 
-/// Closes up to `most` of the files `which` picks. One in use closes once its call is done.
-priv fn files_drop_some(f: Files, most: u64, which: (Open) -> bool) -> u64 needs { std.sys.Fs } {
+/// Notes the turn of the file in stripe `i` that was used longest ago.
+priv fn files_age(f: Files, i: u64, s: Stripe) {
+    let turns: [Atomic<u64>] = f.oldest
+    let first: u64 = std.u64.MAX
+    for o in s.open { first = std.num.min(first, o.turn) }
+    turns[i].store(first, .Relaxed)
+}
+
+/// Closes up to `most` of the files `which` picks in those stripes. One in use closes once its call is done.
+priv fn files_drop_some(f: Files, stripes: std.Range, most: u64, which: (Open) -> bool) -> u64 needs { std.sys.Fs } {
     let gone: u64 = 0
-    for i in 0..STRIPES {
+    for i in stripes {
         f.stripes[i].with { mut s => {
             let at: u64 = 0
             while at < s.open.len() && gone < most {
@@ -346,6 +370,7 @@ priv fn files_drop_some(f: Files, most: u64, which: (Open) -> bool) -> u64 needs
                     if (try s.open.swap_remove(at)).ok() is .Some(o) { Open.release(move o); gone += 1; let _ = f.open.fetch_sub(1, .Relaxed) }
                 } else { at += 1 }
             }
+            files_age(f, i, s)
         } }
     }
     gone
