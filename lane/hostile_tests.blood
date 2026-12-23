@@ -1,0 +1,197 @@
+/// Peers that send anything at all, at any time, to a lane with real sockets and files.
+namespace btorrent.lane
+
+/// What a peer may send: real messages, most of them in place, with some bytes changed.
+priv fn babble(mut t: btorrent.wire.Dice) -> Vec<u8> {
+    if t.pick(6) == 0 { return t.bytes(700) }
+    let b = std.bytes.Bytes.new()
+    for _ in 0..t.uint_span(1, 8) {
+        let n = t.pick(4).to_u32()
+        let q = btorrent.Request { piece: n % 3, start: t.pick(3).to_u32() * btorrent.BLOCK, length: btorrent.BLOCK }
+        match t.pick(16) {
+            0 => btorrent.wire.write_have_all(mut b),
+            1 => btorrent.wire.write_have_none(mut b),
+            2 => btorrent.wire.write_bitfield(mut b, btorrent.Bitfield.full(2)),
+            3 => btorrent.wire.write_have(mut b, n),
+            4 => btorrent.wire.write_choke(mut b),
+            5 => btorrent.wire.write_unchoke(mut b),
+            6 => btorrent.wire.write_interested(mut b),
+            7 => btorrent.wire.write_request(mut b, q),
+            8 => btorrent.wire.write_reject(mut b, q),
+            9 => btorrent.wire.write_extended(mut b, 0, b"d1:md11:ut_metadatai2e6:ut_pexi1ee4:reqqi500ee"),
+            10 => btorrent.wire.write_extended(mut b, n.to_u8(), t.bytes(60)),
+            11 => btorrent.wire.write_extended(mut b, 2, b"d8:msg_typei0e5:piecei0ee"),
+            _ => {
+                btorrent.wire.write_piece(mut b, q)
+                let data = piece_data(q.piece, 32768)
+                if q.piece < 2 && q.start < 32768 { b.push_bytes(data[q.start..q.start + btorrent.BLOCK]) } else { b.push_bytes(Vec.filled(btorrent.BLOCK.to_u64(), 0u8)) }
+            },
+        }
+    }
+    let v = b.into_vec()
+    if t.pick(3) == 0 { for _ in 0..t.uint_span(1, 3) {
+        let i = t.pick(v.len())
+        v[i] = t.pick(256).to_u8()
+    } }
+    v
+}
+
+/// The start of a connection: a handshake, a damaged one, the start of a key exchange or noise.
+priv fn opening(mut t: btorrent.wire.Dice) -> Vec<u8> {
+    let out = hello(9).into_vec()
+    for i in 20u64..28 { if t.pick(4) == 0 { out[i] = t.pick(256).to_u8() } }
+    match t.pick(8) {
+        0 => out[t.pick(68)] = t.pick(256).to_u8(),
+        1 => return t.bytes(700),
+        2 => {
+            let key: Vec<u8> = []
+            for _ in 0..96 + t.pick(600) { key.push(t.pick(256).to_u8()) }
+            return key
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Gives the lane what a peer sent, cut anywhere.
+priv fn Scene.pour(mut s: Scene, peer: Peer, bytes: [u8], mut t: btorrent.wire.Dice) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let .Some(slot) = s.l.slots.lookup(peer) else { return }
+        let to = if t.pick(3) == 0 { from + t.uint_span(1, bytes.len() - from) } else { bytes.len() }
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(bytes[from..to])
+        s.l.digest(slot, s.held, s.homes, mut rx, mut s.poller)
+        from = to
+        if s.l.slots.lookup(peer) is .Some(x) { s.l.push(x, s.held, mut s.poller) }
+    }
+}
+
+/// Which blocks and pieces the lane says it has.
+priv struct Told { here: Set<u32>, done: Set<u32>, named: Vec<Peer>, disk: bool, failed: bool }
+
+priv fn Told.listen(mut x: Told, mut l: Lane) {
+    for e in std.mem.take(mut l.b.events) {
+        match e {
+            .Incoming { peer, .. } => x.named.push(peer),
+            .Arrived { lease, .. } => for b in lease.first..lease.first + lease.count { let _ = x.here.insert(lease.piece * 2 + b) },
+            .Passed { piece, .. } => { let _ = x.done.insert(piece) },
+            .Failed { piece, .. } => {
+                x.failed = true
+                for b in 0u32..2 { let _ = x.here.remove(piece * 2 + b) }
+            },
+            .DiskError { .. } => { x.disk = true },
+            .Counted { counters } => for m in GAUGES { l.b.desk.counters.add(m, counters.get(m)) },
+            _ => {},
+        }
+    }
+}
+
+priv fn Scene.tell(mut s: Scene, c: Command) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } { let _ = s.l.obey(c, mut s.poller, mut s.held, s.homes) }
+
+/// One turn of a torrent's life among hostile peers.
+priv fn Scene.live(mut s: Scene, own: std.sys.SocketAddr, mut peers: Vec<Peer>, mut far: Vec<i32>, mut x: Told, mut t: btorrent.wire.Dice) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if peers.len() < 4 && (peers.is_empty() || t.pick(6) == 0) {
+        let .Ok(fd) = move (try std.sys.Net.connect(own, .None)) else { return }
+        far.push(std.os.into_raw(move fd))
+        let next = Peer.incoming(0, 2, s.l.incoming)
+        s.l.accept(0, mut s.poller)
+        peers.push(next)
+        s.pour(next, opening(mut t), mut t)
+    }
+    x.listen(mut s.l)
+    for p in std.mem.take(mut x.named) { s.tell(.Accept { peer: p, torrent: if t.pick(5) == 0 { .None } else { .Some(TORRENT) } }) }
+    let peer = peers[t.pick(peers.len())]
+    match t.pick(12) {
+        0 => s.tell(.Interested { peer, on: t.bool() }),
+        1 => s.tell(.Choke { peer, on: t.bool() }),
+        2 | 3 => s.tell(.Request { peer, leases: [Lease { piece: t.pick(2).to_u32(), first: 0, count: 2 }] }),
+        4 => s.tell(.Cancel { peer, lease: Lease { piece: t.pick(2).to_u32(), first: t.pick(2).to_u32(), count: 1 } }),
+        5 => {
+            s.l.b.now += t.uint_span(0, 70) * 1_000_000_000
+            s.l.tick(mut s.held, mut s.poller)
+        },
+        6 => s.work(),
+        7 | 8 => {
+            // A peer that has something is asked for a piece, and mostly sends it.
+            let piece = t.pick(2).to_u32()
+            let b = std.bytes.Bytes.new()
+            btorrent.wire.write_have_all(mut b)
+            btorrent.wire.write_unchoke(mut b)
+            if t.pick(3) > 0 { s.pour(peer, b, mut t) }
+            s.tell(.Interested { peer, on: true })
+            s.tell(.Request { peer, leases: [Lease { piece, first: 0, count: 2 }] })
+            let data = piece_data(piece, 32768)
+            if t.pick(5) == 0 { data[t.pick(32768)] ^= 1 }
+            let answer = std.bytes.Bytes.new()
+            for i in 0u32..2 {
+                if t.pick(8) == 0 { continue }
+                btorrent.wire.write_piece(mut answer, btorrent.Request { piece, start: i * btorrent.BLOCK, length: btorrent.BLOCK })
+                answer.push_bytes(data[i * btorrent.BLOCK..(i + 1) * btorrent.BLOCK])
+            }
+            s.pour(peer, answer, mut t)
+        },
+        _ => s.pour(peer, babble(mut t), mut t),
+    }
+    s.l.report(s.held)
+    x.listen(mut s.l)
+}
+
+test "whatever peers send, no lane traps, only right data passes, and every block can be fetched again" (seed: u64) {
+    let t = btorrent.wire.Dice.new(seed)
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-hostile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let own = std.sys.SocketAddr.localhost(free_port()?)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        s.homes.crew.eager.store(t.bool(), .Relaxed)
+        s.tell(.Configure { settings: std.Box.new(btorrent.Settings {}) })
+        s.tell(.Listen { address: own, transport: .Tcp })
+        let sender = s.l.slots.lookup(SENDER) ?? 0
+        s.l.conns[sender].live = false
+        s.l.b.desk.counters = btorrent.Counters.new()
+        let far: Vec<i32> = []
+        let peers: Vec<Peer> = []
+        let x = Told { here: Set.new(), done: Set.new(), named: [], disk: false, failed: false }
+        for _ in 0..t.uint_span(1, 40) { s.live(own, mut peers, mut far, mut x, mut t) }
+        for i in 0..s.l.conns.len() { s.l.close(i, btorrent.Fault.of(.SessionIsClosing), .Bittorrent, s.held, mut s.poller) }
+        s.work()
+        x.listen(mut s.l)
+        let gauges = GAUGES.any({ m => s.l.b.desk.counters.get(m) != 0 })
+        // The lane may have let go of the torrent, but not of what it wrote.
+        let right = false
+        if move s.homes.get(TORRENT) is .Some(home) {
+            right = home.with({ h => sound(h, x.here, x.done) })
+            leave_home(move home)
+        }
+        for raw in far { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        s.l.unlisten(0, mut s.poller)
+        assert !gauges
+        assert !x.disk
+        assert right
+    }
+}
+
+priv const GAUGES: [btorrent.Metric; 7] = [.NumTcpPeers, .NumPeersConnected, .NumPeersHalfOpen, .NumPeersUpInterested, .NumPeersDownInterested, .NumPeersUpRequests, .NumPeersDownUnchoked]
+
+/// Whether the pieces that passed are on disk as they should be, and every block that did not arrive is free.
+priv fn sound(h: Home, here: Set<u32>, done: Set<u32>) -> bool needs { std.sys.Fs, btorrent.device.Device } {
+    let .Some(c) = h.files() else { return false }
+    for piece in 0u32..2 {
+        let passed = c.pieces.with({ p => p.is_done(piece) })
+        if passed != done.contains(piece) { return false }
+        if passed {
+            let data = std.bytes.Bytes.new()
+            if (try c.store.read(piece, 0, 32768, mut data)) is .Err(_) || !std.slice.eq(data, piece_data(piece, 32768)) { return false }
+            continue
+        }
+        for b in 0u32..2 {
+            let free = c.pieces.with({ mut p => p.claim(piece, b, Peer { number: 77 }, Shape { blocks: 2, data: 2 }) is .Ours { .. } })
+            if free == here.contains(piece * 2 + b) { return false }
+        }
+    }
+    true
+}
