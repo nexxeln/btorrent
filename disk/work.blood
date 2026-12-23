@@ -31,6 +31,12 @@ pub fn Job.kind(j: Job) -> JobKind {
     }
 }
 
+priv const KINDS: u64 = 10
+
+priv fn JobKind.index(k: JobKind) -> u64 {
+    match k { .Load => 0, .Check => 1, .Move => 2, .Rename => 3, .Priorities => 4, .Read => 5, .Flush => 6, .Release => 7, .Truncate => 8, .Delete => 9 }
+}
+
 /// How a job ended.
 pub enum Done {
     /// `pieces` are those that can be read. `checked` says whether they were hashed just now.
@@ -56,12 +62,20 @@ pub trait Stores {
 
 /// The waiting jobs. Those of one torrent run in the order they were sent. Those of different
 /// torrents run beside each other, as many as there are tasks.
-pub struct Jobs { priv lines: Vec<std.sync.Channel<Vec<Order>>> }
+pub struct Jobs {
+    priv lines: Vec<std.sync.Channel<Vec<Order>>>
+    /// Jobs of each kind that were sent and are not done.
+    priv open: Vec<Atomic<u64>>
+    priv running: Atomic<u64>
+    priv serving: Atomic<u64>
+}
 
 pub fn Jobs.new(tasks: u32) -> Jobs {
     let lines = Vec.new_linear<std.sync.Channel<Vec<Order>>>()
     for _ in 0..std.num.max(tasks, 1) { lines.push_linear(std.sync.Channel.unbounded<Vec<Order>>()) }
-    Jobs { lines: move lines }
+    let open: Vec<Atomic<u64>> = []
+    for _ in 0u64..KINDS { open.push(Atomic.new(0)) }
+    Jobs { lines: move lines, open: move open, running: Atomic.new(0), serving: Atomic.new(0) }
 }
 
 /// How many tasks have to call [[Jobs.serve]].
@@ -69,6 +83,7 @@ pub fn Jobs.tasks(j: Jobs) -> u32 { j.lines.len_linear().to_u32() }
 
 pub fn Jobs.send(j: Jobs, torrent: btorrent.TorrentId, move job: Job) {
     let all = j.lines.view_linear()
+    j.note(job.kind(), true)
     let _ = all[torrent.number.to_u64() % all.len()].send([Order { torrent, job: move job }])
 }
 
@@ -77,7 +92,7 @@ pub fn Jobs.stop(j: Jobs) { for line in j.lines.view_linear() { line.close() } }
 
 /// Gives up the jobs. Those that never ran are dropped.
 pub fn Jobs.close(move j: Jobs) {
-    let Jobs { lines } = move j
+    let Jobs { lines, open: _, running: _, serving: _ } = move j
     lines.drain_with({ move line => line.release() })
 }
 
@@ -85,14 +100,45 @@ pub fn Jobs.close(move j: Jobs) {
 /// is woken.
 pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, index: u32, stores: S, reports: std.sync.Channel<Report>, session: std.sys.Waker) needs { std.sys.Fs, std.tasks.Tasks } {
     let line = j.lines.view_linear()[index.to_u64()]
+    count(j.serving, 1)
+    defer uncount(j.serving)
     while (try line.recv()) is .Ok(orders) {
         for o in orders {
+            count(j.running, 1)
             stores.with_store(o.torrent) { s =>
                 let _ = reports.send(Report { torrent: o.torrent, kind: o.job.kind(), done: s.perform(o.job) })
             }
+            uncount(j.running)
+            j.note(o.job.kind(), false)
             session.wake()
         }
     }
+}
+
+priv fn Jobs.note(j: Jobs, k: JobKind, more: bool) {
+    let all: [Atomic<u64>] = j.open
+    if more { count(all[k.index()], 1) } else { uncount(all[k.index()]) }
+}
+priv fn Jobs.pending(j: Jobs, k: JobKind) -> u64 {
+    let all: [Atomic<u64>] = j.open
+    all[k.index()].load(.Relaxed)
+}
+priv fn uncount(c: Atomic<u64>) { let _ = c.fetch_sub(1, .Relaxed) }
+
+/// Sets the counters of jobs to those that wait and run now. A job that keeps the lanes out counts
+/// as fenced, under its own name.
+pub fn Jobs.count(j: Jobs, mut c: btorrent.Counters) {
+    let all: u64 = 0
+    for k in [JobKind.Load, .Check, .Move, .Rename, .Priorities, .Read, .Flush, .Release, .Truncate, .Delete] { all += j.pending(k) }
+    let running = j.running.load(.Relaxed)
+    let set: Vec<(btorrent.Metric, u64)> = [
+        (.NumJobs, all), (.NumRunningDiskJobs, running), (.QueuedDiskJobs, all.saturating_sub(running)), (.NumRunningThreads, j.serving.load(.Relaxed)),
+        (.NumReadJobs, j.pending(.Read)), (.NumFencedMoveStorage, j.pending(.Move)),
+        (.NumFencedReleaseFiles, j.pending(.Release)), (.NumFencedDeleteFiles, j.pending(.Delete)),
+        (.NumFencedCheckFastresume, j.pending(.Load)), (.NumFencedRenameFile, j.pending(.Rename)),
+        (.NumFencedFilePriority, j.pending(.Priorities)),
+    ]
+    for (m, n) in set { c.set(m, n.to_i64()) }
 }
 
 /// Does one job here and now.
