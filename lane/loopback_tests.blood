@@ -1,0 +1,171 @@
+/// Two lanes in one process, one seeding and one downloading, over real sockets and files.
+namespace btorrent.lane
+
+/// What the session keeps of one lane.
+priv struct Side {
+    commands: std.sync.Channel<Vec<Command>>
+    events: std.sync.Channel<Vec<Event>>
+    pollers: std.sync.Channel<std.sys.Poller>
+    waker: std.sys.Waker
+    homes: Homes
+}
+
+priv fn Side.new() -> Side needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let pollers = std.sync.Channel.new<std.sys.Poller>(1)
+    let _ = pollers.send(move poller)
+    Side { commands: std.sync.Channel.unbounded(), events: std.sync.Channel.unbounded(), pollers: move pollers, waker: move waker, homes: Homes.new() }
+}
+
+priv fn Side.tell(s: Side, move batch: Vec<Command>) {
+    let _ = s.commands.send(move batch)
+    s.waker.wake()
+}
+
+priv fn Side.run(s: Side, session: std.sys.Waker) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let poller = try { s.pollers.recv()? } catch { _ => return }
+    run(mut poller, 0, 1, s.commands, s.events, session, s.homes)
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+}
+
+priv fn Side.close(move s: Side) needs { std.sys.Fs } {
+    let Side { commands, events, pollers, waker, homes } = move s
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    pollers.close_drain({ move p => drop_poller(move p) })
+    waker.release()
+    homes.close()
+}
+
+priv fn drop_poller(move p: std.sys.Poller) {}
+
+priv const TORRENT: btorrent.TorrentId = btorrent.TorrentId { number: 1 }
+
+/// The bytes of a piece in these tests.
+priv fn piece_data(piece: u32, size: u32) -> Vec<u8> {
+    let x = piece.to_u64() * 40503 + 1
+    let out = Vec.with_capacity<u8>(size.to_u64())
+    for _ in 0..size {
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        out.push((x >> 16).to_u8())
+    }
+    out
+}
+
+priv fn home(number: u8, hashes: Vec<u8>, move store: btorrent.disk.Store, done: btorrent.Bitfield) -> Home {
+    let info: btorrent.InfoHash = .V1(btorrent.Sha1Hash { bytes: [9; 20] })
+    Home.new(TORRENT, info, btorrent.PeerId { bytes: [number; 20] }, .Some(Content.new(hashes.clone(), move store, done)))
+}
+
+/// Writes every piece to a seed's files, with one byte of piece `spoil` changed.
+priv fn fill(h: Home, layout: btorrent.FileLayout, spoil: Option<u32>) needs { std.sys.Fs } fails { btorrent.disk.Failure } {
+    let .Some(content) = h.files() else { return }
+    for i in 0..layout.pieces() {
+        let data = piece_data(i, layout.piece_size(i))
+        if spoil == .Some(i) { data[3] = data[3] ^ 1 }
+        content.store.write(i, 0, data)?
+        content.store.passed(i)
+    }
+}
+
+/// A port nothing listens on. The probe is closed before the lane opens it.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_port: true })?
+    defer std.sys.Net.close_quiet(move probe)
+    std.sys.Net.local_port(probe)?
+}
+
+/// Runs a download of `pieces` pieces from one lane to another, and answers what the leech's lane reported.
+priv fn download(dir: str, pieces: u32, piece_length: u32, last: u32, spoil: Option<u32>) -> (u32, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, btorrent.disk.Failure } {
+    let layout = btorrent.FileLayout.new("t", piece_length)
+    layout.push(btorrent.FileEntry { path: "t", size: (pieces - 1).to_u64() * piece_length.to_u64() + last.to_u64(), offset: 0 })
+    let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+    defer btorrent.disk.Disk.close(move disk)
+    let full = btorrent.Bitfield.full(pieces.to_u64())
+    let none = btorrent.Bitfield.new(pieces.to_u64())
+    let seed = Side.new()?
+    defer seed.close()
+    let leech = Side.new()?
+    defer leech.close()
+    let hashes: Vec<u8> = []
+    for i in 0..pieces { hashes.push_bytes(std.crypto.sha1(piece_data(i, layout.piece_size(i)))) }
+    seed.homes.put(home(1, hashes, btorrent.disk.Store.open(disk, layout.clone(), "$dir/seed", btorrent.disk.Options {})?, full))
+    leech.homes.put(home(2, hashes, btorrent.disk.Store.open(disk, layout.clone(), "$dir/leech", btorrent.disk.Options {})?, none))
+    match move seed.homes.get(TORRENT) {
+        .Some(h) => {
+            let filled = h.with({ x => try { fill(x, layout, spoil)? } })
+            std.sync.Shared.release_with(move h, { move x => x.close() })
+            filled?
+        },
+        .None => {},
+    }
+    let port = free_port()?
+    let session = std.sys.Poll.open()?
+    let waker = session.waker(std.sys.WAKE_TOKEN)?
+    defer waker.release()
+    let passed: u32 = 0
+    let failed: u32 = 0
+    scope {
+        let a = fork { seed.run(waker) }
+        let b = fork { leech.run(waker) }
+        seed.tell([.Attach { torrent: TORRENT, done: full.clone() }, .Listen { address: std.sys.SocketAddr.localhost(port), transport: .Tcp }])
+        let next: u32 = 0
+        let seen: Vec<std.sys.PollEvent> = []
+        let peer = Peer { number: 0 }
+        let stop = std.sys.Clock.now() + 30_000_000_000
+        while passed + failed < pieces && std.sys.Clock.now() < stop {
+            let _ = try { std.sys.Poll.wait(mut session, mut seen, .Some(1_000_000_000))? } catch { _ => 0 }
+            while seed.events.try_recv() is .Ok(batch) {
+                for e in batch {
+                    match e {
+                        .Listening { address, .. } => leech.tell([.Attach { torrent: TORRENT, done: none.clone() }, .Connect { peer, torrent: TORRENT, address, transport: .Tcp, encrypt: false }]),
+                        .Incoming { peer: p, .. } => seed.tell([.Accept { peer: p, torrent: .Some(TORRENT) }, .Choke { peer: p, on: false }]),
+                        _ => {},
+                    }
+                }
+            }
+            while leech.events.try_recv() is .Ok(batch) {
+                for e in batch {
+                    match e {
+                        .Ready { .. } => leech.tell([.Interested { peer, on: true }]),
+                        .Hungry { .. } => {
+                            let leases: Vec<Lease> = []
+                            while leases.len() < 16 && next < pieces {
+                                leases.push(Lease { piece: next, first: 0, count: layout.blocks(next) })
+                                next += 1
+                            }
+                            if leases.len() > 0 { leech.tell([.Request { peer, leases: move leases }]) }
+                        },
+                        .Passed { .. } => { passed += 1 },
+                        .Failed { .. } => { failed += 1 },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        seed.tell([.Stop])
+        leech.tell([.Stop])
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    std.sys.Poll.close(mut session)?
+    (passed, failed)
+}
+
+test "a torrent crosses from one lane to another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-lane")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert download(dir.path(), 40, 65536, 20001, .None)? == (40, 0)
+        assert std.sys.Fs.read("${dir.path()}/seed/t")? == std.sys.Fs.read("${dir.path()}/leech/t")?
+    }
+}
+
+test "a piece with one wrong byte fails its check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-lane")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert download(dir.path(), 5, 32768, 32768, .Some(2))? == (4, 1)
+    }
+}
