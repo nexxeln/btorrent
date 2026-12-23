@@ -1,0 +1,119 @@
+/// Measures how long a session takes to check the files of a torrent, for v1, v2 and hybrid torrents.
+namespace btorrent.tools.checking_benchmark
+
+priv const PAUSE: u64 = 5_000_000_000
+priv const NAME: str = "test_checking_file"
+priv const PIECE: u32 = 1048576
+/// Bytes past the last whole piece.
+priv const REST: u64 = 2356
+/// How much the file is written at a time.
+priv const CHUNK: u64 = 100000
+
+/// `pieces` whole pieces make the file.
+pub fn run(args: Vec<str>, pieces: u64 = 7000) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    let folder = if args.len() > 1 { args[1].clone() } else { "." }
+    try {
+        // libtorrent checks with two kinds of disk access. btorrent has one, and checks with it twice.
+        for disk in ["mmap", "posix"] {
+            for (name, format) in [("v1-only", btorrent.TorrentFormat.V1), ("v2-only", btorrent.TorrentFormat.V2), ("hybrid", btorrent.TorrentFormat.Hybrid)] {
+                measure(folder, pieces, format)?
+                btorrent.tools.say("$name, $disk disk I/O\n\n")
+            }
+        }
+    } catch { e => {
+        btorrent.tools.warn(e.why)
+        return if e.why.starts_with("Failed") { 0 } else { 1 }
+    } }
+    0
+}
+
+/// Fills `into` as libtorrent's program does: a counter of 8 bytes, over and over.
+priv fn fill(mut into: Vec<u8>, mut count: u64) {
+    let at: u64 = 0
+    while at < into.len() {
+        std.bytes.store_u64_le_slice(mut into, at, count)
+        count += 1
+        at += 8
+    }
+}
+
+/// The torrent of the big file, which is written first if it is not there yet.
+priv fn generate(folder: str, pieces: u64, format: btorrent.TorrentFormat) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { btorrent.tools.Stop } {
+    let size = pieces * PIECE.to_u64() + REST
+    let path = "$folder/$NAME"
+    let there = try { std.sys.Fs.stat(path)?.len } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => 0,
+        e => fail btorrent.tools.Stop { why: "stat() failed: ${btorrent.Fault.system(e).message} for file: $path\n" },
+    }
+    if there != size {
+        btorrent.tools.say("writing test file\n")
+        let _ = try write_file(path, size)
+        btorrent.tools.say("\n")
+    }
+    try {
+        let t = btorrent.NewTorrent.new([btorrent.FileEntry { path: NAME, size, offset: 0 }], btorrent.CreateOptions { format, piece_length: PIECE })?
+        btorrent.tools.say("hashing torrent\n")
+        try { t.hash_files(folder, 1, btorrent.CreateProgress.new())? } catch { _ => fail btorrent.tools.Stop { why: "Failed: Operation canceled\n" } }
+        t.write()?
+    } catch {
+        btorrent.Fault { message, .. } => fail btorrent.tools.Stop { why: "Failed: $message\n" },
+        _ => ?,
+    }
+}
+
+priv fn write_file(path: str, size: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 438)?
+    defer std.sys.Fs.close_quiet(move f)
+    let count: u64 = 0
+    let left = size.to_i64()
+    let chunk: Vec<u8> = Vec.filled(CHUNK, 0)
+    while left > 0 {
+        fill(mut chunk, mut count)
+        std.sys.Fs.write_all(f, chunk[..std.num.min(CHUNK, left.to_u64())])?
+        left -= CHUNK.to_i64()
+        btorrent.tools.say("\rleft: $left B  ")
+    }
+}
+
+priv fn measure(folder: str, pieces: u64, format: btorrent.TorrentFormat) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { btorrent.tools.Stop } {
+    let torrent = generate(folder, pieces, format)?
+    btorrent.tools.say("drop caches now. e.g. \"echo 1 | sudo tee /proc/sys/vm/drop_caches\"\npress enter to continue\n")
+    let key = std.bytes.Bytes.with_capacity(1)
+    let _ = try std.sys.Stdio.read_in(mut key)
+    try {
+        let params = btorrent.AddTorrent.from_torrent(torrent, folder)?
+        params.flags.paused = false
+        params.flags.auto_managed = false
+        let settings = btorrent.Settings {
+            enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false, listen_interfaces: "", hashing_threads: 1
+            alert_mask: btorrent.tools.ERRORS | btorrent.tools.STORAGE | btorrent.tools.STATUS
+        }
+        let (s, lanes) = btorrent.start(btorrent.Config { settings })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let _ = s.add(params)?
+            let began = std.sys.Clock.now()
+            until_checked(mut s)?
+            let took = (std.sys.Clock.now() - began) / 1_000_000
+            btorrent.tools.say("\n\nduration: ${btorrent.tools.general(took.to_f64() / 1000.0)}s\n")
+        }
+    } catch {
+        btorrent.Fault { message, .. } => fail btorrent.tools.Stop { why: "Failed: $message\n" },
+        btorrent.Error { message, .. } => fail btorrent.tools.Stop { why: "Failed: $message\n" },
+    }
+}
+
+/// Prints alerts until the torrent leaves the states in which it checks its files.
+priv fn until_checked(mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    loop {
+        for p in s.wait_alerts(PAUSE)? {
+            btorrent.tools.say("${p.message()}\n")
+            if p.alert is .StateChanged { to, .. } && to != .CheckingFiles && to != .CheckingResumeData { return }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, btorrent.device.System } { run(btorrent.tools.arguments()) } }
