@@ -60,6 +60,8 @@ pub struct Torrent {
     pub home: bool
     /// A disk job is looking at the files.
     pub loading: bool
+    /// How many pieces a check has looked at so far, and those it found.
+    pub checked: Option<(u32, btorrent.Bitfield)>
     /// Every piece has to be checked again before the torrent goes on.
     pub recheck: bool
     /// In seed mode, the pieces that were hashed since. Lanes hash the others before a peer gets them.
@@ -93,6 +95,13 @@ priv const SECOND: u64 = 1_000_000_000
 @derive(Copy)
 pub struct Times { pub active: u64, pub finished: u64, pub seeding: u64, pub completed: i64, pub seen_complete: i64 }
 
+/// Changes how many peers may be unchoked and connected. `None` is no limit.
+fn Torrent.set_peer_limits(mut t: Torrent, uploads: Option<u32>, connections: Option<u32>) {
+    t.origin.max_uploads = std.num.min(uploads ?? 0, 2147483647).to_i32()
+    t.origin.max_connections = std.num.min(connections ?? 0, 2147483647).to_i32()
+    t.unsaved.config = true
+}
+
 /// libtorrent writes "no limit" as -1 or 0.
 priv fn count_limit(x: i32) -> Option<u32> { if x > 0 { .Some(x.to_u32()) } else { .None } }
 priv fn limit(x: i32) -> u64 { if x > 0 { x.to_u64() } else { 0 } }
@@ -119,7 +128,7 @@ pub fn Torrent.new(id: btorrent.TorrentId, hash: btorrent.InfoHash, move p: btor
         down: 0, up: 0, payload_down: 0, payload_up: 0, recent: btorrent.session.Traffic {}, rate: btorrent.session.Traffic {}, failed_down: 0, redundant_down: 0, added: p.added_time, times: Times {
             active: p.active_seconds * SECOND, finished: p.finished_seconds * SECOND, seeding: p.seeding_seconds * SECOND
             completed: if p.completed_time != 0 { std.num.max(p.completed_time, p.added_time) } else { 0 }, seen_complete: p.last_seen_complete
-        }, reading: .None, search: btorrent.wire.Metadata.new(hash, METADATA), trees: [], hashes: btorrent.picker.HashPicker.new(btorrent.FileLayout.new("", btorrent.BLOCK), []), peers: btorrent.policy.PeerList.new(id.number.to_u64(), 0), renamed: p.renamed_files.clone(), storage: p.storage, attached: false, home: false, loading: false, recheck: false, proven: btorrent.Bitfield.new(0), jobs: 0, moving: false, called: false, flushes: [], reads: [], awaited: [], blame: btorrent.picker.SmartBan.new(), trials: [], gone: [],
+        }, reading: .None, search: btorrent.wire.Metadata.new(hash, METADATA), trees: [], hashes: btorrent.picker.HashPicker.new(btorrent.FileLayout.new("", btorrent.BLOCK), []), peers: btorrent.policy.PeerList.new(id.number.to_u64(), 0), renamed: p.renamed_files.clone(), storage: p.storage, attached: false, home: false, loading: false, checked: .None, recheck: false, proven: btorrent.Bitfield.new(0), jobs: 0, moving: false, called: false, flushes: [], reads: [], awaited: [], blame: btorrent.picker.SmartBan.new(), trials: [], gone: [],
         unsaved: btorrent.Unsaved { metadata: p.flags.need_save_resume },
     }
     if move metainfo is .Some(m) {
@@ -312,16 +321,33 @@ priv fn counted(n: i32) -> Option<u32> { if n < 0 { .None } else { .Some(n.to_u3
 
 /// The torrent as callers see it. Peer counts and rates are the session's to fill in.
 pub fn Torrent.status(t: Torrent) -> btorrent.TorrentStatus {
+    if t.checked is .Some(c) { t.status_with(c.1, .Some(c.0)) } else { t.status_with(t.done, .None) }
+}
+
+/// Parts in a million, and all of them when there is nothing to do.
+priv fn ppm(part: u64, whole: u64) -> u32 {
+    if whole == 0 { return 1_000_000 }
+    // Terabytes are counted in mebibytes, so that nothing overflows.
+    if whole >= 1 << 43 { return ppm(part >> 20, whole >> 20) }
+    (part * 1_000_000 / whole).to_u32()
+}
+
+test "a share is right for nothing, for little and for more than a petabyte" {
+    assert ppm(0, 0) == 1_000_000 && ppm(0, 5) == 0 && ppm(1, 3) == 333_333 && ppm(7, 7) == 1_000_000
+    assert ppm(1 << 62, 1 << 63) == 500_000 && ppm(1 << 43, 1 << 43) == 1_000_000
+}
+
+priv fn Torrent.status_with(t: Torrent, have: btorrent.Bitfield, checked: Option<u32>) -> btorrent.TorrentStatus {
     let total: u64 = 0
     let done: u64 = 0
     let wanted: u64 = 0
     let wanted_done: u64 = 0
     let files: Vec<btorrent.FileProgress> = []
     if t.metainfo is .Some(m) {
-        let whole = t.done.is_full()
+        let whole = have.is_full()
         for p in 0u32..m.layout.pieces() {
             let size = m.layout.piece_size(p).to_u64()
-            let has = t.done.has(p.to_u64())
+            let has = have.has(p.to_u64())
             total += size
             if has { done += size }
             // A seed counts everything as wanted, as libtorrent does.
@@ -330,7 +356,7 @@ pub fn Torrent.status(t: Torrent) -> btorrent.TorrentStatus {
                 if has { wanted_done += size }
             }
         }
-        let verified = btorrent.session.file_progress(m.layout, t.done)
+        let verified = btorrent.session.file_progress(m.layout, have)
         for i in 0..m.layout.files.len() {
             files.push(btorrent.FileProgress { file: i.to_u32(), size: m.layout.files[i].size, priority: t.file_priorities[i], verified: verified[i] })
         }
@@ -342,7 +368,8 @@ pub fn Torrent.status(t: Torrent) -> btorrent.TorrentStatus {
         total_download: t.down, total_upload: t.up, total_payload_download: t.payload_down, total_payload_upload: t.payload_up,
         total_failed_bytes: t.failed_down, total_redundant_bytes: t.redundant_down, all_time_download: t.origin.total_downloaded + t.payload_down, all_time_upload: t.origin.total_uploaded + t.payload_up,
         total, total_done: done, total_wanted: wanted, total_wanted_done: wanted_done,
-        pieces: t.done.clone(), num_pieces: t.done.count().to_u32(),
+        progress_ppm: if t.metainfo is .None { 0 } else if checked is .Some(n) { ppm(n.to_u64(), have.len()) } else { ppm(wanted_done, wanted) },
+        pieces: have.clone(), num_pieces: have.count().to_u32(),
         peers: 0, seeds: 0, known_peers: 0, known_seeds: 0, connect_candidates: 0, connections: 0, uploads: 0,
         scrape_complete: counted(t.origin.tracker_complete), scrape_incomplete: counted(t.origin.tracker_incomplete), distributed_copies: 0, queue_position: .None, current_tracker: "",
         next_announce: 0, active_seconds: t.times.active / SECOND, finished_seconds: t.times.finished / SECOND, seeding_seconds: t.times.seeding / SECOND,
