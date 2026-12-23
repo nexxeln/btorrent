@@ -1,0 +1,119 @@
+/// A program that encrypts a connection itself, beside a libtorrent plugin that does the same with a `crypto_plugin`:
+/// each byte is xored with 0x5a. The recording is `testdata/cipher.txt`.
+namespace btorrent
+
+priv fn xored(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b { out.push(x ^ 0x5a) }
+    out
+}
+
+/// Runs the session and its program until the peer has heard nothing new for `quiet`, and returns what it heard.
+priv fn cipher_turn(mut s: Session, t: TorrentId, fd: std.os.Fd, quiet: u64, mut moved: (u64, u64)) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let got = std.bytes.Bytes.new()
+    let last = std.sys.Clock.now()
+    while std.sys.Clock.now() < last + quiet {
+        let _ = s.wait_alerts(2_000_000)?
+        for q in s.take_questions() {
+            let _ = s.send_extension(t, q.peer, "secret", "now")?
+            let _ = s.encrypt_outgoing(t, q.peer)?
+            let _ = s.decrypt_incoming(t, q.peer)?
+            let _ = s.answer(q, true)
+        }
+        for x in s.take_streams() {
+            if x.incoming { moved.0 += x.bytes.len() } else { moved.1 += x.bytes.len() }
+            let _ = s.pass_on(x, xored(x.bytes))
+        }
+        let before = got.len()
+        while (try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }) > 0 {}
+        if got.len() > before { last = std.sys.Clock.now() }
+    }
+    got
+}
+
+priv fn cipher_scenes() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let out: Vec<str> = []
+    let dir = std.r#test.TempDir.with_prefix("btorrent-cipher")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    for together in [false, true] { for mode in ["seed", "empty"] {
+        let seeds = mode == "seed"
+        let (p, hash) = hook_torrent(if seeds { .Some("${dir.path()}/seed-$together") } else { .None })?
+        if !seeds { p.save_path = "${dir.path()}/none-$together" }
+        let settings = direct()
+        settings.allowed_fast_set_size = 0
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let _ = s.add_extension("secret")
+            let t = s.add(p)?.torrent
+            let want: State = if seeds { .Seeding } else { .Downloading }
+            while s.listen_port() == 0 || s.status(t)?.state != want { let _ = s.wait_alerts(1_000_000)? }
+            s.ask_about(t, [.Own])?
+            let first = std.bytes.Bytes.new()
+            if seeds { btorrent.wire.write_have_none(mut first) } else { btorrent.wire.write_have_all(mut first) }
+            btorrent.wire.write_extended(mut first, 0, "d1:md6:secreti9eee")
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, hook_hello(hash, 'a', first))?
+            std.sys.Net.set_nonblocking(fd, true)?
+            let moved: (u64, u64) = (0, 0)
+            let _ = cipher_turn(mut s, t, fd, 700_000_000, mut moved)?
+            let next = std.bytes.Bytes.new()
+            if seeds {
+                btorrent.wire.write_interested(mut next)
+                btorrent.wire.write_request(mut next, Request { piece: 1, start: 0, length: 16384 })
+            } else { btorrent.wire.write_unchoke(mut next) }
+            let go = std.bytes.Bytes.new()
+            btorrent.wire.write_extended(mut go, 16, "go")
+            if together { go.push_bytes(xored(next)) }
+            std.sys.Net.send(fd, go)?
+            let how = if together { "together" } else { "apart" }
+            let got = cipher_turn(mut s, t, fd, 700_000_000, mut moved)?
+            if got.len() < 9 {
+                out.push("$mode $how heard nothing")
+                continue
+            }
+            let line = "$mode $how now=${std.enc.hex_str(got.view_range(0, 9))}"
+            if !together {
+                line = "$line rest=${got.len() - 9}"
+                std.sys.Net.send(fd, xored(next))?
+                got = cipher_turn(mut s, t, fd, 700_000_000, mut moved)?
+            } else { got.consume(9) }
+            out.push(line.clone())
+            let plain = xored(got.view_of())
+            let (at, whole): (u64, bool) = (0, true)
+            let (unchoke, blocks, asks): (u32, u32, bool) = (0, 0, false)
+            while at + 4 <= plain.len() {
+                let n = std.bytes.load_u32_be(plain, at).to_u64()
+                if n > 20000 || at + 4 + n > plain.len() {
+                    whole = false
+                    break
+                }
+                if n > 0 {
+                    if plain[at + 4] == 1 { unchoke += 1 }
+                    if plain[at + 4] == 6 { asks = true }
+                    if plain[at + 4] == 7 {
+                        blocks += 1
+                        let block = std.bytes.Bytes.new()
+                        hook_block(mut block, Request { piece: 1, start: 0, length: 16384 }, false)
+                        if !block.view_of().eq(plain[at..at + 4 + n]) { whole = false }
+                    }
+                }
+                at += 4 + n
+            }
+            out.push("$mode $how closed=${yes(s.peers(t)?.is_empty())} whole=${yes(whole)} unchoke=$unchoke blocks=$blocks asks=${yes(asks)} in=${moved.0} out=${yes(moved.1 == got.len())}")
+        }
+    } }
+    out
+}
+
+test "a program that encrypts a connection itself says and hears what a libtorrent plugin does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ours = std.text.join(cipher_scenes()?, "\n")
+        let theirs = std.sys.Fs.read("session/testdata/cipher.txt")?.into_str()?
+        assert ours == theirs.trim()
+    }
+}
