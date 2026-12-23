@@ -1,0 +1,305 @@
+/// libtorrent's simulations of one torrent, from `test_torrent_status.cpp`, `test_peer_connection.cpp`,
+/// `test_metadata_extension.cpp` and `test_save_resume.cpp`.
+namespace btorrent
+
+priv const HOUR: u64 = 3_600_000_000_000
+
+/// The seconds a torrent ran, was whole and was finished.
+priv fn times_of(s: Session, id: TorrentId) -> (u64, u64, u64) fails { Error } {
+    let x = s.status(id)?
+    (x.active_seconds, x.seeding_seconds, x.finished_seconds)
+}
+
+/// A seed on a clock that the test turns itself. Pauses it halfway, for a moment or for good, and says
+/// whether its times were right all along.
+priv fn keeps_time(rests: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-clock")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    lay_files(dir.path())?
+    let p = true_files(.Hybrid)?
+    p.save_path = dir.path()
+    p.flags = no_flags()
+    let (s, lanes) = start(local())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let id = s.add(move p)?.torrent
+        let _ = until(mut s, "torrent_checked")?
+        let good = hours_pass(mut s, id, 20, 3600)?
+        s.pause(id)?
+        s.resume(id)?
+        if rests { s.pause(id)? }
+        if !hours_pass(mut s, id, 18, if rests { 0 } else { 3600 })? { good = false }
+        s.remove(id, false)?
+        good && (try s.status(id)).is_err()
+    }
+}
+
+/// Lets `hours` pass, and says whether the three times grew by `each` seconds in every one of them.
+priv fn hours_pass(mut s: Session, id: TorrentId, hours: u32, each: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let good = true
+    for _ in 0..hours {
+        let was = times_of(s, id)?
+        s.tick(s.ticked + HOUR)
+        let now = times_of(s, id)?
+        if now != (was.0 + each, was.1 + each, was.2 + each) { good = false }
+        let x = s.status(id)?
+        if x.last_upload != 0 || x.last_download != 0 { good = false }
+    }
+    good
+}
+
+test "the times of a seed grow for hours, and a short pause makes no difference" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert keeps_time(false)? }
+}
+
+test "the times of a seed stand still while it is paused, until it is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert keeps_time(true)? }
+}
+
+test "a torrent says nothing before it says that it was added" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-first")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        lay_files(dir.path())?
+        let p = true_files(.Hybrid)?
+        p.save_path = dir.path()
+        p.flags = no_flags()
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(move p)?.torrent
+            let said: Vec<str> = []
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while !said.contains("torrent_checked") && std.sys.Clock.now() < end {
+                for a in s.wait_alerts(50_000_000)? { if a.alert.torrent() == .Some(id) && a.alert.name() != "torrent_log" { said.push(a.alert.name()) } }
+            }
+            assert said.len() > 2 && said[0] == "add_torrent" && said.filter({ x => x == "add_torrent" }).len() == 1
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Deed { Nothing, Pause, Remove, Delete }
+
+/// Lets a peer say `more` after its handshake for `hash`, does `deed` once it is in, and answers why it
+/// was let go. Nothing when it is still there half a second later.
+priv fn parting(hash: Option<Sha1Hash>, more: [u8], deed: Deed) -> Option<Fault> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-parting")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = true_files(.V1)?
+    p.save_path = dir.path()
+    p.flags = no_flags()
+    let (s, lanes) = start(local())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let id = s.add(move p)?.torrent
+        let _ = until(mut s, "torrent_checked")?
+        while s.listen_port() == 0 { let _ = s.wait_alerts(2_000_000)? }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 4 }, hash ?? s.info_hash(id)?.best(), PeerId { bytes: [7; 20] })
+        for b in more { out.push_byte(b) }
+        let _ = std.sys.Net.send(fd, out)?
+        let why: Option<Fault> = .None
+        let acted = false
+        let end = std.sys.Clock.now() + 10_000_000_000
+        while why is .None && std.sys.Clock.now() < end {
+            for a in s.wait_alerts(5_000_000)? {
+                if a.alert is .PeerDisconnected { error, .. } { why = .Some(error.clone()) }
+                if a.alert is .PeerError { error, .. } { why = .Some(error.clone()) }
+                if a.alert is .PeerConnect { .. } && !acted {
+                    acted = true
+                    match deed { .Pause => s.pause(id)?, .Remove => s.remove(id, false)?, .Delete => s.remove(id, true)?, .Nothing => {} }
+                    end = std.sys.Clock.now() + 500_000_000
+                }
+            }
+        }
+        why
+    }
+}
+
+test "a peer hears why it is let go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert parting(.Some(Sha1Hash { bytes: ['0'; 20] }), [], .Nothing)? == .Some(Fault.of(.InvalidInfoHash))
+        assert parting(.None, [], .Pause)? == .Some(Fault.of(.TorrentPaused))
+        assert parting(.None, [], .Remove)? == .Some(Fault.of(.TorrentAborted))
+        assert parting(.None, [], .Delete)? == .Some(Fault.of(.TorrentRemoved))
+    }
+}
+
+test "a bitfield and then have all or have none keeps a peer, and one of the wrong size does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for full in [false, true] {
+            for all in [false, true] {
+                let has = if full { Bitfield.full(10) } else { Bitfield.new(10) }
+                has.insert(3)
+                let out = std.bytes.Bytes.new()
+                btorrent.wire.write_bitfield(mut out, has)
+                if all { btorrent.wire.write_have_all(mut out) } else { btorrent.wire.write_have_none(mut out) }
+                assert parting(.None, out, .Nothing)? is .None
+            }
+        }
+        for size in [1u64, 19] {
+            let out = std.bytes.Bytes.new()
+            btorrent.wire.write_bitfield(mut out, Bitfield.full(size))
+            assert parting(.None, out, .Nothing)? == .Some(Fault.of(.InvalidBitfieldSize))
+        }
+    }
+}
+
+/// Downloads a hybrid torrent from a magnet link with one of its two hashes, and says whether the torrent
+/// got the other one with the metadata.
+priv fn grows_into_hybrid(by_v1: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    lay_files(from.path())?
+    let p = true_files(.Hybrid)?
+    p.save_path = from.path()
+    p.flags = no_flags()
+    let .Some(whole) = p.info_hash else { return false }
+    let (.Some(v1), .Some(v2)) = (whole.v1(), whole.v2()) else { return false }
+    let one: InfoHash = if by_v1 { .V1(v1) } else { .V2(v2) }
+    let (seed, others) = start(local())?
+    defer others.close()
+    scope {
+        let more = fork { others.run() }
+        defer more.join_ok()
+        defer seed.stop()
+        let up = seed.add(move p)?.torrent
+        while seed.listen_port() == 0 || seed.status(up)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(AddTorrent { info_hash: .Some(one), save_path: to.path(), flags: no_flags(), peers: [std.sys.SocketAddr.localhost(seed.listen_port())] })?.torrent
+            let good = s.info_hash(id)? == one
+            let got: u32 = 0
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while s.status(id)?.state != .Seeding && std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(1_000_000)?
+                for a in s.wait_alerts(1_000_000)? { if a.alert is .MetadataReceived { .. } { got += 1 } }
+                if got == 0 && !s.status(id)?.has_metadata && s.info_hash(id)? != one { good = false }
+            }
+            good && got == 1 && s.info_hash(id)? == whole && s.status(id)?.state == .Seeding && s.find(v1) == .Some(id) && s.find(v2.truncated()) == .Some(id)
+        }
+    }
+}
+
+test "a magnet link with one hash grows into a hybrid torrent with the metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert grows_into_hybrid(true)?
+        assert grows_into_hybrid(false)?
+    }
+}
+
+test "a seed that nobody checked is saved as one, also while it suggests pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-suggests")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        lay_files(dir.path())?
+        let p = true_files(.Hybrid)?
+        p.save_path = dir.path()
+        p.flags = TorrentFlags { seed_mode: true, ..no_flags() }
+        let config = local()
+        config.settings.suggest_mode = .ReadCache
+        let (s, lanes) = start(move config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(move p)?.torrent
+            let _ = until(mut s, "torrent_checked")?
+            let saved = saved_of(mut s, id)?
+            assert saved.flags.seed_mode
+            assert saved.have_pieces is .None || saved.have_pieces is .Some(have) && have.is_full()
+        }
+    }
+}
+
+test "a piece the program gave is in the resume data that is saved right after" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-given")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = true_files(.Hybrid)?
+        p.save_path = dir.path()
+        p.flags = no_flags()
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(move p)?.torrent
+            let _ = until(mut s, "torrent_checked")?
+            s.add_piece(id, 0, Vec.filled(131072, 0u8))?
+            s.save_resume_data(id, .Always)?
+            s.pause(id)?
+            let said = until(mut s, "save_resume_data")?
+            let .Some(.SaveResumeData { data, .. }) = said else { fail std.NotFound {} }
+            let saved = AddTorrent.from_resume_data(data)?
+            let whole = if saved.have_pieces is .Some(have) { have.count() } else { 0 }
+            assert whole + saved.partial_pieces.len() == 1
+        }
+    }
+}
+
+test "with no_recheck_incomplete_resume nobody looks into the files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for trusts in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-trusts")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            lay_files(dir.path())?
+            let p = true_files(.Hybrid)?
+            p.save_path = dir.path()
+            p.flags = no_flags()
+            let config = local()
+            config.settings.no_recheck_incomplete_resume = trusts
+            let (s, lanes) = start(move config)?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let id = s.add(move p)?.torrent
+                let _ = until(mut s, "torrent_checked")?
+                assert s.status(id)?.state == (if trusts { State.Downloading } else { State.Seeding })
+                assert s.status(id)?.num_pieces == (if trusts { 0 } else { 10 })
+            }
+        }
+    }
+}
+
+test "peers see the fingerprint of the settings, and queued torrents are counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let config = local()
+        config.settings.peer_fingerprint = "-XY1234-"
+        config.paused = true
+        let (s, lanes) = start(move config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [9; 20] })), save_path: "/tmp", flags: TorrentFlags { paused: true, auto_managed: true } })?.torrent
+            assert std.bytes.starts_with(s.peer_id(id).bytes, "-XY1234-")
+            assert s.counters().get(.NumQueuedDownloadTorrents) == 1 && s.counters().get(.NumStoppedTorrents) == 0
+            s.pause(id)?
+            assert s.counters().get(.NumQueuedDownloadTorrents) == 0 && s.counters().get(.NumStoppedTorrents) == 1
+        }
+    }
+}
