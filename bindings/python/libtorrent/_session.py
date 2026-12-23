@@ -615,11 +615,11 @@ class torrent_handle:
         return bool(_unsaved(self._status().needs_save) & _flags(flags))
 
     def force_reannounce(self, seconds=0, tracker_idx=None, flags=0, *, url=None):
-        i32(seconds), _flags(flags)
+        i32(seconds)
         which = url if url is not None else tracker_idx
-        self._ask_tracker("reannounce", which)
+        self._ask_tracker("reannounce", which, _flags(flags) & 3)
 
-    def _ask_tracker(self, what, which):
+    def _ask_tracker(self, what, which, *more):
         """Asks something of one tracker, by place or address, or of all of them. An unknown address does nothing."""
         if which is None:
             at = -1
@@ -631,7 +631,7 @@ class torrent_handle:
             at = urls.index(which)
         else:
             at = max(i32(which), -1)
-        self._ask(what, at)
+        self._ask(what, at, *more)
 
     def force_dht_announce(self):
         self._ask("announce_to_dht")
@@ -662,8 +662,7 @@ class torrent_handle:
 
     def connect_peer(self, endpoint, source=0, flags=0xD):
         e = _values.endpoint(endpoint)
-        _flags(source), _flags(flags)
-        self._ask("connect_peer", list(e))
+        self._ask("connect_peer", list(e), _flags(source) & 255, _flags(flags) & 255)
 
     def set_max_uploads(self, n, /):
         n = i32(n)
