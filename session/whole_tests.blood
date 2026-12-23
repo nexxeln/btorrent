@@ -1,0 +1,77 @@
+namespace btorrent
+
+/// How long ago the status and the handshake to a new peer say that a whole copy was seen, or -1.
+priv fn seen_ago(mut s: Session, t: TorrentId, hash: Sha1Hash, name: u8) -> (i64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { std.sys.IoError, Error } {
+    let when = s.status(t)?.last_seen_complete
+    let (fd, _) = call_in(s.listen_port(), hash, name, false)?
+    defer std.sys.Net.close_quiet(move fd)
+    let input = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + PATIENCE
+    let said: i64 = -2
+    while said == -2 && std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(5_000_000)?
+        while (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) > 0 {}
+        for i in 0..input.len() {
+            if input.view_range(i, input.len()).starts_with(b"complete_agoi") {
+                let at = i + 13
+                let to = at
+                while to < input.len() && input.byte(to) != 'e' { to += 1 }
+                said = std.num.parse_i64(std.bytes.to_str(input.view_range(at, to)) ?? "") ?? -3
+            }
+        }
+    }
+    (if when == 0 { -1 } else { std.sys.Clock.wall().ns / 1_000_000_000 - when }, said)
+}
+
+/// A peer that says it saw a whole copy 100 seconds ago and then is one itself.
+priv fn whole_copies_differ() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-whole")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let wrong: Vec<str> = []
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let alone = seen_ago(mut s, t, hash, 1)?
+        if alone != (-1, -1) { wrong.push("alone $alone") }
+        let (fd, at) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_have_all(mut out)
+        btorrent.wire.write_extended(mut out, 0, "d12:complete_agoi100e1:mdee")
+        btorrent.wire.write_unchoke(mut out)
+        std.sys.Net.send(fd, out)?
+        let input = std.bytes.Bytes.new()
+        let asked: Vec<Request> = []
+        let end = std.sys.Clock.now() + PATIENCE
+        while asked.is_empty() && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(5_000_000)?
+            read_requests(fd, mut input, mut asked)
+        }
+        // It is a seed by its word alone so far, so only what it says of others counts, and new peers don't hear that.
+        let told = seen_ago(mut s, t, hash, 2)?
+        if told.0 < 100 || told.0 > 130 || told.1 != -1 { wrong.push("told $told") }
+        if !s.peers(t)?.any({ x => x.address == at && x.seen_complete > 0 }) { wrong.push("peer") }
+        if asked.is_empty() { return ["nothing asked"] }
+        out.clear()
+        btorrent.wire.write_piece(mut out, asked[0])
+        for _ in 0..asked[0].length { out.push_byte(0) }
+        std.sys.Net.send(fd, out)?
+        while s.torrents[0].times.told_complete == 0 && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+        let sent = seen_ago(mut s, t, hash, 3)?
+        if sent.0 < 0 || sent.0 > 30 || sent.1 < 0 || sent.1 > 30 { wrong.push("sent $sent") }
+    }
+    wrong
+}
+
+test "a torrent knows when a whole copy was last seen, and tells new peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert whole_copies_differ()? == [] }
+}
