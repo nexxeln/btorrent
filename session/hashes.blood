@@ -47,6 +47,7 @@ fn Session.heard_hashes(mut s: Session, peer: btorrent.lane.Peer, r: btorrent.wi
     }
     if s.torrents[i].hashes.has_pieces() { s.torrents[i].keep_layers() }
     s.torrents[i].unsaved.metadata = true
+    s.torrents[i].hashes_due = .None
     if s.links.list[k].known is .Some(x) { s.torrents[i].peers.set_failures(x, 0) }
     s.teach(i, answer.0.file.to_u64(), now)
     if !s.torrents[i].lacks_hashes() { s.shape(i) }
@@ -164,6 +165,88 @@ fn Session.heed_hashes(mut s: Session, torrent: TorrentId, done: btorrent.disk.D
     // Those of peers that left meanwhile need no answer.
     s.torrents[i].hash_work = s.torrents[i].hash_work.filter { x => s.links.index(x.peer) is .Some(_) }
     s.hash_next(i)
+}
+
+/// How long a torrent that has its data waits for the next piece hashes from a peer.
+priv const HASHES_LATE: u64 = 60_000_000_000
+
+/// How many bytes one job hashes, unless a piece has more. Other jobs of the torrent wait that long.
+priv const HASHED_AT_ONCE: u64 = 67_108_864
+
+/// Makes the piece hashes that no peer gave, once the data they are of is here. That takes a torrent with v1
+/// hashes: in one of v2 alone no piece counts as here without them.
+fn Session.make_hashes(mut s: Session, i: u64, now: u64) {
+    let state = s.torrents[i].state
+    if !s.torrents[i].lacks_hashes() || !s.torrents[i].attached || !(state == .Finished || state == .Seeding) || s.torrents[i].flags.seed_mode {
+        s.torrents[i].hashes_due = .None
+        s.torrents[i].making = .None
+        return
+    }
+    if s.torrents[i].making is .Some(_) { return }
+    let due = s.torrents[i].hashes_due ?? now + HASHES_LATE
+    s.torrents[i].hashes_due = .Some(due)
+    if now < due { return }
+    if s.torrents[i].file_without_hashes() is .Some(file) {
+        s.torrents[i].making = .Some(btorrent.disk.Layer { file, hashes: [] })
+        s.hash_on(i)
+    } else { s.torrents[i].hashes_due = .Some(now + HASHES_LATE) }
+}
+
+/// The first file that is here whole and lacks piece hashes.
+priv fn btorrent.session.Torrent.file_without_hashes(t: btorrent.session.Torrent) -> Option<u32> {
+    let .Some(m) = t.metainfo else { return .None }
+    for f in 0..t.trees.len() {
+        let x = m.layout.files[f]
+        if x.pad || x.size <= m.layout.piece_length.to_u64() { continue }
+        let (first, end) = m.layout.piece_range(f.to_u32(), 0, x.size)
+        let here = true
+        for p in first..end { if !t.done.has(p.to_u64()) { here = false; break } }
+        if here && !knows_pieces(t.trees[f]) { return .Some(f.to_u32()) }
+    }
+    .None
+}
+
+priv fn knows_pieces(t: btorrent.codec.merkle.Tree) -> bool {
+    for p in 0..t.pieces() { if !t.has(t.first_piece() + p) { return false } }
+    true
+}
+
+/// Has the disk hash the next pieces of the file.
+priv fn Session.hash_on(mut s: Session, i: u64) {
+    let .Some(m) = s.torrents[i].metainfo.clone() else { return }
+    let .Some(w) = s.torrents[i].making.clone() else { return }
+    let each = std.num.max(HASHED_AT_ONCE / m.layout.piece_length.to_u64(), 1)
+    let (first, end) = m.layout.piece_range(w.file, 0, m.layout.files[w.file.to_u64()].size)
+    let from = first + w.hashes.len().to_u32()
+    s.send_job(s.torrents[i].id, .HashPieces { first: from, count: std.num.min(each, (end - from).to_u64()).to_u32() })
+}
+
+fn Session.heed_made(mut s: Session, torrent: TorrentId, done: btorrent.disk.Done, now: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(i) = s.spot(torrent) else { return }
+    let making = std.mem.replace(mut s.torrents[i].making, .None)
+    let (.Some(w), .Some(m)) = (making, s.torrents[i].metainfo.clone()) else { return }
+    let .Pieces { first, hashes } = done else {
+        s.torrents[i].hashes_due = .Some(now + HASHES_LATE)
+        return
+    }
+    let (start, end) = m.layout.piece_range(w.file, 0, m.layout.files[w.file.to_u64()].size)
+    if first != start + w.hashes.len().to_u32() || !s.torrents[i].attached { return }
+    let all = btorrent.disk.Layer { file: w.file, hashes: w.hashes.clone() }
+    for h in hashes { all.hashes.push(h) }
+    if all.hashes.len() < (end - start).to_u64() {
+        s.torrents[i].making = .Some(move all)
+        s.hash_on(i)
+        return
+    }
+    s.torrents[i].learn([all.clone()])
+    if !knows_pieces(s.torrents[i].trees[w.file.to_u64()]) {
+        // Either the root in the metadata is wrong or the file has changed. A check finds out which.
+        let _ = try s.recheck(torrent)
+        return
+    }
+    s.torrents[i].unsaved.metadata = true
+    s.teach(i, w.file.to_u64(), now)
+    if !s.torrents[i].lacks_hashes() { s.shape(i) }
 }
 
 /// Tells the lanes the hashes of a file's pieces that came after its metadata, and hears about the

@@ -208,3 +208,89 @@ test "a finished torrent without its v2 hashes calls seeds again, but not foreve
         assert calls == [3, 3, 3]
     }
 }
+
+/// How a session ends up that seeds a hybrid torrent without the v2 hashes of its pieces and without peers.
+priv struct Made { early: bool, whole: bool, same: bool, state: State, error: str, file: Option<ErrorFile>, missing: u64 }
+
+/// What is wrong with the second file.
+@derive(Copy, Eq)
+priv enum Flaw { Nothing, Root, Data }
+
+priv fn make_own(flaw: Flaw) -> Made needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-own")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    // The files are 3,000,001, 20,000 and 1,500,000 bytes long, so the second has no piece hashes.
+    // Padding comes after it.
+    let last = m.layout.files.len() - 2
+    if flaw == .Root {
+        let made = NewTorrent.new([FileEntry { path: "t/0", size: 3_000_001, offset: 0 }, FileEntry { path: "t/1", size: 20_000, offset: 0 }, FileEntry { path: "t/2", size: 1_500_000, offset: 0 }], CreateOptions { format: .Hybrid, piece_length: 65536 })?
+        for i in 0..m.layout.pieces() { if m.piece_hash(i) is .Some(h) { made.set_v1(i, h)? } }
+        for f in 0..m.layout.files.len() {
+            if m.layout.files[f].pad { continue }
+            for j in 0..m.piece_layers[f].len() { made.set_v2(f.to_u32(), j.to_u32(), if f == last && j == 3 { m.piece_layers[f][4] } else { m.piece_layers[f][j] })? }
+            if m.piece_layers[f].is_empty() { if m.layout.files[f].root is .Some(r) { made.set_v2(f.to_u32(), 0, r)? } }
+        }
+        p = AddTorrent.from_torrent(made.write()?, dir.path())?
+        p.have_pieces = .Some(Bitfield.full(m.layout.pieces().to_u64()))
+    }
+    let want = p.metainfo.clone() ?? Metainfo.parse([])?
+    let whole = want.write()?
+    want.piece_layers = []
+    p.metainfo = .Some(want.clone())
+    let o = Made { early: false, whole: false, same: false, state: .Seeding, error: "", file: .None, missing: 0 }
+    let (s, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        p.flags = no_flags()
+        let t = s.add(p)?.torrent
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+        if flaw == .Data {
+            let path = dir.join(m.layout.files[last].path)?
+            let b = std.sys.Fs.read(path)?
+            b[200_000] = b[200_000] ^ 1
+            std.sys.Fs.write(path, b)?
+        }
+        // For a minute it only asks peers.
+        let soon = std.sys.Clock.now() + 500_000_000
+        while std.sys.Clock.now() < soon { let _ = s.wait_alerts(10_000_000)? }
+        o.early = (try s.metainfo(t)).is_ok() || s.torrents[0].hashes_due is .None
+        s.torrents[0].hashes_due = .Some(0)
+        while !o.whole && s.status(t)?.error is .None && s.status(t)?.state != .Downloading && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            if (try s.metainfo(t)) is .Ok(b) {
+                o.whole = true
+                o.same = b == whole
+            }
+        }
+        let x = s.status(t)?
+        o.state = x.state
+        o.file = x.error_file
+        if x.error is .Some(e) { o.error = e.message }
+        o.missing = s.missing_pieces(t)?.missing.to_u64()
+    }
+    o
+}
+
+test "a torrent whose peers never gave the v2 hashes makes them from its files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = make_own(.Nothing)?
+        assert !o.early && o.whole && o.same && o.state == .Seeding && o.error == ""
+    }
+}
+
+test "a file that does not match its root never gets into the torrent file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The v1 hashes are right, so it is the torrent that is wrong, and the status names the file.
+        let o = make_own(.Root)?
+        assert "${o.early} ${o.whole} ${o.error} ${o.file} ${o.state}" == "false false ${Fault.of(.TorrentInconsistentHashes).message} ${Option<ErrorFile>.Some(.File(4))} State.CheckingFiles"
+        // Somebody changed the file. Only the piece with the change is missing.
+        let o = make_own(.Data)?
+        assert "${o.early} ${o.whole} ${o.error} ${o.state} ${o.missing}" == "false false  State.Downloading 1"
+    }
+}
