@@ -34,8 +34,19 @@ priv fn start_over(p: Progress) {
 /// missing or short file is no failure. The first other one ends the check and is the answer, as is
 /// a piece whose v1 and v2 hashes disagree.
 ///
-/// A piece whose v2 hash is not known yet counts as missing.
+/// A piece whose v2 hash is not known yet counts as missing, unless its whole file is there and
+/// matches the root.
 pub fn check(s: Store, m: btorrent.Metainfo, workers: u64) -> Option<Failure> needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    let found: Vec<Layer> = []
+    check_and_learn(s, m, workers, mut found)
+}
+
+/// The hashes of all pieces of one file, which its root proves.
+@derive(Eq)
+pub struct Layer { pub file: u32, pub hashes: Vec<btorrent.Sha256Hash> }
+
+/// Like [[check]]. Adds the piece hashes to `found` that `m` lacks and that whole files gave away.
+pub fn check_and_learn(s: Store, m: btorrent.Metainfo, workers: u64, mut found: Vec<Layer>) -> Option<Failure> needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
     let pieces = s.layout.pieces().to_u64()
     for i in 0..pieces { s.forget(i.to_u32()) }
     start_over(s.progress)
@@ -44,6 +55,8 @@ pub fn check(s: Store, m: btorrent.Metainfo, workers: u64) -> Option<Failure> ne
     let wide = m.pieces_at is .Some(_) && !has_v2(s) && s.layout.piece_length >= 16384 && s.layout.piece_length % 64 == 0
     let run = std.num.max(if wide { 8 } else { 1 }, STRETCH / s.layout.piece_length.to_u64())
     let first: Mutex<Option<Failure>> = Mutex.new(.None)
+    let unknown = files_without_layer(s, m)
+    let roots: Mutex<Vec<Vec<btorrent.Sha256Hash>>> = Mutex.new([Vec.filled(pieces_of(s, f), btorrent.Sha256Hash.zero()) for f in unknown])
     std.tasks.parallel_for(std.num.max(workers, 1), |_| {
         let w = Desk.new()
         while !is_stopped(s.progress) {
@@ -66,11 +79,12 @@ pub fn check(s: Store, m: btorrent.Metainfo, workers: u64) -> Option<Failure> ne
                 }
                 let found = try check_piece(s, m, i.to_u32(), absent, mut w)
                 match found {
-                    .Ok(good) => {
-                        if good {
+                    .Ok(x) => {
+                        if x.good {
                             s.passed(i.to_u32())
                             count(s.progress.good, 1)
                         }
+                        if x.root is .Some(r) { note_root(s, unknown, roots, i, r) }
                     }
                     .Err(e) => {
                         keep_first(first, e)
@@ -82,7 +96,48 @@ pub fn check(s: Store, m: btorrent.Metainfo, workers: u64) -> Option<Failure> ne
             }
         }
     })
-    Mutex.into_inner(move first)
+    let failure = Mutex.into_inner(move first)
+    let all = Mutex.into_inner(move roots)
+    if failure.is_some() { return failure }
+    for n in 0..unknown.len() {
+        if all[n].contains(btorrent.Sha256Hash.zero()) { continue }
+        let filler = btorrent.codec.merkle.pad((s.layout.piece_length / btorrent.BLOCK).trailing_zeros())
+        let root = btorrent.codec.merkle.root(all[n], btorrent.codec.merkle.width(all[n].len()), filler)
+        if s.layout.files[unknown[n]].root != .Some(root) {
+            // With v1 hashes every piece of the file has passed, so it is the root that is wrong.
+            if m.pieces_at is .Some(_) { return .Some(refused(.TorrentInconsistentHashes, .CheckResume, .None)) }
+            continue
+        }
+        let from = s.layout.files[unknown[n]].offset / s.layout.piece_length.to_u64()
+        for i in 0..all[n].len() {
+            if s.has((from + i).to_u32()) { continue }
+            s.passed((from + i).to_u32())
+            count(s.progress.good, 1)
+        }
+        found.push(Layer { file: unknown[n], hashes: all[n].clone() })
+    }
+    .None
+}
+
+priv fn pieces_of(s: Store, file: u32) -> u64 { (s.layout.files[file].size + s.layout.piece_length.to_u64() - 1) / s.layout.piece_length.to_u64() }
+
+/// The files of several pieces that have a root and no piece hashes.
+priv fn files_without_layer(s: Store, m: btorrent.Metainfo) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.layout.files.len() {
+        let f = s.layout.files[i]
+        if f.pad || f.root is .None || f.size <= s.layout.piece_length.to_u64() { continue }
+        if i >= m.piece_layers.len() || m.piece_layers[i].is_empty() { out.push(i.to_u32()) }
+    }
+    out
+}
+
+priv fn note_root(s: Store, unknown: Vec<u32>, roots: Mutex<Vec<Vec<btorrent.Sha256Hash>>>, piece: u64, root: btorrent.Sha256Hash) {
+    let .Some(file) = s.layout.file_at(piece * s.layout.piece_length.to_u64()) else { return }
+    let n = unknown.view_of().partition_point { x => x < file }
+    if n >= unknown.len() || unknown[n] != file { return }
+    let at = piece - s.layout.files[file].offset / s.layout.piece_length.to_u64()
+    roots.with { mut r => r[n][at] = root }
 }
 
 /// Hashes one piece now, marks it as passed when it matches and says whether it did. A torrent that is
@@ -91,7 +146,7 @@ pub fn prove(s: Store, m: btorrent.Metainfo, piece: u32) -> bool needs { std.sys
     if s.has(piece) { return true }
     if piece >= s.layout.pieces() { fail invalid(.FileRead, .None) }
     let w = Desk.new()
-    let good = check_piece(s, m, piece, bits(s.layout.files.len()), mut w)?
+    let good = check_piece(s, m, piece, bits(s.layout.files.len()), mut w)?.good
     if good { s.passed(piece) }
     good
 }
@@ -135,13 +190,17 @@ priv struct Desk { data: std.bytes.Bytes, nodes: Vec<btorrent.Sha256Hash> }
 
 priv fn Desk.new() -> Desk { Desk { data: std.bytes.Bytes.with_capacity(CHUNK), nodes: [] } }
 
-priv fn check_piece(s: Store, m: btorrent.Metainfo, piece: u32, absent: Vec<Atomic<u64>>, mut w: Desk) -> bool needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+/// Whether a piece matches, and its v2 hash when that is not known and v1 does not speak against it.
+@derive(Copy)
+priv struct Look { good: bool = false, root: Option<btorrent.Sha256Hash> = .None }
+
+priv fn check_piece(s: Store, m: btorrent.Metainfo, piece: u32, absent: Vec<Atomic<u64>>, mut w: Desk) -> Look needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     let size = s.layout.piece_size(piece)
     let at = piece.to_u64() * s.layout.piece_length.to_u64()
-    if lacks_file(s, at, size.to_u64(), absent) { return false }
+    if lacks_file(s, at, size.to_u64(), absent) { return Look {} }
     let v1 = m.piece_hash(piece)
     let v2 = v2_hash(s, m, piece)
-    if v1.is_none() && v2.is_none() { return false }
+    if v1.is_none() && v2.is_none() { return Look {} }
     let (sha, blocks) = (std.crypto.Sha1.new(), if v2 is .Some(x) { x.size } else { 0 })
     w.nodes.clear()
     let done: u32 = 0
@@ -152,7 +211,7 @@ priv fn check_piece(s: Store, m: btorrent.Metainfo, piece: u32, absent: Vec<Atom
         if got is .Err(e) {
             if !is_missing(e) { fail e.clone() }
             if e.fault.code == std.os.ENOENT && e.operation is .FileOpen && e.file is .Some(f) { set_bit(absent, f) }
-            return false
+            return Look {}
         }
         let data: [u8] = w.data
         if v1 is .Some(_) { sha.update(data) }
@@ -165,9 +224,14 @@ priv fn check_piece(s: Store, m: btorrent.Metainfo, piece: u32, absent: Vec<Atom
         done += n
     }
     let good1 = match v1 { .Some(h) => Option.Some(sha.finish() == h.bytes), .None => Option<bool>.None }
-    let good2 = match v2 { .Some(x) => Option.Some(merkle_root(mut w.nodes, x.leaves) == x.hash), .None => Option<bool>.None }
+    let good2 = Option<bool>.None
+    if v2 is .Some(x) {
+        let root = merkle_root(mut w.nodes, x.leaves)
+        let .Some(hash) = x.hash else { return Look { good: good1 ?? false, root: if good1 ?? true { .Some(root) } else { .None } } }
+        good2 = .Some(root == hash)
+    }
     if good1 is .Some(a) && good2 is .Some(b) && a != b { fail refused(.TorrentInconsistentHashes, .CheckResume, .None) }
-    (good1 ?? true) && (good2 ?? true)
+    Look { good: (good1 ?? true) && (good2 ?? true) }
 }
 
 /// Whether the failure only says that the data is not there.
@@ -185,9 +249,10 @@ priv fn lacks_file(s: Store, at: u64, length: u64, absent: Vec<Atomic<u64>>) -> 
     false
 }
 
-/// What a piece's v2 hash covers: `size` bytes, in a tree of `leaves` blocks.
+/// What a piece's v2 hash covers: `size` bytes, in a tree of `leaves` blocks. The hash is `None` when
+/// the file's piece hashes are not known.
 @derive(Copy)
-priv struct V2 { hash: btorrent.Sha256Hash, size: u32, leaves: u64 }
+priv struct V2 { hash: Option<btorrent.Sha256Hash>, size: u32, leaves: u64 }
 
 priv fn v2_hash(s: Store, m: btorrent.Metainfo, piece: u32) -> Option<V2> {
     let at = piece.to_u64() * s.layout.piece_length.to_u64()
@@ -197,10 +262,9 @@ priv fn v2_hash(s: Store, m: btorrent.Metainfo, piece: u32) -> Option<V2> {
     let left = f.size - (at - f.offset)
     if f.size <= s.layout.piece_length {
         let blocks = (f.size + btorrent.BLOCK.to_u64() - 1) / btorrent.BLOCK.to_u64()
-        return .Some(V2 { hash: root, size: f.size.to_u32(), leaves: power_of_two(blocks) })
+        return .Some(V2 { hash: .Some(root), size: f.size.to_u32(), leaves: power_of_two(blocks) })
     }
-    let layer = m.piece_layers.get_view(file.to_u64())?
-    let hash = layer.get_cloned((at - f.offset) / s.layout.piece_length.to_u64())?
+    let hash = if m.piece_layers.get_view(file.to_u64()) is .Some(layer) { layer.get_cloned((at - f.offset) / s.layout.piece_length.to_u64()) } else { Option<btorrent.Sha256Hash>.None }
     .Some(V2 { hash, size: std.num.min(left, s.layout.piece_length.to_u64()).to_u32(), leaves: (s.layout.piece_length / btorrent.BLOCK).to_u64() })
 }
 
