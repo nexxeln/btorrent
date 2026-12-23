@@ -35,6 +35,14 @@ pub enum Asked {
     Never
 }
 
+/// What came of a request that something was wrong with.
+@derive(Copy, Eq, Show)
+pub enum RequestEnd {
+    Taken
+    /// Refused, because we don't have the block or won't show it.
+    Invalid
+}
+
 pub enum PeerEvent {
     /// A block starts. Decide here whether to keep it; its `Payload` follows either way.
     Block { request: btorrent.Request, asked: Asked }
@@ -54,8 +62,8 @@ pub enum PeerEvent {
     Suggested(u32)
     /// A request was taken. `Peer.upload` hands it out when its turn comes.
     Requested(btorrent.Request)
-    /// A request was refused, or came from a peer that never said it is interested.
-    BadRequest { request: btorrent.Request, interested: bool, super_seeding: bool }
+    /// A request was refused, or came from a peer that never said it is interested, or both.
+    BadRequest { request: btorrent.Request, interested: bool, super_seeding: bool, end: RequestEnd }
     /// An extension handshake is in `Peer.extensions`.
     Hello
     UploadOnly(bool)
@@ -181,6 +189,8 @@ pub struct Peer {
     priv last_request: u64
     priv last_payload_out: u64
     priv choked_at: u64
+    /// When a choked peer asked for a block without a word of interest, until the session has decided about it. Or 0.
+    priv early: u64
     priv unchoked_at: u64
     priv lost_interest: u64
     priv left_us: u64
@@ -197,7 +207,7 @@ pub fn Peer.new(outgoing: bool, settings: PeerSettings, now: u64) -> Peer {
         asks: Fifo.new(), urgent: Fifo.new(), leases: Fifo.new(), leased: 0, target: FIRST_TARGET, max_out: settings.max_out
         allowed: [], suggested: [], requests: Fifo.new(), offers: [], super_seeded: (.None, .None)
         metadata_asks: Fifo.new(), metadata_out: 0, hashes: [], address: .None, timeout: settings.request_timeout, last_in: now, last_out: now, asked_at: now, last_ask: now, last_piece: now, last_request: now
-        last_payload_out: now, choked_at: 0, unchoked_at: now, lost_interest: now, left_us: now, ticked: now
+        last_payload_out: now, choked_at: 0, early: 0, unchoked_at: now, lost_interest: now, left_us: now, ticked: now
     }
 }
 
@@ -891,7 +901,7 @@ priv fn Peer.requested(mut p: Peer, t: Swarm, r: btorrent.Request, now: u64, mut
     if t.super_seeding && !p.super_seeds(r.piece) {
         desk.counters.add(.InvalidPieceRequests, 1)
         p.refuse(r, mut out, mut desk)
-        return .Some(.BadRequest { request: r, interested: p.interested_in_us, super_seeding: true })
+        return .Some(.BadRequest { request: r, interested: p.interested_in_us, super_seeding: true, end: .Invalid })
     }
     if !p.knows_pieces { p.has_nothing() }
     if !t.ready {
@@ -905,16 +915,19 @@ priv fn Peer.requested(mut p: Peer, t: Swarm, r: btorrent.Request, now: u64, mut
         return .None
     }
     let meant = p.interested_in_us
-    if !meant { p.later = p.interest_came(t, mut out, mut desk)? }
+    if !meant {
+        p.later = p.interest_came(t, mut out, mut desk)?
+        if p.we_choke { p.early = now }
+    }
     let size = t.piece_size(r.piece)
     let serves = t.have.has(r.piece.to_u64()) || t.soon.contains(r.piece)
     if !serves || r.start >= size || r.length == 0 || r.length > btorrent.BLOCK || r.length > size - r.start {
         desk.counters.add(.InvalidPieceRequests, 1)
         p.refuse(r, mut out, mut desk)
-        return .Some(.BadRequest { request: r, interested: meant, super_seeding: false })
+        return .Some(.BadRequest { request: r, interested: meant, super_seeding: false, end: .Invalid })
     }
     let offer: Option<u64> = if p.we_choke { p.offers.find_index { o => o.piece == r.piece } } else { .None }
-    if p.we_choke {
+    if p.we_choke && p.early == 0 {
         let .Some(i) = offer else {
             desk.counters.add(.ChokedPieceRequests, 1)
             p.refuse(r, mut out, mut desk)
@@ -927,13 +940,13 @@ priv fn Peer.requested(mut p: Peer, t: Swarm, r: btorrent.Request, now: u64, mut
     if p.requests.is_empty() { desk.counters.add(.NumPeersUpRequests, 1) }
     p.requests.push(r)
     p.last_request = now
-    if meant { .Some(.Requested(r)) } else { .Some(.BadRequest { request: r, interested: false, super_seeding: false }) }
+    if meant { .Some(.Requested(r)) } else { .Some(.BadRequest { request: r, interested: false, super_seeding: false, end: .Taken }) }
 }
 
 /// The next block to send, while less than the send watermark is queued. Send it after `write_piece`
 /// and say so with `sent`. Requests for pieces that failed after all are refused here.
 pub fn Peer.upload(mut p: Peer, t: Swarm, queued: u64, mut out: std.bytes.Bytes, mut desk: Desk) -> Option<btorrent.Request> {
-    if p.requests.is_empty() { return .None }
+    if p.uploads_waiting() == 0 { return .None }
     let mark = p.up.last * t.settings.watermark_factor / 100
     if mark < t.settings.low_watermark { mark = t.settings.low_watermark } else if mark > t.settings.high_watermark { mark = t.settings.high_watermark }
     if queued >= mark { return .None }
@@ -951,7 +964,8 @@ pub fn Peer.upload(mut p: Peer, t: Swarm, queued: u64, mut out: std.bytes.Bytes,
     .None
 }
 
-pub fn Peer.uploads_waiting(p: Peer) -> u32 { p.requests.len().to_u32() }
+/// Blocks the peer asked for and may have.
+pub fn Peer.uploads_waiting(p: Peer) -> u32 { if p.early > 0 { 0 } else { p.requests.len().to_u32() } }
 
 /// Notes that the socket took bytes, of which `payload` were blocks.
 pub fn Peer.sent(mut p: Peer, payload: u64, now: u64) {
@@ -965,6 +979,7 @@ pub fn Peer.sent(mut p: Peer, payload: u64, now: u64) {
 pub fn Peer.choke(mut p: Peer, t: Swarm, on: bool, now: u64, mut out: std.bytes.Bytes, mut desk: Desk) {
     if p.we_choke == on || (!on && !t.ready) { return }
     p.we_choke = on
+    p.early = 0
     p.last_out = now
     if !on {
         p.unchoked_at = now
@@ -977,6 +992,11 @@ pub fn Peer.choke(mut p: Peer, t: Swarm, on: bool, now: u64, mut out: std.bytes.
     write_choke(mut out)
     desk.counters.add(.NumOutgoingChoke, 1)
     desk.counters.add(.NumPeersUpUnchokedAll, -1)
+    p.drop_choked(mut out, mut desk)
+}
+
+/// Refuses what a choked peer waits for, except from the pieces it may have all the same.
+priv fn Peer.drop_choked(mut p: Peer, mut out: std.bytes.Bytes, mut desk: Desk) {
     let i: u64 = 0
     while i < p.requests.len() {
         let piece = p.requests.at(i).piece
@@ -1171,6 +1191,12 @@ pub fn Peer.tick(mut p: Peer, t: Swarm, load: Load, now: u64, mut out: std.bytes
     if load.queued == 0 && now - p.last_out >= s.peer_timeout / 2 {
         write_keep_alive(mut out)
         p.last_out = now
+    }
+    if p.early > 0 && now > p.early + 2 * SECOND {
+        // No place is free for it. From here on it has to wait like the others.
+        p.early = 0
+        p.choked_at = now
+        p.drop_choked(mut out, mut desk)
     }
     let before = p.down.last
     let passed = now - p.ticked
