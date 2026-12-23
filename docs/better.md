@@ -143,7 +143,6 @@ Weak spots we know of that aren't fixed yet, in libtorrent or in btorrent. Whoev
 | Blood: its pool keeps idle threads up to the number of processors, so those that a busy time needed may stay | on 16 processors 3 lanes that came back left their threads, on 2 they didn't. Waits for a change in Blood |
 | btorrent: memory with many torrents is above our goal of a quarter of libtorrent's | about a third with 1,000 torrents, in quick runs |
 | btorrent: a hybrid piece that was here before its v2 hash came is not compared with it | from reading the code |
-| btorrent: `status().flags.upload_mode` is on while a disk is full, so a program that sets all flags back keeps it on for good | from reading the code |
 | btorrent: a program can't have more than 126 sessions at once. The next one starts and its torrents never leave the check | Blood's pool has 254 threads on up to 16 processors, and each session keeps two for good. It was 42 while four threads waited for names. With 4 lanes on 4 processors. Waits for a change in Blood |
 | Blood: on Windows a wake-up whose byte can't be sent is lost, and all later ones with it. So a lane there looks for work itself each second: it may act a second late, and wakes though nothing goes on | in Wine 9.0, where two wake-ups at once are enough. Windows Server 2025 lost none of 11 million that way. Waits for a change in Blood |
 | Blood: a program built for any x86-64 processor hashes SHA-1 without the processor's instructions for it | about 650 MB/s instead of 1,700. Waits for a change in Blood |

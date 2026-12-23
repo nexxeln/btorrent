@@ -386,6 +386,54 @@ class FixedTest(MoreTest):
             self.assertEqual([h.file_priority(i) for i in (1, 3)], [0, 0])
 
 
+class FullDiskTest(MoreTest):
+    """No file of this process may grow past 64 KiB for a while, which a download takes for a full disk."""
+
+    def fill(self, managed):
+        """Changes another flag while the disk is full. Then there is room again, and the download has to end."""
+        import resource
+
+        size = 40 * 16384
+        maker, folder = self.made(("full/a", size))
+        save = tempfile.TemporaryDirectory()
+        self.addCleanup(save.cleanup)
+        # The two leave each other while the download only uploads, and call again a second later.
+        seed, leech = self.start(), self.start(optimistic_disk_retry=2, min_reconnect_time=1)
+        self.seeding(seed, maker, folder)
+        p = self.params(maker, save.name)
+        p.flags &= ~lt.torrent_flags.paused
+        if not managed:
+            p.flags &= ~lt.torrent_flags.auto_managed
+        up, other = lt.torrent_flags.upload_mode, lt.torrent_flags.sequential_download
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (65536, limits[1]))
+        try:
+            h = leech.add_torrent(p)
+            h.connect_peer(("127.0.0.1", seed.listen_port()))
+            for _ in lib.loop_until_timeout(15, msg="the disk is full"):
+                if h.flags() & up:
+                    break
+            h.set_flags(other)
+            if not managed:
+                self.assertEqual(h.status().flags & (up | other), up | other)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        if not managed:
+            h.unset_flags(up)
+        for _ in lib.loop_until_timeout(20, msg="the download goes on"):
+            if h.status().is_seeding:
+                break
+        self.assertEqual(h.flags() & (up | other), other)
+        with open(os.path.join(save.name, "full", "a"), "rb") as f:
+            self.assertEqual(f.read(), b"x" * size)
+
+    def test_goes_on_by_itself(self):
+        self.fill(True)
+
+    def test_goes_on_when_told(self):
+        self.fill(False)
+
+
 class PathTest(MoreTest):
     """Names whose bytes are not UTF-8. libtorrent uses them, but its Python module cannot read them back."""
 

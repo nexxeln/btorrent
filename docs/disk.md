@@ -63,6 +63,8 @@ Two differences from libtorrent. When a check fails, libtorrent says `file_error
 
 A write that fails because the disk is full or read-only, or because we lack permission, ends the download but not the torrent: it goes on uploading. After `optimistic_disk_retry` seconds an auto-managed torrent tries again.
 
+`TorrentStatus.disk_full` is on until then, and `Session.try_disk_again` tries at once. `flags.upload_mode` stays what the program set, so a program may read the flags, change one and set them. libtorrent has one switch for both. The C and Python modules show it as libtorrent does: upload mode is on while the disk is full, and turning it off tries again.
+
 ## Limits
 
 | | |

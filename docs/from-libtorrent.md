@@ -56,7 +56,7 @@ Every call takes the `TorrentId` first.
 |---|---|
 | `add_torrent_params` | `AddTorrent`, from `AddTorrent.from_torrent`, `from_magnet`, `from_resume_data` or `btorrent.load_torrent` |
 | `status`, `post_status` | `Session.status`, which always has every field; `Session.post_updates` |
-| `flags`, `set_flags`, `unset_flags` | `TorrentStatus.flags`, `Session.set_flags` with all of them |
+| `flags`, `set_flags`, `unset_flags` | `TorrentStatus.flags`, `Session.set_flags` with all of them. `upload_mode` that a full disk turned on is `TorrentStatus.disk_full`, and turning it off is `Session.try_disk_again` |
 | `pause`, `graceful_pause`, `resume` | `Session.pause`, `pause_gracefully`, `resume` |
 | `force_recheck`, `clear_error`, `flush_cache` | `Session.recheck`, `clear_error`, `flush_cache` |
 | `save_resume_data`, `need_save_resume_data` | `Session.save_resume_data(id, SaveIf, info)`, `TorrentStatus.needs_save`. `info: true` is `save_info_dict`: without it, the data loads like a magnet link |

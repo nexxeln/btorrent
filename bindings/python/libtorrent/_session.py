@@ -132,6 +132,7 @@ for _n, _x in torrent_status.states.names.items():
 
 _read_status = reader("TorrentStatus")
 _BLOCK = 16384
+_UPLOAD_MODE = 1 << _values.TORRENT_FLAGS["upload_mode"]
 _UNSAVED = (("counters", 8), ("progress", 16), ("config", 32), ("state", 64), ("metadata", 128))
 
 
@@ -144,6 +145,11 @@ _TOLD = sum(
     1 << n for k, n in _values.TORRENT_FLAGS.items()
     if k not in ("duplicate_is_error", "update_subscribe", "need_save_resume", "no_verify_files", "default_dont_download")
 )
+
+
+def _told(s):
+    """libtorrent turns upload mode on when the disk is full."""
+    return _values.flags_from(s.flags) & _TOLD | (_UPLOAD_MODE if s.disk_full else 0)
 
 
 def _limit(core, i, way, n):
@@ -190,7 +196,7 @@ def _status(core, s):
         "info_hashes": info_hash_from(s.info_hash), "info_hash": info_hash_from(s.info_hash).get_best(),
         "last_upload": _moment(s.last_upload), "last_download": _moment(s.last_download),
         "active_duration": _seconds(s.active_seconds), "finished_duration": _seconds(s.finished_seconds),
-        "seeding_duration": _seconds(s.seeding_seconds), "flags": _values.flags_from(s.flags) & _TOLD, "renamed_files": names,
+        "seeding_duration": _seconds(s.seeding_seconds), "flags": _told(s), "renamed_files": names,
     }
     return st
 
@@ -725,12 +731,14 @@ class torrent_handle:
         self._ask("set_ssl_certificate_buffer", *map(string, (cert, private_key, dh_params)))
 
     def flags(self):
-        return _values.flags_from(self._status().flags) & _TOLD
+        return _told(self._status())
 
     def set_flags(self, flags, mask=None, /):
         x = _flags(flags)
         m = x if mask is None else _flags(mask)
         self._ask("set_flags", _values.flags_to_wire(_values.flags_from(self._status().flags) & ~m | x & m))
+        if m & ~x & _UPLOAD_MODE:
+            self._ask("try_disk_again")
 
     def unset_flags(self, flags, /):
         self.set_flags(0, flags)
