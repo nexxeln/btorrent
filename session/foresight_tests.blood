@@ -1,0 +1,110 @@
+namespace btorrent
+
+/// What a peer without pieces heard of a piece while its second block was still missing, and after that.
+@derive(Eq, Show)
+priv struct Heard { early: bool = false, served_early: bool = false, answered: bool = false, refused: bool = false, taken_back: bool = false }
+
+/// A seed sends some blocks, then the first of the two blocks of one more piece. A listener asks for that piece
+/// as soon as it hears of it. Half a second later the second block comes, with wrong bytes if `lies`.
+priv fn foreseen(ahead: i64, lies: bool) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-foresight")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let o = Heard {}
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    settings.predictive_piece_announce = ahead
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let (seed, _) = call_in(s.listen_port(), hash, 1, false)?
+        defer std.sys.Net.close_quiet(move seed)
+        let (ear, _) = call_in(s.listen_port(), hash, 2, false)?
+        defer std.sys.Net.close_quiet(move ear)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_extended(mut out, 0, b"d1:md11:lt_donthavei7eee")
+        btorrent.wire.write_have_none(mut out)
+        btorrent.wire.write_interested(mut out)
+        std.sys.Net.send(ear, out)?
+        out.clear()
+        btorrent.wire.write_have_all(mut out)
+        btorrent.wire.write_unchoke(mut out)
+        std.sys.Net.send(seed, out)?
+        let (from_seed, from_ear) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let asked: Vec<Request> = []
+        let started = Set<u32>.new()
+        let free = false
+        let last: Option<Request> = .None
+        let split: u64 = 0
+        let given = 0u32
+        let begun = std.sys.Clock.now()
+        let next = begun
+        while std.sys.Clock.now() < begun + PATIENCE && !(o.answered || (o.refused && o.taken_back)) {
+            let _ = s.wait_alerts(2_000_000)?
+            read_requests(seed, mut from_seed, mut asked)
+            let now = std.sys.Clock.now()
+            while (try { std.sys.Net.recv_upto(ear, mut from_ear, 65536)? } catch { _ => 0 }) > 0 {}
+            while from_ear.len() >= 4 {
+                let n = if from_ear.byte(0) == 19 { 64 } else { std.bytes.load_u32_be(from_ear, 0).to_u64() }
+                if from_ear.len() < 4 + n { break }
+                if n > 0 && n != 64 {
+                    let id = from_ear.byte(4)
+                    let piece = if n >= 5 { std.bytes.load_u32_be(from_ear, 5) } else { 0 }
+                    if id == 1 { free = true }
+                    if last is .Some(l) {
+                        if id == 4 && piece == l.piece {
+                            if split > 0 { o.early = true }
+                            out.clear()
+                            btorrent.wire.write_request(mut out, Request { piece, start: 0, length: BLOCK })
+                            std.sys.Net.send(ear, out)?
+                        }
+                        if id == 7 && piece == l.piece { if split > 0 { o.served_early = true } else { o.answered = true } }
+                        if id == 16 && piece == l.piece { o.refused = true }
+                        if id == 20 && n == 6 && from_ear.byte(5) == 7 { o.taken_back = true }
+                    }
+                }
+                from_ear.consume(4 + n)
+            }
+            if last is .None && now >= next && !asked.is_empty() {
+                next = now + 40_000_000
+                if free && given >= 12 && now > begun + 1_200_000_000 {
+                    // Speeds are known by now.
+                    for i in 0..asked.len() {
+                        for j in i + 1..asked.len() {
+                            if last is .None && asked[i].piece == asked[j].piece && !started.contains(asked[i].piece) {
+                                give(seed, asked[i], false)?
+                                last = .Some(asked[j])
+                                split = now
+                            }
+                        }
+                    }
+                } else {
+                    let r = asked[0]
+                    let _ = asked.try_remove(0)
+                    started.insert(r.piece)
+                    give(seed, r, false)?
+                    given += 1
+                }
+            }
+            if last is .Some(l) && split > 0 && now > split + 500_000_000 {
+                split = 0
+                give(seed, l, lies)?
+            }
+        }
+    }
+    o
+}
+
+test "a piece that is nearly here is announced, and its requests wait for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert foreseen(60_000, false)? == Heard { early: true, answered: true }
+        assert foreseen(60_000, true)? == Heard { early: true, refused: true, taken_back: true }
+        assert foreseen(0, false)? == Heard { answered: true }
+    }
+}
