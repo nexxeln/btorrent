@@ -1,27 +1,56 @@
 # btorrent
 
-A BitTorrent library in Blood: a complete rewrite of libtorrent 2.1.2. It has no C or C++ in it, and a program that uses
-it can be one static file.
+A BitTorrent library written in [Blood](https://github.com/anomalyco/blood). It follows libtorrent 2.1.2 closely and aims to do everything that version can. The library has no C or C++ in it.
 
-It speaks TCP, uTP and WebRTC, v1, v2 and hybrid torrents, magnet links, the DHT, trackers, web seeds, encryption, SSL
-torrents, proxies and I2P.
+It speaks TCP, uTP and WebRTC, v1, v2 and hybrid torrents, magnet links, the DHT, trackers, web seeds, encryption, SSL torrents, proxies and I2P. A C interface and a Python module answer like libtorrent's own.
 
-**This is an early version, kept because torrential 0.9.0 is built with it.** The newest one is on the branch `main`, with
-more pages about how it works. Comments that name other pages of `docs/` mean those. Blood itself is pre-alpha, and nobody
-has audited its TLS.
-
-**It isn't finished.** `parity/` lists every public name, setting, alert and test of libtorrent 2.1.2, and says which
-of them btorrent has and what proves it:
-
-```
-blood build btorrent.parity.main -o .blood/parity && .blood/parity
-```
+**This is version 0.1.0, a first release. Blood itself is pre-alpha, so don't use this in production.** [What isn't proven](#what-isnt-proven) says what we haven't tried.
 
 ## Use it
 
-`tools/download.blood` is a whole program that downloads a torrent file or magnet link. This is its main part:
+You need Linux on x86-64, [Blood 0.0.19](https://github.com/anomalyco/blood), and `clang` and `lld` 16 or newer (`sudo apt install clang lld`). Start a program with `blood new fetch`, and replace two of its files.
+
+`package.blood`:
 
 ```blood
+Package {
+    name: "fetch"
+    version: "0.1.0"
+    entry: "fetch.main"
+    deps: [Dep {
+        name: "btorrent"
+        source: .Git { url: "https://github.com/nexxeln/btorrent.git", branch: "main" }
+        caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+        allow_ffi: true
+    }]
+    // btorrent reads the certificates this machine trusts, through Blood's own TLS package.
+    grants: [Grant { via: ["btorrent", "tls"], caps: [.Fs] }]
+    // btorrent makes some system calls that Blood's standard library doesn't have.
+    ffi: Ffi {}
+}
+```
+
+`main.blood`:
+
+```blood
+/// Downloads a torrent file or magnet link into a folder, and says how far it is.
+namespace fetch
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: fetch <torrent file or magnet link> <folder>")
+        return 2
+    }
+    provide { std.tasks.PoolTasks, btorrent.device.System } {
+        try { download(args[0], args[1])? } catch {
+            btorrent.Error { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
+            btorrent.Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
+        }
+    }
+    0
+}
+
 fn download(what: str, folder: str) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { btorrent.Error, btorrent.Fault } {
     let params = if what.starts_with("magnet:") { btorrent.AddTorrent.from_magnet(what, folder)? } else {
         btorrent.load_torrent(what, folder, btorrent.TorrentLimits {})?
@@ -45,16 +74,71 @@ fn download(what: str, folder: str) needs { std.sys.Host, std.tasks.Tasks, btorr
 }
 ```
 
-`btorrent.device.System` stands for the system calls that Blood's standard library doesn't have. All of them are in
-`device/`.
+Then:
 
-## Read more
+```sh
+blood pkg lock
+blood check fetch.main
+blood build fetch.main -o fetch --release
+./fetch <torrent file or magnet link> <folder>
+```
 
-- [Coming from libtorrent](docs/from-libtorrent.md): what each of its calls is here
-- [The Python module and the C interface](docs/bindings.md), which programs for libtorrent can use as they are
+- `blood pkg lock` writes the exact commit into `package.lock`. Later builds use that one until you run `blood pkg update`.
+- Name your program when you check. A bare `blood check` also goes through btorrent's own test programs, which ask for more than the lines above allow.
+- The first build takes about a minute on 4 processors.
 
-`./check.sh` runs every test.
+[Coming from libtorrent](docs/from-libtorrent.md) says what each of its calls is here.
+
+## From Python or C
+
+The Python module is called `libtorrent` and takes the calls of libtorrent 2.1.2:
+
+```sh
+git clone https://github.com/nexxeln/btorrent.git && cd btorrent
+blood pkg fetch
+python3 bindings/python/build.py
+PYTHONPATH=bindings/python python3 your_program.py
+```
+
+[The Python module and the C interface](docs/bindings.md) has the differences, and how to build the C library.
+
+## How fast it is
+
+Measured on 23 December 2026 beside libtorrent 2.1.2, with a slightly newer version of this code. The two took turns, and each number is the middle one of 11 runs, or of 22 for the memory. The machine was virtual, with 16 processors (AMD EPYC 9xx4) and Linux 6.18.
+
+| | btorrent | libtorrent 2.1.2 |
+|---|---|---|
+| One file of 4 GiB from 4 seeds on the same machine | 3.20 GB/s | 1.45 GB/s |
+| The same from 1 seed | 2.76 GB/s | 1.33 GB/s |
+| From a magnet link to the first 5 MiB, at 100 Mbit/s with 100 ms delay and 0.5% loss each way | 1.42 s | 1.95 s |
+| Private memory at its highest, with 1,000 torrents of which 10 download | 50 MiB (45 to 53) | 110 MiB (70 to 159) |
+
+- **These numbers measure the program, not your download.** The seeds were local and the files stayed in memory, so neither a line nor a disk held anything up.
+- **The machine matters.** On an older one with Linux 6.1, earlier versions were about as fast as libtorrent: 0.95 to 1.13 times its speed.
+- **On a quick network both start alike:** 0.71 s against 0.73 s with 30 ms delay and no loss.
+- Both ran over TCP. libtorrent had the fastest of 40 sets of settings that we tried. Its test program isn't in this repository, so you can't repeat the comparison yet.
+
+## What was tested
+
+- **On the internet:** downloads of Debian and Ubuntu images, from torrent files and magnet links, over IPv4. All had the right checksums.
+- **Beside libtorrent 2.1.2:** both libraries got the same calls, and their alerts, requests and downloads were compared. libtorrent's own tests were ported too.
+- **What is covered:** `parity/` lists 7,350 names, settings, alerts and tests of libtorrent 2.1.2. 7,288 of them are proven by a test here. To count them again: `blood pkg fetch && blood build btorrent.parity.main -o .blood/parity && .blood/parity`. 110 more were left out, because libtorrent 2.1.2 doesn't have them, never uses them or skips them in its own tests. `parity/dropped.tsv` gives the reason for each.
+
+## What isn't proven
+
+- **Uploading to strangers.** Uploads were only tested between our own machines and programs.
+- **Peers from the internet that connect to you,** through an open port or a router.
+- **IPv6 on the internet.** It was only tested on local networks.
+- **WebRTC between two networks.** It was only tested on one machine.
+- **TLS.** HTTPS trackers, web seeds, SSL torrents and WebRTC use cryptography written in Blood, which Blood calls early and unaudited. Nobody has audited ours either.
+- **Keeping to a VPN.** Don't rely on btorrent alone for your privacy. On Linux, btorrent opens its own connections only through the interface you name in `outgoing_interfaces`, and only from an address of that interface. But the system looks up host names over any interface. When a late packet arrives for a connection that is already gone, the system itself may refuse it over another interface, which only a firewall can prevent. When a VPN sets its route after its address, the DHT, UDP trackers and uTP stay silent until the session listens again. Only TCP works then. Start the session once the VPN is up, or call `Session.reopen_network_sockets` then.
+- **Windows isn't ready to rely on.** On Windows Server 2025, 2,295 of 2,468 tests passed on 23 December 2026. Some of the 173 others test what only Linux has or expect Linux's paths, but not all have been looked into, and some are probably faults of btorrent. For example, a session that changes its port can end up with none. Downloading and seeding between two sessions on one machine worked, and so did a C program that uses the library. The Python module has never been run there. A session can't be tied to a network interface, connections fail when `outgoing_port` is set, and peers on the local network aren't found.
+- **macOS.** Linux is what we test. On a Mac the tests were run by hand, and nearly all passed.
+
+## Tests
+
+`CI=1 ./check.sh` runs all of them, which takes about 10 minutes on 4 processors. It needs Linux, `clang`, `lld`, `python3` and `iproute2`, and a system that lets programs make their own network namespaces. Ubuntu 24.04 blocks those by default; `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` lets them until the next start. In Docker, start the container with `--privileged --shm-size=1g`.
 
 ## License
 
-MIT. Parts follow libtorrent's code closely, so its BSD license is in `THIRD-PARTY-NOTICES`.
+MIT, see [LICENSE](LICENSE). Parts follow libtorrent's code closely, and many tests are libtorrent's. Its license and those of the code it took over are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES), with a list of the files that are libtorrent's.
