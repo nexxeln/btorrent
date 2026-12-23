@@ -34,6 +34,8 @@ priv struct Arriving {
     /// The block's own hash, for v2, and how many bytes of the piece it covers.
     leaf: Option<std.crypto.Sha256>
     covers: u32
+    /// It goes out with a `Load`, and what came of it is in `Conn.partial`.
+    away: bool = false
 }
 
 @derive(Copy, Eq)
@@ -90,6 +92,8 @@ pub struct Conn {
     /// What the poller watches for.
     interest: std.sys.Interest
     arriving: Option<Arriving>
+    /// What came of a block that goes out with a `Load`.
+    partial: std.bytes.Bytes
     /// At most one. Until the disk takes it, nothing more is read.
     stall: Vec<Stall>
     /// A block to send that the disk could not give yet.
@@ -120,7 +124,7 @@ pub fn Conn.new(name: Peer, turn: u32, address: std.sys.SocketAddr, transport: b
         encrypt: false, settled: outgoing, early: std.bytes.Bytes.new(), through: false, tunnel: [], seal: [], cipher: [], sealed: false, shaken: false
         p: btorrent.wire.Peer.new(outgoing, settings, now)
         out: std.bytes.Bytes.new(), sent: 0, coded: 0, room: LEAST_ROOM, blocks_out: 0, interest: std.sys.Interest.empty()
-        arriving: .None, stall: [], unread: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asking: false, moved: Moved {}, busy: false, seed: []
+        arriving: .None, partial: std.bytes.Bytes.new(), stall: [], unread: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asking: false, moved: Moved {}, busy: false, seed: []
     }
 }
 
@@ -145,7 +149,7 @@ priv fn end_of_file() -> btorrent.Fault { btorrent.Fault { category: "asio.misc"
 priv fn first_hash(h: btorrent.InfoHash) -> btorrent.Sha1Hash { h.v1() ?? h.best() }
 
 /// Notes that a block arrived and is kept.
-priv fn Conn.keep(mut c: Conn, piece: u32, block: u32) {
+pub fn Conn.keep(mut c: Conn, piece: u32, block: u32) {
     let n = c.kept.len()
     if n > 0 && c.kept[n - 1].piece == piece && c.kept[n - 1].first + c.kept[n - 1].count == block {
         c.kept[n - 1].count += 1
@@ -190,6 +194,11 @@ pub struct Bench {
     scratch: std.bytes.Bytes
     events: Vec<Event>
     owed: Vec<Owed>
+    /// Blocks that start in this read may go out with a `Load`.
+    hands: bool
+    /// The next load.
+    segs: Vec<Seg>
+    head: std.bytes.Bytes
 }
 
 /// Takes a peer's bytes apart and acts on every message in them. Fails when the connection has to close.
@@ -202,6 +211,10 @@ pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, m
             .Payload { start, from, to, done, .. } => {
                 c.moved.payload_down += (to - from).to_u64()
                 if c.arriving is .None { continue }
+                if c.arriving is .Some(a) && a.away {
+                    c.gather(a, input, start, from, to, done, mut b)
+                    continue
+                }
                 let .Some(content) = home.files() else { continue }
                 if c.arrive(content, start, input[from..to], done, mut b) is .Err(x) {
                     if !x.is_busy() { fail c.spoil(home, x, mut b) }
@@ -282,19 +295,20 @@ pub fn Conn.tell_pieces(mut c: Conn, t: btorrent.wire.Swarm, mut events: Vec<Eve
 /// A block starts. Its bytes are only kept if we asked for it and no other peer is sending it.
 pub fn Conn.begin(mut c: Conn, r: btorrent.Request, asked: btorrent.wire.Asked, home: Home, mut b: Bench) {
     c.arriving = .None
+    c.partial.clear()
     let .Some(content) = home.files() else { return }
     let block = r.start / btorrent.BLOCK
     let claim: Claim = if asked == .Never { .Taken } else {
         content.pieces.with({ mut p =>
             let shape = if p.knows(r.piece) { Shape {} } else { content.shape(r.piece) }
-            p.claim(r.piece, block, c.name, shape)
+            p.take(r.piece, block, c.name, shape, !b.hands)
         })
     }
     match claim {
         .Ours { turn, sha } => {
-            let leaf: Option<std.crypto.Sha256> = if content.v2 { .Some(std.crypto.Sha256.new()) } else { .None }
+            let leaf: Option<std.crypto.Sha256> = if content.v2 && !b.hands { .Some(std.crypto.Sha256.new()) } else { .None }
             let covers = if content.v2 { content.data_size(r.piece) } else { 0 }
-            c.arriving = .Some(Arriving { piece: r.piece, block, turn, sha, leaf, covers })
+            c.arriving = .Some(Arriving { piece: r.piece, block, turn, sha, leaf, covers, away: b.hands })
         },
         .Taken => {
             c.report(mut b.events)
@@ -340,6 +354,22 @@ pub fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done:
     .Ok(())
 }
 
+/// Reads written blocks back and adds them to the piece's hash.
+pub fn hash_back(content: Content, piece: u32, first: u32, count: u32, sha: std.crypto.Sha1, mut scratch: std.bytes.Bytes) -> std.crypto.Sha1 needs { std.sys.Fs } fails { btorrent.disk.Failure } {
+    let s = sha
+    let from = first * btorrent.BLOCK
+    let size = content.size(piece)
+    let end = if (first + count) * btorrent.BLOCK < size { (first + count) * btorrent.BLOCK } else { size }
+    while from < end {
+        let n = if end - from < READ_BACK { end - from } else { READ_BACK }
+        scratch.clear()
+        content.store.read_back(piece, from, n, mut scratch)?
+        s.update(scratch)
+        from += n
+    }
+    s
+}
+
 /// Hashes blocks of a piece that were written before their turn, and settles the piece once it is whole.
 /// When a job has the files, what is left goes to `b.owed`.
 pub fn finish(content: Content, torrent: btorrent.TorrentId, a: Arriving, move first: Step, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { btorrent.disk.Failure } {
@@ -348,19 +378,12 @@ pub fn finish(content: Content, torrent: btorrent.TorrentId, a: Arriving, move f
         match step {
             .Nothing => return,
             .Read { first, count, sha } => {
-                let s = sha
-                let from = first * btorrent.BLOCK
-                let size = content.size(a.piece)
-                let end = if (first + count) * btorrent.BLOCK < size { (first + count) * btorrent.BLOCK } else { size }
-                while from < end {
-                    let n = if end - from < READ_BACK { end - from } else { READ_BACK }
-                    b.scratch.clear()
-                    if (try content.store.read_back(a.piece, from, n, mut b.scratch)) is .Err(e) {
+                let s = match try { hash_back(content, a.piece, first, count, sha, mut b.scratch)? } {
+                    .Ok(s) => s,
+                    .Err(e) => {
                         if e.is_busy() { b.owed.push(Owed { torrent, from: a, first, count, sha }) }
-                        fail e
-                    }
-                    s.update(b.scratch)
-                    from += n
+                        fail e.clone()
+                    },
                 }
                 step = content.pieces.with({ mut p => p.hashed(a.piece, a.turn, first + count, s) })
             },
@@ -389,6 +412,7 @@ pub fn Conn.abandon(mut c: Conn, home: Home) {
         content.pieces.with({ mut p => p.release(a.piece, a.turn, a.block, a.sha is .Some(_)) })
     }
     c.arriving = .None
+    c.partial.clear()
     c.stall.clear()
     c.unread = .None
 }
