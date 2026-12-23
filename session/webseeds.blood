@@ -1,0 +1,193 @@
+/// What the session does for web seeds: when to connect to one, what to ask it for, and what becomes of
+/// the ends of its connections. Which server has what is in `http.WebSeeds`, one for each torrent.
+namespace btorrent
+
+/// A host name that a torrent's web seed waits for.
+struct SeedName { host: str, torrent: TorrentId, seed: btorrent.http.SeedId }
+
+/// Whether the torrent has any use for web seeds now.
+priv fn Session.wants_seeds(s: Session, i: u64) -> bool {
+    let t = s.torrents[i]
+    !s.offline && t.attached && t.metainfo is .Some(_) && t.state == .Downloading && !t.flags.paused && !t.flags.upload_mode
+}
+
+/// The hash a script asks for (BEP 17). It knows torrents by their v1 hash only.
+priv fn Session.script_of(s: Session, i: u64) -> Option<Sha1Hash> { s.torrents[i].hash.v1() }
+
+/// Connects to web seeds that are due and that the limits on connections leave room for, or closes their
+/// connections when there is nothing left to fetch.
+fn Session.run_seeds(mut s: Session, i: u64, now: u64) {
+    if s.torrents[i].seeds.is_empty() { return }
+    if !s.wants_seeds(i) {
+        if s.torrents[i].attached { s.drop_seeds(i, now) }
+        return
+    }
+    let most = s.torrents[i].origin.max_connections
+    let here: i64 = 0
+    for k in s.links.list { if k.torrent == .Some(s.torrents[i].id) { here += 1 } }
+    if s.links.sockets().to_i64() >= s.most_connections() || (most > 0 && here >= most.to_i64()) { return }
+    let steps: Vec<btorrent.http.SeedStep> = []
+    let script = s.script_of(i)
+    let rules = btorrent.http.SeedRules.of(s.config.settings)
+    s.torrents[i].seeds.connect(rules, script, now, mut steps)
+    s.carry_out(i, move steps, now)
+}
+
+/// Closes the connections to web seeds. They may be used again at once.
+priv fn Session.drop_seeds(mut s: Session, i: u64, now: u64) {
+    for k in 0..s.links.list.len() {
+        let link = s.links.list[k]
+        if s.torrent_of(k) != .Some(i) || link.seed is .None { continue }
+        s.links.send(link.peer, .Close { peer: link.peer, fault: Fault.of(.TorrentFinished), operation: .Bittorrent })
+    }
+}
+
+priv fn Session.seed_link(s: Session, i: u64, seed: btorrent.http.SeedId) -> Option<u64> {
+    for k in 0..s.links.list.len() { if s.links.list[k].seed == .Some(seed) && s.torrent_of(k) == .Some(i) { return .Some(k) } }
+    .None
+}
+
+priv fn Session.carry_out(mut s: Session, i: u64, move steps: Vec<btorrent.http.SeedStep>, now: u64) {
+    let torrent = s.torrents[i].id
+    let todo = move steps
+    while todo.len() > 0 {
+        let more: Vec<btorrent.http.SeedStep> = []
+        for step in move todo {
+            match move step {
+                .Resolve { seed, host } => {
+                    s.fabric.with({ f => f.ask_name(host) })
+                    s.seed_names.push(SeedName { host, torrent, seed })
+                },
+                .Connect { seed, dial, source } => {
+                    // A proxy's own address is the user's choice, and no web seed.
+                    let own = btorrent.http.Proxy.of(s.config.settings)
+                    let to_proxy = !dial.tunnel && !(source.proxy.kind is .None) && dial.host == own.host && dial.port == own.port
+                    if dial.address is .Some(ip) && !to_proxy && s.torrents[i].flags.apply_ip_filter && s.trackers.filter.blocks(ip) {
+                        s.torrents[i].seeds.refuse(seed, Fault.of(.BannedByIpFilter), mut more)
+                        continue
+                    }
+                    s.links.connect_seed(torrent, seed, dial, source)
+                },
+                .Has { seed, pieces, moved } => if s.seed_link(i, seed) is .Some(k) {
+                    let peer = s.links.list[k].peer
+                    if moved is .Some(m) { s.links.send(peer, .SeedMoved { peer, file: m.0, path: m.1.clone() }) }
+                    s.offer(i, k, pieces)
+                    s.weigh(k, now)
+                },
+                .Close { seed, fault } => if s.seed_link(i, seed) is .Some(k) {
+                    let peer = s.links.list[k].peer
+                    s.links.list[k].seed = .None
+                    s.links.send(peer, .Close { peer, fault, operation: .Bittorrent })
+                },
+                .Alert { url, message, error } => s.alerts.post(.UrlSeed { torrent, url, message, error }),
+            }
+        }
+        todo = move more
+    }
+}
+
+/// Tells the picker what a server has. It may have more or fewer pieces than before.
+priv fn Session.offer(mut s: Session, i: u64, k: u64, pieces: Bitfield) {
+    let peer = s.links.list[k].peer
+    let _ = s.pickers[i].peer_joined(peer, pieces)
+    s.links.list[k].pieces = pieces.clone()
+}
+
+/// The way to a web seed is open. Nothing else says so than its first call for work.
+fn Session.seed_opened(mut s: Session, k: u64) {
+    let .Some(seed) = s.links.list[k].seed else { return }
+    if s.links.list[k].id is .Some(_) { return }
+    let .Some(i) = s.torrent_of(k) else { return }
+    let .Some(m) = s.torrents[i].metainfo else { return }
+    let pieces = s.torrents[i].seeds.pieces(seed, m.layout)
+    let (peer, address, torrent) = (s.links.list[k].peer, s.links.list[k].address, s.torrents[i].id)
+    let id = PeerId { bytes: [0; 20] }
+    s.links.list[k].id = .Some(id)
+    s.links.list[k].connected = true
+    s.links.list[k].choked = false
+    s.links.list[k].pieces = pieces.clone()
+    s.alerts.post(.PeerConnect { torrent, peer: address, peer_id: id, outgoing: true, transport: s.links.list[k].transport })
+    let _ = s.pickers[i].peer_joined(peer, pieces)
+}
+
+/// The connection to a web seed ended, or never opened.
+fn Session.seed_closed(mut s: Session, peer: btorrent.lane.Peer, fault: Fault, operation: Operation, report: btorrent.http.SeedReport, now: u64) {
+    let .Some(link) = s.links.closed(peer) else { return }
+    let .Some(torrent) = link.torrent else { return }
+    let .Some(i) = s.spot(torrent) else { return }
+    s.pickers[i].peer_left(peer)
+    s.alerts.post(.PeerDisconnected { torrent, peer: link.address, peer_id: link.id ?? PeerId { bytes: [0; 20] }, transport: link.transport, operation, error: fault.clone(), reason: 0 })
+    if link.seed is .Some(seed) {
+        let steps: Vec<btorrent.http.SeedStep> = []
+        let rules = btorrent.http.SeedRules.of(s.config.settings)
+        if !s.wants_seeds(i) {
+            s.torrents[i].seeds.parted(seed, report)
+        } else if operation == .Connect {
+            s.torrents[i].seeds.unreachable(seed, rules, now)
+        } else if s.torrents[i].metainfo is .Some(m) {
+            s.torrents[i].seeds.closed(seed, fault, report, m.layout, rules, now, mut steps)
+        }
+        s.carry_out(i, move steps, now)
+        s.run_seeds(i, now)
+    }
+    if s.torrents[i].attached { s.feed_all(i, now) }
+}
+
+/// A host was looked up.
+fn Session.seed_found(mut s: Session, x: btorrent.http.NameFound, now: u64) {
+    if s.seed_names.is_empty() { return }
+    let names = std.mem.take(mut s.seed_names)
+    for n in move names {
+        if n.host != x.host {
+            s.seed_names.push(n)
+            continue
+        }
+        let .Some(i) = s.spot(n.torrent) else { continue }
+        if !s.wants_seeds(i) {
+            s.torrents[i].seeds.parted(n.seed, btorrent.http.SeedReport {})
+            continue
+        }
+        let steps: Vec<btorrent.http.SeedStep> = []
+        let script = s.script_of(i)
+        let rules = btorrent.http.SeedRules.of(s.config.settings)
+        s.torrents[i].seeds.resolved(n.seed, x.result, rules, script, now, mut steps)
+        s.carry_out(i, move steps, now)
+    }
+}
+
+/// A piece failed that one web seed sent all of. False when it was not a web seed.
+fn Session.blame_seed(mut s: Session, i: u64, piece: u32, peer: btorrent.lane.Peer, now: u64) -> bool {
+    let .Some(k) = s.links.index(peer) else { return false }
+    let .Some(seed) = s.links.list[k].seed else { return false }
+    s.links.list[k].hash_failures += 1
+    let steps: Vec<btorrent.http.SeedStep> = []
+    let rules = btorrent.http.SeedRules.of(s.config.settings)
+    if s.torrents[i].metainfo is .Some(m) { s.torrents[i].seeds.sent_bad_piece(seed, piece, m.layout, rules, now, mut steps) }
+    s.carry_out(i, move steps, now)
+    true
+}
+
+/// The most blocks a web seed is asked for in one run.
+fn Session.run_length(s: Session, k: u64, want: u32) -> u32 {
+    if !s.links.list[k].web { return 0 }
+    std.num.clamp(s.config.settings.urlseed_max_request_bytes / BLOCK.to_i64(), 1, want.to_i64()).to_u32()
+}
+
+/// Adds a web server that has the torrent's files. `auth` is the value of an `Authorization` header, and
+/// `headers` go along with every request. Does nothing when the torrent has it already.
+pub fn Session.add_web_seed(mut s: Session, id: TorrentId, url: str, auth: str = "", headers: Vec<btorrent.http.Header> = []) needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    if s.torrents[i].seeds.add(url, auth, headers) { s.torrents[i].unsaved.metadata = true }
+    s.run_seeds(i, std.sys.Clock.now())
+}
+
+/// Forgets a web seed and closes its connection.
+pub fn Session.remove_web_seed(mut s: Session, id: TorrentId, url: str) needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    let steps: Vec<btorrent.http.SeedStep> = []
+    if s.torrents[i].seeds.remove(url, mut steps) { s.torrents[i].unsaved.metadata = true }
+    s.carry_out(i, move steps, std.sys.Clock.now())
+}
+
+/// The torrent's web seeds, without those that were banned, and with those that others redirected to.
+pub fn Session.web_seeds(s: Session, id: TorrentId) -> Vec<str> fails { Error } { s.torrents[s.index(id)?].seeds.urls() }

@@ -1,0 +1,141 @@
+/// Whole sessions that know no peer, only web servers.
+namespace btorrent
+
+/// What a download from web servers came to.
+priv struct Fetched {
+    finished: bool = false
+    /// Files that are not as they should be.
+    wrong: Vec<u64> = []
+    said: Vec<Alert> = []
+    /// Web seeds the session would still use.
+    seeds: Vec<str> = []
+    downloaded: u64 = 0
+    /// With the headers of the answers.
+    carried: u64 = 0
+    failed: u64 = 0
+    /// Connections that are open a while after the end.
+    open: u32 = 0
+}
+
+/// Downloads the sample from one web server for each of `manners`. `HOST` stands in `address` for a
+/// server and its port.
+priv fn from_web(format: TorrentFormat, address: str, manners: [btorrent.lane.Manner], settings: Settings) -> Fetched needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-web")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let .Some(m) = p.metainfo else { fail Error.of(.NoMetadata) }
+    let layout = m.layout.clone()
+    let files: Vec<Vec<u8>> = []
+    for f in layout.files { files.push(if f.pad { [] } else { std.sys.Fs.read(from.join(f.path))? }) }
+    p.have_pieces = .None
+    p.save_path = to.path().clone()
+    let doors = Vec.new_linear<std.os.Fd>()
+    defer doors.drain_with({ move d => std.sys.Net.close_quiet(move d) })
+    for _ in manners {
+        let d = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try { std.sys.Net.local_port(d)? } catch { _ => 0 }
+        let _ = try std.sys.Net.set_nonblocking(d, true)
+        doors.push_linear(move d)
+        p.web_seeds.push(address.replace("PORT", "$port"))
+    }
+    let out = Fetched {}
+    let set = settings.clone()
+    set.alert_mask = -1
+    set.listen_interfaces = "127.0.0.1:0"
+    // Nobody waits for a web server that said no once.
+    set.urlseed_wait_retry = 1
+    let (s, lanes) = start(Config { settings: set, lanes: 2 })?
+    defer lanes.close()
+    let over: Atomic<bool> = Atomic.new(false)
+    scope {
+        let servers = Vec.new_linear<std.tasks.Task<u32, std.tasks.NoError>>()
+        for i in 0..manners.len() { servers.push_linear(fork { btorrent.lane.keep_shelf(doors.view_linear()[i], layout, files, manners[i], over) }) }
+        defer servers.drain_with({ move t => { let _ = std.tasks.Task.join_ok(move t) } })
+        defer over.store(true, .Release)
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p.clone())?.torrent
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while !out.finished && std.sys.Clock.now() < end {
+            for a in s.wait_alerts(10_000_000)? {
+                if a.alert is .TorrentFinished { .. } { out.finished = true }
+                out.said.push(a.alert.clone())
+            }
+        }
+        let quiet = std.sys.Clock.now() + 700_000_000
+        while std.sys.Clock.now() < quiet { for a in s.wait_alerts(20_000_000)? { out.said.push(a.alert.clone()) } }
+        out.seeds = s.web_seeds(t)?
+        out.downloaded = s.status(t)?.total_payload_download
+        out.carried = s.status(t)?.total_download
+        out.failed = s.status(t)?.total_failed_bytes
+        out.open = s.status(t)?.connections
+    }
+    for i in 0..layout.files.len() {
+        if layout.files[i].pad { continue }
+        let got = try { std.sys.Fs.read(to.join(layout.files[i].path))? } catch { _ => [] }
+        if got != files[i] { out.wrong.push(i) }
+    }
+    out
+}
+
+priv const HERE: str = "http://127.0.0.1:PORT/pub/"
+
+test "a torrent of any format comes from a web server alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .V2, .Hybrid] {
+            let got = from_web(format, "http://localhost:PORT/pub/", [btorrent.lane.Manner {}], Settings {})?
+            assert got.finished && got.wrong == []
+            assert got.failed == 0 && got.open == 0 && got.seeds.len() == 1
+            assert got.said.any({ a => a is .PeerConnect { .. } }) && !got.said.any({ a => a is .UrlSeed { .. } })
+        }
+    }
+}
+
+test "a web server that closes after every answer is asked again at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let got = from_web(.V1, HERE, [btorrent.lane.Manner { curt: true }], Settings { urlseed_max_request_bytes: 262144 })?
+        assert got.finished && got.wrong == [] && got.failed == 0
+    }
+}
+
+test "a file that one web server lacks comes from another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let got = from_web(.V1, HERE, [btorrent.lane.Manner { lacks: .Some(0) }, btorrent.lane.Manner { lacks: .Some(2) }], Settings {})?
+        assert got.finished && got.wrong == []
+        assert got.said.any({ a => a is .UrlSeed { message, .. } && message == "404 Not Found" })
+        assert got.seeds.len() == 2
+    }
+}
+
+test "a file that comes wrong from one web server comes from another, and the first keeps its other files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let got = from_web(.V1, HERE, [btorrent.lane.Manner { spoil: .Some(0) }, btorrent.lane.Manner {}], Settings {})?
+        assert got.finished && got.wrong == []
+        assert got.seeds.len() == 2
+    }
+}
+
+test "what comes from web servers is left out of the totals when the settings say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let counted = from_web(.V1, HERE, [btorrent.lane.Manner {}], Settings {})?
+        let hidden = from_web(.V1, HERE, [btorrent.lane.Manner {}], Settings { report_web_seed_downloads: false })?
+        assert counted.finished && counted.downloaded == 4_520_001 && counted.carried > 4_520_001
+        assert hidden.finished && hidden.downloaded == 0 && hidden.carried == 0
+    }
+}
+
+test "peers never hear of a web server" {
+    let links = btorrent.session.Links.new(1)
+    let dial = btorrent.http.Dial { host: "3.3.3.3", port: 80, address: .Some(std.sys.SocketAddr.parse("3.3.3.3:80")?.ip()), tls: false, tunnel: false, name_host: false }
+    links.connect_seed(TorrentId { number: 1 }, btorrent.http.SeedId { number: 1 }, dial, btorrent.http.SeedSource { url: "http://3.3.3.3/" })
+    links.list[0].id = .Some(PeerId { bytes: [0; 20] })
+    assert passed_on(links.list[0]) is .None
+    // Also not once it was given up and is still closing.
+    links.list[0].seed = .None
+    assert passed_on(links.list[0]) is .None
+    links.list[0].web = false
+    assert passed_on(links.list[0]) is .Some(_)
+}
