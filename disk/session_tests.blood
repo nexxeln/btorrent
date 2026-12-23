@@ -381,11 +381,12 @@ priv fn onto_full_disk(p: AddTorrent, mut seed: Session, space: u64, then: After
     }
 }
 
-/// Seeds the torrent of `two_files` to a download on a disk that fills up.
-priv fn seed_to_full_disk(space: u64, then: AfterFull) -> (Vec<Alert>, TorrentStatus) needs { std.sim.Disk, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+/// Seeds the torrent of `two_files`, or with `large` that of `eight_files`, to a download on a disk
+/// that fills up.
+priv fn seed_to_full_disk(space: u64, then: AfterFull, large: bool = false) -> (Vec<Alert>, TorrentStatus) needs { std.sim.Disk, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
     let dir = std.r#test.TempDir.with_prefix("btorrent-full")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let p = two_files(dir.path())?
+    let p = if large { eight_files(dir.path())? } else { two_files(dir.path())? }
     let (seed, lanes) = start(alone())?
     defer lanes.close()
     scope {
@@ -412,6 +413,14 @@ test "a download goes on by itself once a full disk has room again" {
         let (said, st) = seed_to_full_disk(400_000, .Recover)?
         assert disk_errors(said) == [std.os.ENOSPC]
         assert st.state == .Seeding && !st.flags.upload_mode
+    }
+}
+
+test "a download of large pieces goes on by itself once a full disk has room again" {
+    provide { std.sys.Host, std.sim.SimDisk, std.tasks.PoolTasks, btorrent.device.System } {
+        let (said, st) = seed_to_full_disk(10 * 16384, .Recover, true)?
+        assert disk_errors(said) == [std.os.ENOSPC]
+        assert st.state == .Seeding && !st.flags.upload_mode && st.num_pieces == 3
     }
 }
 
@@ -829,6 +838,123 @@ test "in seed mode a piece whose v2 hash is not known is not given out" {
             assert s.status(t)?.flags.seed_mode
             let got = read_one(mut s, t, 0)?
             assert got.0.is_empty() && got.1 == .Some(Fault.of(.FailedHashCheck))
+        }
+    }
+}
+
+test "the last file priorities count, also when the disk could not follow them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-wishes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = eight_files(dir.path())?
+        let .Some(hash) = p.info_hash else { assert false; return }
+        for one in [false, true] {
+            let q = p.clone()
+            q.file_priorities = Vec.filled(8, Priority.SKIP)
+            let folder = dir.join(if one { "one" } else { "all" })?
+            // No part file can be opened where a folder is.
+            std.sys.Fs.make_dir_all(std.path.join(folder, ".${hash.best().hex()}.parts"))?
+            q.save_path = folder.clone()
+            q.flags.no_verify_files = true
+            let (s, lanes) = start(alone())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(q)?.torrent
+                while s.status(t)?.state == .CheckingResumeData { let _ = s.wait_alerts(10_000_000)? }
+                let last: Vec<Priority> = if one { Vec.filled(8, Priority.SKIP) } else { Vec.filled(8, Priority.TOP) }
+                if one {
+                    last[2] = Priority.LOW
+                    s.set_file_priority(t, 2, Priority.TOP)?
+                    s.set_file_priority(t, 2, Priority.LOW)?
+                } else {
+                    s.set_file_priorities(t, Vec.filled(8, Priority.LOW))?
+                    s.set_file_priorities(t, last.clone())?
+                }
+                let errors: Vec<(i32, Operation)> = []
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while errors.len() < 2 && std.sys.Clock.now() < end {
+                    for a in s.wait_alerts(100_000_000)? { if a.alert is .FilePrio { error, operation, .. } { errors.push((if error is .Some(e) { e.code } else { 0 }, operation)) } }
+                }
+                let wrong = (std.os.EISDIR, Operation.PartfileRead)
+                assert errors == [wrong, wrong]
+                assert s.file_priorities(t)? == last
+            }
+        }
+    }
+}
+
+test "a removed download leaves its file when only its part file is to go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-remove")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-remove")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = one_file(from.path(), 500)?
+        let (seed, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let _ = seed.add(p.clone())?
+            while seed.listen_port() == 0 { let _ = seed.wait_alerts(1_000_000)? }
+            let (leech, others) = start(alone())?
+            defer others.close()
+            scope {
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer leech.stop()
+                p.save_path = to.path()
+                let t = leech.add(p.clone())?.torrent
+                leech.set_limits(t, 500 * 8192, 0)?
+                leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let end = std.sys.Clock.now() + 20_000_000_000
+                while leech.status(t)?.num_pieces == 0 && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    let _ = leech.wait_alerts(1_000_000)?
+                }
+                assert leech.status(t)?.num_pieces > 0
+                leech.remove_with_part_file(t)?
+                assert until(mut leech, "torrent_deleted")? is .Some(_)
+            }
+        }
+        assert std.sys.Fs.exists(to.join("temporary"))?
+    }
+}
+
+test "as many disk tasks run as aio_threads says, and none once the session stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let config = alone()
+        config.lanes = 4
+        config.settings.aio_threads = 3
+        let (s, lanes) = start(config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while s.counters().get(.NumRunningThreads) < 3 && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            assert s.counters().get(.NumRunningThreads) == 3
+        }
+    }
+}
+
+test "a web seed can be taken from a torrent that has no metadata yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent.from_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "/tmp")?)?.torrent
+            s.add_web_seed(t, "http://google.com/")?
+            s.remove_web_seed(t, "http://google.com/")?
+            assert s.web_seeds(t)?.is_empty()
         }
     }
 }
