@@ -428,27 +428,12 @@ class torrent_handle:
     def file_progress(self, flags=0):
         whole = _flags(flags) & 1
         try:
-            s = self._status()
+            return self._ask("file_progress", whole)
         except RuntimeError:
             return []
-        if not s.has_metadata:
-            return []
-        if not whole:
-            return [f.verified for f in s.files]
-        files = self._layout()
-        out = []
-        for i, f in enumerate(files._files):
-            n = 0
-            if f.size:
-                for p in range(f.offset // files._piece_length, (f.offset + f.size - 1) // files._piece_length + 1):
-                    if p < len(s.pieces) and s.pieces[p]:
-                        start = p * files._piece_length
-                        n += min(start + files._piece_length, f.offset + f.size) - max(start, f.offset)
-            out.append(n)
-        return out
 
     def post_file_progress(self, flags=0):
-        self._ask("post_file_progress", self.file_progress(flags))
+        self._ask("post_file_progress", _flags(flags) & 1)
 
     def _layout(self):
         return _values.layout_from(reader("FileLayout")(self._ask("layout")))
