@@ -1,0 +1,132 @@
+/// A reader who jumps in a film that comes from a web server. What torrential found with btorrent and libtorrent 2.1.2.
+namespace btorrent
+
+/// What a web server saw.
+priv struct Served {
+    /// Bytes it was asked for and has not sent, at the most.
+    most: Atomic<u64>
+    /// Bytes of blocks it sent more than once.
+    twice: Atomic<u64>
+    over: Atomic<bool>
+}
+
+/// Reads requests as soon as they come, so that `most` counts all that are on their way.
+priv fn hear_requests(fd: std.os.Fd, queue: std.sync.Channel<(u64, u64)>, open: Atomic<u64>, seen: Served) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(got)
+        if !text.ends_with("\r\n\r\n") { continue }
+        got.clear()
+        for head in text.split("\r\n\r\n") {
+            let ends = header_line(head, "Range").replace("bytes=", "").split("-")
+            if ends.len() < 2 { continue }
+            let from = std.num.parse_u64(ends[0]) ?? 0
+            let to = std.num.parse_u64(ends[1]) ?? 0
+            let now = open.fetch_add(to + 1 - from, .AcqRel) + to + 1 - from
+            if now > seen.most.load(.Acquire) { seen.most.store(now, .Release) }
+            let _ = queue.send((from, to + 1))
+        }
+    }
+    queue.close()
+}
+
+/// Sends what was asked for in order, 3 MB each second.
+priv fn send_answers(fd: std.os.Fd, body: [u8], queue: std.sync.Channel<(u64, u64)>, open: Atomic<u64>, seen: Served, mut sent: Vec<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let due = std.sys.Clock.now()
+    loop {
+        let (from, stop) = match (try queue.recv()) { .Ok(x) => x, .Err(_) => return }
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${stop - from}\r\nContent-Range: bytes $from-${stop - 1}/${body.len()}\r\n\r\n")
+        let at = from
+        while at < stop {
+            let end = std.num.min(at + BLOCK.to_u64(), stop)
+            out.push_bytes(body[at..end])
+            if (try std.sys.Net.send(fd, out)) is .Err(_) { return }
+            out.clear()
+            let block = at / BLOCK.to_u64()
+            if sent[block] { let _ = seen.twice.fetch_add(end - at, .AcqRel) }
+            sent[block] = true
+            let _ = open.fetch_sub(end - at, .AcqRel)
+            due = std.num.max(due, std.sys.Clock.now().saturating_sub(20_000_000)) + (end - at) * 1_000_000_000 / 3_000_000
+            let now = std.sys.Clock.now()
+            if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+            at = end
+        }
+    }
+}
+
+priv fn steady(door: std.os.Fd, path: str, seen: Served) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let body = try { std.sys.Fs.read(path)? } catch { _ => return }
+    let sent: Vec<bool> = Vec.filled(body.len() / BLOCK.to_u64() + 1, false)
+    while !seen.over.load(.Acquire) {
+        let taken = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
+        if taken < 0 {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        let fd = std.os.from_raw(taken)
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let queue = std.sync.Channel.unbounded<(u64, u64)>()
+        defer std.sync.Channel.release(move queue)
+        let open: Atomic<u64> = Atomic.new(0)
+        scope {
+            let reader = fork { hear_requests(fd, queue, open, seen) }
+            send_answers(fd, body, queue, open, seen, mut sent)
+            reader.join_ok()
+        }
+    }
+}
+
+/// Asks for a range until it is there, as a player does, and answers how many milliseconds that took.
+priv fn read_on(mut s: Session, id: TorrentId, from: u64, length: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let began = std.sys.Clock.now()
+    while s.want_range(id, 0, from, length)? < length && std.sys.Clock.now() < began + 20_000_000_000 { let _ = s.wait_alerts(10_000_000)? }
+    (std.sys.Clock.now() - began) / 1_000_000
+}
+
+priv const MIB_OF_FILM: u64 = 1_048_576
+
+/// It downloads for two seconds from a server that sends 3 MB each second, reads the last 11 MiB of the film a MiB at a
+/// time, and jumps back.
+test "a reader who jumps twice waits no longer for a web server than with libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-jump")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-jump")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = torrent_of(from.path(), [("film", 56 * MIB_OF_FILM)], CreateOptions { format: .V1, piece_length: 262144 })?
+        p.have_pieces = .None
+        p.save_path = to.path().clone()
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let _ = try std.sys.Net.set_nonblocking(door, true)
+        p.web_seeds.push("http://127.0.0.1:${std.sys.Net.local_port(door)?}/film")
+        let path = std.path.join(from.path(), "film")
+        let seen = Served { most: Atomic.new(0), twice: Atomic.new(0), over: Atomic.new(false) }
+        let waited: u64 = 0
+        let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, urlseed_max_request_bytes: 1048576 }, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let server = fork { steady(door, path, seen) }
+            defer server.join_ok()
+            defer seen.over.store(true, .Release)
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(move p)?.torrent
+            let start = std.sys.Clock.now()
+            while std.sys.Clock.now() < start + 2_000_000_000 { let _ = s.wait_alerts(10_000_000)? }
+            for n in 45..56 { let _ = read_on(mut s, id, n * MIB_OF_FILM, MIB_OF_FILM)? }
+            waited = read_on(mut s, id, 20 * MIB_OF_FILM, MIB_OF_FILM)?
+            for n in 21..24 { let _ = read_on(mut s, id, n * MIB_OF_FILM, MIB_OF_FILM)? }
+        }
+        let (most, twice) = (seen.most.load(.Acquire), seen.twice.load(.Acquire))
+        if twice > 0 || most > 10_000_000 || waited > 2500 { std.sys.Stdio.eprintln("waited $waited ms, at most $most bytes asked for at once, $twice bytes sent twice") }
+        assert twice == 0
+        assert most <= 10_000_000
+        assert waited <= 2500
+    }
+}
