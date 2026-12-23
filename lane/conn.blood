@@ -1,0 +1,392 @@
+/// One peer connection: what was asked for, what is arriving, and what waits to be sent.
+namespace btorrent.lane
+
+@derive(Copy, Eq)
+priv enum Phase { Connecting, Shaking, Waiting, Open }
+
+@derive(Copy, Eq)
+priv struct Ask { piece: u32, block: u32 }
+
+/// The block whose bytes are arriving.
+@derive(Copy)
+priv struct Arriving {
+    piece: u32
+    block: u32
+    /// The piece's hash, when this block is the next one to hash.
+    sha: Option<std.crypto.Sha1>
+}
+
+pub struct Conn {
+    peer: Peer
+    /// -1 once closed.
+    fd: i32
+    /// Counts the connections this slot has held, so a late readiness event is not taken for a new one.
+    turn: u32
+    phase: Phase
+    outgoing: bool
+    address: std.sys.SocketAddr
+    torrent: Option<btorrent.TorrentId>
+    /// Bytes from before the handshake was whole.
+    early: std.bytes.Bytes
+    reader: btorrent.wire.Reader
+    features: btorrent.wire.Features
+    out: std.bytes.Bytes
+    sent: u64
+    /// The socket was full, so the poller tells when it takes more.
+    blocked: bool
+    /// The peer does not send to us.
+    choked: bool
+    /// We do not send to the peer.
+    choking: bool
+    /// Leased and not asked for yet.
+    wants: std.VecDeque<Lease>
+    asked: std.VecDeque<Ask>
+    arriving: Option<Arriving>
+    /// How many blocks to keep asked for.
+    depth: u32
+    /// The session was told that more leases are needed.
+    hungry: bool
+    /// Blocks the peer asked for.
+    serve: std.VecDeque<btorrent.Request>
+    /// Blocks kept since the last event that says so.
+    kept: Vec<Lease>
+    haves: Vec<u32>
+    /// What the peer said it has before the metadata was here.
+    claimed: Option<Claimed>
+    moved: Moved
+    /// Bytes per second.
+    rate: u64
+    /// In the lane's list of connections that moved bytes.
+    busy: bool
+}
+
+priv enum Claimed { All, Bits(Vec<u8>) }
+
+@derive(Copy, Eq)
+priv struct Moved { down: u64 = 0, up: u64 = 0, payload_down: u64 = 0, payload_up: u64 = 0 }
+
+/// libtorrent's `max_out_request_queue`.
+priv const MAX_ASKED: u32 = 500
+/// libtorrent's `max_allowed_in_request_queue`.
+priv const MAX_SERVE: u64 = 2000
+/// Bytes to have ready for a peer's socket at most.
+priv const OUT_ROOM: u64 = 262144
+
+pub fn Conn.new(peer: Peer, turn: u32, address: std.sys.SocketAddr, outgoing: bool) -> Conn {
+    Conn {
+        peer, fd: -1, turn, phase: if outgoing { .Connecting } else { .Shaking }, outgoing, address, torrent: .None
+        early: std.bytes.Bytes.new()
+        reader: btorrent.wire.Reader.new(btorrent.wire.Rules {})
+        features: btorrent.wire.Features { bits: 0 }
+        out: std.bytes.Bytes.new(), sent: 0, blocked: false, choked: true, choking: true
+        wants: std.VecDeque.new(), asked: std.VecDeque.new(), arriving: .None, depth: 4, hungry: false
+        serve: std.VecDeque.new(), kept: [], haves: [], claimed: .None, moved: Moved {}, rate: 0, busy: false
+    }
+}
+
+/// Notes that a block arrived and is kept.
+priv fn Conn.keep(mut c: Conn, piece: u32, block: u32) {
+    let n = c.kept.len()
+    if n > 0 && c.kept[n - 1].piece == piece && c.kept[n - 1].first + c.kept[n - 1].count == block {
+        c.kept[n - 1].count += 1
+    } else {
+        c.kept.push(Lease { piece, first: block, count: 1 })
+    }
+}
+
+/// Says which blocks arrived. It comes before every event that depends on it.
+pub fn Conn.report(mut c: Conn, mut events: Vec<Event>) {
+    for lease in c.kept { events.push(.Arrived { peer: c.peer, lease }) }
+    c.kept.clear()
+}
+
+/// Gives back every block that is not on its way: those not asked for, and with `asked` the others too.
+priv fn Conn.give_back(mut c: Conn, asked: bool, mut events: Vec<Event>) {
+    c.report(mut events)
+    while c.wants.pop_front() is .Some(lease) { events.push(.Returned { peer: c.peer, lease }) }
+    if asked {
+        while c.asked.pop_front() is .Some(a) { events.push(.Returned { peer: c.peer, lease: Lease { piece: a.piece, first: a.block, count: 1 } }) }
+    }
+}
+
+/// Removes a request from the queue. Blocks nearly always arrive in the order they were asked for.
+priv fn Conn.answered(mut c: Conn, piece: u32, block: u32) -> bool {
+    let want = Ask { piece, block }
+    if c.asked.front() is .Some(a) && a == want {
+        let _ = c.asked.pop_front()
+        return true
+    }
+    let found = false
+    for _ in 0..c.asked.len() {
+        if c.asked.pop_front() is .Some(a) {
+            if !found && a == want { found = true } else { c.asked.push_back(a) }
+        }
+    }
+    found
+}
+
+priv fn Conn.leased(c: Conn) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.wants.len() { if c.wants.get(i) is .Some(l) { n += l.count.to_u64() } }
+    n
+}
+
+/// Asks for more blocks once a quarter of the queue is empty, so requests leave in batches.
+pub fn Conn.refill(mut c: Conn, layout: btorrent.FileLayout, mut events: Vec<Event>) {
+    if c.phase != .Open || c.choked { return }
+    if c.asked.len() * 4 > c.depth.to_u64() * 3 { return }
+    let room = c.depth.to_u64() - c.asked.len()
+    while room > 0 {
+        let lease = match c.wants.pop_front() { .Some(l) => l, .None => break }
+        let n = if lease.count < room { lease.count } else { room.to_u32() }
+        let size = layout.piece_size(lease.piece)
+        for block in lease.first..lease.first + n {
+            let start = block * btorrent.BLOCK
+            if start >= size { continue }
+            let length = if size - start < btorrent.BLOCK { size - start } else { btorrent.BLOCK }
+            btorrent.wire.write_request(mut c.out, btorrent.Request { piece: lease.piece, start, length })
+            c.asked.push_back(Ask { piece: lease.piece, block })
+        }
+        room -= n.to_u64()
+        if n < lease.count { c.wants.push_front(Lease { piece: lease.piece, first: lease.first + n, count: lease.count - n }) }
+    }
+    let left = c.leased()
+    if !c.hungry && left < c.depth {
+        c.hungry = true
+        c.report(mut events)
+        events.push(.Hungry { peer: c.peer, queued: (left + c.asked.len()).to_u32(), rate: c.rate, round_trip: 0 })
+    }
+}
+
+/// Bytes read back at a time when a block was written before its turn to be hashed.
+priv const READ_BACK: u32 = 262144
+
+pub struct Failure { fault: btorrent.Fault, operation: btorrent.Operation }
+
+priv fn protocol(code: btorrent.Code) -> Failure { Failure { fault: btorrent.Fault.of(code), operation: .Bittorrent } }
+
+/// Takes a peer's bytes apart and acts on every message in them. Fails when the connection has to close.
+pub fn Conn.take(mut c: Conn, input: [u8], home: Home, uploads: btorrent.Bitfield, mut scratch: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Fs } fails { Failure } {
+    let at: u64 = 0
+    loop {
+        let next = try { c.reader.next(input, mut at)? } catch { f => fail Failure { fault: f, operation: .Bittorrent } }
+        let m = match next { .Some(m) => m, .None => break }
+        match m {
+            .Payload { piece, start, from, to, done } => {
+                c.moved.payload_down += (to - from).to_u64()
+                if c.arriving is .None { continue }
+                let .Some(content) = home.files() else { continue }
+                let failed = try {
+                    c.arrive(content, start, input[from..to], done, mut scratch, mut events)?
+                    false
+                } catch {
+                    fault => {
+                        c.drop_arriving(content)
+                        c.report(mut events)
+                        events.push(.DiskError { torrent: home.torrent, file: 0, operation: .FileWrite, fault })
+                        true
+                    },
+                }
+                if failed { fail protocol(.TorrentPaused) }
+            },
+            .Piece(r) => c.begin(r, home),
+            .Choke => {
+                c.choked = true
+                c.give_back(!c.features.fast(), mut events)
+                events.push(.Choked { peer: c.peer, on: true })
+            },
+            .Unchoke => {
+                c.choked = false
+                c.hungry = false
+                events.push(.Choked { peer: c.peer, on: false })
+            },
+            .Interested => events.push(.PeerInterested { peer: c.peer, on: true }),
+            .NotInterested => events.push(.PeerInterested { peer: c.peer, on: false }),
+            .Have(piece) => {
+                if home.files() is .Some(content) && piece >= content.layout.pieces() { fail protocol(.InvalidHave) }
+                if c.haves.len() >= MAX_HAVES { fail protocol(.InvalidHave) }
+                c.haves.push(piece)
+            },
+            .Bitfield => c.said(.Bits(c.reader.body(input).to_vec()), home, mut events)?,
+            .HaveAll => c.said(.All, home, mut events)?,
+            .HaveNone => c.said(.Bits([]), home, mut events)?,
+            .Request(r) => c.asks(r, home, uploads)?,
+            .Cancel(r) => {
+                let found = false
+                for _ in 0..c.serve.len() {
+                    if c.serve.pop_front() is .Some(q) {
+                        if !found && q == r { found = true } else { c.serve.push_back(q) }
+                    }
+                }
+                if found && c.features.fast() { btorrent.wire.write_reject(mut c.out, r) }
+            },
+            .Reject(r) => {
+                if r.start % btorrent.BLOCK == 0 && c.answered(r.piece, r.start / btorrent.BLOCK) {
+                    c.report(mut events)
+                    events.push(.Returned { peer: c.peer, lease: Lease { piece: r.piece, first: r.start / btorrent.BLOCK, count: 1 } })
+                }
+            },
+            _ => {},
+        }
+    }
+    if c.haves.len() > 0 && home.files() is .Some(_) { events.push(.PeerHas { peer: c.peer, pieces: std.mem.take(mut c.haves) }) }
+}
+
+/// More pieces than any torrent may have, so a peer cannot fill memory with `have` messages before
+/// the metadata is here.
+priv const MAX_HAVES: u64 = 2097152
+
+/// Notes what the peer has, which goes to the session as soon as the piece count is known.
+priv fn Conn.said(mut c: Conn, move what: Claimed, home: Home, mut events: Vec<Event>) fails { Failure } {
+    let .Some(content) = home.files() else {
+        c.claimed = .Some(move what)
+        return
+    }
+    let n = content.layout.pieces().to_u64()
+    let pieces = match what {
+        .All => btorrent.Bitfield.full(n),
+        .Bits(b) => if b.len() == 0 { btorrent.Bitfield.new(n) } else {
+            match btorrent.Bitfield.read(b, n) { .Some(p) => p, .None => fail protocol(.InvalidBitfieldSize) }
+        },
+    }
+    events.push(.Pieces { peer: c.peer, pieces: move pieces })
+}
+
+/// Queues a block the peer asked for, or refuses it.
+priv fn Conn.asks(mut c: Conn, r: btorrent.Request, home: Home, uploads: btorrent.Bitfield) fails { Failure } {
+    let size = home.piece_size(r.piece)
+    let ok = !c.choking && uploads.has(r.piece.to_u64()) && r.length > 0 && r.length <= btorrent.BLOCK && r.start < size && r.length <= size - r.start && c.serve.len() < MAX_SERVE
+    if ok { c.serve.push_back(r) } else if c.features.fast() { btorrent.wire.write_reject(mut c.out, r) }
+}
+
+/// A block starts. Its bytes are only kept if we asked for it and no other peer is sending it.
+priv fn Conn.begin(mut c: Conn, r: btorrent.Request, home: Home) {
+    c.arriving = .None
+    let .Some(content) = home.files() else { return }
+    if r.start % btorrent.BLOCK != 0 { return }
+    let block = r.start / btorrent.BLOCK
+    let size = content.layout.piece_size(r.piece)
+    if r.start >= size { return }
+    let whole = if size - r.start < btorrent.BLOCK { size - r.start } else { btorrent.BLOCK }
+    if r.length != whole || !c.answered(r.piece, block) { return }
+    if c.depth < MAX_ASKED { c.depth += 1 }
+    let blocks = content.layout.blocks(r.piece)
+    let claim = content.pieces.with({ mut p => p.claim(r.piece, block, blocks, c.peer) })
+    if claim is .Ours(sha) { c.arriving = .Some(Arriving { piece: r.piece, block, sha }) }
+}
+
+/// Hashes and writes some bytes of the arriving block, and finishes the piece if they are its last.
+priv fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done: bool, mut scratch: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Fs } fails { btorrent.Fault } {
+    let .Some(a) = c.arriving else { return }
+    if a.sha is .Some(s) {
+        let sha = s
+        sha.update(bytes)
+        a.sha = .Some(sha)
+        c.arriving = .Some(a)
+    }
+    content.store.write(a.piece, start, bytes)?
+    if !done { return }
+    c.arriving = .None
+    c.keep(a.piece, a.block)
+    let step = content.pieces.with({ mut p => p.wrote(a.piece, a.block, a.sha, .None) })
+    loop {
+        match step {
+            .Nothing => return,
+            .Read { first, count, sha } => {
+                let s = sha
+                let from = first * btorrent.BLOCK
+                let size = content.layout.piece_size(a.piece)
+                let end = if (first + count) * btorrent.BLOCK < size { (first + count) * btorrent.BLOCK } else { size }
+                while from < end {
+                    let n = if end - from < READ_BACK { end - from } else { READ_BACK }
+                    scratch.clear()
+                    content.store.read_back(a.piece, from, n, mut scratch)?
+                    s.update(scratch)
+                    from += n
+                }
+                step = content.pieces.with({ mut p => p.hashed(a.piece, first + count, s) })
+            },
+            .Check { sha, .. } => {
+                let at = a.piece.to_u64() * 20
+                let passed = sha is .Some(h) && std.slice.eq(h.bytes, content.hashes.view_of()[at..at + 20])
+                let from = content.pieces.with({ mut p => p.finish(a.piece, passed) })
+                c.report(mut events)
+                let torrent = c.torrent ?? btorrent.TorrentId { number: 0 }
+                if passed { events.push(.Passed { torrent, piece: a.piece, from: move from }) } else { events.push(.Failed { torrent, piece: a.piece, from: move from }) }
+                return
+            },
+        }
+    }
+}
+
+/// Lets go of a block whose last bytes will not come from this peer.
+priv fn Conn.drop_arriving(mut c: Conn, content: Content) {
+    if c.arriving is .Some(a) {
+        content.pieces.with({ mut p => p.release(a.piece, a.block, a.sha is .Some(_)) })
+        c.arriving = .None
+    }
+}
+
+/// Puts blocks the peer asked for into its buffer while there is room.
+pub fn Conn.upload(mut c: Conn, content: Content) needs { std.sys.Fs } fails { btorrent.Fault } {
+    while !c.choking && c.out.len() - c.sent < OUT_ROOM {
+        let r = match c.serve.pop_front() { .Some(r) => r, .None => break }
+        btorrent.wire.write_piece(mut c.out, r)
+        content.store.read_back(r.piece, r.start, r.length, mut c.out)?
+        c.moved.payload_up += r.length.to_u64()
+    }
+}
+
+/// Starts the peer protocol after the handshake, with what we have.
+pub fn Conn.open(mut c: Conn, features: btorrent.wire.Features, pieces: Option<u32>, done: btorrent.Bitfield) {
+    c.phase = .Open
+    c.features = features
+    c.reader.rules = btorrent.wire.Rules { fast: features.fast(), pieces, ..c.reader.rules }
+    if pieces is .None || done.count() == 0 {
+        if features.fast() { btorrent.wire.write_have_none(mut c.out) }
+    } else if features.fast() && done.is_full() {
+        btorrent.wire.write_have_all(mut c.out)
+    } else {
+        btorrent.wire.write_bitfield(mut c.out, done)
+    }
+}
+
+/// Stops or starts sending to the peer. A choke refuses what it still waits for.
+pub fn Conn.choke(mut c: Conn, on: bool) {
+    c.choking = on
+    if !on {
+        btorrent.wire.write_unchoke(mut c.out)
+        return
+    }
+    btorrent.wire.write_choke(mut c.out)
+    while c.serve.pop_front() is .Some(r) { if c.features.fast() { btorrent.wire.write_reject(mut c.out, r) } }
+}
+
+/// Takes back blocks we no longer want from this peer.
+pub fn Conn.cancel(mut c: Conn, lease: Lease, layout: btorrent.FileLayout, mut events: Vec<Event>) {
+    for _ in 0..c.wants.len() {
+        let w = match c.wants.pop_front() { .Some(w) => w, .None => break }
+        if w.piece != lease.piece {
+            c.wants.push_back(w)
+            continue
+        }
+        for block in w.first..w.first + w.count {
+            if block < lease.first || block >= lease.first + lease.count { c.wants.push_back(Lease { piece: w.piece, first: block, count: 1 }) }
+        }
+    }
+    let size = layout.piece_size(lease.piece)
+    for i in 0..c.asked.len() {
+        let a = match c.asked.get(i) { .Some(a) => a.clone(), .None => break }
+        if a.piece != lease.piece || a.block < lease.first || a.block >= lease.first + lease.count { continue }
+        let start = a.block * btorrent.BLOCK
+        let length = if size - start < btorrent.BLOCK { size - start } else { btorrent.BLOCK }
+        btorrent.wire.write_cancel(mut c.out, btorrent.Request { piece: a.piece, start, length })
+    }
+    c.report(mut events)
+}
+
+/// Lets go of the block that was arriving when the connection closed.
+pub fn Conn.abandon(mut c: Conn, home: Home) {
+    if home.files() is .Some(content) { c.drop_arriving(content) }
+    c.arriving = .None
+}
