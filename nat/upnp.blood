@@ -1,0 +1,507 @@
+/// UPnP: finds the routers on the network and asks them to forward ports to us.
+///
+/// It searches with SSDP, reads each router's description over HTTP, asks for its address, and then
+/// for one mapping after another. The owner of the sockets carries out the `MapStep`s and reports
+/// what comes back. HTTP connections go out from our own address, without a proxy.
+namespace btorrent.nat
+
+pub const SSDP_PORT: u16 = 1900
+pub const SSDP_GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([239, 255, 255, 250])
+/// Routers that open sockets for SSDP let it pass this many others.
+pub const SSDP_HOPS: u8 = 255
+
+priv const MAX_ROUTERS: u64 = 50
+priv const MAX_MAPPINGS: u64 = 50
+priv const MAX_DESCRIPTION: u64 = 2097152
+priv const SEARCH: str = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST:upnp:rootdevice\r\nMAN:\"ssdp:discover\"\r\nMX:3\r\n\r\n\r\n"
+
+/// What a router's HTTP connection is there for.
+@derive(Copy, Eq)
+priv enum Errand { Nothing, Description, Address, Add(u64), Delete(u64) }
+
+/// A mapping as one router has it.
+@derive(Copy)
+priv struct RouterMapping {
+    protocol: Protocol
+    local_port: u16
+    external_port: u16
+    next: Action
+    /// The router was asked for it, so it may hold it.
+    sent: bool = false
+    failures: u32 = 0
+    renew: Option<u64> = .None
+}
+
+priv struct Router {
+    /// Where its description is. This is what tells routers apart.
+    url: str
+    /// Where it takes requests, once its description is read.
+    control_url: str = ""
+    service: str = ""
+    address: Option<std.sys.IpAddr> = .None
+    mappings: Vec<RouterMapping>
+    client: Option<btorrent.http.Client> = .None
+    errand: Errand = .Nothing
+    /// It only takes mappings without an end.
+    permanent: bool = false
+    disabled: bool = false
+}
+
+pub struct Upnp {
+    priv local: std.sys.Ipv4Addr
+    priv netmask: std.sys.Ipv4Addr
+    /// Seconds a mapping should live, 0 for ever.
+    pub lease: u32
+    /// What the router shows as the mapping's name.
+    pub name: str
+    /// Leave out routers that are not on our network.
+    pub only_local: bool
+    pub log: bool
+    priv model: str = ""
+    priv mappings: Vec<Mapping> = []
+    priv routers: Vec<Router> = []
+    priv random: std.rand.Rng
+    priv searches: u64 = 0
+    priv search_at: Option<u64> = .None
+    /// When to look again at routers that were found.
+    priv look_at: Option<u64> = .None
+    priv closing: bool = false
+    priv closed: bool = false
+}
+
+/// Starts to search. `local` is our address and `netmask` its network's. `seed` is random.
+pub fn Upnp.start(local: std.sys.Ipv4Addr, netmask: std.sys.Ipv4Addr, lease: u32, name: str, only_local: bool, log: bool, seed: u64, now: u64, mut out: Vec<MapStep>) -> Upnp {
+    let u = Upnp { local, netmask, lease, name: name.clone(), only_local, log, random: std.rand.seeded(seed) }
+    u.search(now, mut out)
+    u
+}
+
+/// The model of the router that was read last.
+pub fn Upnp.router_model(u: Upnp) -> str { u.model.clone() }
+
+pub fn Upnp.mapping(u: Upnp, index: u32) -> Option<Mapping> {
+    if index.to_u64() >= u.mappings.len() || u.mappings[index].protocol is .None { return .None }
+    .Some(u.mappings[index])
+}
+
+priv fn Upnp.note(u: Upnp, line: str, mut out: Vec<MapStep>) { if u.log { out.push(.Log(line.clone())) } }
+
+priv fn Upnp.search(mut u: Upnp, now: u64, mut out: Vec<MapStep>) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(SEARCH)
+    u.note("broadcasting search for rootdevice", mut out)
+    out.push(.Search { to: .v4(SSDP_GROUP, SSDP_PORT), bytes: move bytes })
+    u.searches += 1
+    u.search_at = .Some(now + 2 * SECOND * u.searches)
+}
+
+/// Neither socket could send the search, for another reason than a full buffer.
+pub fn Upnp.search_failed(mut u: Upnp, fault: btorrent.Fault, mut out: Vec<MapStep>) {
+    if u.closed || u.closing { return }
+    u.note("multicast send failed: \"${fault.message}\". Aborting.", mut out)
+    u.give_up(fault, mut out)
+}
+
+/// Nothing can be mapped here.
+priv fn Upnp.give_up(mut u: Upnp, fault: btorrent.Fault, mut out: Vec<MapStep>) {
+    for i in 0..u.mappings.len() {
+        let protocol = u.mappings[i].protocol
+        if protocol is .None { continue }
+        u.mappings[i].protocol = .None
+        out.push(.Failed { mapping: i.to_u32(), protocol, fault: fault.clone() })
+    }
+    for i in 0..u.routers.len() { u.drop_connection(i, mut out) }
+    u.closed = true
+    out.push(.Closed)
+}
+
+priv fn Upnp.drop_connection(mut u: Upnp, r: u64, mut out: Vec<MapStep>) {
+    if u.routers[r].client.is_some() { out.push(.Http { router: r.to_u32(), step: .Close }) }
+    u.routers[r].client = .None
+    u.routers[r].errand = .Nothing
+}
+
+/// Asks every router for a port, those found later too. `None` when no router can be asked or there
+/// are too many mappings.
+pub fn Upnp.add(mut u: Upnp, protocol: Protocol, external_port: u16, local_port: u16, now: u64, mut out: Vec<MapStep>) -> Option<u32> {
+    // Port 0 would mean every port to a router.
+    if u.closed || u.closing || protocol is .None || external_port == 0 { return .None }
+    u.note("adding port map: [ protocol: ${protocol.text()} ext_port: $external_port local_port: $local_port ]", mut out)
+    let i = u.mappings.find_index { m => m.protocol is .None } ?? u.mappings.len()
+    if i == MAX_MAPPINGS {
+        u.note("too many mappings registered", mut out)
+        return .None
+    }
+    let m = Mapping { protocol, local_port, external_port }
+    if i == u.mappings.len() { u.mappings.push(m) } else { u.mappings[i] = m }
+    for r in 0..u.routers.len() {
+        let mine = RouterMapping { protocol, local_port, external_port, next: .Add }
+        if i == u.routers[r].mappings.len() { u.routers[r].mappings.push(mine) } else { u.routers[r].mappings[i] = mine }
+        u.pump(r, i, now, mut out)
+    }
+    .Some(i.to_u32())
+}
+
+pub fn Upnp.delete(mut u: Upnp, index: u32, now: u64, mut out: Vec<MapStep>) {
+    let i = index.to_u64()
+    if u.closed || u.closing || i >= u.mappings.len() || u.mappings[i].protocol is .None { return }
+    let m = u.mappings[i]
+    u.note("deleting port map: [ protocol: ${m.protocol.text()} ext_port: ${m.external_port} local_port: ${m.local_port} ]", mut out)
+    for r in 0..u.routers.len() { u.unmap(r, i, now, mut out) }
+    u.free(i)
+}
+
+/// Has a router drop a mapping, if it ever heard of it.
+priv fn Upnp.unmap(mut u: Upnp, r: u64, i: u64, now: u64, mut out: Vec<MapStep>) {
+    if u.routers[r].disabled || !u.routers[r].mappings[i].sent {
+        u.routers[r].mappings[i].protocol = .None
+        u.routers[r].mappings[i].next = .None
+        return
+    }
+    u.routers[r].mappings[i].next = .Delete
+    u.routers[r].mappings[i].renew = .None
+    u.pump(r, i, now, mut out)
+}
+
+/// Gives a mapping's number free once no router has it.
+priv fn Upnp.free(mut u: Upnp, i: u64) {
+    for r in u.routers { if !r.disabled && !(r.mappings[i].protocol is .None) { return } }
+    u.mappings[i].protocol = .None
+}
+
+/// Has the routers drop every mapping. `Closed` comes when they have, or don't answer.
+pub fn Upnp.close(mut u: Upnp, now: u64, mut out: Vec<MapStep>) {
+    if u.closed || u.closing { return }
+    u.closing = true
+    u.search_at = .None
+    u.look_at = .None
+    for r in 0..u.routers.len() {
+        if u.routers[r].errand is .Description | .Address { u.drop_connection(r, mut out) }
+        for i in 0..u.routers[r].mappings.len() { u.unmap(r, i, now, mut out) }
+    }
+    for i in 0..u.mappings.len() { u.mappings[i].protocol = .None }
+    u.finish(mut out)
+}
+
+priv fn Upnp.finish(mut u: Upnp, mut out: Vec<MapStep>) {
+    if !u.closing || u.closed || u.routers.any({ r => r.client.is_some() }) { return }
+    u.closed = true
+    out.push(.Closed)
+}
+
+pub fn Upnp.next_deadline(u: Upnp) -> Option<u64> {
+    if u.closed { return .None }
+    let at = std.num.min(u.search_at ?? std.u64.MAX, u.look_at ?? std.u64.MAX)
+    for r in u.routers {
+        if r.client is .Some(c) { at = std.num.min(at, c.next_deadline() ?? std.u64.MAX) }
+        if r.disabled { continue }
+        for m in r.mappings { if !(m.protocol is .None) { at = std.num.min(at, m.renew ?? std.u64.MAX) } }
+    }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+pub fn Upnp.tick(mut u: Upnp, now: u64, mut out: Vec<MapStep>) {
+    if u.closed { return }
+    if u.search_at is .Some(t) && now >= t {
+        u.search_at = .None
+        if u.searches < 12 && (u.routers.is_empty() || u.searches < 4) {
+            u.search(now, mut out)
+        } else if u.routers.is_empty() {
+            return u.give_up(btorrent.Fault.of(.NoRouter), mut out)
+        } else {
+            u.look(now, mut out)
+        }
+    }
+    if u.look_at is .Some(t) && now >= t {
+        u.look_at = .None
+        u.look(now, mut out)
+    }
+    for r in 0..u.routers.len() {
+        u.steer(r, now, mut out, { c, steps => c.tick(now, mut steps) })
+        if u.routers[r].disabled { continue }
+        for i in 0..u.routers[r].mappings.len() {
+            let m = u.routers[r].mappings[i]
+            if m.protocol is .None || m.renew.is_none() || now < (m.renew ?? 0) { continue }
+            u.routers[r].mappings[i].renew = .None
+            u.routers[r].mappings[i].next = .Add
+        }
+        u.pump(r, 0, now, mut out)
+    }
+}
+
+/// Reads the description of every router that has not been read.
+priv fn Upnp.look(mut u: Upnp, now: u64, mut out: Vec<MapStep>) {
+    for r in 0..u.routers.len() {
+        if u.routers[r].control_url.len() > 0 || u.routers[r].client.is_some() || u.routers[r].disabled { continue }
+        let url = u.routers[r].url.clone()
+        u.note("connecting to: $url", mut out)
+        u.fetch(r, .Description, btorrent.http.Request { url, timeout: 30 * SECOND, max_size: MAX_DESCRIPTION, guard_loopback: true }, now, mut out)
+    }
+}
+
+priv fn Upnp.fetch(mut u: Upnp, r: u64, errand: Errand, move request: btorrent.http.Request, now: u64, mut out: Vec<MapStep>) {
+    let steps: Vec<btorrent.http.Step> = []
+    u.routers[r].errand = errand
+    u.routers[r].client = .Some(btorrent.http.Client.start(move request, now, mut steps))
+    u.carry(r, move steps, now, mut out)
+}
+
+priv fn Upnp.post(mut u: Upnp, r: u64, errand: Errand, action: str, arguments: str, now: u64, mut out: Vec<MapStep>) {
+    let service = u.routers[r].service.clone()
+    let body = soap(service, action, arguments)
+    u.note("sending: $body", mut out)
+    let request = btorrent.http.Request {
+        url: u.routers[r].control_url.clone()
+        method: "POST"
+        headers: [
+            btorrent.http.Header { name: "Content-Type", value: "text/xml; charset=\"utf-8\"" },
+            btorrent.http.Header { name: "Soapaction", value: "\"$service#$action\"" },
+        ]
+        body: std.slice.to_vec(body)
+        timeout: 10 * SECOND
+        max_size: MAX_DESCRIPTION
+        redirects: 0
+        guard_loopback: true
+    }
+    u.fetch(r, errand, move request, now, mut out)
+}
+
+/// Asks a router for the next thing it should do, looking from mapping `from` on, unless it is busy.
+priv fn Upnp.pump(mut u: Upnp, r: u64, from: u64, now: u64, mut out: Vec<MapStep>) {
+    if u.routers[r].disabled || u.routers[r].client.is_some() || u.routers[r].service.len() == 0 { return }
+    let count = u.routers[r].mappings.len()
+    for k in 0..count {
+        let i = (from + k) % count
+        let m = u.routers[r].mappings[i]
+        if m.next is .None { continue }
+        u.routers[r].mappings[i].next = .None
+        if m.protocol is .None || (m.next is .Add && m.failures > 5) { continue }
+        let which = "<NewRemoteHost></NewRemoteHost><NewExternalPort>${m.external_port}</NewExternalPort><NewProtocol>${m.protocol.text()}</NewProtocol>"
+        u.routers[r].mappings[i].sent = true
+        if m.next is .Delete { return u.post(r, .Delete(i), "DeletePortMapping", which, now, mut out) }
+        let lease: u32 = if u.routers[r].permanent { 0 } else { u.lease }
+        let what = "$which<NewInternalPort>${m.local_port}</NewInternalPort><NewInternalClient>${u.local.text()}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>${escaped(u.name)}</NewPortMappingDescription><NewLeaseDuration>$lease</NewLeaseDuration>"
+        return u.post(r, .Add(i), "AddPortMapping", what, now, mut out)
+    }
+}
+
+/// A packet that came in on either socket: an answer to a search, or a router telling it is there.
+pub fn Upnp.received(mut u: Upnp, from: std.sys.SocketAddr, packet: [u8], now: u64, mut out: Vec<MapStep>) {
+    if u.closed || u.closing { return }
+    if u.only_local && !same_network(Scoped { ip: .V4(u.local) }, Scoped.of(from), .V4(u.netmask)) {
+        return u.note("ignoring response from: $from. IP is not on local network. (addr: ${u.local.text()} mask: ${u.netmask.text()})", mut out)
+    }
+    let p = btorrent.http.Parser.new()
+    let at: u64 = 0
+    let _ = p.next(packet, mut at) catch { _ => return u.note("received malformed HTTP from: $from", mut out) }
+    if !p.has_head() { return u.note("incomplete HTTP packet from $from", mut out) }
+    if p.head.status != 200 && p.head.method != "notify" {
+        return u.note(if p.head.method.len() == 0 { "HTTP status ${p.head.status} from $from" } else { "HTTP method ${p.head.method} from $from" }, mut out)
+    }
+    let url = p.head.get("location") ?? ""
+    if url.len() == 0 { return u.note("missing location header from $from", mut out) }
+
+    if !u.routers.any({ r => r.url == url }) {
+        let parts = btorrent.http.Url.parse(url) catch { e => return u.note("invalid URL $url from $from: ${e.message}", mut out) }
+        if parts.scheme != "http" { return u.note("unsupported protocol ${parts.scheme} from $from", mut out) }
+        if parts.port_or_default() == 0 { return u.note("URL with port 0 from $from", mut out) }
+        if !plausible_host(parts.host) { return u.note("ignoring rootdevice from $from with invalid address: ${parts.host}", mut out) }
+        u.note("found rootdevice: $url (${u.routers.len()})", mut out)
+        if u.routers.len() >= MAX_ROUTERS { return u.note("too many rootdevices: (${u.routers.len()}). Ignoring $url", mut out) }
+        let mappings: Vec<RouterMapping> = []
+        for m in u.mappings { mappings.push(RouterMapping { protocol: m.protocol, local_port: m.local_port, external_port: m.external_port, next: .Add }) }
+        u.routers.push(Router { url, mappings: move mappings })
+    }
+    u.look(now, mut out)
+    u.look_at = .Some(now + SECOND)
+}
+
+/// Whether a router may be at this host. An address of this machine or its link is a trick to make
+/// us send requests there. A name can't be judged before it is looked up.
+priv fn plausible_host(host: str) -> bool {
+    let ip = std.sys.IpAddr.parse(host) catch { _ => return true }
+    can_be_router(ip)
+}
+
+/// The next five report on the connection of a router to the client that has it.
+pub fn Upnp.resolved(mut u: Upnp, router: u32, result: Result<Vec<std.sys.IpAddr>, btorrent.Fault>, now: u64, mut out: Vec<MapStep>) {
+    let random = u.random.next()
+    u.steer(router.to_u64(), now, mut out, { c, steps => c.resolved(result, random, now, mut steps) })
+}
+
+pub fn Upnp.connected(mut u: Upnp, router: u32, now: u64, mut out: Vec<MapStep>) {
+    u.steer(router.to_u64(), now, mut out, { c, steps => c.connected(now, mut steps) })
+}
+
+pub fn Upnp.feed(mut u: Upnp, router: u32, bytes: [u8], now: u64, mut out: Vec<MapStep>) {
+    u.steer(router.to_u64(), now, mut out, { c, steps => c.feed(bytes, now, mut steps) })
+}
+
+pub fn Upnp.connection_closed(mut u: Upnp, router: u32, now: u64, mut out: Vec<MapStep>) { u.connection_failed(router, btorrent.http.end_of_file(), now, mut out) }
+
+pub fn Upnp.connection_failed(mut u: Upnp, router: u32, fault: btorrent.Fault, now: u64, mut out: Vec<MapStep>) {
+    u.steer(router.to_u64(), now, mut out, { c, steps => c.failed(fault, now, mut steps) })
+}
+
+/// Lets `act` move the client of a router on, when it has one, and does what follows from that.
+priv fn Upnp.steer(mut u: Upnp, r: u64, now: u64, mut out: Vec<MapStep>, act: |mut btorrent.http.Client, mut Vec<btorrent.http.Step>| -> ()) {
+    if r >= u.routers.len() { return }
+    let .Some(c) = u.routers[r].client.take() else { return }
+    let steps: Vec<btorrent.http.Step> = []
+    act(mut c, mut steps)
+    u.routers[r].client = .Some(move c)
+    u.carry(r, move steps, now, mut out)
+}
+
+/// Passes a client's steps on, and acts on its answer.
+priv fn Upnp.carry(mut u: Upnp, r: u64, move steps: Vec<btorrent.http.Step>, now: u64, mut out: Vec<MapStep>) {
+    let answer: Option<btorrent.http.Response> = .None
+    for s in move steps {
+        match s {
+            .Done(x) => { answer = .Some(move x) },
+            .Resolve(host) => out.push(.Http { router: r.to_u32(), step: .Resolve(move host) }),
+            .Connect(d) => out.push(.Http { router: r.to_u32(), step: .Connect(move d) }),
+            .Send(b) => out.push(.Http { router: r.to_u32(), step: .Send(move b) }),
+            .Close => out.push(.Http { router: r.to_u32(), step: .Close }),
+        }
+    }
+    let .Some(a) = answer else { return }
+    let errand = u.routers[r].errand
+    u.routers[r].client = .None
+    u.routers[r].errand = .Nothing
+    match errand {
+        .Nothing => {},
+        .Description => u.described(r, a, now, mut out),
+        .Address => u.addressed(r, a, now, mut out),
+        .Add(i) => u.added(r, i, a, now, mut out),
+        .Delete(i) => u.deleted(r, i, a, now, mut out),
+    }
+    u.finish(mut out)
+}
+
+/// Why an answer can't be used. One that ends with the connection is fine.
+priv fn trouble(a: btorrent.http.Response) -> Option<str> {
+    if a.fault is .Some(f) && f != btorrent.http.end_of_file() { return .Some(f.message.clone()) }
+    if a.head.status == 0 { .Some("incomplete HTTP message") } else { .None }
+}
+
+priv fn Upnp.disable(mut u: Upnp, r: u64, why: str, mut out: Vec<MapStep>) {
+    u.note(why, mut out)
+    u.routers[r].disabled = true
+    if u.closing { return }
+    for i in 0..u.mappings.len() {
+        if u.routers[r].mappings[i].next is .Delete {
+            u.routers[r].mappings[i].protocol = .None
+            u.free(i)
+        }
+    }
+}
+
+priv fn Upnp.described(mut u: Upnp, r: u64, a: btorrent.http.Response, now: u64, mut out: Vec<MapStep>) {
+    let url = u.routers[r].url.clone()
+    if trouble(a) is .Some(why) { return u.disable(r, "error while fetching control url from: $url: $why", mut out) }
+    if a.head.status != 200 { return u.disable(r, "error while fetching control url from: $url: ${a.head.reason}", mut out) }
+    let d = Description.read(a.body.view_of())
+    if d.control_url.len() == 0 { return u.disable(r, "could not find a port mapping interface in response from: $url", mut out) }
+    if d.model.len() > 0 { u.model = d.model.clone() }
+
+    let control = d.control_url.clone()
+    if d.url_base.len() > 0 && !control.starts_with("http://") {
+        control = if d.url_base.ends_with("/") && control.starts_with("/") { "${d.url_base}${control[1..control.len()]}" } else { "${d.url_base}$control" }
+    }
+    if control.starts_with("/") {
+        let base = btorrent.http.Url.parse(url) catch { e => return u.disable(r, "failed to parse URL '$url': ${e.message}", mut out) }
+        control = "http://${base.host_header()}$control"
+    }
+    u.note("found control URL: $control namespace ${d.service_type} urlbase: ${d.url_base} in response from $url", mut out)
+    let parts = btorrent.http.Url.parse(control) catch { e => return u.disable(r, "failed to parse URL '$control': ${e.message}", mut out) }
+    if parts.scheme != "http" { return u.disable(r, "unsupported protocol ${parts.scheme} in control URL '$control'", mut out) }
+    if !plausible_host(parts.host) { return u.disable(r, "ignoring control URL '$control' with invalid address: ${parts.host}", mut out) }
+
+    u.routers[r].control_url = control
+    u.routers[r].service = d.service_type.clone()
+    u.post(r, .Address, "GetExternalIPAddress", "", now, mut out)
+}
+
+priv fn Upnp.addressed(mut u: Upnp, r: u64, a: btorrent.http.Response, now: u64, mut out: Vec<MapStep>) {
+    if trouble(a) is .Some(why) {
+        u.note("error while getting external IP address: $why", mut out)
+    } else if a.head.status != 200 {
+        u.note("error while getting external IP address: ${a.head.reason}", mut out)
+    } else {
+        let answer = Answer.read(a.body.view_of())
+        if answer.error is .Some(code) { u.note("error while getting external IP address, code: $code", mut out) }
+        if answer.address.len() > 0 {
+            u.note("got router external IP address ${answer.address}", mut out)
+            let ip = (try std.sys.IpAddr.parse(answer.address)).ok()
+            u.routers[r].address = if ip is .Some(x) && is_unspecified(x) { .None } else { ip }
+        } else {
+            u.note("failed to find external IP address in response", mut out)
+        }
+    }
+    u.pump(r, 0, now, mut out)
+}
+
+priv fn Upnp.added(mut u: Upnp, r: u64, i: u64, a: btorrent.http.Response, now: u64, mut out: Vec<MapStep>) {
+    if a.fault is .Some(f) && f != btorrent.http.end_of_file() { return u.disable(r, "error while adding port map: ${f.message}", mut out) }
+    if a.head.status == 0 {
+        u.note("error while adding port map: incomplete http message", mut out)
+        return u.pump(r, i + 1, now, mut out)
+    }
+    let kind = a.head.get("content-type") ?? ""
+    if kind.len() > 0 && !is_xml_content_type(kind) {
+        u.note("error while adding port map: invalid content-type, \"$kind\". Expected text/xml or application/soap+xml", mut out)
+        return u.pump(r, i + 1, now, mut out)
+    }
+    u.note("map response: ${std.text.from_utf8_lossy(a.body.view_of())}", mut out)
+    let m = u.routers[r].mappings[i]
+    // A status other than 200 can still bring one of UPnP's own errors.
+    if Answer.read(a.body.view_of()).error is .Some(code) {
+        u.note("error while adding port map, code: $code", mut out)
+        if !(m.next is .Delete) && m.protocol != .None {
+            if code == 725 {
+                u.routers[r].permanent = true
+                u.routers[r].mappings[i].failures += 1
+                u.routers[r].mappings[i].next = .Add
+                return u.pump(r, i, now, mut out)
+            }
+            // Some routers say 501 when the port is taken.
+            if (code == 718 || code == 501) && m.failures < 4 {
+                u.routers[r].mappings[i].external_port = (40000 + u.random.below(10000)).to_u16()
+                u.routers[r].mappings[i].failures += 1
+                u.routers[r].mappings[i].next = .Add
+                return u.pump(r, i, now, mut out)
+            }
+            out.push(.Failed { mapping: i.to_u32(), protocol: m.protocol, fault: upnp_fault(code) })
+        }
+        return u.pump(r, i + 1, now, mut out)
+    }
+    u.routers[r].mappings[i].failures = 0
+    if !(m.next is .Delete) && m.protocol != .None {
+        if !u.routers[r].permanent && u.lease > 0 { u.routers[r].mappings[i].renew = .Some(now + u.lease.to_u64() * SECOND * 3 / 4) }
+        u.mappings[i].external_port = m.external_port
+        out.push(.Mapped { mapping: i.to_u32(), protocol: m.protocol, address: u.routers[r].address, port: m.external_port })
+    }
+    u.pump(r, i + 1, now, mut out)
+}
+
+priv fn Upnp.deleted(mut u: Upnp, r: u64, i: u64, a: btorrent.http.Response, now: u64, mut out: Vec<MapStep>) {
+    let protocol = u.routers[r].mappings[i].protocol
+    let mapping = i.to_u32()
+    if trouble(a) is .Some(why) {
+        u.note("error while deleting portmap: $why", mut out)
+        out.push(.Failed { mapping, protocol, fault: a.fault.clone() ?? btorrent.http.end_of_file() })
+    } else {
+        u.note("unmap response: ${std.text.from_utf8_lossy(a.body.view_of())}", mut out)
+        if Answer.read(a.body.view_of()).error is .Some(code) {
+            out.push(.Failed { mapping, protocol, fault: upnp_fault(code) })
+        } else if a.head.status != 200 {
+            out.push(.Failed { mapping, protocol, fault: btorrent.http.status_fault(a.head.status) })
+        } else {
+            out.push(.Unmapped { mapping, protocol })
+        }
+    }
+    u.routers[r].mappings[i].protocol = .None
+    if !u.closing { u.free(i) }
+    u.pump(r, i + 1, now, mut out)
+}
