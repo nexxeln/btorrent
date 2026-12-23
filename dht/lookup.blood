@@ -67,6 +67,9 @@ priv struct Lookup {
     tired: u32
     responses: u32
     timeouts: u32
+    /// A bootstrap that was reported as over. It goes on at libtorrent's pace, so that filling the table
+    /// does not ask more of the network at once.
+    settled: bool
     /// When it last asked someone, 0 for never.
     asked_at: u64
     /// Address blocks other nodes named, so that one operator does not fill the lookup.
@@ -123,7 +126,7 @@ priv fn end_call(mut c: Core, call: u32) {
 }
 
 priv fn new_lookup(mut c: Core, kind: Kind, part: u32, call: u32, target: Id) -> u32 {
-    let l = Lookup { live: true, kind, part, call, target, candidates: [], sorted: 0, branch: c.options.branching, in_flight: 0, tired: 0, responses: 0, timeouts: 0, asked_at: 0, blocks: [], tokens: std.bytes.Bytes.new(), thin: false, version: .None }
+    let l = Lookup { live: true, kind, part, call, target, candidates: [], sorted: 0, branch: c.options.branching, in_flight: 0, tired: 0, responses: 0, timeouts: 0, settled: false, asked_at: 0, blocks: [], tokens: std.bytes.Bytes.new(), thin: false, version: .None }
     if call != NONE { c.calls[call.to_u64()].active += 1 }
     let free = c.free_lookups.pop() ?? NONE
     if free != NONE {
@@ -194,6 +197,8 @@ priv fn pump(mut c: Core, slot: u32, now: u64, mut out: Output) {
     let wanted = BUCKET_SIZE
     // Requests to nodes at the top of the list. Others may still wait for nodes farther away.
     let ahead: u32 = 0
+    // How many of those have been silent for a second. Each has made room for one more already.
+    let silent: u32 = 0
     let i: u64 = 0
     while i < c.lookups[s].candidates.len() && wanted > 0 {
         let busy = if c.options.aggressive { ahead } else { c.lookups[s].in_flight }
@@ -202,7 +207,8 @@ priv fn pump(mut c: Core, slot: u32, now: u64, mut out: Output) {
         if flags & ALIVE != 0 {
             wanted -= 1
         } else if flags & QUERIED != 0 {
-            if flags & (FAILED | TIRED) == 0 { ahead += 1 }
+            if flags & FAILED == 0 { ahead += 1 }
+            if flags & (FAILED | TIRED) == TIRED { silent += 1 }
         } else {
             match ask(mut c, slot, i, now, mut out) {
                 .Some(r) => {
@@ -217,7 +223,14 @@ priv fn pump(mut c: Core, slot: u32, now: u64, mut out: Output) {
         }
         i += 1
     }
-    let done = (wanted == 0 && ahead == 0) || c.lookups[s].in_flight == c.lookups[s].tired
+    let done = (wanted == 0 && ahead == silent) || c.lookups[s].in_flight == c.lookups[s].tired
+    if c.lookups[s].kind == .Bootstrap && c.lookups[s].in_flight > 0 && !(wanted == 0 && ahead == 0) {
+        if done && !c.lookups[s].settled {
+            c.lookups[s].settled = true
+            end_bootstrap(mut c, c.lookups[s].part, c.lookups[s].call != NONE, now, mut out)
+        }
+        return
+    }
     if done && !(wanted > 0 && waits(c, s)) { finish(mut c, slot, now, mut out) }
 }
 
@@ -229,7 +242,7 @@ priv fn ask(mut c: Core, slot: u32, i: u64, now: u64, mut out: Output) -> Option
     let k = c.lookups[s].candidates[i]
     let target = c.lookups[s].target
     let call = c.lookups[s].call.to_u64()
-    let p = Pending { live: true, what: .Lookup, slow: false, tid: 0, part, lookup: slot, number: 0, serial: 0, id: k.id, to: k.to, sent: now }
+    let p = Pending { live: true, what: .Lookup, tid: 0, part, lookup: slot, number: 0, serial: 0, id: k.id, to: k.to, sent: now }
     let start = open_query(mut out)
     match c.lookups[s].kind {
         .Bootstrap => {
@@ -379,25 +392,18 @@ priv fn candidate_answered(mut c: Core, slot: u32, request: u32, from: Endpoint,
     pump(mut c, slot, now, mut out)
 }
 
-/// A candidate is late. Another may take its place while we go on listening.
-priv fn candidate_slow(mut c: Core, slot: u32, request: u32, now: u64, mut out: Output) {
-    let s = slot.to_u64()
-    let .Some(i) = asked(c.lookups[s], request) else { return }
-    let flags = c.lookups[s].candidates[i].flags
-    if flags & SLOW == 0 && c.lookups[s].branch < MAX_BRANCH {
-        c.lookups[s].branch += 1
-        c.lookups[s].candidates[i].flags = flags | SLOW
-    }
-    // What a bootstrap still learns goes into the table even when it is over.
-    if c.lookups[s].kind == .Bootstrap { tire(mut c.lookups[s], i) }
+/// A candidate has been silent for a second. Another may take its place while we go on listening.
+priv fn candidate_tired(mut c: Core, slot: u32, request: u32, now: u64, mut out: Output) {
+    let .Some(i) = asked(c.lookups[slot.to_u64()], request) else { return }
+    widen(mut c.lookups[slot.to_u64()], i)
+    tire(mut c.lookups[slot.to_u64()], i)
     pump(mut c, slot, now, mut out)
 }
 
-/// A candidate has been silent for a second. It may still answer while the lookup runs.
-priv fn candidate_tired(mut c: Core, slot: u32, request: u32, now: u64, mut out: Output) {
-    let .Some(i) = asked(c.lookups[slot.to_u64()], request) else { return }
-    tire(mut c.lookups[slot.to_u64()], i)
-    pump(mut c, slot, now, mut out)
+priv fn widen(mut l: Lookup, i: u64) {
+    if l.candidates[i].flags & SLOW != 0 || l.branch >= MAX_BRANCH { return }
+    l.branch += 1
+    l.candidates[i].flags = l.candidates[i].flags | SLOW
 }
 
 priv fn tire(mut l: Lookup, i: u64) {
@@ -533,10 +539,11 @@ priv fn finish(mut c: Core, slot: u32, now: u64, mut out: Output) {
     match c.lookups[s].kind {
         .Bootstrap => {
             let rest: Vec<Endpoint> = []
+            let settled = c.lookups[s].settled
             for k in c.lookups[s].candidates { if k.flags & QUERIED == 0 { rest.push(k.to) } }
             close_lookup(mut c, slot)
             for to in rest { greet(mut c, part, to, now, mut out) }
-            end_bootstrap(mut c, part, call != NONE, now, mut out)
+            if !settled { end_bootstrap(mut c, part, call != NONE, now, mut out) }
         },
         .Hidden => {
             let next = new_lookup(mut c, .Peers, part, call, target)
@@ -623,7 +630,7 @@ priv fn announce_to(mut c: Core, part: u32, hash: Id, a: Announcing, t: Target, 
 
 /// A request that is not part of a lookup.
 priv fn single(what: What, part: u32, id: Id, to: Endpoint, number: u32, now: u64) -> Pending {
-    Pending { live: true, what, slow: false, tid: 0, part, lookup: NONE, number, serial: 0, id, to, sent: now }
+    Pending { live: true, what, tid: 0, part, lookup: NONE, number, serial: 0, id, to, sent: now }
 }
 
 /// Fills a lookup from the table and what the last run knew, and starts it.
