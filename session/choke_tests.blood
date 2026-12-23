@@ -196,3 +196,150 @@ test "a seed that opens slots by rate gives a second one once its first peer is 
         assert first == 1 && then >= 2
     }
 }
+
+/// Which of the peers `a`, `b` and `c` may download, as `1` for each that may.
+priv fn who_may(s: Session, t: TorrentId, at: [std.sys.SocketAddr]) -> str fails { Error } {
+    let out = ""
+    let all = s.peers(t)?
+    for a in at { out.push(if all.any({ p => p.address == a && !p.choked }) { "1" } else { "0" }) }
+    out
+}
+
+/// Runs the session until those that may download are `want`, for 4 seconds at most.
+priv fn until_may(mut s: Session, t: TorrentId, at: [std.sys.SocketAddr], want: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 4_000_000_000
+    while who_may(s, t, at)? != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+    who_may(s, t, at)?
+}
+
+/// The recording's lines between `far` or `near` and the next of the two.
+priv fn recorded_choking(part: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let on = false
+    for l in codec.repair(std.sys.Fs.read("session/testdata/choking.txt")?).split("\n") {
+        if l == "far" || l == "near" { on = l == part; continue }
+        if on && l != "" { out.push(l.clone()) }
+    }
+    out
+}
+
+/// Who may download at a named moment of the recording.
+priv fn recorded_may(lines: [str], moment: str) -> str {
+    let out = ""
+    for l in lines {
+        if !l.starts_with("peers $moment ") { continue }
+        for w in l.split(" ") { if w.starts_with("choked=") { out.push(if w == "choked=0" { "1" } else { "0" }) } }
+    }
+    out
+}
+
+/// Seeds to three peers, each with an order that puts `c` first, and answers where what follows is not what followed in libtorrent.
+priv fn with_three(set: Settings, far: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let theirs = recorded_choking(if far { "far" } else { "near" })?
+    let wrong: Vec<str> = []
+    let dir = std.r#test.TempDir.with_prefix("btorrent-three")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let (s, lanes) = start(Config { settings: set.clone(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        if far { s.set_peer_class_filter(everyone()) }
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let fds = Vec.new_linear<std.os.Fd>()
+        defer fds.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        let at: Vec<std.sys.SocketAddr> = []
+        for name in b"abc" {
+            let (fd, here) = call_in(s.listen_port(), hash, name, false)?
+            fds.push_linear(move fd)
+            at.push(here)
+        }
+        while s.peers(t)?.len() < 3 { let _ = s.wait_alerts(1_000_000)? }
+        for i in 0u64..3 { while !s.set_unchoke_order(t, at[i], 25 - i)? { let _ = s.wait_alerts(1_000_000)? } }
+        // The first round is over by then, so all three want something at the next one.
+        run_for(mut s, 1_200_000_000)?
+        for i in 0u64..3 {
+            let _ = std.sys.Net.send(fds.view_linear()[i], [0, 0, 0, 1, 2])?
+            run_for(mut s, 50_000_000)?
+        }
+        if !far {
+            let first = until_may(mut s, t, at, "111")?
+            for p in s.peers(t)? { if !p.needs_no_slot || p.unchoked_ago is .None { wrong.push("a local peer needs a slot") } }
+            run_for(mut s, 1_200_000_000)?
+            if !s.choke_peer(t, at[0], true)? { wrong.push("no such peer") }
+            let second = until_may(mut s, t, at, "011")?
+            run_for(mut s, 1_200_000_000)?
+            let kept = who_may(s, t, at)?
+            let ago: Vec<u64> = []
+            for p in s.peers(t)? { if p.address == at[0] { ago.push(p.unchoked_ago ?? 0) } }
+            if !s.choke_peer(t, at[0], false)? { wrong.push("no such peer") }
+            let third = until_may(mut s, t, at, "111")?
+            for p in s.peers(t)? { if p.address == at[0] { ago.push(p.unchoked_ago ?? 0) } }
+            if ago.len() != 2 || ago[0] < 2_000_000_000 || ago[1] > 1_000_000_000 { wrong.push("last unchoked $ago ago") }
+            if second != kept { wrong.push("choked for a moment only") }
+            for (moment, ours) in [("near", first), ("near-choked", kept), ("near-unchoked", third)] { if ours != recorded_may(theirs, moment) { wrong.push("$moment $ours, and in libtorrent ${recorded_may(theirs, moment)}") } }
+        } else {
+            // Whose turn it was, one after the other.
+            let turns = ""
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while turns.len() < 3 && std.sys.Clock.now() < end {
+                let _ = s.wait_alerts(5_000_000)?
+                for p in s.peers(t)? {
+                    if p.needs_no_slot { wrong.push("a far peer needs no slot") }
+                    if p.optimistic_unchoke && at.find_index({ a => a == p.address }) is .Some(i) && !turns.ends_with(["a", "b", "c"][i]) { turns.push(["a", "b", "c"][i]) }
+                }
+            }
+            let recorded = ""
+            for l in theirs {
+                if l.starts_with("peers turns") { break }
+                // The first was unchoked at once, before anybody else asked.
+                if l.starts_with("unchoke ") && !l.ends_with(" 0.2") { recorded.push(l.split(" ")[1]) }
+            }
+            if turns != recorded || turns.len() != 3 { wrong.push("turns $turns, and in libtorrent $recorded") }
+            // Two slots and no more rounds: whom the caller chokes makes room for the third.
+            let two = set.clone()
+            two.unchoke_slots_limit = 2
+            two.unchoke_interval = 600
+            two.optimistic_unchoke_interval = 600
+            s.apply(two)?
+            run_for(mut s, 2_500_000_000)?
+            let before = who_may(s, t, at)?
+            let chosen = before.find("1") ?? 0
+            if !s.choke_peer(t, at[chosen], true)? { wrong.push("no such peer") }
+            run_for(mut s, 2_500_000_000)?
+            let choked = who_may(s, t, at)?
+            if !s.choke_peer(t, at[chosen], false)? { wrong.push("no such peer") }
+            run_for(mut s, 1_200_000_000)?
+            let ours = [before, choked, who_may(s, t, at)?]
+            let same = [recorded_may(theirs, "two"), recorded_may(theirs, "after-choke"), recorded_may(theirs, "after-unchoke")]
+            let picked = ""
+            for l in theirs { if l.starts_with("call choke ") { picked = l[11..].clone() } }
+            for (all, i) in [(ours, chosen), (same, if picked == "a" { 0u64 } else if picked == "b" { 1 } else { 2 })] {
+                // Before: it and another. After: the other and the third, and it stays so, since no slot is free.
+                let own = "${all[0][i..i + 1]}${all[1][i..i + 1]}${all[2][i..i + 1]}"
+                if own != "100" || all[0].count("1") != 2 || all[1].count("1") != 2 || all[2] != all[1] { wrong.push("choked one of ${all[0]}, then ${all[1]} and ${all[2]}") }
+            }
+        }
+        if s.choke_peer(t, std.sys.SocketAddr.localhost(1), true)? || s.set_unchoke_order(t, std.sys.SocketAddr.localhost(1), 0)? { wrong.push("a peer that is not there") }
+    }
+    wrong
+}
+
+test "a program says who gets a slot first, and chokes and unchokes a peer, with what follows from it in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = direct()
+        set.allow_multiple_connections_per_ip = true
+        set.unchoke_slots_limit = 1
+        set.unchoke_interval = 1
+        set.optimistic_unchoke_interval = 3
+        for far in [true, false] {
+            let wrong = with_three(set, far)?
+            for w in wrong { std.sys.Stdio.eprintln(w) }
+            assert wrong.is_empty()
+        }
+    }
+}
