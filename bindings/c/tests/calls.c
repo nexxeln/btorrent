@@ -55,6 +55,13 @@ static void collect(struct libtorrent_session* s)
 	}
 }
 
+static int has_seen(char const* start)
+{
+	for (int i = 0; i < num_lines; ++i)
+		if (strncmp(lines[i], start, strlen(start)) == 0) return 1;
+	return 0;
+}
+
 static void print_alerts(char const* title)
 {
 	qsort(lines, num_lines, sizeof(lines[0]), &by_words);
@@ -199,6 +206,12 @@ int main(void)
 	struct torrent_status st;
 	printf("wrong size %d\n", torrent_get_status(seed, &st, sizeof(st) - 1));
 	print_status("nothing", -1);
+	/* The files are written out a moment after the torrent is done. */
+	for (int i = 0; i < 1000 && !has_seen("58 "); ++i)
+	{
+		usleep(10000);
+		collect(s);
+	}
 	collect(s);
 	print_alerts("so far");
 

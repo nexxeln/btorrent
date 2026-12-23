@@ -978,7 +978,7 @@ def swarm(folder):
     hear(1, "url_seed_alert")
     taker.connect_peer(("127.0.0.1", both[0].listen_port()))
     until(lambda: taker.status().is_seeding, 20)
-    note("session.set_alert_notify", lambda: len(told) > 0)
+    note("session.set_alert_notify", lambda: until(lambda: told))
     until(lambda: look() or (taker.get_peer_info() and seed.get_peer_info()), 5)
     # Long enough for both sides to say what they have to and for the rates to settle.
     time.sleep(2.5)

@@ -1310,8 +1310,7 @@ class session:
             raise ValueError("private key has wrong length, should be 64")
         if len(raw(public_key)) != 32:
             raise ValueError("public key has wrong length, should be 32")
-        raw(data), raw(salt)
-        _unbuilt("store an item in the DHT")
+        self._ask("dht_put_signed_item", raw(private_key), raw(public_key), raw(salt), _native.encode(raw(data)))
 
     def dht_get_peers(self, info_hash, /):
         self._ask("dht_get_peers", instance(sha1_hash)(info_hash).to_bytes())
@@ -1541,7 +1540,7 @@ _READ = {
     "dht_pkt_alert": {"pkt_buf": _plain("packet")},
     "dht_put_alert": {
         "num_success": _plain("stored"), "public_key": lambda a: a._f.key or bytes(32), "salt": _plain("salt"), "seq": _plain("sequence"),
-        "signature": _plain("signature"), "target": _digest("target"),
+        "signature": _plain("signature"), "target": lambda a: sha1_hash(bytes(20) if a._f.key else a._f.target),
     },
     "dht_reply_alert": {"num_peers": _plain("peers")},
     "dht_sample_infohashes_alert": {
