@@ -25,6 +25,9 @@ priv struct Control { len: u64 = 0, level: i32 = 0, kind: i32 = 0, value: u64 = 
 
 /// C functions. The `address_of_*` ones are `memset` over no bytes: it answers the pointer it was
 /// given, which is how an address reaches a `Header` without raw pointers in Blood.
+///
+/// Blood lets go of a value after its last use and doesn't count an address as one. So whatever an
+/// address points to is used once more after the call that reads it.
 pub shareable extern service Sys {
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
     fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind";
@@ -57,6 +60,18 @@ priv const IPV6: i32 = 41
 priv const UDP: i32 = 17
 priv const BIND_TO_DEVICE: i32 = 25
 priv const NO_DEVICE: i32 = 19
+/// `SO_ATTACH_REUSEPORT_CBPF`.
+priv const STEER: i32 = 51
+priv const LOAD_BYTE: u16 = 0x30
+priv const LOAD_U16: u16 = 0x28
+priv const ADD: u16 = 0x04
+priv const AND: u16 = 0x54
+priv const MODULO: u16 = 0x94
+priv const JUMP: u16 = 0x05
+priv const JUMP_EQUAL: u16 = 0x15
+priv const JUMP_ABOVE: u16 = 0x25
+priv const RETURN: u16 = 0x06
+priv const RETURN_RESULT: u16 = 0x16
 priv const DONT_WAIT: i32 = 0x40
 priv const TRUNCATED: u64 = 0x20
 priv const NAME_SIZE: u64 = 128
@@ -103,6 +118,43 @@ priv fn peer_of(fd: std.os.Fd) -> std.sys.SocketAddr needs { Sys } fails { std.o
     let len = NAME_SIZE.to_u32()
     let _ = Sys.getpeername(fd.borrow().raw_fd(), mut name, mut len)?
     plain(std.os.sockaddr_decode(name, len)?)
+}
+
+/// One instruction of a classic packet filter, C's `struct sock_filter`: the code, how far to jump
+/// when a comparison holds and when it doesn't, and a number.
+priv fn put_filter(mut to: std.bytes.Bytes, code: u16, yes: u8, no: u8, k: u32) {
+    to.push_u16_le(code)
+    to.push_u16_le(yes.to_u16() | no.to_u16() << 8)
+    to.push_u32_le(k)
+}
+
+priv fn steer(fd: std.os.Fd, sockets: u32) needs { Sys } fails { std.os.Errno } {
+    on_linux()?
+    if sockets == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let f = std.bytes.Bytes.new()
+    // Reading past the end of a short packet ends the filter with 0, the first socket.
+    put_filter(mut f, LOAD_BYTE, 0, 0, 0)
+    put_filter(mut f, JUMP_ABOVE, 11, 0, 0x4f)
+    put_filter(mut f, AND, 0, 0, 0x0f)
+    put_filter(mut f, JUMP_EQUAL, 0, 9, 1)
+    put_filter(mut f, LOAD_BYTE, 0, 0, 0)
+    put_filter(mut f, JUMP_EQUAL, 0, 3, 0x41)
+    put_filter(mut f, LOAD_U16, 0, 0, 2)
+    put_filter(mut f, ADD, 0, 0, 1)
+    put_filter(mut f, JUMP, 0, 0, 1)
+    put_filter(mut f, LOAD_U16, 0, 0, 2)
+    put_filter(mut f, AND, 0, 0, 0xffff)
+    put_filter(mut f, MODULO, 0, 0, sockets)
+    put_filter(mut f, RETURN_RESULT, 0, 0, 0)
+    put_filter(mut f, RETURN, 0, 0, 0)
+    // C's `struct sock_fprog`: how many instructions, and where they are.
+    let program: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut program, 0, (f.len() / 8).to_u32())
+    let at = Sys.address_of_bytes(f.view_of(), 0, 0).raw()
+    std.bytes.store_u32_le_slice(mut program, 8, (at & 0xffff_ffff).to_u32())
+    std.bytes.store_u32_le_slice(mut program, 12, (at >> 32).to_u32())
+    let _ = Sys.setsockopt(fd.borrow().raw_fd(), std.os.SOL_SOCKET, STEER, program, 16)?
+    let _ = Sys.address_of_bytes(f.view_of(), 0, 0)
 }
 
 /// A socket that talks to the kernel's network lists.
@@ -219,7 +271,11 @@ priv fn send_joined(fd: std.os.Fd, to: std.sys.SocketAddr, bytes: [u8], segment:
         control: if split { Sys.address_of_control(mut control, 0, 0).raw() } else { 0 }
         control_len: if split { 24 } else { 0 }
     }
-    Sys.sendmsg(fd.borrow().raw_fd(), header, DONT_WAIT | std.os.MSG_NOSIGNAL)?.to_u64()
+    let sent = Sys.sendmsg(fd.borrow().raw_fd(), header, DONT_WAIT | std.os.MSG_NOSIGNAL)?.to_u64()
+    let _ = Sys.address_of_name(mut name, 0, 0)
+    let _ = Sys.address_of_vector(mut vector, 0, 0)
+    let _ = Sys.address_of_control(mut control, 0, 0)
+    sent
 }
 
 priv fn receive_joined(fd: std.os.Fd, mut into: [u8]) -> Received needs { Sys } fails { std.os.Errno } {
@@ -235,6 +291,7 @@ priv fn receive_joined(fd: std.os.Fd, mut into: [u8]) -> Received needs { Sys } 
         control_len: 64
     }
     let len = Sys.recvmsg(fd.borrow().raw_fd(), mut header, DONT_WAIT)?.to_u64()
+    let _ = Sys.address_of_vector(mut vector, 0, 0)
     if header.flags & TRUNCATED != 0 { fail std.os.Errno { code: std.os.EMSGSIZE } }
     let joined = header.control_len >= 20 && control.level == UDP && control.kind == std.os.UDP_GRO
     Received {
@@ -264,7 +321,10 @@ priv fn send_many(fd: std.os.Fd, bytes: [u8], packets: [Packet]) -> u64 needs { 
         vectors[i] = Vector { base: base + p.start.to_u64(), len: part.len() }
         messages[i].header = Header { name: name + i * NAME_SIZE, name_len: to_len.to_u64(), vectors: vector + i * 16, vector_count: 1 }
     }
-    Sys.sendmmsg(fd.borrow().raw_fd(), mut messages, count.to_u32(), DONT_WAIT | std.os.MSG_NOSIGNAL)?.to_u64()
+    let sent = Sys.sendmmsg(fd.borrow().raw_fd(), mut messages, count.to_u32(), DONT_WAIT | std.os.MSG_NOSIGNAL)?.to_u64()
+    let _ = Sys.address_of_names(mut names, 0, 0)
+    let _ = Sys.address_of_vectors(mut vectors, 0, 0)
+    sent
 }
 
 priv fn receive_many(fd: std.os.Fd, mut into: [u8], mut packets: [Packet]) -> u64 needs { Sys } fails { std.os.Errno } {
@@ -282,6 +342,7 @@ priv fn receive_many(fd: std.os.Fd, mut into: [u8], mut packets: [Packet]) -> u6
         messages[i].header = Header { name: name + i * NAME_SIZE, name_len: NAME_SIZE, vectors: vector + i * 16, vector_count: 1 }
     }
     let got = Sys.recvmmsg(fd.borrow().raw_fd(), mut messages, count.to_u32(), DONT_WAIT, 0)?.to_u64()
+    let _ = Sys.address_of_vectors(mut vectors, 0, 0)
     for i in 0..got {
         let h = messages[i].header
         let whole = h.flags & TRUNCATED == 0
@@ -325,6 +386,9 @@ pub layer Device.Live: Device needs { Sys, std.sys.Net } {
     }
     fn reuse_port(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
         try { set(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, flag(on))? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    fn steer_utp(fd: std.os.Fd, sockets: u32) fails { std.sys.IoError } {
+        try { steer(fd, sockets)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     }
     fn only_v6(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
         try { on_linux()?; set(fd, IPV6, 26, flag(on))? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
