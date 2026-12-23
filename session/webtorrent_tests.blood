@@ -112,11 +112,12 @@ priv fn run_tracker(door: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Cl
 }
 
 /// What came of two sessions that can only meet through the tracker.
-priv struct RtcMeeting { done: bool, right: bool, rtc: u32, others: u32, said: Vec<str>, up: i64, seen: Vec<Transport>, alerts: Vec<str> }
+priv struct RtcMeeting { done: bool, right: bool, rtc: u32, others: u32, said: Vec<str>, up: i64, seen: Vec<Transport>, alerts: Vec<str>, left: str = "" }
 
 /// How two sessions meet. With `magnet` one has no metadata yet. `timeout` is `webtorrent_connection_timeout`,
-/// and the tracker keeps an answer back for `hold`.
-priv struct RtcCase { magnet: bool = false, lanes: u32 = 1, timeout: i64 = 120, hold: u64 = 0, patience: u64 = 15_000_000_000 }
+/// and the tracker keeps an answer back for `hold`. With `reroute` the downloading one is given a proxy as soon as
+/// they are connected. With `club` neither has metadata, and then the downloading one learns that it is an SSL torrent.
+priv struct RtcCase { magnet: bool = false, lanes: u32 = 1, timeout: i64 = 120, hold: u64 = 0, patience: u64 = 15_000_000_000, reroute: bool = false, club: bool = false }
 
 /// Downloads a torrent of 9 pieces from another session over WebRTC.
 priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
@@ -133,19 +134,25 @@ priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Pol
         let h = made.hash_piece(piece, data.view_of()[at..std.num.min(at + 16384, size)])
         made.set_piece(piece, h)?
     }
+    if c.club { made.ssl_cert = std.bytes.Bytes.from_vec(std.sys.Fs.read("tls/testdata/root_ca_cert.pem")?).into_str_lossy() }
     let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move door)
     std.sys.Net.set_nonblocking(door, true)?
     let url = "ws://127.0.0.1:${std.sys.Net.local_port(door)?}/announce"
     let p = AddTorrent.from_torrent(made.write()?, from.path())?
     let made_hash = InfoHash.V1(btorrent.Sha1Hash { bytes: [0; 20] })
-    if p.metainfo is .Some(x) { made_hash = x.info_hash }
+    let info: Vec<u8> = []
+    if p.metainfo is .Some(x) {
+        made_hash = x.info_hash
+        info = x.info.clone()
+    }
     p.trackers = [Tracker { url: url.clone() }]
     let q = p.clone()
-    if c.magnet {
+    if c.magnet || c.club {
         q = AddTorrent { info_hash: .Some(made_hash), save_path: to.path() }
         q.trackers = [Tracker { url: url.clone() }]
     }
+    if c.club { p = q.clone() }
     q.save_path = to.path()
     let config = Config { settings: Settings { alert_mask: -1, enable_dht: false, enable_lsd: false, listen_interfaces: "127.0.0.1:0", webtorrent_stun_server: "", webtorrent_connection_timeout: c.timeout }, lanes: c.lanes }
     let desk = Desk { interval: 120, hold: c.hold, said: std.sync.Mutex.new(Vec<str>.new()), over: std.sync.Atomic.new(false) }
@@ -166,7 +173,7 @@ priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Pol
             let b = fork { leech_lanes.run() }
             defer b.join_ok()
             defer leech.stop()
-            download_over_rtc(mut seed, mut leech, p, q, c.patience, mut m)?
+            download_over_rtc(mut seed, mut leech, p, q, c, desk, info, mut m)?
         }
     }
     if m.done { m.right = std.sys.Fs.read(to.join("temporary")?)? == data }
@@ -174,17 +181,62 @@ priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Pol
     m
 }
 
-priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, q: AddTorrent, patience: u64, mut m: RtcMeeting) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, q: AddTorrent, c: RtcCase, desk: Desk, info: [u8], mut m: RtcMeeting) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
     let up = seed.add(p.clone())?.torrent
     let down = leech.add(q.clone())?.torrent
-    let end = std.sys.Clock.now() + patience
+    if c.reroute { leech.set_limits(down, 20_000, 0)? }
+    let end = std.sys.Clock.now() + c.patience
     while std.sys.Clock.now() < end && !m.done {
         for x in seed.wait_alerts(1_000_000)? { m.note(x.alert) }
         for x in leech.wait_alerts(1_000_000)? { m.note(x.alert) }
         for x in leech.peers(down)? { if !m.seen.contains(x.transport) { m.seen.push(x.transport) } }
         m.done = leech.status(down)?.state == .Seeding
+        if c.reroute && !m.done && m.seen.len() > 0 {
+            m.left = reroute(mut seed, mut leech, down, desk)?
+            return
+        }
+        if c.club && m.seen.len() > 0 {
+            if !leech.set_metadata(down, info)? { m.left = "the metadata is refused" }
+            let stop = std.sys.Clock.now() + 5_000_000_000
+            while m.left.is_empty() && std.sys.Clock.now() < stop {
+                let _ = seed.wait_alerts(1_000_000)?
+                for x in leech.wait_alerts(1_000_000)? { if x.alert is .PeerDisconnected { error, transport, .. } { m.left = "${transport.name()} ${error.category} ${error.code}" } }
+            }
+            if leech.peers(down)?.len() > 0 { m.left = "it keeps its peer" }
+            return
+        }
     }
     m.up = seed.status(up)?.total_payload_upload.to_i64()
+}
+
+/// Gives a session with a WebRTC peer a proxy that nobody runs. Answers what it still does without it.
+priv fn reroute(mut seed: Session, mut leech: Session, down: TorrentId, desk: Desk) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let set = leech.settings()
+    set.proxy_type = .Socks5
+    set.proxy_hostname = "127.0.0.1"
+    set.proxy_port = 1
+    leech.apply(set)?
+    let start = std.sys.Clock.now()
+    while leech.peers(down)?.len() > 0 && std.sys.Clock.now() - start < 5_000_000_000 {
+        let _ = seed.wait_alerts(1_000_000)?
+        let _ = leech.wait_alerts(1_000_000)?
+    }
+    if leech.peers(down)?.len() > 0 { return "it keeps its peer" }
+    // The other side is not told, because that would go past the proxy. It notices by itself.
+    let said = desk.said.with({ s => s.len() })
+    leech.reannounce(down, .None, true)?
+    let (refused, met) = (false, false)
+    start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 2_000_000_000 {
+        let _ = seed.wait_alerts(1_000_000)?
+        for x in leech.wait_alerts(1_000_000)? {
+            if x.alert is .TrackerError { .. } { refused = true }
+            if x.alert is .PeerConnect { .. } { met = true }
+        }
+    }
+    if met { return "it connects again" }
+    if desk.said.with({ s => s.len() }) != said { return "it asks the tracker again" }
+    if refused { "" } else { "nobody is told that the tracker can't be asked" }
 }
 
 priv fn RtcMeeting.note(mut m: RtcMeeting, a: Alert) {
@@ -197,6 +249,23 @@ test "two sessions meet through a WebSocket tracker and one downloads from the o
         let m = meet_over_rtc(RtcCase {})?
         assert m.done && m.right && m.rtc == 2 && m.others == 0
         assert m.seen == [Transport.Rtc]
+    }
+}
+
+test "a proxy ends WebRTC that already runs, and nothing goes past it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let m = meet_over_rtc(RtcCase { reroute: true })?
+        assert m.seen == [Transport.Rtc]
+        assert m.left == ""
+    }
+}
+
+test "a WebRTC peer is closed once the metadata says that the torrent needs TLS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let m = meet_over_rtc(RtcCase { club: true })?
+        assert m.seen == [Transport.Rtc]
+        let want = Fault.of(.RequiresSslConnection)
+        assert m.left == "${Transport.Rtc.name()} ${want.category} ${want.code}"
     }
 }
 
