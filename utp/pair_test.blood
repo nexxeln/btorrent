@@ -1,0 +1,230 @@
+/// Two ends and the network between them, in memory.
+namespace btorrent.utp
+
+/// What the network does to packets, decided by a fixed sequence of numbers.
+priv struct Link {
+    delay: u64 = 0
+    /// One of this many packets gets lost, and one of this many comes late. 0 for none.
+    lose: u64 = 0
+    late: u64 = 0
+    /// Probes larger than this get lost. Other packets are cut in pieces and still arrive.
+    mtu: u64 = 65535
+    /// Every packet larger than this gets lost.
+    hole: u64 = 65535
+    /// Bytes a second that fit through, 0 for no limit, and how many nanoseconds of them can wait.
+    rate: u64 = 0
+    queue: u64 = 200_000_000
+}
+
+priv struct Flight { at: u64, bytes: Vec<u8> }
+
+priv struct End {
+    sockets: Sockets
+    out: Output
+    address: std.sys.SocketAddr
+    incoming: Vec<Flight>
+    /// When the link is free again.
+    busy: u64
+    id: Option<Id>
+    got: std.bytes.Bytes
+    connected: bool
+    ended: bool
+    failed: Option<btorrent.Fault>
+    lost: u64
+    sent: u64
+}
+
+priv struct Pair { a: End, b: End, link: Link, now: u64, state: u64 }
+
+priv fn new_end(move o: Options, seed: u8, port: u16) -> End {
+    End { sockets: Sockets.new(move o, [seed; 16]), out: Output.new(), address: std.sys.SocketAddr.localhost(port), incoming: [], busy: 0, id: .None, got: std.bytes.Bytes.new(), connected: false, ended: false, failed: .None, lost: 0, sent: 0 }
+}
+
+priv fn new_pair(move link: Link) -> Pair {
+    Pair { a: new_end(Options {}, 1, 1000), b: new_end(Options {}, 2, 2000), link: move link, now: 1_000_000_000, state: 88172645463325252 }
+}
+
+@overflow(wrap)
+priv fn draw(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+/// Handles the news and lets the packets go.
+priv fn settle_end(mut e: End, mut to: End, link: Link, mut state: u64, now: u64) {
+    e.sockets.flush(now, mut e.out)
+    let events = std.mem.replace(mut e.out.events, [])
+    for x in events {
+        match x {
+            .Incoming { socket, .. } => { e.id = .Some(socket) },
+            .Connected { .. } => { e.connected = true },
+            .Readable { socket } => {
+                let part = std.bytes.Bytes.new()
+                let _ = e.sockets.receive(socket, mut part)
+                e.got.push_bytes(part)
+            },
+            .Writable { .. } => (),
+            .Ended { .. } => { e.ended = true },
+            .Failed { fault, .. } => { e.failed = .Some(fault.clone()) },
+        }
+    }
+    for r in e.out.packets.runs {
+        for i in 0..r.count() {
+            let d = e.out.packets.datagram(r, i)
+            e.sent += 1
+            if d.len() > link.hole || (r.probe && d.len() > link.mtu) || (link.lose > 0 && draw(mut state) % link.lose == 0) {
+                e.lost += 1
+                continue
+            }
+            let at = now
+            if link.rate > 0 {
+                let start = std.num.max(now, e.busy)
+                if start - now > link.queue {
+                    e.lost += 1
+                    continue
+                }
+                e.busy = start + d.len() * 1_000_000_000 / link.rate
+                at = e.busy
+            }
+            if link.late > 0 && draw(mut state) % link.late == 0 { at += 5_000_000 }
+            to.incoming.push(Flight { at: at + link.delay, bytes: d.to_vec() })
+        }
+    }
+    e.out.packets.clear()
+}
+
+priv fn take_in(mut e: End, from: std.sys.SocketAddr, now: u64) {
+    let rest: Vec<Flight> = []
+    let all = std.mem.replace(mut e.incoming, [])
+    for f in all {
+        if f.at <= now {
+            let _ = e.sockets.packet(from, f.bytes, now, mut e.out)
+        } else {
+            rest.push(Flight { at: f.at, bytes: f.bytes.clone() })
+        }
+    }
+    e.incoming = move rest
+}
+
+/// Lets a millisecond pass.
+priv fn step(mut p: Pair) {
+    p.now += 1_000_000
+    let now = p.now
+    take_in(mut p.a, p.b.address, now)
+    take_in(mut p.b, p.a.address, now)
+    if p.a.sockets.next_deadline() is .Some(d) && d <= now { p.a.sockets.tick(now, mut p.a.out) }
+    if p.b.sockets.next_deadline() is .Some(d) && d <= now { p.b.sockets.tick(now, mut p.b.out) }
+    settle_end(mut p.a, mut p.b, p.link, mut p.state, now)
+    settle_end(mut p.b, mut p.a, p.link, mut p.state, now)
+}
+
+priv fn dial(mut p: Pair) -> Id {
+    let id = p.a.sockets.connect(p.b.address, p.now, mut p.a.out)
+    p.a.id = .Some(id)
+    for _ in 0u64..20_000 {
+        if p.a.connected { break }
+        step(mut p)
+    }
+    assert p.a.connected
+    id
+}
+
+priv fn pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { v.push(((i * 7 + i / 251) % 256).to_u8()) }
+    v
+}
+
+/// Sends `data` from the end that dialled and answers how many milliseconds it took.
+priv fn carry(mut p: Pair, id: Id, data: [u8], most: u64) -> u64 {
+    let start = p.b.got.len()
+    let at: u64 = 0
+    for ms in 0..most {
+        if at < data.len() { at += p.a.sockets.send(id, data[at..], p.now, mut p.a.out) }
+        step(mut p)
+        if p.b.got.len() - start == data.len() { return ms + 1 }
+    }
+    assert p.b.got.len() - start == data.len()
+    most
+}
+
+test "two ends connect, talk both ways and close" {
+    let p = new_pair(Link { delay: 10_000_000 })
+    let id = dial(mut p)
+    let _ = carry(mut p, id, std.bytes.of_str("hello"), 1000)
+    assert p.b.got.view_of() == std.bytes.of_str("hello").view_of()
+    let other = p.b.id ?? id
+    assert p.b.sockets.send(other, std.bytes.of_str("and to you"), p.now, mut p.b.out) == 10
+    for _ in 0u64..50 { step(mut p) }
+    assert p.a.got.view_of() == std.bytes.of_str("and to you").view_of()
+    p.a.sockets.close(id, 7, p.now, mut p.a.out)
+    for _ in 0u64..100 { step(mut p) }
+    assert p.b.ended
+    assert p.b.sockets.status(other) is .Some(s) && s.close_reason == 7
+    p.b.sockets.close(other, 0, p.now, mut p.b.out)
+    for _ in 0u64..5000 { step(mut p) }
+    assert p.a.sockets.len() == 0
+    assert p.b.sockets.len() == 0
+    assert p.a.failed.is_none() && p.b.failed.is_none()
+}
+
+test "a stream arrives whole over a clean link" {
+    let p = new_pair(Link { delay: 5_000_000 })
+    let id = dial(mut p)
+    let data = pattern(4_000_000)
+    let _ = carry(mut p, id, data, 60_000)
+    assert p.b.got.view_of() == data.view_of()
+}
+
+test "a stream arrives whole when packets get lost and come late" {
+    let p = new_pair(Link { delay: 10_000_000, lose: 50, late: 40 })
+    let id = dial(mut p)
+    let data = pattern(1_000_000)
+    let _ = carry(mut p, id, data, 600_000)
+    assert p.b.got.view_of() == data.view_of()
+    assert p.a.lost > 0
+}
+
+test "the packet size settles below what the path drops" {
+    let p = new_pair(Link { delay: 5_000_000, mtu: 1200 })
+    let id = dial(mut p)
+    let data = pattern(3_000_000)
+    let _ = carry(mut p, id, data, 600_000)
+    assert p.b.got.view_of() == data.view_of()
+    assert p.a.sockets.status(id) is .Some(s) && s.datagram > 1100 && s.datagram <= 1200
+}
+
+test "a peer that never answers fails after the connect timeout" {
+    let p = new_pair(Link { hole: 0 })
+    let _ = p.a.sockets.connect(p.b.address, p.now, mut p.a.out)
+    for _ in 0u64..2900 { step(mut p) }
+    assert p.a.failed.is_none()
+    for _ in 0u64..400 { step(mut p) }
+    assert p.a.failed.is_some()
+    assert p.a.sent == 2
+}
+
+test "connections start smaller once a path has swallowed large packets three times" {
+    let p = new_pair(Link { delay: 5_000_000, hole: 1200 })
+    let data = pattern(300_000)
+    let failures: u64 = 0
+    for _ in 0u64..12 {
+        p.a.connected = false
+        p.a.failed = .None
+        p.b.got.clear()
+        let id = dial(mut p)
+        let at: u64 = 0
+        for _ in 0u64..60_000 {
+            if at < data.len() { at += p.a.sockets.send(id, data[at..], p.now, mut p.a.out) }
+            step(mut p)
+            if p.a.failed.is_some() || p.b.got.len() == data.len() { break }
+        }
+        p.a.sockets.close(id, 0, p.now, mut p.a.out)
+        if p.b.got.len() == data.len() { break }
+        failures += 1
+    }
+    assert p.b.got.view_of() == data.view_of()
+    assert failures >= 3
+}

@@ -1,0 +1,966 @@
+/// One uTP connection: sequence numbers, resends, the congestion window and the path's packet size.
+///
+/// The decisions are libtorrent's, step for step, because both ends of a connection depend on them.
+/// What differs is how bytes are kept: a stream in a ring instead of a buffer for each packet.
+namespace btorrent.utp
+
+priv const ETHERNET_MTU: u16 = 1500
+priv const TEREDO_MTU: u16 = 1280
+priv const UDP_HEADER: u16 = 8
+priv const IPV4_HEADER: u16 = 20
+priv const IPV6_HEADER: u16 = 40
+/// The largest datagram every IPv4 path carries whole.
+priv const MTU_FLOOR: u16 = 576 - IPV4_HEADER - UDP_HEADER
+
+/// More acks than this for packets after a missing one mean it is lost.
+priv const DUPLICATES: u32 = 3
+priv const MS: u64 = 1_000_000
+priv const MINUTE: u64 = 60_000 * MS
+/// Sequence numbers wrap, so only so many packets can be on their way at once.
+priv const MAX_SENT: u32 = 16_000
+/// Output waits when this much is already waiting to be sent.
+priv const MAX_WAITING: u64 = 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    /// Our SYN is out and the peer has not answered.
+    Connecting
+    Connected
+    /// Our FIN is out and the peer has not acked it.
+    Closing
+    /// Dead, and the owner has not let go of it.
+    Failed
+    Gone
+}
+
+@inline
+fn State.index(s: State) -> u64 {
+    match s {
+        .Idle => 0,
+        .Connecting => 1,
+        .Connected => 2,
+        .Closing => 3,
+        .Failed => 4,
+        .Gone => 5,
+    }
+}
+
+/// Counters in the order of `Metric`, from `UtpPacketLoss` to `NumUtpDeleted`.
+priv const LOSS: u64 = 0
+priv const TIMEOUT: u64 = 1
+priv const PACKETS_IN: u64 = 2
+priv const PACKETS_OUT: u64 = 3
+priv const FAST_RETRANSMIT: u64 = 4
+priv const RESEND: u64 = 5
+priv const ABOVE_TARGET: u64 = 6
+priv const BELOW_TARGET: u64 = 7
+priv const PAYLOAD_IN: u64 = 8
+priv const PAYLOAD_OUT: u64 = 9
+priv const INVALID_IN: u64 = 10
+priv const REDUNDANT_IN: u64 = 11
+priv const STATES: u64 = 12
+
+/// What all sockets use.
+struct Shared {
+    options: Options
+    counts: [i64; 18]
+    /// Sockets to visit at the next `flush`.
+    dirty: Vec<u32>
+    /// Emptied buffers of packets that came early.
+    spare: Vec<std.bytes.Bytes>
+    /// Packet sizes that broke a connection. The largest of the last three is the limit.
+    size_limits: [u16; 3]
+    size_limit_at: u64
+}
+
+@inline
+fn Shared.count(mut c: Shared, what: u64) { c.counts[what] += 1 }
+
+/// A packet that is out and not acked.
+@derive(Copy)
+struct Sent {
+    /// Where its payload starts in the stream.
+    at: u64
+    time: u64
+    size: u16
+    header: u16
+    kind: Kind
+    sends: u8 = 0
+    lost: bool = false
+    probe: bool = false
+    reason: bool = false
+}
+
+struct Socket {
+    id: Id
+    remote: std.sys.SocketAddr
+    state: State = .Idle
+    send_id: u16
+    receive_id: u16
+    /// The owner holds this socket.
+    owned: bool = true
+    incoming: bool = false
+    in_dirty: bool = false
+    /// The peer proved that it receives what we send to its address.
+    confirmed: bool = false
+    /// Nothing more will be written: send a FIN after what is left.
+    finished: bool = false
+    ack_due: bool = false
+    /// It had something to send while too much output was waiting.
+    stalled: bool = false
+    slow_start: bool = true
+    window_full: bool = false
+    readable_told: bool = false
+    wants_room: bool = false
+    ended_told: bool = false
+
+    /// The stream from the oldest byte not acked. `base` is that byte's place in the whole stream.
+    stream: Ring
+    base: u64 = 0
+    /// Bytes at the end of `stream` that no packet carries yet. The first `held` of them wait in a
+    /// packet that is not full (Nagle), which can grow to `held_limit`.
+    unsent: u64 = 0
+    held: u64 = 0
+    held_limit: u16 = 0
+
+    sent: Window<Sent>
+    /// How many packets in `sent` have to go again, and where to look for the first.
+    lost: u32 = 0
+    lost_from: u16 = 0
+    in_flight: i64 = 0
+    sends: u32 = 0
+
+    /// Bytes in order that the owner has not taken. `dropped` counts those nobody will.
+    ready: std.bytes.Bytes
+    dropped: u64 = 0
+    early: Window<std.bytes.Bytes>
+    early_bytes: u64 = 0
+    advertised: u64 = 0
+
+    /// The next sequence number to send, the last one the peer has everything up to, and the last one
+    /// we have everything up to.
+    seq: u16 = 0
+    acked: u16 = 0
+    ack: u16 = 0
+    fast_resend: u16 = 0
+    nagle: u16 = 0
+    /// Only the loss of a packet after this one cuts the window.
+    loss: u16 = 0
+    end_known: bool = false
+    /// The FIN at `end` is here, so everything has arrived once the packet before it has.
+    end_early: bool = false
+    end: u16 = 0
+    duplicates: u32 = 0
+    timeouts: u32 = 0
+
+    mtu: u16
+    mtu_floor: u16
+    mtu_ceiling: u16
+    /// The probe that is out, 0 for none.
+    probe: u16 = 0
+
+    timeout: u64
+    last_step: u64
+    next_cut: u64 = 0
+    /// The congestion window in 65,536ths of a byte.
+    window: i64 = 98_304_000
+    slow_start_limit: i64 = 0
+    peer_window: i64 = 1500
+    reply: u32 = 0
+    delays: DelayHistory = DelayHistory {}
+    peer_delays: DelayHistory = DelayHistory {}
+    last_delays: [u32; 3] = [std.u32.MAX; 3]
+    delay_at: u64 = 0
+    round_trip: Average = Average {}
+    send_delay: u32 = 0
+    receive_delay: u32 = 0
+    reason: u16 = 0
+    peer_reason: u16 = 0
+}
+
+@inline
+fn Socket.over(s: Socket) -> bool { s.state is .Failed | .Gone }
+
+/// The largest datagram to try towards an address.
+fn Shared.size_limit(c: Shared, to: std.sys.SocketAddr) -> u16 {
+    let v4 = to.is_v4()
+    let size: u16 = if is_teredo(to) { TEREDO_MTU } else { ETHERNET_MTU }
+    size -= UDP_HEADER
+    if c.options.through_socks {
+        // The proxy is reached over IPv4. Its header is 6 bytes and the address.
+        size -= IPV4_HEADER + 6 + if v4 { 4u16 } else { 16 }
+    } else {
+        size -= if v4 { IPV4_HEADER } else { IPV6_HEADER }
+    }
+    std.num.min(size, std.num.max(c.size_limits[0], std.num.max(c.size_limits[1], c.size_limits[2])))
+}
+
+/// 2001::/32, the tunnel of RFC 4380.
+priv fn is_teredo(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { .. } => false,
+        .V6 { ip, .. } => {
+            let b = ip.octets()
+            b[0] == 32 && b[1] == 1 && b[2] == 0 && b[3] == 0
+        },
+    }
+}
+
+fn Socket.new(id: Id, remote: std.sys.SocketAddr, receive_id: u16, send_id: u16, limit: u16, now: u64, o: Options) -> Socket {
+    let floor = std.num.min(MTU_FLOOR, limit)
+    let mtu = std.num.min((limit + MTU_FLOOR) / 2, limit)
+    Socket {
+        id,
+        remote,
+        send_id,
+        receive_id,
+        stream: Ring.new(),
+        sent: Window.new(),
+        ready: std.bytes.Bytes.new(),
+        early: Window.new(),
+        mtu,
+        mtu_floor: floor,
+        mtu_ceiling: limit,
+        timeout: now + o.connect_step(),
+        last_step: now,
+    }
+}
+
+fn Socket.become(mut s: Socket, mut c: Shared, to: State) {
+    c.counts[STATES + s.state.index()] -= 1
+    c.counts[STATES + to.index()] += 1
+    s.state = to
+}
+
+/// Has `flush` visit this socket.
+@inline
+fn Socket.mark(mut s: Socket, mut c: Shared) {
+    if s.in_dirty { return }
+    s.in_dirty = true
+    c.dirty.push(s.id.slot)
+}
+
+@cold
+fn Socket.fail(mut s: Socket, mut c: Shared, kind: std.sys.IoKind, mut out: Output) {
+    if s.over() { return }
+    if s.owned {
+        s.become(mut c, .Failed)
+        out.events.push(.Failed { socket: s.id, fault: btorrent.Fault.system(std.sys.io(kind, "")) })
+    } else {
+        s.become(mut c, .Gone)
+    }
+    s.mark(mut c)
+}
+
+/// How long to wait for an answer now, in nanoseconds.
+fn Socket.patience(s: Socket, c: Shared) -> u64 {
+    if s.state is .Idle { return 3000 * MS }
+    if s.timeouts >= 7 { return MINUTE }
+    let ms = std.num.max(c.options.min_timeout.to_i64(), s.round_trip.mean().to_i64() + s.round_trip.deviation().to_i64() * 2)
+    if s.timeouts > 0 { ms += (1i64 << (s.timeouts - 1).to_i64()) * 1000 }
+    std.num.min(ms, 60_000).to_u64() * MS
+}
+
+/// What the peer may still send ahead of the owner.
+@inline
+fn Socket.room(s: Socket, c: Shared) -> u64 {
+    let used = s.ready.len() + s.dropped + s.early_bytes
+    if used >= c.options.receive_window { 0 } else { c.options.receive_window - used }
+}
+
+// Path packet size
+
+fn Socket.search_mtu(mut s: Socket) {
+    if s.mtu_floor > s.mtu_ceiling {
+        // A probe was lost after the search had ended. The path may have changed, so search again from
+        // half way down.
+        s.mtu_ceiling = s.mtu_floor
+        s.mtu_floor = (MTU_FLOOR + s.mtu_ceiling) / 2
+    }
+    s.mtu = (s.mtu_floor + s.mtu_ceiling) / 2
+    s.window = std.num.max(s.window, s.mtu.to_i64() << 16)
+    s.probe = 0
+}
+
+// Sending
+
+/// How many bytes of a selective ack tell the peer about everything that came early. BEP 29 wants
+/// multiples of four.
+fn Socket.sack_size(s: Socket, most: u64) -> u64 {
+    if s.early.held == 0 { return 0 }
+    let bits = minus(s.early.last, plus(s.ack, 2)).to_u64()
+    std.num.min((bits + 31) / 32 * 4, std.num.min(most, 252) / 4 * 4)
+}
+
+fn Socket.write_sack(s: Socket, size: u64, mut out: std.bytes.Bytes) {
+    let seq = plus(s.ack, 2)
+    for _ in 0..size {
+        let bits: u8 = 0
+        for i in 0u8..8 {
+            if s.early.has(seq) { bits |= 1u8 << i }
+            seq = plus(seq, 1)
+        }
+        out.push_byte(bits)
+    }
+}
+
+/// Writes a packet. Its extensions take exactly the room `p.header` leaves them, or none.
+fn Socket.put(mut s: Socket, mut c: Shared, seq: u16, p: Sent, now: u64, mut out: Output) {
+    let extra = p.header.to_u64() - HEADER - if p.reason { 6u64 } else { 0 }
+    let sack: u64 = if extra > 2 && s.early.held > 0 { extra - 2 } else { 0 }
+    let header = HEADER + if sack > 0 { sack + 2 } else { 0 } + if p.reason { 6 } else { 0 }
+    let syn = p.kind is .Syn
+    let last: u8 = if p.reason { CLOSE_REASON } else { 0 }
+    s.advertised = s.room(c)
+    out.packets.begin(s.remote, header + p.size.to_u64(), p.probe)
+    let h = Header {
+        kind: p.kind,
+        extension: if sack > 0 { SACK } else { last },
+        connection: if syn { s.receive_id } else { s.send_id },
+        timestamp: (now / 1000).to_u32(),
+        difference: s.reply,
+        window: if syn { 0 } else { std.num.min(s.advertised, std.u32.MAX.to_u64()).to_u32() },
+        seq,
+        ack: s.ack,
+    }
+    h.write(mut out.packets.bytes)
+    if sack > 0 {
+        out.packets.bytes.push_byte(last)
+        out.packets.bytes.push_byte(sack.to_u8())
+        s.write_sack(sack, mut out.packets.bytes)
+    }
+    if p.reason {
+        out.packets.bytes.push_u16_be(4)
+        out.packets.bytes.push_u32_be(s.reason.to_u32())
+    }
+    if p.size > 0 { s.stream.copy_to(mut out.packets.bytes, p.at - s.base, p.size.to_u64()) }
+}
+
+fn Socket.syn(mut s: Socket, mut c: Shared, random: u16, now: u64, mut out: Output) {
+    s.start_at(random)
+    let p = Sent { at: 0, time: now, size: 0, header: HEADER.to_u16(), kind: .Syn, sends: 1 }
+    s.put(mut c, s.seq, p, now, mut out)
+    let _ = s.sent.insert(s.seq, p)
+    s.seq = plus(s.seq, 1)
+    s.become(mut c, .Connecting)
+}
+
+fn Socket.start_at(mut s: Socket, seq: u16) {
+    s.seq = seq
+    s.acked = minus(seq, 1)
+    s.loss = s.acked
+    s.fast_resend = seq
+}
+
+/// The first packet that has to go again.
+fn Socket.next_lost(mut s: Socket) -> Option<u16> {
+    if s.lost == 0 { return .None }
+    if before(s.lost_from, s.sent.first) { s.lost_from = s.sent.first }
+    while s.lost_from != s.seq {
+        if s.sent.at(s.lost_from) is .Some(p) && p.lost { return .Some(s.lost_from) }
+        s.lost_from = plus(s.lost_from, 1)
+    }
+    .None
+}
+
+/// Sends packets as long as there are bytes and the window lets them out.
+@inline
+fn Socket.pump(mut s: Socket, mut c: Shared, now: u64, mut out: Output) {
+    while s.send(mut c, false, false, now, mut out) {}
+}
+
+/// Sends one packet with what there is to send. `ack` and `fin` send one even without payload. Answers
+/// whether another may follow.
+fn Socket.send(mut s: Socket, mut c: Shared, ack: bool, fin: bool, now: u64, mut out: Output) -> bool {
+    if out.packets.bytes.len() >= MAX_WAITING {
+        if ack { s.ack_due = true }
+        s.stalled = true
+        s.mark(mut c)
+        return false
+    }
+    let force = ack || fin || s.finished
+    while s.next_lost() is .Some(seq) {
+        if !s.resend(mut c, seq, false, now, mut out) {
+            if !force || s.over() { return false }
+            break
+        }
+        if s.fast_resend == seq { s.fast_resend = plus(seq, 1) }
+    }
+
+    // A probe is as large as the middle of the search. It goes out between smaller packets, so that its
+    // loss can be told from any other.
+    let probe = s.probe == 0 && s.seq != 0 && (s.window >> 16) > s.mtu_floor.to_i64() * 3
+    let most = if probe { s.mtu } else { s.mtu_floor }.to_u64()
+    let reason = s.reason != 0
+    let sack = s.sack_size(most - HEADER - 2 - if reason { 6u64 } else { 0 })
+    let header = HEADER + if sack > 0 { sack + 2 } else { 0 } + if reason { 6u64 } else { 0 }
+    let size = std.num.min(s.unsent, most - header)
+    if s.in_flight + size.to_i64() > std.num.min(s.window >> 16, s.peer_window) || s.sent.held >= MAX_SENT {
+        if ack || s.sent.held >= MAX_SENT { size = 0 }
+        s.window_full = true
+        if !ack && !fin { return false }
+    }
+    if size == 0 && !force { return false }
+
+    let limit = most
+    if s.held == 0 || (size == 0 && s.window_full) {
+        if size > 0 { c.count(PAYLOAD_OUT) }
+    } else {
+        // Add to the packet that was held back.
+        limit = s.held_limit.to_u64()
+        size = s.held
+        let full = std.num.min(limit, most)
+        if header + size < full { size += std.num.min(s.unsent - s.held, full - header - size) }
+        if header + size > limit { size = limit - header }
+    }
+    let small = header + size < std.num.min(limit, most)
+    if s.in_flight > 0 && small && !force && before(s.acked, s.nagle) {
+        // Another small packet is out. Wait until it is acked or there are more bytes.
+        s.held = size
+        s.held_limit = limit.to_u16()
+        return false
+    }
+
+    let p = Sent {
+        at: s.base + s.stream.held - s.unsent,
+        time: now,
+        size: size.to_u16(),
+        header: header.to_u16(),
+        kind: if fin { .Fin } else if size > 0 { .Data } else { .State },
+        sends: 1,
+        probe: probe && header + size >= s.mtu_floor.to_u64(),
+        reason,
+    }
+    if p.probe { s.probe = s.seq }
+    s.put(mut c, s.seq, p, now, mut out)
+    s.sends += 1
+    c.count(PACKETS_OUT)
+    if s.in_flight == 0 { s.timeout = now + s.patience(c) }
+    s.ack_due = false
+    if size > 0 {
+        if small { s.nagle = s.seq }
+        let _ = s.sent.insert(s.seq, p)
+        s.seq = plus(s.seq, 1)
+        s.in_flight += size.to_i64()
+        s.unsent -= size
+        s.held = if s.held > size { s.held - size } else { 0 }
+    } else if fin {
+        let _ = s.sent.insert(s.seq, p)
+    }
+    s.unsent > s.held && !s.window_full
+}
+
+/// Sends a FIN once everything before it is out.
+fn Socket.finish(mut s: Socket, mut c: Shared, now: u64, mut out: Output) {
+    if !s.finished || !(s.state is .Connected) { return }
+    if s.unsent > 0 { s.pump(mut c, now, mut out) }
+    if s.unsent > 0 || out.packets.bytes.len() >= MAX_WAITING {
+        s.mark(mut c)
+        return
+    }
+    let _ = s.send(mut c, false, true, now, mut out)
+    s.become(mut c, .Closing)
+}
+
+/// Sends a packet again. `fast` ones went missing among packets that arrived, and pass the window.
+fn Socket.resend(mut s: Socket, mut c: Shared, seq: u16, fast: bool, now: u64, mut out: Output) -> bool {
+    if s.over() { return false }
+    let .Some(p) = s.sent.at(seq) else { return false }
+    if out.packets.bytes.len() >= MAX_WAITING {
+        s.stalled = true
+        s.mark(mut c)
+        return false
+    }
+    if s.probe != 0 && plus(s.acked, 1) == s.probe {
+        // Packets after the probe arrived. It was too large.
+        s.probe = 0
+        s.mtu_ceiling = p.header + p.size - 1
+        s.search_mtu()
+    }
+    p.probe = false
+    let size = p.size.to_i64()
+    if !fast && s.in_flight > 0 && size > std.num.min(s.window >> 16, s.peer_window) - s.in_flight {
+        s.window_full = true
+        return false
+    }
+    if p.lost {
+        s.in_flight += size
+        if !(p.kind is .Fin) { s.lost -= 1 }
+        p.lost = false
+    }
+    c.count(RESEND)
+    if fast { c.count(FAST_RETRANSMIT) }
+    p.time = now
+    p.sends = std.num.min(p.sends, 254) + 1
+    s.put(mut c, seq, p, now, mut out)
+    let _ = s.sent.insert(seq, p)
+    c.count(PACKETS_OUT)
+    s.sends += 1
+    true
+}
+
+// Acks
+
+/// Takes a packet the peer has out of `sent`. Answers its round trip in microseconds.
+fn Socket.arrived(mut s: Socket, seq: u16, p: Sent, now: u64) -> u32 {
+    if p.lost {
+        if !(p.kind is .Fin) { s.lost -= 1 }
+    } else {
+        s.in_flight -= p.size.to_i64()
+    }
+    if seq == s.probe && s.probe != 0 {
+        s.mtu_floor = std.num.max(s.mtu_floor, p.header + p.size)
+        s.search_mtu()
+    }
+    s.move_acked()
+    let took: u32 = if now < p.time { 100_000 } else { std.num.min((now - p.time) / 1000, std.u32.MAX.to_u64()).to_u32() }
+    s.round_trip.add((took / 1000).to_i32())
+    took
+}
+
+/// Moves `acked` past everything the peer has.
+fn Socket.move_acked(mut s: Socket) {
+    let stop = if s.state is .Closing { plus(s.seq, 1) } else { s.seq }
+    let moved = false
+    while plus(s.acked, 1) != stop && !s.sent.has(plus(s.acked, 1)) {
+        if s.fast_resend == s.acked { s.fast_resend = plus(s.fast_resend, 1) }
+        s.acked = plus(s.acked, 1)
+        moved = true
+    }
+    if !moved { return }
+    if before(s.loss, s.acked) { s.loss = s.acked }
+    s.duplicates = 0
+}
+
+/// Lets go of the bytes the peer has.
+fn Socket.release(mut s: Socket) {
+    let from = if s.sent.held > 0 && s.sent.at(s.sent.first) is .Some(p) && !(p.kind is .Fin) { p.at } else { s.base + s.stream.held - s.unsent }
+    s.stream.drop(from - s.base)
+    s.base = from
+}
+
+/// Reads a selective ack: a bit for each packet from `ack + 2` on. Sends again what is missing before
+/// packets that arrived. Answers the shortest round trip and how many bytes arrived.
+fn Socket.read_sack(mut s: Socket, mut c: Shared, ack: u16, bits: [u8], now: u64, mut out: Output) -> (u32, i64) {
+    if bits.len() == 0 { return (0, 0) }
+    let shortest = std.u32.MAX
+    let bytes: i64 = 0
+    let missing: [u16; 5] = [0; 5]
+    let count: u64 = 0
+    if !before(plus(ack, 1), s.fast_resend) {
+        missing[0] = plus(ack, 1)
+        count = 1
+    }
+    let seq = plus(ack, 2)
+    for i in 0..bits.len() * 8 {
+        if bits[i / 8] >> (i % 8).to_u8() & 1 == 1 {
+            match s.sent.remove(seq) {
+                .Some(p) => {
+                    bytes += p.size.to_i64()
+                    shortest = std.num.min(shortest, s.arrived(seq, p, now))
+                },
+                .None => s.move_acked(),
+            }
+        } else if count < 5 && !before(seq, s.fast_resend) {
+            missing[count] = seq
+            count += 1
+        }
+        seq = plus(seq, 1)
+        // Nothing past this was sent.
+        if seq == s.seq { break }
+    }
+    if s.sent.held == 0 { s.duplicates = 0 }
+
+    // Only what comes before the last few that arrived counts as lost.
+    let later: u32 = 0
+    let last = plus(ack, (1 + bits.len() * 8).to_u16())
+    let at = bits.len() * 8
+    while at > 0 {
+        at -= 1
+        if bits[at / 8] >> (at % 8).to_u8() & 1 == 1 { later += 1 }
+        if later > DUPLICATES { break }
+        last = minus(last, 1)
+    }
+    if later <= DUPLICATES { count = 0 }
+    while count > 0 && !before(missing[count - 1], last) { count -= 1 }
+
+    let cut = false
+    for i in 0..count {
+        let lost = missing[i]
+        if !s.sent.has(lost) { continue }
+        if !cut && (lost != s.probe || s.probe == 0) {
+            s.lose(mut c, lost, now)
+            cut = true
+        }
+        if !s.resend(mut c, lost, true, now, mut out) { break }
+        s.duplicates = 0
+        s.fast_resend = plus(lost, 1)
+    }
+    (shortest, bytes)
+}
+
+/// Cuts the window for a lost packet, at most once for all that were out at the time.
+fn Socket.lose(mut s: Socket, mut c: Shared, seq: u16, now: u64) {
+    c.count(LOSS)
+    if before(seq, plus(s.loss, 1)) || s.next_cut >= now { return }
+    s.next_cut = now + c.options.cut_interval * MS
+    s.window = std.num.max(s.window * c.options.loss_multiplier / 100, s.mtu.to_i64() << 16)
+    s.loss = s.seq
+    if s.slow_start {
+        s.slow_start_limit = s.window >> 16
+        s.slow_start = false
+    }
+}
+
+/// LEDBAT: grows the window while the network's queues are shorter than the target and shrinks it when
+/// they are longer. `bytes` were acked of the `out` that were on their way.
+fn Socket.adjust(mut s: Socket, mut c: Shared, bytes: i64, delay: u32, out: i64) {
+    let target = c.options.target_delay
+    let mtu = s.mtu.to_i64()
+    let filled = s.in_flight + bytes + mtu > s.window >> 16
+    let share = (bytes << 16) / out
+    let off = std.num.max(((target - delay.to_i64()) << 16) / target, - (1i64 << 36))
+    if delay.to_i64() >= target {
+        if s.slow_start {
+            s.slow_start_limit = (s.window >> 16) / 2
+            s.slow_start = false
+        }
+        c.count(ABOVE_TARGET)
+    } else {
+        c.count(BELOW_TARGET)
+    }
+    let steady = ((share * off) >> 16) * c.options.gain
+    let gain: i64 = 0
+    // An owner that does not fill the window says nothing about how large it could be.
+    if filled {
+        gain = steady
+        if s.slow_start {
+            if s.slow_start_limit != 0 && (s.window + (bytes << 16)) >> 16 > s.slow_start_limit {
+                s.slow_start = false
+            } else {
+                gain = std.num.max(bytes << 16, steady)
+            }
+        }
+    }
+    s.window = std.num.clamp(s.window + gain, mtu << 16, 1i64 << 46)
+    if std.num.min(s.window >> 16, s.peer_window) - out + bytes >= mtu { s.window_full = false }
+}
+
+// Receiving
+
+/// Takes payload. Answers whether the packet needs no more attention.
+fn Socket.take(mut s: Socket, mut c: Shared, h: Header, payload: [u8], mut out: Output) -> bool {
+    if !(h.kind is .Data) { return false }
+    if s.end_known && s.ack == s.end { return true }
+    let used = s.ready.len() + s.dropped + s.early_bytes
+    if used >= c.options.receive_window { return false }
+    let fits = used + payload.len() <= c.options.receive_window
+    if h.seq == plus(s.ack, 1) {
+        if !fits { return true }
+        s.deliver(payload)
+        s.ack = h.seq
+        while s.early.held > 0 && s.early.remove(plus(s.ack, 1)) is .Some(b) {
+            s.early_bytes -= b.len()
+            s.deliver(b)
+            s.ack = plus(s.ack, 1)
+            b.clear()
+            if c.spare.len() < 64 { c.spare.push(move b) }
+        }
+        if s.owned && !s.readable_told && s.ready.len() > 0 {
+            s.readable_told = true
+            out.events.push(.Readable { socket: s.id })
+        }
+        return false
+    }
+    if !before(s.ack, h.seq) || s.early.has(h.seq) || !fits { return true }
+    let b = (try c.spare.pop()).ok() ?? std.bytes.Bytes.new()
+    b.push_bytes(payload)
+    s.early_bytes += payload.len()
+    let _ = s.early.insert(h.seq, move b)
+    false
+}
+
+@inline
+fn Socket.deliver(mut s: Socket, payload: [u8]) {
+    if s.owned { s.ready.push_bytes(payload) } else { s.dropped += payload.len() }
+}
+
+/// Handles one packet for this socket. `random` numbers our first packet. Answers whether it
+/// was a uTP packet at all.
+fn Socket.receive(mut s: Socket, mut c: Shared, h: Header, b: [u8], random: u16, now: u64, mut out: Output) -> bool {
+    c.count(PACKETS_IN)
+    if !(s.state is .Idle) && h.kind is .Syn {
+        c.count(INVALID_IN)
+        return true
+    }
+    let step = now > s.last_step && now - s.last_step > MINUTE
+    if step { s.last_step = now }
+
+    let peer_delay: u32 = 0
+    if h.timestamp != 0 {
+        s.reply = since((now / 1000).to_u32(), h.timestamp)
+        let old: u32 = if s.peer_delays.started { s.peer_delays.base } else { 0 }
+        peer_delay = s.peer_delays.add(s.reply, step)
+        let fell = since(old, s.peer_delays.base)
+        // The peer's base fell: its clock drifts. More than 10 ms at once is something else.
+        if old != 0 && fell > 0 && fell < 10_000 && s.delays.started { s.delays.raise(fell) }
+    }
+
+    let quiet = h.kind is .State | .Fin
+    // Our FIN takes the next number without using it up.
+    let newest = if quiet && s.state is .Connecting | .Closing | .Gone { s.seq } else { minus(s.seq, 1) }
+    if !(s.state is .Idle) && (before(newest, h.ack) || before(h.ack, minus(s.acked, DUPLICATES.to_u16()))) {
+        // Anyone can make up a packet that acks what we never sent. Ignore it.
+        c.count(REDUNDANT_IN)
+        return true
+    }
+    if s.end_known && before(s.end, h.seq) { return true }
+    if h.kind is .Data { c.count(PAYLOAD_IN) }
+    if !(s.state is .Idle | .Connecting) {
+        let furthest = std.num.min(std.num.max(16, c.options.receive_window / 1100), 0x7fff).to_u16()
+        if before(plus(s.ack, furthest), h.seq) {
+            c.count(REDUNDANT_IN)
+            return true
+        }
+    }
+    if h.kind is .Reset {
+        s.fail(mut c, .Other { code: std.os.ECONNRESET }, mut out)
+        return true
+    }
+
+    // Some versions of uTorrent send the largest number when they have none.
+    let sample: u32 = if h.difference == 0x7fffffff { 0 } else { h.difference }
+    if sample != 0 {
+        s.last_delays[s.delay_at] = s.delays.add(sample, step)
+        s.delay_at = (s.delay_at + 1) % 3
+    }
+    let bytes: i64 = 0
+    let was_in_flight = s.in_flight
+    s.peer_window = h.window.to_i64()
+    if h.ack == s.acked && s.sent.held > 0 && h.kind is .State { s.duplicates += 1 }
+
+    let shortest = std.u32.MAX
+    if !(s.state is .Idle) && before(s.acked, h.ack) {
+        let seq = plus(s.acked, 1)
+        let stop = plus(h.ack, 1)
+        while seq != stop {
+            if s.fast_resend == seq { s.fast_resend = plus(seq, 1) }
+            if s.sent.remove(seq) is .Some(p) {
+                bytes += p.size.to_i64()
+                shortest = std.num.min(shortest, s.arrived(seq, p, now))
+            }
+            seq = plus(seq, 1)
+        }
+        s.move_acked()
+        if s.sent.held == 0 { s.duplicates = 0 }
+    }
+
+    let at = HEADER
+    let extension = h.extension
+    while extension != 0 {
+        if at + 2 > b.len() || at + 2 + b[at + 1].to_u64() > b.len() {
+            c.count(INVALID_IN)
+            s.release()
+            return true
+        }
+        let body = b[at + 2..at + 2 + b[at + 1].to_u64()]
+        if extension == SACK {
+            let (took, more) = s.read_sack(mut c, h.ack, body, now, mut out)
+            shortest = std.num.min(shortest, took)
+            bytes = more
+        } else if extension == CLOSE_REASON && body.len() == 4 {
+            s.peer_reason = std.bytes.load_u16_be(body, 2)
+        }
+        extension = b[at]
+        at += 2 + body.len()
+    }
+    let payload = b[at..]
+    s.timeouts = 0
+    s.timeout = now + s.patience(c)
+
+    if s.duplicates >= DUPLICATES && plus(s.acked, 1) == s.fast_resend {
+        let lost = s.fast_resend
+        s.fast_resend = plus(lost, 1)
+        if s.sent.at(lost) is .Some(p) {
+            if !p.probe { s.lose(mut c, s.fast_resend, now) }
+            let _ = s.resend(mut c, lost, true, now, mut out)
+        }
+    }
+
+    if h.kind is .Fin {
+        if h.seq == plus(s.ack, 1) || h.seq == s.ack { s.ack = h.seq }
+        if !s.end_known {
+            s.end_known = true
+            // A FIN should not have payload. Take the number after it as the end if it does.
+            s.end_early = payload.len() == 0
+            s.end = if payload.len() > 0 { plus(h.seq, 1) } else { h.seq }
+        }
+        s.ack_due = true
+        s.mark(mut c)
+        s.release()
+        s.tell_end(mut out)
+        return true
+    }
+    if s.over() { return true }
+
+    match s.state {
+        .Idle => {
+            if h.kind is .Syn {
+                s.become(mut c, .Connected)
+                s.ack = h.seq
+                s.start_at(random)
+                s.ack_due = true
+                s.mark(mut c)
+            }
+        },
+        .Connecting => {
+            // Only the answer to our SYN counts.
+            if h.ack == minus(s.seq, 1) {
+                s.become(mut c, .Connected)
+                s.ack = if h.kind is .Data { h.seq } else { minus(h.seq, 1) }
+                out.events.push(.Connected { socket: s.id })
+                s.converse(mut c, h, payload, sample, bytes, was_in_flight, peer_delay, shortest, now, mut out)
+            }
+        },
+        .Connected => s.converse(mut c, h, payload, sample, bytes, was_in_flight, peer_delay, shortest, now, mut out),
+        .Closing => {
+            if h.kind is .Data {
+                s.ack_due = true
+                s.mark(mut c)
+            }
+            if !s.take(mut c, h, payload, mut out) { s.settle(mut c) }
+        },
+        .Failed | .Gone => (),
+    }
+    s.release()
+    true
+}
+
+/// Lets go of a closed socket when the peer has our FIN.
+fn Socket.settle(mut s: Socket, mut c: Shared) {
+    if s.acked != s.seq { return }
+    s.become(mut c, .Gone)
+    s.mark(mut c)
+}
+
+/// The connected part of `receive`: adjusts the window, takes the payload and sends what fits now.
+@inline
+fn Socket.converse(mut s: Socket, mut c: Shared, h: Header, payload: [u8], sample: u32, bytes: i64, was_in_flight: i64, peer_delay: u32, shortest: u32, now: u64, mut out: Output) {
+    if sample != 0 && bytes > 0 && was_in_flight > 0 {
+        // The lowest of the last three, so that one late packet does not close the window. A delay can
+        // not be longer than the round trip.
+        let delay = std.num.min(std.num.min(s.last_delays[0], s.last_delays[1]), std.num.min(s.last_delays[2], shortest))
+        s.adjust(mut c, bytes, delay, was_in_flight)
+        s.send_delay = delay
+    }
+    s.receive_delay = std.num.min(peer_delay, shortest)
+    let _ = s.take(mut c, h, payload, mut out)
+    if s.end_early && s.ack == minus(s.end, 1) { s.ack = s.end }
+    if !(h.kind is .Syn) { s.confirmed = true }
+    let before_sends = s.sends
+    if s.unsent > 0 || s.in_flight > 0 || s.lost > 0 { s.pump(mut c, now, mut out) }
+    if h.kind is .Data && before_sends == s.sends {
+        s.ack_due = true
+        s.mark(mut c)
+    }
+    s.finish(mut c, now, mut out)
+    s.tell_room(c, mut out)
+    s.tell_end(mut out)
+}
+
+/// How many bytes `send` takes now.
+fn Socket.space(s: Socket, c: Shared) -> u64 {
+    let window = std.num.max(0, std.num.min(s.window >> 16, s.peer_window)).to_u64()
+    let most = std.num.min(window + 128 * 1024, c.options.send_buffer)
+    if s.stream.held >= most { 0 } else { most - s.stream.held }
+}
+
+@inline
+fn Socket.tell_room(mut s: Socket, c: Shared, mut out: Output) {
+    if !s.wants_room || !s.owned || s.space(c) < 64 * 1024 { return }
+    s.wants_room = false
+    out.events.push(.Writable { socket: s.id })
+}
+
+@inline
+fn Socket.tell_end(mut s: Socket, mut out: Output) {
+    if !s.end_known || s.ended_told || !s.owned || s.ack != s.end { return }
+    s.ended_told = true
+    out.events.push(.Ended { socket: s.id })
+}
+
+// Time
+
+fn Socket.tick(mut s: Socket, mut c: Shared, now: u64, mut out: Output) {
+    if s.over() || s.state is .Idle || now <= s.timeout { return }
+    let next = plus(s.acked, 1)
+    // Only the probe was out: it was too large, and nothing says the network is full.
+    let too_large = s.probe != 0 && next == s.probe && minus(s.seq, 1) == s.probe
+    if too_large {
+        s.mtu_ceiling = s.mtu - 1
+        s.search_mtu()
+    }
+    if s.sent.held > 0 || s.reason != 0 {
+        if !too_large { s.timeouts += 1 }
+        c.count(TIMEOUT)
+    }
+    if (s.timeouts > c.options.data_sends && !(s.state is .Connecting)) || (s.timeouts > 0 && !s.confirmed && !(s.state is .Connecting)) {
+        s.fail(mut c, .TimedOut, mut out)
+        return
+    }
+    if !too_large {
+        let smallest = s.mtu.to_i64() << 16
+        s.window = if s.in_flight == 0 && s.window >= smallest { std.num.max(s.window * 2 / 3, smallest) } else { smallest }
+        s.timeout = now + if s.state is .Connecting { c.options.connect_step() } else { s.patience(c) }
+        s.loss = s.seq
+        s.slow_start = true
+    }
+    s.probe = 0
+
+    // Everything that was out counts as lost.
+    if s.sent.held > 0 {
+        let seq = s.sent.first
+        s.lost_from = seq
+        for _ in 0..s.sent.span() {
+            if s.sent.at(seq) is .Some(p) && !p.lost {
+                p.lost = true
+                s.in_flight -= p.size.to_i64()
+                if !(p.kind is .Fin) { s.lost += 1 }
+                let _ = s.sent.insert(seq, p)
+            }
+            seq = plus(seq, 1)
+        }
+    }
+    match s.sent.at(next) {
+        .Some(p) => {
+            let sends = p.sends.to_u32()
+            let most = match s.state {
+                .Connecting => c.options.syn_sends,
+                .Closing => std.num.min(c.options.fin_sends, c.options.data_sends),
+                _ => c.options.data_sends,
+            }
+            if sends >= most {
+                if p.header + p.size > s.mtu_floor {
+                    // It was a probe once. This network may drop what is too large without a word.
+                    c.size_limits[c.size_limit_at] = p.header + p.size - 1
+                    c.size_limit_at = (c.size_limit_at + 1) % 3
+                }
+                s.fail(mut c, .TimedOut, mut out)
+                return
+            }
+            if s.fast_resend == next { s.fast_resend = plus(next, 1) }
+            let _ = s.resend(mut c, next, false, now, mut out)
+        },
+        .None => {
+            if s.state is .Closing {
+                s.fail(mut c, .UnexpectedEof, mut out)
+                return
+            }
+            // Nothing is out. A peer that closed its window may never say that it opened, so ask.
+            if s.unsent > 0 && s.peer_window < s.mtu.to_i64() { s.peer_window = s.mtu.to_i64() }
+            let _ = s.send(mut c, false, false, now, mut out)
+        },
+    }
+    s.finish(mut c, now, mut out)
+}
