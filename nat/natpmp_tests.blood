@@ -1,0 +1,200 @@
+namespace btorrent.nat
+
+priv const MS: u64 = 1_000_000
+priv const NONCE: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+
+/// What came out: requests as text, then events.
+priv fn told(mut out: Vec<MapStep>) -> str {
+    let s = ""
+    for x in out {
+        if s.len() > 0 { s.push(" ") }
+        match x {
+            .Send { bytes, .. } => s.push(std.enc.hex_str(bytes.view_of())),
+            .Mapped { mapping, protocol, address, port } => s.push("mapped $mapping ${protocol.text()} ${if address is .Some(a) { a.text() } else { "?" }} $port"),
+            .Failed { mapping, fault, .. } => s.push("failed $mapping ${fault.message}"),
+            .Closed => s.push("closed"),
+            .Search { .. } | .Http { .. } | .Unmapped { .. } | .Log(_) => {},
+        }
+    }
+    out.clear()
+    s
+}
+
+priv fn router() -> Scoped { on("192.168.0.1") }
+priv fn at_router() -> std.sys.SocketAddr { router().with_port(NATPMP_PORT) }
+
+priv fn bytes(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex.replace(" ", "")) ?? [] }
+
+const PCP_TCP: str = "0201000000000e1000000000000000000000ffffc0a800820102030405060708090a0b0c060000001ae11ae100000000000000000000ffff00000000"
+const PCP_OK: str = "0281000000000e10000000010000000000000000000000000102030405060708090a0b0c060000001ae11f9000000000000000000000ffff05060708"
+
+priv struct Rig { n: Natpmp, out: Vec<MapStep> }
+priv fn rig() -> Rig {
+    let out: Vec<MapStep> = []
+    let n = Natpmp.new(ip("192.168.0.130"), router(), 3600, false, mut out)
+    Rig { n: move n, out: move out }
+}
+
+test "a PCP mapping is asked for, granted and renewed at three quarters of its life" {
+    let r = rig()
+    assert r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out) == .Some(0)
+    assert told(mut r.out) == PCP_TCP
+    r.n.received(at_router(), bytes(PCP_OK), 10 * MS, mut r.out)
+    assert told(mut r.out) == "mapped 0 TCP 5.6.7.8 8080"
+    assert r.n.mapping(0) == .Some(Mapping { protocol: .Tcp, local_port: 6881, external_port: 8080 })
+    let due = 10 * MS + 2700 * SECOND
+    assert r.n.next_deadline() == .Some(due)
+    r.n.tick(due - 1, mut r.out)
+    assert told(mut r.out) == ""
+    r.n.tick(due, mut r.out)
+    // It asks for what it has: the same port and the same address.
+    assert told(mut r.out) == "0201000000000e1000000000000000000000ffffc0a800820102030405060708090a0b0c060000001ae11f9000000000000000000000ffff05060708"
+}
+
+test "a router that only knows NAT-PMP is asked again in its own version" {
+    let r = rig()
+    let _ = r.n.add(.Udp, 6881, 6881, NONCE, 0, mut r.out)
+    let _ = told(mut r.out)
+    r.n.received(at_router(), bytes("00 81 0001 00000001"), 0, mut r.out)
+    assert told(mut r.out) == "0000 000100001ae11ae100000e10"
+    r.n.received(at_router(), bytes("00 80 0000 00000001 05060708"), 0, mut r.out)
+    r.n.received(at_router(), bytes("00 81 0000 00000001 1ae1 1ae1 00000e10"), 0, mut r.out)
+    assert told(mut r.out) == "mapped 0 UDP 5.6.7.8 6881"
+}
+
+test "one mapping is asked for at a time" {
+    let r = rig()
+    let _ = r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out)
+    let _ = told(mut r.out)
+    assert r.n.add(.Udp, 7000, 7000, NONCE, 0, mut r.out) == .Some(1)
+    assert told(mut r.out) == ""
+    r.n.received(at_router(), bytes(PCP_OK), 0, mut r.out)
+    assert told(mut r.out).starts_with("mapped 0 TCP 5.6.7.8 8080 02010000")
+}
+
+test "without an answer a request goes out nine times, ever later, and again after two hours" {
+    let r = rig()
+    let _ = r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out)
+    let now: u64 = 0
+    let sent: u64 = 1
+    let _ = told(mut r.out)
+    for i in 1u64..9 {
+        assert r.n.next_deadline() == .Some(now + 250 * MS * i)
+        now += 250 * MS * i
+        r.n.tick(now, mut r.out)
+        if told(mut r.out) == PCP_TCP { sent += 1 }
+    }
+    assert sent == 9
+    now += 250 * MS * 9
+    r.n.tick(now, mut r.out)
+    assert told(mut r.out) == ""
+    assert r.n.next_deadline() == .Some(now + 7200 * SECOND)
+    r.n.tick(now + 7200 * SECOND, mut r.out)
+    assert told(mut r.out) == PCP_TCP
+}
+
+test "a refusal is reported with PCP's text and tried again after two hours" {
+    let r = rig()
+    let _ = r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out)
+    let _ = told(mut r.out)
+    r.n.received(at_router(), bytes("02810002 0000001e 00000001 000000000000000000000000 0102030405060708090a0b0c 06000000 1ae1 1ae1 00000000000000000000ffff00000000"), 0, mut r.out)
+    assert told(mut r.out) == "failed 0 not authorized"
+    assert r.n.next_deadline() == .Some(7200 * SECOND)
+    assert r.n.mapping(0).is_some()
+}
+
+test "answers from elsewhere, for another mapping or cut short change nothing" {
+    let r = rig()
+    let _ = r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out)
+    let _ = told(mut r.out)
+    r.n.received(on("192.168.0.2").with_port(NATPMP_PORT), bytes(PCP_OK), 0, mut r.out)
+    r.n.received(router().with_port(5350), bytes(PCP_OK), 0, mut r.out)
+    let wrong = bytes(PCP_OK)
+    wrong[24] = 9
+    r.n.received(at_router(), wrong, 0, mut r.out)
+    for len in 0..60 { r.n.received(at_router(), bytes(PCP_OK).view_of()[0..len], 0, mut r.out) }
+    assert told(mut r.out) == ""
+    assert r.n.next_deadline() == .Some(250 * MS)
+    r.n.received(at_router(), bytes(PCP_OK), 0, mut r.out)
+    assert told(mut r.out) == "mapped 0 TCP 5.6.7.8 8080"
+}
+
+test "a deleted mapping is asked away, also when it was still being asked for" {
+    let r = rig()
+    let _ = r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out)
+    let _ = r.n.add(.Udp, 7000, 7000, NONCE, 0, mut r.out)
+    let _ = told(mut r.out)
+    // The second was never sent, so it just goes.
+    r.n.delete(1, 0, mut r.out)
+    assert r.n.mapping(1) is .None
+    r.n.delete(0, 0, mut r.out)
+    assert told(mut r.out) == ""
+    r.n.received(at_router(), bytes(PCP_OK), 0, mut r.out)
+    assert told(mut r.out).starts_with("0201000000000000")
+    // A late copy of the first answer is not the answer to this.
+    r.n.received(at_router(), bytes(PCP_OK), 0, mut r.out)
+    assert r.n.mapping(0).is_some()
+    let gone = bytes(PCP_OK)
+    gone[6] = 0
+    gone[7] = 0
+    r.n.received(at_router(), gone, 0, mut r.out)
+    assert r.n.mapping(0) is .None
+    assert r.n.next_deadline() is .None
+    // Its place is used again.
+    assert r.n.add(.Udp, 7000, 7000, NONCE, 0, mut r.out) == .Some(0)
+}
+
+test "closing asks every mapping away at once and takes no more" {
+    let r = rig()
+    let _ = r.n.add(.Tcp, 6881, 6881, NONCE, 0, mut r.out)
+    r.n.received(at_router(), bytes(PCP_OK), 0, mut r.out)
+    let _ = r.n.add(.Udp, 7000, 7000, NONCE, 0, mut r.out)
+    let _ = told(mut r.out)
+    r.n.close(0, mut r.out)
+    let s = told(mut r.out)
+    assert s.split(" ").len() == 3
+    assert s.starts_with("0201000000000000") && s.ends_with(" closed")
+    assert r.n.next_deadline() is .None
+    assert r.n.add(.Tcp, 1, 1, NONCE, 0, mut r.out) is .None
+}
+
+test "the errors have PCP's names" {
+    assert pcp_fault(2) == btorrent.Fault { category: "pcp error", code: 2, message: "not authorized" }
+    assert pcp_fault(13).message == "excessive remote peers"
+    assert pcp_fault(14).message == "Unknown error"
+}
+
+/// Whatever the router sends, it is read without a trap, and the state stays one that moves on.
+priv fn feed_natpmp(input: [u8]) {
+    let r = rig()
+    r.n.log = true
+    let _ = r.n.add(.Tcp, 0, 6881, NONCE, 0, mut r.out)
+    let _ = r.n.add(.Udp, 0, 6882, NONCE, 0, mut r.out)
+    let at: u64 = 0
+    let now: u64 = 0
+    while at + 2 <= input.len() {
+        let len = std.num.min(std.bytes.load_u16_be(input, at).to_u64(), input.len() - at - 2)
+        at += 2
+        r.n.received(at_router(), input[at..at + len], now, mut r.out)
+        at += len
+        if r.n.next_deadline() is .Some(t) { now = std.num.max(now, t); r.n.tick(now, mut r.out) }
+        assert r.out.len() < 20
+        r.out.clear()
+    }
+    r.n.close(now, mut r.out)
+}
+
+test "any packets from a router are survived" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let input = std.bytes.Bytes.new()
+        for _ in 0..1 + g.below(8) {
+            let good = bytes(if g.below(2) == 0 { PCP_OK } else { "0081000000000001 1ae2 1ae2 00000e10" })
+            for _ in 0..g.below(4) { good[g.below(good.len())] = g.below(256).to_u8() }
+            let len = if g.below(4) == 0 { g.below(good.len() + 1) } else { good.len() }
+            input.push_u16_be(len.to_u16())
+            input.push_bytes(good.view_of()[0..len])
+        }
+        feed_natpmp(input.view_of())
+    }
+}

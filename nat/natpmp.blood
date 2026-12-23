@@ -1,0 +1,306 @@
+/// NAT-PMP (RFC 6886) and PCP (RFC 6887): asks the router to forward ports to us.
+///
+/// PCP goes first. A router that doesn't know it says so, and then we speak NAT-PMP. One mapping is
+/// asked for at a time; a request without an answer goes out again, nine times at most.
+namespace btorrent.nat
+
+pub const NATPMP_PORT: u16 = 5351
+priv const PCP: u8 = 2
+priv const TRIES: u32 = 9
+priv const RETRY: u64 = 250_000_000
+
+@derive(Copy)
+priv struct NatpmpMapping {
+    protocol: Protocol
+    local_port: u16
+    external_port: u16
+    /// What PCP tells answers apart with.
+    nonce: [u8; 12]
+    address: Option<std.sys.IpAddr> = .None
+    /// What to ask next, and what the router was asked without an answer yet.
+    next: Action = .Add
+    asked: Action = .None
+    /// The router was asked at least once, so it may hold this mapping.
+    sent: bool = false
+    /// When to ask again so that the mapping lives on.
+    renew: Option<u64> = .None
+}
+
+pub struct Natpmp {
+    priv local: std.sys.IpAddr
+    priv router: std.sys.SocketAddr
+    /// Seconds a mapping should live, 0 for the usual hour.
+    pub lease: u32
+    pub log: bool
+    priv pcp: bool = true
+    priv mappings: Vec<NatpmpMapping> = []
+    /// The mapping that waits for an answer.
+    priv current: Option<u64> = .None
+    priv tries: u32 = 0
+    priv retry_at: u64 = 0
+    /// NAT-PMP tells the router's address apart from the mappings.
+    priv address: Option<std.sys.IpAddr> = .None
+    priv closed: bool = false
+}
+
+/// `local` is our address on the network of `router`; the socket that carries the messages is
+/// bound to it.
+pub fn Natpmp.new(local: std.sys.IpAddr, router: Scoped, lease: u32, log: bool, mut out: Vec<MapStep>) -> Natpmp {
+    if log { out.push(.Log("found gateway at: ${router.ip}")) }
+    Natpmp { local, router: router.with_port(NATPMP_PORT), lease, log }
+}
+
+pub fn Natpmp.mapping(n: Natpmp, index: u32) -> Option<Mapping> {
+    if index.to_u64() >= n.mappings.len() { return .None }
+    let m = n.mappings[index]
+    if m.protocol is .None { return .None }
+    .Some(Mapping { protocol: m.protocol, local_port: m.local_port, external_port: m.external_port })
+}
+
+/// Asks for a port. `external_port` is a wish, and 0 leaves it to the router. `nonce` is random.
+/// `None` when this is closed.
+pub fn Natpmp.add(mut n: Natpmp, protocol: Protocol, external_port: u16, local_port: u16, nonce: [u8; 12], now: u64, mut out: Vec<MapStep>) -> Option<u32> {
+    if n.closed || protocol is .None { return .None }
+    let m = NatpmpMapping { protocol, local_port, external_port, nonce }
+    let i = n.mappings.find_index { x => x.protocol is .None } ?? n.mappings.len()
+    if i == n.mappings.len() { n.mappings.push(m) } else { n.mappings[i] = m }
+    n.tell("add", i, now, mut out)
+    n.pump(i, now, mut out)
+    .Some(i.to_u32())
+}
+
+pub fn Natpmp.delete(mut n: Natpmp, index: u32, now: u64, mut out: Vec<MapStep>) {
+    let i = index.to_u64()
+    if n.closed || i >= n.mappings.len() || n.mappings[i].protocol is .None { return }
+    if !n.mappings[i].sent {
+        n.mappings[i].protocol = .None
+        n.mappings[i].next = .None
+        return
+    }
+    n.mappings[i].next = .Delete
+    n.mappings[i].renew = .None
+    n.pump(i, now, mut out)
+}
+
+/// Tells the router to drop every mapping, without waiting for answers.
+pub fn Natpmp.close(mut n: Natpmp, now: u64, mut out: Vec<MapStep>) {
+    if n.closed { return }
+    if n.log { out.push(.Log("closing")) }
+    for i in 0..n.mappings.len() {
+        if n.mappings[i].protocol is .None || !n.mappings[i].sent { continue }
+        n.mappings[i].asked = .Delete
+        n.ask(i, now, mut out)
+        n.mappings[i].protocol = .None
+    }
+    n.current = .None
+    n.closed = true
+    out.push(.Closed)
+}
+
+pub fn Natpmp.next_deadline(n: Natpmp) -> Option<u64> {
+    if n.closed { return .None }
+    let at: Option<u64> = if n.current.is_some() { .Some(n.retry_at) } else { .None }
+    for m in n.mappings {
+        if m.renew is .Some(t) && !(m.protocol is .None) && t < (at ?? std.u64.MAX) { at = .Some(t) }
+    }
+    at
+}
+
+pub fn Natpmp.tick(mut n: Natpmp, now: u64, mut out: Vec<MapStep>) {
+    if n.closed { return }
+    for i in 0..n.mappings.len() {
+        let .Some(t) = n.mappings[i].renew else { continue }
+        if now < t || n.mappings[i].protocol is .None { continue }
+        if n.log { out.push(.Log("mapping $i expired")) }
+        n.mappings[i].renew = .None
+        n.mappings[i].next = .Add
+    }
+    if n.current is .Some(i) && now >= n.retry_at {
+        if n.tries < TRIES {
+            n.ask(i, now, mut out)
+        } else {
+            n.current = .None
+            // A mapping that was to go goes anyway.
+            if n.mappings[i].asked is .Delete { n.mappings[i].protocol = .None } else { n.mappings[i].renew = .Some(now + LATER) }
+            n.mappings[i].asked = .None
+            n.pump(i + 1, now, mut out)
+        }
+    } else {
+        n.pump(0, now, mut out)
+    }
+}
+
+/// Starts on the next mapping that needs something, looking from `from` on, unless one is waiting.
+priv fn Natpmp.pump(mut n: Natpmp, from: u64, now: u64, mut out: Vec<MapStep>) {
+    if n.current.is_some() { return }
+    let count = n.mappings.len()
+    for k in 0..count {
+        let i = (from + k) % count
+        if n.mappings[i].next is .None || n.mappings[i].protocol is .None { continue }
+        n.tell("update", i, now, mut out)
+        n.current = .Some(i)
+        n.mappings[i].asked = n.mappings[i].next
+        n.mappings[i].next = .None
+        n.mappings[i].renew = .None
+        n.tries = 0
+        n.ask(i, now, mut out)
+        return
+    }
+}
+
+/// Sends the request for a mapping, for the first time or again.
+priv fn Natpmp.ask(mut n: Natpmp, i: u64, now: u64, mut out: Vec<MapStep>) {
+    let m = n.mappings[i]
+    let ttl: u32 = if m.asked is .Add { if n.lease > 0 { n.lease } else { 3600 } } else { 0 }
+    let b = std.bytes.Bytes.new()
+    if n.pcp {
+        b.push_byte(PCP)
+        b.push_byte(1)
+        b.push_u16_be(0)
+        b.push_u32_be(ttl)
+        push_v6(mut b, n.local)
+        b.push_bytes(m.nonce)
+        b.push_byte(if m.protocol is .Tcp { 6 } else { 17 })
+        b.push_byte(0)
+        b.push_u16_be(0)
+        b.push_u16_be(m.local_port)
+        b.push_u16_be(m.external_port)
+        let any: std.sys.IpAddr = if n.local is .V4(_) { .V4(std.sys.Ipv4Addr.UNSPECIFIED) } else { .V6(std.sys.Ipv6Addr.UNSPECIFIED) }
+        push_v6(mut b, m.address ?? if btorrent.http.is_local(n.local) { any } else { n.local })
+    } else {
+        b.push_byte(0)
+        b.push_byte(if m.protocol is .Udp { 1 } else { 2 })
+        b.push_u16_be(0)
+        b.push_u16_be(m.local_port)
+        b.push_u16_be(m.external_port)
+        b.push_u32_be(ttl)
+    }
+    if n.log {
+        out.push(.Log("==> port map [ mapping: $i action: ${action_text(m.asked)} transport: ${n.version_text()} proto: ${m.protocol.text()} local: ${m.local_port} external: ${m.external_port} ttl: $ttl ]"))
+    }
+    out.push(.Send { to: n.router, bytes: b })
+    n.mappings[i].sent = true
+    n.tries += 1
+    n.retry_at = now + RETRY * n.tries.to_u64()
+}
+
+priv fn Natpmp.version_text(n: Natpmp) -> str { if n.pcp { "PCP" } else { "NAT-PMP" } }
+
+priv fn Natpmp.tell(n: Natpmp, what: str, i: u64, now: u64, mut out: Vec<MapStep>) {
+    if !n.log { return }
+    let m = n.mappings[i]
+    let ttl = if m.renew is .Some(t) && t > now { (t - now) / SECOND } else { 0 }
+    out.push(.Log("$what-mapping: proto: ${m.protocol.text()} port: ${m.external_port} local-port: ${m.local_port} action: ${action_text(m.next)} ttl: $ttl"))
+}
+
+/// PCP writes every address as an IPv6 one.
+priv fn push_v6(mut b: std.bytes.Bytes, ip: std.sys.IpAddr) {
+    match ip {
+        .V4(a) => { b.push_u64_be(0); b.push_u64_be(0xffff_0000_0000 | a.bits().to_u64()) },
+        .V6(a) => { b.push_u64_be(a.hi); b.push_u64_be(a.lo) },
+    }
+}
+
+/// A packet that came in from `from`.
+pub fn Natpmp.received(mut n: Natpmp, from: std.sys.SocketAddr, packet: [u8], now: u64, mut out: Vec<MapStep>) {
+    if n.closed { return }
+    if from != n.router {
+        if n.log { out.push(.Log("received packet from wrong IP: $from")) }
+        return
+    }
+    let len = packet.len()
+    if len < 4 { return n.odd_size(len, mut out) }
+    let version = packet[0]
+    if version != 0 && version != PCP {
+        if n.log { out.push(.Log("unexpected version: $version")) }
+        return
+    }
+    let pcp = version == PCP
+    let result: u32 = if pcp { packet[3].to_u32() } else { std.bytes.load_u16_be(packet, 2).to_u32() }
+    if result == 1 {
+        if n.log { out.push(.Log("unsupported version")) }
+        return n.other_version(now, mut out)
+    }
+    if len < (if pcp { 24 } else { 12 }) { return n.odd_size(len, mut out) }
+    if !pcp && packet[1] == 0x80 {
+        let ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, 8)))
+        n.address = if is_unspecified(ip) { .None } else { .Some(ip) }
+        if n.log { out.push(.Log("<== public IP address [ $ip ]")) }
+        return
+    }
+    if len != (if pcp { 60 } else { 16 }) { return n.odd_size(len, mut out) }
+
+    let ports: u64 = if pcp { 40 } else { 8 }
+    let protocol: Protocol = if pcp { if packet[36] == 6 { .Tcp } else { .Udp } } else if packet[1] == 0x81 { .Udp } else { .Tcp }
+    let local_port = std.bytes.load_u16_be(packet, ports)
+    let port = std.bytes.load_u16_be(packet, ports + 2)
+    let lifetime = std.bytes.load_u32_be(packet, if pcp { 4 } else { 12 })
+    let line = if n.log {
+        "<== port map [ transport: ${if pcp { "PCP" } else { "NAT-PMP" }} protocol: ${if protocol is .Udp { "udp" } else { "tcp" }} local: $local_port external: $port ttl: $lifetime ]"
+    } else { "" }
+
+    // Only one request is out at a time, so an answer belongs to it or is late.
+    let known = if n.current is .Some(i) {
+        let m = n.mappings[i]
+        m.local_port == local_port && m.protocol == protocol && (!pcp || std.slice.eq(m.nonce, packet[24..36]))
+            && (result != 0 || (m.asked is .Add) == (lifetime > 0 && port > 0))
+    } else { false }
+    if n.log { out.push(.Log(if known { line } else { "$line not found in map table" })) }
+    let .Some(i) = n.current else { return }
+    if !known { return }
+
+    let m = n.mappings[i]
+    if result != 0 {
+        out.push(.Failed { mapping: i.to_u32(), protocol: m.protocol, fault: pcp_fault(if pcp { result } else { as_pcp(result) }) })
+        if m.asked is .Delete { m.protocol = .None } else { m.renew = .Some(now + LATER) }
+    } else if m.asked is .Delete {
+        m.protocol = .None
+    } else {
+        m.external_port = port
+        m.renew = .Some(now + lifetime.to_u64() * SECOND * 3 / 4)
+        if pcp {
+            let ip = plain_v6(packet[44..60])
+            if !is_unspecified(ip) { m.address = .Some(ip) }
+        }
+        // A mapping that is to go is not worth telling about.
+        if !(m.next is .Delete) {
+            out.push(.Mapped { mapping: i.to_u32(), protocol: m.protocol, address: if pcp { m.address } else { n.address }, port })
+        }
+    }
+    if m.next is .Delete { m.renew = .None }
+    m.asked = .None
+    n.mappings[i] = m
+    n.current = .None
+    n.pump(i + 1, now, mut out)
+}
+
+priv fn Natpmp.odd_size(n: Natpmp, len: u64, mut out: Vec<MapStep>) {
+    if n.log { out.push(.Log("received packet of invalid size: $len")) }
+}
+
+/// The router doesn't speak our version. NAT-PMP is left to try, for IPv4.
+priv fn Natpmp.other_version(mut n: Natpmp, now: u64, mut out: Vec<MapStep>) {
+    if n.pcp && n.local is .V4(_) {
+        n.pcp = false
+        // Asked first, so that the address is there when the mapping is.
+        if n.log { out.push(.Log("==> get public IP address")) }
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(0)
+        out.push(.Send { to: n.router, bytes: b })
+        if n.current is .Some(i) { n.ask(i, now, mut out) }
+        return
+    }
+    let .Some(i) = n.current else { return }
+    // A late answer to a PCP request says this too, so only the last try counts.
+    if n.tries < TRIES { return }
+    out.push(.Failed { mapping: i.to_u32(), protocol: n.mappings[i].protocol, fault: pcp_fault(1) })
+}
+
+/// NAT-PMP numbers three errors differently.
+priv fn as_pcp(result: u32) -> u32 { match result { 3 => 7, 4 => 8, 5 => 4, _ => result } }
+
+priv fn plain_v6(b: [u8]) -> std.sys.IpAddr {
+    let hi = std.bytes.load_u64_be(b, 0)
+    let lo = std.bytes.load_u64_be(b, 8)
+    if hi == 0 && lo >> 32 == 0xffff { .V4(std.sys.Ipv4Addr.from_bits((lo & 0xffff_ffff).to_u32())) } else { .V6(std.sys.Ipv6Addr { hi, lo }) }
+}
