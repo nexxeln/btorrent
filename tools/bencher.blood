@@ -1,0 +1,224 @@
+/// Times single operations of the library and prints what `bencher run --adapter json` reads.
+/// Run it in a folder that has `bench-torrents`.
+namespace btorrent.tools.bencher
+
+/// How long to measure an operation: at least this many times, and at least this many nanoseconds.
+pub struct Effort { pub times: u64 = 10, pub time: u64 = 500_000_000 }
+
+/// An operation, and the mean and standard deviation of the nanoseconds it took.
+struct Row { name: str, mean: f64, deviation: f64 }
+
+priv const TORRENTS: [str; 3] = ["base-v1.torrent", "base-v2.torrent", "many-pad-files.torrent"]
+priv const PIECES: u32 = 100000
+/// Pieces have four blocks.
+priv const PIECE: u32 = 65536
+
+/// Calls the operation until there is enough to go by. The mean and the variance are kept as the
+/// samples come, with Welford's method.
+@inline
+priv fn time(mut rows: Vec<Row>, name: str, effort: Effort, f: || -> ()) needs { std.sys.Clock } {
+    let warm: u64 = 3
+    let count: u64 = 0
+    let mean = 0.0
+    let sum = 0.0
+    let until: u64 = 0
+    while warm > 0 || count < effort.times || std.sys.Clock.now() < until {
+        let start = std.sys.Clock.now()
+        f()
+        let took = (std.sys.Clock.now() - start).to_f64()
+        if warm > 0 {
+            warm -= 1
+            until = std.sys.Clock.now() + effort.time
+            continue
+        }
+        count += 1
+        let off = took - mean
+        mean += off / count.to_f64()
+        sum += off * (took - mean)
+    }
+    rows.push(Row { name: name.clone(), mean, deviation: (sum / count.to_f64()).sqrt() })
+}
+
+pub fn run(_args: Vec<str>, effort: Effort = Effort {}) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let rows: Vec<Row> = []
+    try {
+        encryption(mut rows, effort)?
+        for name in TORRENTS {
+            let bytes = try { std.sys.Fs.read("bench-torrents/$name")? } catch { _ => fail btorrent.tools.Stop { why: "could not open bench-torrents/$name" } }
+            time(mut rows, name, effort, { => { let _ = (try btorrent.AddTorrent.from_torrent_with(bytes, "", btorrent.TorrentLimits {})).is_ok().black_box() } })
+        }
+        try { picking(mut rows, effort)? } catch { f => fail btorrent.tools.Stop { why: btorrent.tools.what(f) } }
+    } catch { e => {
+        btorrent.tools.warn("ERROR: ${e.why}\n")
+        return 1
+    } }
+    filter(mut rows, effort)
+    trees(mut rows, effort)
+    print(rows)
+    0
+}
+
+priv fn print(rows: Vec<Row>) needs { std.sys.Stdio } {
+    let out = "{\n"
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let low = btorrent.tools.fixed(r.mean - r.deviation, 3)
+        let high = btorrent.tools.fixed(r.mean + r.deviation, 3)
+        out.push("  \"${r.name}\": {\n    \"latency\": {\n      \"value\": ${btorrent.tools.fixed(r.mean, 3)},\n      \"lower_value\": $low,\n      \"upper_value\": $high\n    }\n  }")
+        out.push(if i + 1 == rows.len() { "\n" } else { ",\n" })
+    }
+    btorrent.tools.say("$out}\n")
+}
+
+priv fn secret() -> [u8; 20] needs { std.sys.Random } fails { btorrent.tools.Stop } {
+    let bytes = try { std.sys.Random.bytes(20)? } catch { _ => fail btorrent.tools.Stop { why: "no random numbers" } }
+    let s: [u8; 20] = [0; 20]
+    for i in 0u64..20 { s[i] = bytes[i] }
+    s
+}
+
+priv fn encryption(mut rows: Vec<Row>, effort: Effort) needs { std.sys.Clock, std.sys.Random } fails { btorrent.tools.Stop } {
+    let own = secret()?
+    let remote = btorrent.carrier.Keys.new(secret()?).public
+    time(mut rows, "dh_key_exchange", effort, { => { let _ = btorrent.carrier.Keys.new(own).public[0].black_box() } })
+    let keys = btorrent.carrier.Keys.new(own)
+    time(mut rows, "dh_compute_secret", effort, { => { let _ = keys.shared(remote).is_some().black_box() } })
+    time(mut rows, "dh_handshake", effort, { => { let _ = btorrent.carrier.Keys.new(own).shared(remote).is_some().black_box() } })
+    let cipher = btorrent.carrier.Rc4.new(own)
+    let block: Vec<u8> = Vec.filled(16384, 0)
+    time(mut rows, "rc4_encrypt", effort, { => cipher.apply(mut block) })
+    let _ = block[0].black_box()
+}
+
+priv fn picker() -> btorrent.picker.Picker fails { btorrent.Fault } { btorrent.picker.Picker.new(PIECES.to_u64() * PIECE.to_u64(), PIECE, 1)? }
+
+priv const ONE: btorrent.lane.Peer = btorrent.lane.Peer { number: 0 }
+priv const TWO: btorrent.lane.Peer = btorrent.lane.Peer { number: 1 }
+
+/// `count` pieces, spread evenly.
+priv fn spread(count: u32) -> btorrent.Bitfield {
+    let b = btorrent.Bitfield.new(PIECES.to_u64())
+    let step = std.num.max(1, PIECES / count)
+    for i in 0..count { b.insert((i * step).to_u64()) }
+    b
+}
+
+/// Asks the peer for blocks and gives them back, so that the next pick finds the picker as it was.
+priv fn pick(mut p: btorrent.picker.Picker, peer: btorrent.lane.Peer, want: u32, mut out: Vec<btorrent.lane.Lease>) {
+    out.clear()
+    let _ = p.lease(peer, btorrent.picker.PeerView {}, want, 0, mut out)
+    for l in out { p.returned(peer, l) }
+}
+
+priv fn come_and_go(mut p: btorrent.picker.Picker, have: btorrent.Bitfield) {
+    let _ = p.peer_joined(TWO, have)
+    p.peer_left(TWO)
+}
+
+priv fn picking(mut rows: Vec<Row>, effort: Effort) needs { std.sys.Clock } fails { btorrent.Fault } {
+    for (name, count) in [
+        ("piece picker: refcount bitfield, 1 bit set", 1u32), ("piece picker: refcount bitfield, 10 bits set", 10u32)
+        ("piece picker: refcount bitfield, 49 bits set", 49u32), ("piece picker: refcount bitfield, 50 bits set", 50u32)
+        ("piece picker: refcount bitfield, 200 bits set", 200u32), ("piece picker: refcount bitfield, 5000 bits set", 5000u32)
+    ] {
+        let p = picker()?
+        let have = spread(count)
+        time(mut rows, name, effort, { => come_and_go(mut p, have) })
+    }
+    let all = btorrent.Bitfield.full(PIECES.to_u64())
+    let near = btorrent.Bitfield.full(PIECES.to_u64())
+    near.remove(0)
+    let out: Vec<btorrent.lane.Lease> = []
+
+    let last = btorrent.Bitfield.new(PIECES.to_u64())
+    last.insert(PIECES.to_u64() - 1)
+    let p = picker()?
+    let _ = p.peer_joined(ONE, all)
+    let _ = p.peer_joined(TWO, last)
+    time(mut rows, "piece picker: pick pieces, sparse peer", effort, { => pick(mut p, TWO, 200, mut out) })
+    time(mut rows, "piece picker: pick pieces, dense peer", effort, { => pick(mut p, ONE, 4, mut out) })
+
+    let q = picker()?
+    time(mut rows, "piece picker: add/remove seed", effort, { => come_and_go(mut q, all) })
+    time(mut rows, "piece picker: add/remove near-seed", effort, { => come_and_go(mut q, near) })
+    // Nobody can take back a piece it has, so a seed that loses one comes back without it.
+    time(mut rows, "piece picker: break one seed", effort, { => {
+        come_and_go(mut q, all)
+        come_and_go(mut q, near)
+    } })
+
+    let clean = picker()?
+    let _ = clean.peer_joined(ONE, all)
+    pick(mut clean, ONE, 1, mut out)
+    time(mut rows, "piece picker: pick pieces, clean", effort, { => pick(mut clean, ONE, 1, mut out) })
+    let dirty = picker()?
+    time(mut rows, "piece picker: pick pieces, after dirty", effort, { => {
+        let _ = dirty.peer_joined(ONE, all)
+        pick(mut dirty, ONE, 1, mut out)
+        dirty.peer_left(ONE)
+    } })
+
+    let open = picker()?
+    let some = btorrent.Bitfield.new(PIECES.to_u64())
+    for i in 1u64..5001 { some.insert(i) }
+    let _ = open.peer_joined(ONE, some)
+    // One block of each, which is what a peer without room for more gets.
+    for i in 1u32..5001 {
+        let one = btorrent.Bitfield.new(PIECES.to_u64())
+        one.insert(i.to_u64())
+        let peer = btorrent.lane.Peer { number: i + 10 }
+        let _ = open.peer_joined(peer, one)
+        out.clear()
+        let _ = open.lease(peer, btorrent.picker.PeerView {}, 1, 0, mut out)
+    }
+    for (name, piece) in [("piece picker: mark as downloading, low index", 0u64), ("piece picker: mark as downloading, high index", 5001u64)] {
+        let one = btorrent.Bitfield.new(PIECES.to_u64())
+        one.insert(piece)
+        let _ = open.peer_joined(TWO, one)
+        time(mut rows, name, effort, { => pick(mut open, TWO, 1, mut out) })
+        open.peer_left(TWO)
+    }
+
+    time(mut rows, "piece picker: get availability", effort, { => { let _ = clean.availability().len().black_box() } })
+    let layout = btorrent.FileLayout.new("", PIECE)
+    layout.push(btorrent.FileEntry { path: "a", size: PIECES.to_u64() * PIECE.to_u64(), offset: 0 })
+    time(mut rows, "piece picker: piece priorities", effort, { => { let _ = btorrent.picker.piece_priorities(layout, [btorrent.Priority.NORMAL]).len().black_box() } })
+}
+
+/// Half of the addresses blocked, in 5000 ranges.
+priv fn filter(mut rows: Vec<Row>, effort: Effort) needs { std.sys.Clock } {
+    let size: u32 = 0xffff_ffff / 10000
+    let f = btorrent.policy.IpFilter.new()
+    for i in 0u32..5000 {
+        let first = (2 * i + 1) * size
+        let _ = f.add_rule(v4(first), v4(first + size - 1), btorrent.policy.BLOCKED)
+    }
+    time(mut rows, "ip_filter: access, hit", effort, { => { let _ = f.access(v4((size + size / 2).black_box())).black_box() } })
+    time(mut rows, "ip_filter: access, miss", effort, { => { let _ = f.access(v4((size / 2).black_box())).black_box() } })
+}
+
+priv fn v4(address: u32) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr { addr: address }) }
+
+/// A tree of 1000 blocks.
+priv fn trees(mut rows: Vec<Row>, effort: Effort) needs { std.sys.Clock } {
+    let leaves: Vec<btorrent.Sha256Hash> = []
+    for i in 0u32..1000 {
+        let b: [u8; 4] = [(i & 255).to_u8(), (i >> 8).to_u8(), 0, 0]
+        leaves.push(btorrent.Sha256Hash { bytes: std.crypto.sha256(b) })
+    }
+    let none = btorrent.Sha256Hash.zero()
+    let row: Vec<btorrent.Sha256Hash> = []
+    time(mut rows, "merkle: compute root", effort, { => { let _ = btorrent.codec.merkle.root_with(leaves, 1024, none, mut row).bytes[0].black_box() } })
+    let root = btorrent.codec.merkle.root(leaves, 1024, none)
+    let whole = btorrent.codec.merkle.Tree.new(root, 1000, 1)
+    for i in 0..leaves.len() { let _ = whole.set_block(i, leaves[i]) }
+    time(mut rows, "merkle: create proof", effort, { => { let _ = whole.hashes(0, 0, 2, 9).len().black_box() } })
+    let given = whole.hashes(0, 0, 2, 9)
+    let empty = btorrent.codec.merkle.Tree.new(root, 1000, 1)
+    time(mut rows, "merkle: validate proof", effort, { => {
+        let t = empty.clone()
+        let _ = t.add_hashes(t.first_block(), 0, given[..2], given[2..]).is_some().black_box()
+    } })
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { run(btorrent.tools.arguments()) }
