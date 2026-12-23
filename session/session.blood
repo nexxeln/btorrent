@@ -16,16 +16,40 @@ pub linear struct Session {
     priv config: Config
     /// By id, which only counts up.
     priv torrents: Vec<btorrent.session.Torrent>
+    /// What to ask peers for, in the same places as `torrents`. One without metadata has a picker for a
+    /// torrent of one byte, which nothing asks.
+    priv pickers: Vec<btorrent.picker.Picker>
+    /// Torrents some lane still holds after they were paused or removed.
+    priv leaving: Vec<Leaving>
     priv next: u32
     priv alerts: btorrent.session.AlertQueue
     priv counters: Counters
     priv poller: std.sys.Poller
-    priv waker: std.sys.Waker
+    priv waker: Waker
     priv ready: Vec<std.sys.PollEvent>
+    priv links: btorrent.session.Links
+    priv fabric: std.sync.Shared<btorrent.session.Fabric>
+    priv disk: btorrent.disk.Disk
+    /// Where our peer ids come from.
+    priv secret: Vec<u8>
+    /// Addresses the lanes were told to listen on, and whether one said that it does.
+    priv listeners: Vec<(std.sys.SocketAddr, bool)>
+    priv ticked: u64
 }
 
-/// The poll token of `Session.waker`. Sockets use the tokens above it.
-priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+/// Ends `Session.wait_alerts` early, from any task. Whoever got it releases it.
+pub struct Waker { priv asked: std.sync.Shared<std.sync.Atomic<bool>>, priv waker: std.sys.Waker }
+
+pub fn Waker.wake(w: Waker) {
+    w.asked.with({ a => a.store(true, .Release) })
+    w.waker.wake()
+}
+pub fn Waker.share(w: Waker) -> Waker { Waker { asked: w.asked.share(), waker: w.waker.share() } }
+pub fn Waker.release(move w: Waker) {
+    let Waker { asked, waker } = move w
+    std.sync.Shared.release_atomic(move asked)
+    waker.release()
+}
 
 /// When resume data is worth saving again.
 @derive(Copy, Eq, Show)
@@ -39,29 +63,82 @@ pub enum SaveIf {
 
 pub struct Added { pub torrent: TorrentId, pub existed: bool }
 
-/// Starts a session, gives it to `body`, and stops it when `body` returns. Torrents still in it say
-/// goodbye to their trackers first, for at most `Settings.stop_tracker_timeout` seconds.
-pub fn Session.run<R>(move config: Config, body: |mut Session| -> R from { body } fails E) -> R needs { std.sys.Poll } fails { Error, E } {
+/// Starts a session. The bytes move in tasks of their own, which `Lanes.run` holds, so give it one:
+///
+/// ```blood
+/// let (session, lanes) = btorrent.start(btorrent.Config {})?
+/// defer lanes.close()
+/// scope {
+///     let work = fork { lanes.run() }
+///     defer work.join_ok()
+///     defer session.stop()
+///     let torrent = session.add(btorrent.AddTorrent.from_magnet(link)?)?.torrent
+///     loop { for alert in session.wait_alerts(1_000_000_000)? { print(alert.message()) } }
+/// }
+/// ```
+pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let lanes = if config.lanes > 0 { config.lanes } else { std.tasks.Tasks.width().to_u32() }
+    let secret = try { std.sys.Random.bytes(32)? } catch { e => fail Error.native(Fault.system(std.sys.io_of(e.code, ""))) }
     let poller = try { std.sys.Poll.open()? } catch { e => fail Error.native(Fault.system(e)) }
-    let waker = try { poller.waker(WAKE)? } catch { e => fail Error.native(Fault.system(e)) }
+    let waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch { e => fail Error.native(Fault.system(e)) }
+    let made = try { btorrent.session.Fabric.new(lanes, waker.share())? }
+    let fabric = match move made {
+        .Ok(f) => std.sync.Shared.new(move f),
+        .Err(e) => {
+            waker.release()
+            fail Error.native(Fault.system(e))
+        },
+    }
     let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
-    let s = Session { config: move config, torrents: [], next: 1, alerts, counters: Counters.new(), poller: move poller, waker: move waker, ready: [] }
-    defer Session.close(move s)
-    body(mut s)?
+    let disk = btorrent.disk.Disk.new(config.settings)
+    let shared = Lanes { count: lanes, fabric: fabric.share() }
+    let s = Session {
+        config: move config, torrents: [], pickers: [], leaving: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
+        waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], ticked: std.sys.Clock.now(),
+    }
+    s.listen()
+    (move s, move shared)
 }
 
-priv fn Session.close(move s: Session) needs { std.sys.Poll } {
-    let Session { config: _, torrents: _, next: _, alerts: _, counters: _, poller, waker, ready: _ } = move s
-    std.sys.Waker.release(move waker)
+/// The tasks that own connections, files being written and hashing.
+pub struct Lanes { priv count: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
+
+/// Moves bytes until `Session.stop`. Run it in a task beside the one that owns the session.
+pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u32..l.count { tasks.push_linear(fork { serve(l) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn serve(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } { l.fabric.with({ f => f.serve(l.count) }) }
+
+/// Gives up the lanes, once `Lanes.run` has returned.
+pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
+    let Lanes { count: _, fabric } = move l
+    std.sync.Shared.release_with(move fabric, { move f => f.close() })
+}
+
+/// Stops the session, and with it `Lanes.run`. Torrents still in it say goodbye to their trackers
+/// first, for at most `Settings.stop_tracker_timeout` seconds.
+pub fn Session.stop(move s: Session) needs { std.sys.Poll, std.sys.Fs } {
+    s.links.all(.Stop)
+    s.flush()
+    let Session { config: _, torrents: _, pickers: _, leaving: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, ticked: _ } = move s
+    std.sync.Shared.release_with(move fabric, { move f => f.close() })
+    disk.close()
+    waker.release()
     let _ = try std.sys.Poll.close(mut poller)
 }
 
 /// Wakes `Session.wait_alerts` from any task. The caller releases it.
-pub fn Session.waker(s: Session) -> std.sys.Waker { s.waker.share() }
+pub fn Session.waker(s: Session) -> Waker { s.waker.share() }
 
 priv fn unbuilt<T>() -> T fails { Error } { fail Error.invalid("this call is not built yet") }
 
-priv fn Session.index(s: Session, id: TorrentId) -> u64 fails { Error } {
+fn Session.index(s: Session, id: TorrentId) -> u64 fails { Error } {
     let low: u64 = 0
     let high = s.torrents.len()
     while low < high {
@@ -73,7 +150,7 @@ priv fn Session.index(s: Session, id: TorrentId) -> u64 fails { Error } {
 }
 
 /// Where the torrent is, once its metadata is here.
-priv fn Session.known(s: Session, id: TorrentId) -> u64 fails { Error } {
+fn Session.known(s: Session, id: TorrentId) -> u64 fails { Error } {
     let i = s.index(id)?
     if s.torrents[i].metainfo is .None { fail Error.no_metadata() }
     i
@@ -94,7 +171,9 @@ pub fn Session.add(mut s: Session, move params: AddTorrent) -> Added fails { Err
     }
     let torrent = TorrentId { number: s.next }
     s.next += 1
-    s.torrents.push(btorrent.session.Torrent.new(torrent, hash, move params))
+    let t = btorrent.session.Torrent.new(torrent, hash, move params)
+    s.pickers.push(s.picker_for(t, [])?)
+    s.torrents.push(move t)
     s.alerts.answer(.AddTorrent { torrent, info_hash: hash, error: .None })
     Added { torrent, existed: false }
 }
@@ -115,26 +194,28 @@ pub fn Session.torrents(s: Session) -> Vec<TorrentId> {
 pub fn Session.info_hash(s: Session, id: TorrentId) -> InfoHash fails { Error } { s.torrents[s.index(id)?].hash }
 
 /// Removes the torrent. `delete_files` also deletes what it downloaded.
-pub fn Session.remove(mut s: Session, id: TorrentId, delete_files: bool) fails { Error } {
+pub fn Session.remove(mut s: Session, id: TorrentId, delete_files: bool) needs { std.sys.Fs } fails { Error } {
     let i = s.index(id)?
     if delete_files { unbuilt<()>()? }
     let hash = s.torrents[i].hash
+    let held = s.detach(i, true)
     let _ = try s.torrents.remove(i)
-    s.alerts.answer(.TorrentRemoved { torrent: id, info_hash: hash })
+    let _ = try s.pickers.remove(i)
+    if !held { s.alerts.answer(.TorrentRemoved { torrent: id, info_hash: hash }) }
 }
 
 /// Stops the torrent. `Alert.TorrentPaused` comes once its files are written and closed.
-pub fn Session.pause(mut s: Session, id: TorrentId) fails { Error } {
+pub fn Session.pause(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails { Error } {
     let i = s.index(id)?
     let was = s.torrents[i].flags.paused
     s.torrents[i].flags.paused = true
     s.torrents[i].flags.auto_managed = false
     s.torrents[i].changed = true
-    if !was { s.alerts.post(.TorrentPaused { torrent: id }) }
+    if !was && !s.detach(i, false) { s.alerts.post(.TorrentPaused { torrent: id }) }
 }
 
 /// Starts the torrent, and forgets the error that stopped it.
-pub fn Session.resume(mut s: Session, id: TorrentId) fails { Error } {
+pub fn Session.resume(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails { Error } {
     let i = s.index(id)?
     let was = s.torrents[i].flags.paused
     s.torrents[i].flags.paused = false
@@ -142,7 +223,7 @@ pub fn Session.resume(mut s: Session, id: TorrentId) fails { Error } {
     s.torrents[i].fault = .None
     s.torrents[i].fault_file = .None
     s.torrents[i].changed = true
-    if was { s.alerts.post(.TorrentResumed { torrent: id }) }
+    if was && !s.is_leaving(id) { s.alerts.post(.TorrentResumed { torrent: id }) }
 }
 
 /// Replaces the torrent's switches. `paused` changes only through `pause` and `resume`.
@@ -159,7 +240,7 @@ pub fn Session.recheck(mut s: Session, id: TorrentId) fails { Error } { let _ = 
 /// Announces now to every tracker, or to one.
 pub fn Session.reannounce(mut s: Session, id: TorrentId, tracker: Option<u32>) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
 pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
-pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { let _ = s.index(id)?; unbuilt<()>()? }
+pub fn Session.connect_peer(mut s: Session, id: TorrentId, address: std.sys.SocketAddr) fails { Error } { s.torrents[s.index(id)?].meet(address) }
 
 /// Does nothing when the torrent already has the web seed.
 pub fn Session.add_web_seed(mut s: Session, id: TorrentId, url: str) fails { Error } {
@@ -178,24 +259,25 @@ pub fn Session.add_tracker(mut s: Session, id: TorrentId, tracker: Tracker) fail
 }
 
 /// Sets the first priorities of the list, one for each file. `Alert.FilePrio` comes once they apply.
-pub fn Session.set_file_priorities(mut s: Session, id: TorrentId, priorities: Vec<Priority>) fails { Error } {
+pub fn Session.set_file_priorities(mut s: Session, id: TorrentId, priorities: Vec<Priority>) needs { std.sys.Clock } fails { Error } {
     let i = s.index(id)?
     s.torrents[i].set_priorities(priorities)
+    s.prioritize(i)
     s.torrents[i].changed = true
     s.alerts.post(.FilePrio { torrent: id, operation: .Unknown, error: .None })
-    s.settle(i)
+    if s.torrents[i].state != .CheckingResumeData && s.torrents[i].state != .CheckingFiles { s.settle(i) }
+    s.weigh_all(i, std.sys.Clock.now())
 }
 
 /// Moves the torrent to the state its pieces call for and says so.
-priv fn Session.settle(mut s: Session, i: u64) {
+fn Session.settle(mut s: Session, i: u64) {
     let from = s.torrents[i].state
-    if from == .CheckingResumeData || from == .CheckingFiles { return }
     let to = s.torrents[i].settled()
     if from == to { return }
     s.torrents[i].state = to
     let torrent = s.torrents[i].id
     s.alerts.post(.StateChanged { torrent, from, to })
-    if (to == .Finished || to == .Seeding) && (from == .Downloading || from == .DownloadingMetadata) { s.alerts.post(.TorrentFinished { torrent }) }
+    if (to == .Finished || to == .Seeding) && (from != .Finished && from != .Seeding) { s.alerts.post(.TorrentFinished { torrent }) }
 }
 
 /// Bytes per second, 0 for no limit.
@@ -231,8 +313,8 @@ pub fn Session.layout(s: Session, id: TorrentId) -> FileLayout fails { Error } {
     let .Some(m) = s.torrents[s.index(id)?].metainfo else { fail Error.no_metadata() }
     m.layout.clone()
 }
-pub fn Session.status(s: Session, id: TorrentId) -> TorrentStatus fails { Error } { s.torrents[s.index(id)?].status() }
-pub fn Session.peers(s: Session, id: TorrentId) -> Vec<PeerInfo> fails { Error } { let _ = s.index(id)?; unbuilt<Vec<PeerInfo>>()? }
+pub fn Session.status(s: Session, id: TorrentId) -> TorrentStatus fails { Error } { s.full_status(s.index(id)?) }
+pub fn Session.peers(s: Session, id: TorrentId) -> Vec<PeerInfo> fails { Error } { s.peer_list(s.index(id)?) }
 pub fn Session.trackers(s: Session, id: TorrentId) -> Vec<TrackerStatus> fails { Error } { let _ = s.index(id)?; unbuilt<Vec<TrackerStatus>>()? }
 
 /// Streams a file: fetches `length` bytes at `offset` first, soonest first, and then goes on in
@@ -240,7 +322,13 @@ pub fn Session.trackers(s: Session, id: TorrentId) -> Vec<TrackerStatus> fails {
 /// verified, written and safe to read.
 pub fn Session.want_range(mut s: Session, id: TorrentId, file: u32, offset: u64, length: u64) -> u64 needs { std.sys.Clock } fails { Error } {
     let i = s.known(id)?
-    s.torrents[i].want(file, offset, length, std.sys.Clock.now())?
+    let now = std.sys.Clock.now()
+    let due: Vec<(u32, u64)> = []
+    let ready = s.torrents[i].want(file, offset, length, now, mut due)?
+    for d in due { let _ = s.pickers[i].set_deadline(d.0, d.1) }
+    s.follow(i)
+    s.rush(i, now)
+    ready
 }
 
 /// Cuts a range of a file into `runs` equal parts and counts the pieces of each.
@@ -279,45 +367,58 @@ pub fn Session.dht_nodes(s: Session) -> u32 { 0 }
 pub fn Session.restart_dht(mut s: Session) fails { Error } { unbuilt<()>()? }
 
 /// The port peers reach the session on, or 0 while it has no listening socket.
-pub fn Session.listen_port(s: Session) -> u16 { 0 }
+pub fn Session.listen_port(s: Session) -> u16 {
+    for l in s.listeners { if l.1 { return l.0.port() } }
+    0
+}
 pub fn Session.counters(s: Session) -> Counters { s.counters.clone() }
 
 /// Runs the session until an alert waits, `Session.waker` is woken or `timeout` nanoseconds pass,
 /// then hands over the alerts in the order they happened. Torrents only move while a task is in here,
 /// so call it in a loop.
-pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+pub fn Session.wait_alerts(mut s: Session, timeout: u64) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
     let end = std.sys.Clock.now() + timeout
     loop {
-        if !s.alerts.is_empty() { break }
         let now = std.sys.Clock.now()
-        if now >= end { break }
-        let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(end - now))? } catch { e => fail Error.native(Fault.system(e)) }
-        let woken = false
-        for e in s.ready { if e.token == WAKE { woken = true } }
-        if woken { break }
+        s.turn(now)
+        if !s.alerts.is_empty() || now >= end { break }
+        if s.waker.asked.with({ a => a.swap(false, .AcqRel) }) { break }
+        let wait = std.num.min(end - now, TICK)
+        let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(wait))? } catch { e => fail Error.native(Fault.system(e)) }
     }
     s.alerts.take()
 }
 
+priv fn local() -> Config { Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0" }, lanes: 2 } }
+
 test "a torrent is found by its hash until it is removed" {
     let h: InfoHash = .V1(Sha1Hash { bytes: [7; 20] })
-    provide { std.sys.Poll.Live } {
-    let left = Session.run(Config {}, |mut s| {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let (s, lanes) = start(local())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
         let a = s.add(AddTorrent { info_hash: .Some(h), save_path: "/tmp" })?
         assert !a.existed
         assert s.add(AddTorrent { info_hash: .Some(h), save_path: "/tmp" })?.existed
         assert s.find(h.best()) == .Some(a.torrent)
         s.remove(a.torrent, false)?
         assert s.find(h.best()) == .None
-        s.torrents().len()
-    })?
-    assert left == 0
+        assert s.torrents().is_empty()
+    }
     }
 }
 
 test "calls that need metadata say so until it is here" {
-    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
-        Session.run(Config {}, |mut s| {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
             let a = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp" })?.torrent
             assert match (try s.layout(a)) { .Err(e) => e.kind == .NoMetadata, .Ok(_) => false }
             assert match (try s.layout(TorrentId { number: 9 })) { .Err(e) => e.kind == .UnknownTorrent, .Ok(_) => false }
@@ -326,33 +427,46 @@ test "calls that need metadata say so until it is here" {
             assert s.missing_pieces(b)? == MissingCounts { missing: 3, unavailable: 3 }
             s.set_file_priorities(b, [Priority.SKIP])?
             assert s.missing_pieces(b)?.missing == 2
-        })?
+        }
     }
 }
 
 test "pausing twice says so once" {
-    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
-        Session.run(Config { settings: Settings { alert_mask: -1 } }, |mut s| {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
             let t = s.add(btorrent.session.sample_params())?.torrent
             s.resume(t)?
+            let names: Vec<str> = []
+            while !names.contains("torrent_checked") { for a in s.wait_alerts(5_000_000_000)? { names.push(a.name()) } }
             s.pause(t)?
             s.pause(t)?
-            let got = s.wait_alerts(0)?
-            assert got.len() == 3
-            assert got[0].name() == "add_torrent" && got[1].name() == "torrent_resumed" && got[2].name() == "torrent_paused"
-        })?
+            while !names.contains("torrent_paused") { for a in s.wait_alerts(5_000_000_000)? { names.push(a.name()) } }
+            for a in s.wait_alerts(50_000_000)? { names.push(a.name()) }
+            names.retain(|n| n != "listen_succeeded")
+            assert names == ["add_torrent", "torrent_resumed", "state_changed", "torrent_checked", "torrent_paused"]
+        }
     }
 }
 
 test "a waker ends a wait early" {
-    provide { std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Net.Live } {
-        Session.run(Config {}, |mut s| {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
             let w = s.waker()
-            defer std.sys.Waker.release(move w)
+            defer w.release()
             w.wake()
             let t0 = std.sys.Clock.now()
-            assert s.wait_alerts(20000000000)?.is_empty()
+            while !s.wait_alerts(20000000000)?.is_empty() {}
             assert std.sys.Clock.now() - t0 < 5000000000
-        })?
+        }
     }
 }

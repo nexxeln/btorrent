@@ -25,13 +25,34 @@ pub struct Torrent {
     pub payload_down: u64
     pub payload_up: u64
     pub added: i64
-    /// Pieces a reader waits for, soonest first, with the nanosecond each is due.
-    pub deadlines: Vec<(u32, u64)>
     /// Where a reader goes on from: these pieces are fetched in order after the deadlines.
     pub reading: Option<(u32, u32)>
+    /// Peers to connect to.
+    pub known: Vec<Known>
+    pub renamed: Vec<(u32, str)>
+    pub storage: btorrent.StorageMode
+    /// The lanes have the torrent.
+    pub attached: bool
     /// Something worth saving happened since resume data was last saved.
     pub progressed: bool
     pub changed: bool
+}
+
+/// An address to connect to.
+@derive(Copy)
+pub struct Known {
+    pub address: std.sys.SocketAddr
+    pub link: Option<btorrent.lane.Peer>
+    /// Not before this nanosecond.
+    pub next: u64
+    pub fails: u32
+    pub banned: bool
+}
+
+/// Remembers an address, unless it is known already.
+pub fn Torrent.meet(mut t: Torrent, address: std.sys.SocketAddr) {
+    for k in t.known { if k.address == address { return } }
+    t.known.push(Known { address, link: .None, next: 0, fails: 0, banned: false })
 }
 
 /// libtorrent writes "no limit" as -1 or 0.
@@ -45,9 +66,10 @@ pub fn Torrent.new(id: btorrent.TorrentId, hash: btorrent.InfoHash, move p: btor
         done: btorrent.Bitfield.new(0), selected: btorrent.Bitfield.new(0),
         file_priorities: p.file_priorities.clone(), trackers: p.trackers.clone(), web_seeds: p.web_seeds.clone(),
         download_limit: limit(p.download_limit), upload_limit: limit(p.upload_limit),
-        payload_down: 0, payload_up: 0, added: p.added_time, deadlines: [], reading: .None,
+        payload_down: 0, payload_up: 0, added: p.added_time, reading: .None, known: [], renamed: p.renamed_files.clone(), storage: p.storage, attached: false,
         progressed: p.flags.need_save_resume, changed: p.flags.need_save_resume,
     }
+    for a in p.peers { t.meet(a) }
     if p.metainfo is .Some(m) {
         t.set_metainfo(m.clone())
         if p.have_pieces is .Some(have) { if have.len() == t.done.len() { t.done = have.clone() } }
@@ -88,6 +110,37 @@ pub fn Torrent.set_priorities(mut t: Torrent, wanted: Vec<btorrent.Priority>) {
     t.selected = move selected
 }
 
+/// Each piece's v2 hash, or zero where it is not known. Empty for a v1-only torrent.
+pub fn piece_layers(m: btorrent.Metainfo) -> Vec<btorrent.Sha256Hash> {
+    if m.info_hash.v2() is .None { return [] }
+    let zero = btorrent.Sha256Hash { bytes: [0; 32] }
+    let out: Vec<btorrent.Sha256Hash> = Vec.filled(m.layout.pieces().to_u64(), zero)
+    for i in 0..m.layout.files.len() {
+        let f = m.layout.files[i]
+        if f.pad || f.size == 0 { continue }
+        let (first, stop) = m.layout.piece_range(i.to_u32(), 0, f.size)
+        if f.size <= m.layout.piece_length.to_u64() {
+            out[first.to_u64()] = f.root ?? zero
+        } else if i < m.piece_layers.len() && m.piece_layers[i].len() == (stop - first).to_u64() {
+            for p in first..stop { out[p.to_u64()] = m.piece_layers[i][(p - first).to_u64()] }
+        }
+    }
+    out
+}
+
+/// What each piece matters: as much as the most wanted file it belongs to. Empty before the metadata.
+pub fn Torrent.piece_priorities(t: Torrent) -> Vec<btorrent.Priority> {
+    let .Some(m) = t.metainfo else { return [] }
+    let out: Vec<btorrent.Priority> = Vec.filled(m.layout.pieces().to_u64(), btorrent.Priority.SKIP)
+    for i in 0..m.layout.files.len() {
+        let wanted = t.file_priorities[i]
+        if wanted.level == 0 { continue }
+        let (first, stop) = m.layout.piece_range(i.to_u32(), 0, m.layout.files[i].size)
+        for p in first..stop { if out[p.to_u64()].level < wanted.level { out[p.to_u64()] = wanted } }
+    }
+    out
+}
+
 /// Every selected piece is done.
 pub fn Torrent.is_finished(t: Torrent) -> bool {
     if t.metainfo is .None { return false }
@@ -102,21 +155,18 @@ pub fn Torrent.settled(t: Torrent) -> btorrent.State {
 /// Puts a range of a file first: its missing pieces are due a tenth of a second apart, and reading
 /// goes on from there to the end of the file. A range that ends the file moves nothing, because a
 /// player reads a file's last bytes for its index and then goes back to where it plays.
-/// Answers how many bytes from `offset` can be read now.
-pub fn Torrent.want(mut t: Torrent, file: u32, offset: u64, length: u64, now: u64) -> u64 fails { btorrent.Error } {
+/// Answers how many bytes from `offset` can be read now, and adds the pieces to `due` with their times.
+pub fn Torrent.want(mut t: Torrent, file: u32, offset: u64, length: u64, now: u64, mut due: Vec<(u32, u64)>) -> u64 fails { btorrent.Error } {
     let .Some(m) = t.metainfo else { fail btorrent.Error.no_metadata() }
     let ready = btorrent.session.readable(m.layout, t.done, file, offset, length)?
     let (first, stop) = m.layout.piece_range(file, offset, length)
     let (_, file_stop) = m.layout.piece_range(file, 0, m.layout.files[file.to_u64()].size)
-    let due = now
-    let deadlines: Vec<(u32, u64)> = []
+    let at = now
     for p in first..stop {
         if t.done.has(p.to_u64()) { continue }
-        deadlines.push((p, due))
-        due += 100000000
+        due.push((p, at))
+        at += 100000000
     }
-    for d in t.deadlines { if d.0 < first || d.0 >= stop { deadlines.push(d) } }
-    t.deadlines = move deadlines
     if stop < file_stop { t.reading = .Some((first, file_stop)) }
     ready
 }
@@ -189,13 +239,14 @@ test "skipping a file leaves the piece it shares selected" {
 test "a wanted range comes first and reading goes on after it" {
     let t = Torrent.new(btorrent.TorrentId { number: 1 }, .V1(btorrent.Sha1Hash { bytes: [7; 20] }), sample_params())
     t.done.insert(0)
-    assert t.want(0, 0, 4, 1000)? == 4
-    assert t.deadlines.is_empty()
+    let due: Vec<(u32, u64)> = []
+    assert t.want(0, 0, 4, 1000, mut due)? == 4
+    assert due.is_empty()
     assert t.reading == .Some((0, 2))
-    assert t.want(1, 0, 25, 1000)? == 0
-    assert t.deadlines.len() == 2
-    assert t.deadlines[0] == (1, 1000)
-    assert t.deadlines[1] == (2, 100001000)
+    assert t.want(1, 0, 25, 1000, mut due)? == 0
+    assert due.len() == 2
+    assert due[0] == (1, 1000)
+    assert due[1] == (2, 100001000)
     assert t.reading == .Some((0, 2))
     let s = t.status()
     assert s.total == 45 && s.total_done == 16 && s.files[0].verified == 16
