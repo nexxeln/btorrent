@@ -1,0 +1,105 @@
+/// Super seeding as in programs built for older versions of libtorrent.
+namespace btorrent
+
+/// The pieces a peer heard of since the last time.
+priv fn news_from(fd: std.os.Fd, mut input: std.bytes.Bytes) -> Vec<u32> needs { std.sys.Net } {
+    while (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) > 0 {}
+    let out: Vec<u32> = []
+    while input.len() >= 4 {
+        let n = if input.byte(0) == 19 { 64 } else { std.bytes.load_u32_be(input, 0).to_u64() }
+        if input.len() < 4 + n { break }
+        if n == 5 && input.byte(4) == 4 { out.push(std.bytes.load_u32_be(input, 5)) }
+        input.consume(4 + n)
+    }
+    out
+}
+
+priv fn newest(shown: Vec<u32>) -> u32 { if shown.is_empty() { 0 } else { shown[shown.len() - 1] } }
+
+priv fn say_have(fd: std.os.Fd, piece: u32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_have(mut out, piece)
+    let _ = std.sys.Net.send(fd, out)?
+}
+
+/// Runs the session for a while, and answers what the two peers heard of meanwhile.
+priv fn both_heard(mut s: Session, a: std.os.Fd, b: std.os.Fd, mut from_a: std.bytes.Bytes, mut from_b: std.bytes.Bytes, mut shown: Vec<u32>) -> (Vec<u32>, Vec<u32>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 400_000_000
+    while std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+    let (x, y) = (news_from(a, mut from_a), news_from(b, mut from_b))
+    for p in x { shown.push(p) }
+    for p in y { shown.push(p) }
+    (x, y)
+}
+
+/// How many more pieces two peers are shown after each step.
+priv fn shows_of(strict: bool) -> Vec<(u64, u64)> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-strict")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = torrent_of(dir.path(), [("data", 24 * 16384)], CreateOptions { format: .V1, piece_length: 16384 })?
+    p.flags.super_seeding = true
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    set.strict_super_seeding = strict
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    let steps: Vec<(u64, u64)> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let (a, _) = call_in(s.listen_port(), m.info_hash.best(), 1, false)?
+        defer std.sys.Net.close_quiet(move a)
+        let (b, _) = call_in(s.listen_port(), m.info_hash.best(), 2, false)?
+        defer std.sys.Net.close_quiet(move b)
+        let hello = std.bytes.Bytes.new()
+        btorrent.wire.write_have_none(mut hello)
+        btorrent.wire.write_interested(mut hello)
+        let _ = std.sys.Net.send(a, hello)?
+        let _ = std.sys.Net.send(b, hello)?
+        let (from_a, from_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let shown: Vec<u32> = []
+        let first = both_heard(mut s, a, b, mut from_a, mut from_b, mut shown)?
+        steps.push((first.0.len(), first.1.len()))
+        let (one, two) = (newest(first.0), newest(first.1))
+        // The first has what it was shown, says so again, and then the second has it too.
+        for step in 0..3 {
+            if step < 2 { say_have(a, one)? } else { say_have(b, one)? }
+            let (x, y) = both_heard(mut s, a, b, mut from_a, mut from_b, mut shown)?
+            steps.push((x.len(), y.len()))
+        }
+        // The second has a piece nobody was shown, and then what it was shown itself.
+        let free: u32 = 0
+        while shown.contains(free) { free += 1 }
+        for piece in [free, two] {
+            say_have(b, piece)?
+            let (x, y) = both_heard(mut s, a, b, mut from_a, mut from_b, mut shown)?
+            steps.push((x.len(), y.len()))
+        }
+        std.sys.Net.shutdown_write(b)?
+        while s.status(t)?.peers > 1 { let _ = s.wait_alerts(5_000_000)? }
+        // The first is alone, and has another piece it was shown.
+        let next: u32 = if first.0.is_empty() { 0 } else { first.0[0] }
+        say_have(a, next)?
+        let end = std.sys.Clock.now() + 400_000_000
+        while std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+        steps.push((news_from(a, mut from_a).len(), 0))
+    }
+    steps
+}
+
+/// The steps after the first are recorded from libtorrent 2.1.2 built with TORRENT_ABI_VERSION=1, by the program
+/// `strict.cpp`, which is not included. There both peers first wait 10 seconds for their two pieces (docs/better.md).
+test "with strict_super_seeding a peer is shown another piece once somebody else has the last one too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert shows_of(true)? == [(2, 2), (0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (1, 0)]
+        assert shows_of(false)? == [(2, 2), (1, 0), (0, 0), (0, 0), (0, 0), (0, 1), (1, 0)]
+    }
+}
+
+test "a swarm gets the whole torrent from a strict super seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert swarm_around(true)? == 4 }
+}
