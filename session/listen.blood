@@ -60,6 +60,10 @@ priv fn Session.shut(mut s: Session, address: std.sys.SocketAddr, ssl: bool) {
 fn Session.listen(mut s: Session, again: bool = false) needs { std.sys.Net, btorrent.device.Device } {
     if s.logs() { s.log("reopen listen sockets") }
     s.lost_ports = 0
+    if !again {
+        s.tries = 0
+        s.not_ready.clear()
+    }
     let wanted: Vec<btorrent.nat.ListenEndpoint> = []
     if s.proxied(.Peers) { if s.behind_proxy() is .Some(e) { wanted.push(e) } } else { wanted = s.endpoints(again) }
     let open: Vec<btorrent.nat.ListenEndpoint> = []
@@ -97,10 +101,17 @@ fn Session.open_listeners(mut s: Session) needs { std.sys.Net, btorrent.device.D
             .Ok(found) => {
                 let (address, place) = found
                 s.listened += 1
+                s.not_ready.retain({ a => a != wanted })
                 s.listeners.push(Listener { id: s.listened, address, ssl: e.tls, asked: .Some(e.clone()), vote: btorrent.nat.AddressVote.new(s.ticked), place })
                 for transport in ways_of(e) { s.links.all(.Listen { address, transport, post: post.clone() }) }
             },
             .Err(x) => {
+                // An address is there for a moment before it can be used, and macOS doesn't tell when it can.
+                if x == std.sys.io_of(std.os.EADDRNOTAVAIL, "") {
+                    if s.tries < TRIES && s.look_at == 0 { s.look_at = s.ticked + SOON }
+                    if s.not_ready.contains(wanted) { continue }
+                    s.not_ready.push(wanted)
+                }
                 let held = !e.must_bind || holds(post, wanted)
                 let f = Fault.system(x)
                 if s.logs() { s.log("failed to bind listen socket to: $wanted on device: ${e.device} : [${(if held { Operation.SockBind } else { Operation.SockBindToDevice }).name()}] (${f.code}) ${f.message} (giving up)") }
@@ -175,7 +186,9 @@ priv fn Session.endpoints(mut s: Session, again: bool) -> Vec<btorrent.nat.Liste
     for e in out {
         if !exits.allows(e.address.ip, e.device) { continue }
         let x = e.clone()
-        if !exits.is_open() && !e.device.is_empty() { x.must_bind = true }
+        // Without an interface it opens nothing: an address that just came would leave by any of them. The machine's
+        // own addresses leave by none, and only some of them are listed.
+        if !exits.is_open() && !btorrent.nat.is_loopback(e.address.ip) { x.must_bind = true }
         fine.push(move x)
     }
     fine
@@ -369,21 +382,53 @@ fn Session.watch_addresses(mut s: Session) needs { std.sys.Net, std.sys.Poll, bt
     }
     s.watch_failed = false
     match (try std.sys.Poll.register(mut s.poller, raw, std.sys.Token { raw: WATCH }, std.sys.Interest.of(.Readable))) {
-        .Ok(_) => { s.watch = raw },
+        .Ok(_) => {
+            s.watch = raw
+            // What was there before is no change, and the first message may be about a route.
+            s.around = addresses_now()
+        },
         .Err(_) => std.sys.Net.close_quiet(std.os.from_raw(raw)),
     }
 }
 
-/// Follows the machine's addresses after the system said that they changed.
+/// Follows the machine's addresses and routes after the system said that they changed. A VPN sets its route after its
+/// address, and only then is it known that the address leads to the internet.
 fn Session.addresses_moved(mut s: Session) needs { std.sys.Net, btorrent.device.Device } {
     if s.watch < 0 { return }
     let fd = std.os.from_raw(s.watch)
     let changed = btorrent.device.Device.addresses_changed(fd) ?? false
     let _ = std.os.into_raw(move fd)
     if !changed { return }
+    s.tries = 0
+    let around = addresses_now()
+    if around == s.around {
+        // It was a route. One that is replaced is gone for a moment, and sockets that close for that take their uTP
+        // peers along.
+        if s.look_at == 0 { s.look_at = s.ticked + SOON }
+        return
+    }
+    s.around = move around
     if s.logs() { s.log("received ip change from internal ip_notifier") }
     if !s.offline { s.listen(true) }
 }
+
+priv fn addresses_now() -> str needs { btorrent.device.Device } {
+    let out = ""
+    for i in btorrent.device.Device.interfaces() ?? [] { out.push("${i.name} ${i.index} ${i.address.text()} ${i.up} ${i.preferred} ${i.state}\n") }
+    out
+}
+
+/// Looks at the addresses and routes again when that is due.
+fn Session.look_again(mut s: Session, now: u64) needs { std.sys.Net, btorrent.device.Device } {
+    if s.look_at == 0 || now < s.look_at { return }
+    s.look_at = 0
+    s.tries += 1
+    if !s.offline { s.listen(true) }
+}
+
+/// How long after a route changed or an address wasn't ready to look, and for how many times.
+priv const SOON: u64 = 1_000_000_000
+priv const TRIES: u32 = 5
 
 fn Session.unwatch(mut s: Session) needs { std.sys.Net, std.sys.Poll } {
     s.watch_failed = false

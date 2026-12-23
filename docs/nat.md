@@ -62,7 +62,7 @@ In no case did a packet leave through the other interface. The last line means t
 - An interface that isn't there gives no address at all. It does not fall back to another one.
 - **`local`** means no internet route leads there. Such an address gets no port mapping, and trackers and the DHT don't hear of it.
 
-Do all of this again when `Device.addresses_changed` says so, and when an interface comes back.
+Do all of this again when `Device.addresses_changed` says so, and when an interface comes back. **A route counts as a change too:** a VPN sets the address first and the route after it, and only the route makes the address one for the internet. After a new route the session looks one second later, so that a route that is replaced closes nothing. **An address may not be ready:** the session tries one that can't be bound yet again every second, five times, and says once that it failed.
 
 ### In a session
 

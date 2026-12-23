@@ -19,10 +19,11 @@ link() {
   o addr add "10.$2.0.1/24" dev "$1"; o link set "$1" up
   o addr add "fd0$2::1/64" dev "$1" nodad
 }
-# The addresses go when an interface does, so they are set each time.
+# The addresses go when an interface does, so they are set each time. The routes come $4 seconds later.
 up() {
   i link set "$1" up
   i addr replace "10.$2.0.2/24" dev "$1"; i addr replace "fd0$2::2/64" dev "$1" nodad
+  sleep "${4:-0}"
   i route replace default via "10.$2.0.1" dev "$1" metric "$3"; i route replace default via "fd0$2::1" dev "$1" metric "$3"
 }
 o link set lo up; i link set lo up
@@ -101,7 +102,8 @@ run() { # LISTEN EXITS FAR METRIC [PROXY]: the system prefers net0, whose metric
   i route del default dev vpn0; i -6 route del default dev vpn0; sleep 1; i link del vpn0; step "vpn0 is gone" none
   # The system would connect from the address of net0 then, and the answer would come there.
   link vpn0 2; i link set vpn0 up; step "a new vpn0 has no address yet" near
-  up vpn0 2 "$4"; step "a new vpn0 is there" $some
+  # A VPN gives its interface an address first and the route after it.
+  up vpn0 2 "$4" 2; step "a new vpn0 is there" $some
   sudo pkill -f "$work/check" || true; wait $pid || true
   sort "$work/said" | uniq -c
 }
