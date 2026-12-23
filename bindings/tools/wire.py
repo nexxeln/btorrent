@@ -175,7 +175,8 @@ def take(kind, lines, pad, name):
         turn = {"i64": "", "bool": " != 0"}.get(head, f".to_{head}()")
         lines.append(f"{p}let {name} = r.number({low}, {high})?{turn}")
     elif head == "str":
-        lines.append(f"{p}let {name} = r.words()?")
+        way = "path" if name in ("a_save_path", "a_part_file_dir", "a_renamed_files_x_1") else "words"
+        lines.append(f"{p}let {name} = r.{way}()?")
     elif kind == "Vec<u8>":
         lines.append(f"{p}let {name} = r.bytes()?")
     elif head == "Bytes":
