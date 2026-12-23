@@ -8,6 +8,13 @@ priv const HEAD_START: u32 = 10
 @derive(Copy)
 priv struct Wanting { finished: bool, at: u64 }
 
+/// A torrent that had its boost and may get more: attempts to give now, how many come next, and when.
+@derive(Copy)
+priv struct Race { left: u32, next: u32, at: u64 }
+
+/// Attempts one torrent gets by racing.
+priv const MOST_RACED: u32 = 480
+
 /// Hands out connection attempts to the torrents that want peers, in turn. It keeps to
 /// connection_speed for each second, but does not wait for a second to pass: attempts come evenly,
 /// and a peer found after a quiet moment is tried at once.
@@ -26,6 +33,9 @@ pub struct Dialer {
     priv boosts: Map<btorrent.TorrentId, u32>
     priv boosting: Vec<btorrent.TorrentId>
     priv ahead: Vec<(btorrent.TorrentId, u32)>
+    priv races: Map<btorrent.TorrentId, Race>
+    /// The last attempt came from a race, which costs no tokens.
+    priv raced: bool
 }
 
 priv const ATTEMPT: i64 = 1_000_000_000
@@ -33,7 +43,7 @@ priv const ATTEMPT: i64 = 1_000_000_000
 pub fn Dialer.new(now: u64) -> Dialer {
     Dialer {
         tokens: ATTEMPT * 1000, last: now, downloading: [], finished: [], wanting: Map.new(),
-        next_downloading: 0, next_finished: 0, since_finished: 0, boosts: Map.new(), boosting: [], ahead: [],
+        next_downloading: 0, next_finished: 0, since_finished: 0, boosts: Map.new(), boosting: [], ahead: [], races: Map.new(), raced: false,
     }
 }
 
@@ -45,6 +55,7 @@ pub fn Dialer.add(mut d: Dialer, t: btorrent.TorrentId, s: btorrent.Settings) {
 pub fn Dialer.remove(mut d: Dialer, t: btorrent.TorrentId) {
     d.rest(t)
     let _ = d.boosts.remove(t)
+    let _ = d.races.remove(t)
 }
 
 /// Puts a torrent among those that want peers: it runs, has room for connections, and its peer
@@ -84,6 +95,21 @@ pub fn Dialer.boost(mut d: Dialer, t: btorrent.TorrentId) {
     if (d.boosts.get_cloned(t) ?? 0) > 0 && !d.boosting.contains(t) { d.boosting.push(t) }
 }
 
+/// Lets a torrent that has boost left go on after it, `delay` from now. Call it before `boost`.
+pub fn Dialer.enter_race(mut d: Dialer, t: btorrent.TorrentId, delay: u64, now: u64) {
+    let boost = d.boosts.get_cloned(t) ?? 0
+    if boost > 0 && delay > 0 && !d.races.contains(t) { d.races.insert(t, Race { left: 0, next: boost * 2, at: now + delay }) }
+}
+
+/// Whether it is time to say how a torrent's race goes.
+pub fn Dialer.race_is_due(d: Dialer, t: btorrent.TorrentId, now: u64) -> bool { if d.races.get_cloned(t) is .Some(r) { r.left == 0 && r.at <= now } else { false } }
+
+/// Gives the torrent its next attempts, twice as many each time, or ends its race when it needs no more.
+pub fn Dialer.race(mut d: Dialer, t: btorrent.TorrentId, needy: bool, delay: u64, now: u64) {
+    let .Some(r) = d.races.get_cloned(t) else { return }
+    if needy && delay > 0 && r.next <= MOST_RACED { d.races.insert(t, Race { left: r.next, next: r.next * 2, at: now + delay }) } else { let _ = d.races.remove(t) }
+}
+
 /// Attempts for each second, with this many connections open. Close to the limit smooth_connects
 /// makes it half of what is free, so they do not all come at once.
 priv fn speed(s: btorrent.Settings, connections: u64) -> i64 {
@@ -96,6 +122,7 @@ priv fn speed(s: btorrent.Settings, connections: u64) -> i64 {
 /// The torrent that may connect to a peer now. When its peer list has none, call Dialer.missed.
 /// None when it is too soon, no torrent wants peers or there is no room.
 pub fn Dialer.next(mut d: Dialer, s: btorrent.Settings, connections: u64, now: u64) -> Option<btorrent.TorrentId> {
+    d.raced = false
     let speed = speed(s, connections)
     let passed = if now > d.last { std.num.min(now - d.last, SECOND) } else { 0 }
     d.last = std.num.max(d.last, now)
@@ -111,6 +138,15 @@ pub fn Dialer.next(mut d: Dialer, s: btorrent.Settings, connections: u64, now: u
         }
         d.boosting.drop_front(1)
         if d.wanting.contains(t) { d.ahead.push((t, HEAD_START)) }
+    }
+    if d.races.len() > 0 && connections.to_i64() < s.connections_limit / 2 {
+        for t in d.downloading {
+            let .Some(r) = d.races.get_cloned(t) else { continue }
+            if r.left == 0 { continue }
+            d.races.insert(t, Race { left: r.left - 1, ..r })
+            d.raced = true
+            return .Some(t)
+        }
     }
     if d.tokens < ATTEMPT { return .None }
     let t = if d.pick(s) is .Some(t) { t } else { return .None }
@@ -144,7 +180,7 @@ priv fn Dialer.pick(mut d: Dialer, s: btorrent.Settings) -> Option<btorrent.Torr
 /// come when its PeerList.next_deadline has passed or it learned of peers, and the attempt goes to
 /// another.
 pub fn Dialer.missed(mut d: Dialer, t: btorrent.TorrentId) {
-    d.tokens += ATTEMPT
+    if !d.raced { d.tokens += ATTEMPT }
     d.rest(t)
 }
 
@@ -153,8 +189,18 @@ pub fn Dialer.next_deadline(d: Dialer, s: btorrent.Settings, connections: u64) -
     let speed = speed(s, connections)
     if d.wanting.len() == 0 || connections.to_i64() >= s.connections_limit { return .None }
     if d.boosting.len() > 0 || d.tokens >= ATTEMPT { return .Some(d.last) }
-    if speed == 0 { return .None }
-    .Some(d.last + ((ATTEMPT - d.tokens + speed - 1) / speed).to_u64())
+    let race: Option<u64> = .None
+    if d.races.len() > 0 && connections.to_i64() < s.connections_limit / 2 {
+        for t in d.downloading {
+            let .Some(r) = d.races.get_cloned(t) else { continue }
+            let at = if r.left > 0 { d.last } else { r.at }
+            if race is .None || (race is .Some(x) && at < x) { race = .Some(at) }
+        }
+    }
+    if speed == 0 { return race }
+    let usual = d.last + ((ATTEMPT - d.tokens + speed - 1) / speed).to_u64()
+    if race is .Some(x) && x < usual { return race }
+    .Some(usual)
 }
 
 /// One torrent for Turnover.tick.
