@@ -69,6 +69,7 @@ priv struct Member {
     owed: Vec<Owed> = []
     /// Blocks of a piece that failed, whose `arrived` is still on its way from another lane.
     late: Vec<btorrent.lane.Lease>
+    refused: Vec<Refusal> = []
     allowed: Vec<u32>
     /// The latest first.
     suggested: Vec<u32>
@@ -99,6 +100,10 @@ priv struct Member {
     awaits: bool = false
 }
 
+/// A piece with a deadline that a peer gave blocks of back.
+@derive(Copy)
+priv struct Refusal { piece: u32, since: u64 }
+
 @derive(Copy)
 priv struct Owed { piece: u32, first: u32, stop: u32, since: u64 }
 
@@ -110,6 +115,8 @@ priv const OWED: u64 = 60 * SECOND
 priv struct Due {
     piece: u32
     at: u64
+    /// Since when a reader waits for it, or 0.
+    wanted: u64 = 0
     /// When its first and its latest block were asked for, or 0.
     first_asked: u64 = 0
     last_asked: u64 = 0
@@ -134,6 +141,16 @@ priv struct Runner {
 @derive(Copy)
 priv struct Late { due: u64, takes: u64, block: Block }
 
+/// How long a peer that refused an urgent block is not asked for it again.
+priv const REFUSED: u64 = 10 * SECOND
+/// Pieces remembered for one peer that refuses, the latest ones.
+priv const MAX_REFUSED: u64 = 64
+/// Bytes per second from which a peer is quick enough for others to leave urgent blocks to it, and how long it may
+/// be silent.
+priv const QUICK: u64 = 32768
+priv const SILENT: u64 = 2 * SECOND
+/// How long a reader waits for a piece before all that is missing of it counts as late.
+priv const WAITED: u64 = SECOND
 /// Peers that may be asked for the same urgent block at once.
 priv const COPIES: u32 = 3
 /// Blocks a peer gets while pieces with a deadline are missing and nothing is known of its speed.
@@ -420,6 +437,21 @@ pub fn Picker.returned(mut p: Picker, peer: btorrent.lane.Peer, lease: btorrent.
     }
 }
 
+/// The peer chokes us from now on, and is asked for nothing until its next `lease`.
+pub fn Picker.peer_chokes(mut p: Picker, peer: btorrent.lane.Peer) { if p.find(peer) is .Some(m) { p.members[m].view.choked = true } }
+
+/// The same as `returned` for a peer that could have sent the blocks and did not. If a reader waits for them, others
+/// are asked first for a while.
+pub fn Picker.refused(mut p: Picker, peer: btorrent.lane.Peer, lease: btorrent.lane.Lease, now: u64) {
+    p.returned(peer, lease)
+    let .Some(m) = p.find(peer) else { return }
+    if !p.rules.race || !p.is_due(lease.piece) { return }
+    let old = std.mem.take(mut p.members[m].refused)
+    p.members[m].refused = old.filter({ x => x.piece != lease.piece && now < x.since + REFUSED })
+    if p.members[m].refused.len() >= MAX_REFUSED { let _ = p.members[m].refused.try_remove(0) }
+    p.members[m].refused.push(Refusal { piece: lease.piece, since: now })
+}
+
 /// The peer takes too long for these blocks but may still send them, so it is not asked for them again
 /// for a while. `returned` gives them to others.
 pub fn Picker.timed_out(mut p: Picker, peer: btorrent.lane.Peer, lease: btorrent.lane.Lease, now: u64) {
@@ -659,7 +691,6 @@ priv fn Picker.take_over(mut p: Picker, me: u32, want: u32, now: u64) -> u32 {
     for m in 0..p.members.len() {
         if m == me.to_u64() || p.members[m].asked_count == 0 || p.members[m].peer.number == p.members[me].twin { continue }
         let since = now - std.num.min(now, p.members[m].busy_since)
-        if since < 200 * MS { continue }
         // A peer that sent nothing yet needs at least as long as it has had for one block. For the others
         // the way there and back does not count, or a far peer would look slow.
         let pace = (since - std.num.min(since, p.members[m].delay)) / std.num.max(p.members[m].came, 1).to_u64()
@@ -671,7 +702,10 @@ priv fn Picker.take_over(mut p: Picker, me: u32, want: u32, now: u64) -> u32 {
             }
             for b in 0..l.count {
                 ahead += 1
-                let takes = pace * ahead
+                // Whoever is asked for a block again and again looks new each time, but the reader has waited all along.
+                let waited = if p.due[i].wanted == 0 { 0 } else { now - std.num.min(now, p.due[i].wanted) }
+                if since < 200 * MS && waited < WAITED { continue }
+                let takes = if waited < WAITED { pace * ahead } else { std.num.max(pace * ahead, waited) }
                 // A block that comes in time, or no sooner from here, stays where it is.
                 if takes < mine * 5 / 4 + 50 * MS || now + takes <= p.due[i].at { continue }
                 late.push(Late { due: i, takes, block: Block { piece: l.piece, block: l.first + b } })
@@ -689,7 +723,7 @@ priv fn Picker.take_over(mut p: Picker, me: u32, want: u32, now: u64) -> u32 {
             n += 1
             i += 1
         }
-        if n < COPIES && p.pieces.requests(l.block) == n && has_bit(p.members[me].have, l.block.piece) { slow.push(l) }
+        if n < COPIES && p.pieces.requests(l.block) == n && has_bit(p.members[me].have, l.block.piece) && !p.leaves(me, l.block.piece, now) { slow.push(l) }
     }
     slow.sort_unstable_by({ a, b => if a.due == b.due { b.takes.cmp(a.takes) } else { a.due.cmp(b.due) } })
     let got: u32 = 0
@@ -726,13 +760,26 @@ priv fn Picker.line_up(mut p: Picker, now: u64) {
     p.runners.sort_unstable_by({ a, b => (a.busy + a.each).cmp(b.busy + b.each) })
 }
 
+priv fn Picker.has_refused(p: Picker, m: u32, piece: u32, now: u64) -> bool { p.members[m].refused.any({ x => x.piece == piece && now < x.since + REFUSED }) }
+
+/// Whether a peer should leave a piece with a deadline to others: it stalls or refused the piece, and a quick peer has it.
+priv fn Picker.leaves(p: Picker, m: u32, piece: u32, now: u64) -> bool {
+    if !p.rules.race || !(p.members[m].view.snubbed || p.has_refused(m, piece, now)) { return false }
+    for i in 0..p.members.len() {
+        let v = p.members[i].view
+        if i == m.to_u64() || v.choked || v.snubbed || v.parole || !has_bit(p.members[i].have, piece) { continue }
+        if p.speed(i.to_u32(), now) >= QUICK && p.silence(i.to_u32(), now) < SILENT && !p.has_refused(i.to_u32(), piece, now) { return true }
+    }
+    false
+}
+
 /// The runner that would deliver one more block of a piece soonest, or `NONE`.
-priv fn Picker.soonest(p: Picker, piece: u32, other_than: Option<Block>) -> u32 {
+priv fn Picker.soonest(p: Picker, piece: u32, other_than: Option<Block>, now: u64) -> u32 {
     let best = NONE
     let least = std.u64.MAX
     for i in 0..p.runners.len() {
         let r = p.runners[i]
-        if r.busy + r.each >= least || r.room == 0 || !has_bit(p.members[r.member].have, piece) { continue }
+        if r.busy + r.each >= least || r.room == 0 || !has_bit(p.members[r.member].have, piece) || p.leaves(r.member, piece, now) { continue }
         if other_than is .Some(b) { if has_block(p.members[r.member].asked, b.piece, b.block) || p.twin_owes(r.member, b) { continue } }
         best = i.to_u32()
         least = r.busy + r.each
@@ -765,6 +812,7 @@ fn Picker.note_asked(mut p: Picker, i: u64, now: u64, takes: u64) {
 /// has room, and at `next_deadline`. A block that is late goes to a second peer as well.
 pub fn Picker.rush(mut p: Picker, now: u64, mut out: Vec<(btorrent.lane.Peer, btorrent.lane.Lease)>) {
     if p.due.len() == 0 { return }
+    for d in mut p.due { if d.wanted == 0 && d.at <= now { d.wanted = std.num.max(now, 1) } }
     for m in 0..p.members.len() {
         p.keep_time(m.to_u32(), now)
         p.keep_span(m.to_u32(), now)
@@ -784,7 +832,7 @@ pub fn Picker.rush(mut p: Picker, now: u64, mut out: Vec<(btorrent.lane.Peer, bt
         let blocks = std.mem.take(mut p.free)
         let full = false
         for b in blocks {
-            let r = p.soonest(d.piece, .None)
+            let r = p.soonest(d.piece, .None, now)
             if r == NONE { break }
             // How busy a peer without a rate is, is only a guess.
             if p.runners[r].busy > 2 * SECOND && p.members[p.runners[r].member].view.rate > 0 {
@@ -835,7 +883,7 @@ priv fn Picker.ask_again(mut p: Picker, i: u64, now: u64, start: u64, mut out: V
         for b in 0..p.pieces.blocks_in(d.piece) {
             let block = Block { piece: d.piece, block: b }
             if p.pieces.requests(block).to_u64() != few { continue }
-            let r = p.soonest(d.piece, .Some(block))
+            let r = p.soonest(d.piece, .Some(block), now)
             if r == NONE || p.runners[r].busy > 2 * SECOND { return }
             p.give(r, block, i, now, start, mut out)
         }
@@ -852,7 +900,7 @@ priv fn Picker.needs_way(mut p: Picker, now: u64) -> bool {
         if d.cleared { continue }
         p.pieces.open_blocks(d.piece, mut p.free)
         if p.rules.race && p.free.len() > 0 {
-            let r = p.soonest(d.piece, .None)
+            let r = p.soonest(d.piece, .None, now)
             if r != NONE && now + p.runners[r].busy + p.runners[r].each * p.free.len() <= d.at { continue }
         }
         if !p.members.any({ m => p.holds_up(m, d, p.free.len() > 0, now) }) { continue }
@@ -910,14 +958,14 @@ priv fn Picker.take_share(mut p: Picker, me: u32, want: u32, now: u64) -> u32 {
         if got >= want || (looked >= PLAN && d.at > now + p.horizon()) { break }
         if !has_bit(p.members[me].have, d.piece) { continue }
         clear_bit(mut p.mask, d.piece)
-        if mine == NONE || looked >= PLAN { continue }
+        if mine == NONE || looked >= PLAN || p.leaves(me, d.piece, now) { continue }
         p.pieces.open_blocks(d.piece, mut p.free)
         let blocks = std.mem.take(mut p.free)
         for b in blocks {
             if got >= want || looked >= PLAN { break }
             looked += 1
             let mine_at = p.runners[mine].busy + p.runners[mine].each
-            let r = p.soonest(d.piece, .None)
+            let r = p.soonest(d.piece, .None, now)
             if r == NONE { break }
             if r != mine && (p.runners[mine].room == 0 || now + 2 * mine_at > d.at) {
                 p.runners[r].busy += p.runners[r].each
@@ -979,7 +1027,8 @@ pub fn Picker.lease(mut p: Picker, peer: btorrent.lane.Peer, view: PeerView, wan
     while p.members[m].owed.len() > 0 && now >= p.members[m].owed[0].since + OWED { let _ = p.members[m].owed.try_remove(0) }
     let owes = p.members[m].owed.len() > 0
     let urgent = p.rules.race && p.due.len() > 0 && !view.choked && !view.snubbed && !view.parole
-    let masked = urgent || view.choked || owes
+    let hurried = p.rules.race && p.due.len() > 0
+    let masked = hurried || view.choked || owes
     if masked { p.mask.clear() }
     if view.choked {
         if p.members[m].allowed.len() == 0 { return why }
@@ -987,6 +1036,8 @@ pub fn Picker.lease(mut p: Picker, peer: btorrent.lane.Peer, view: PeerView, wan
         for piece in p.members[m].allowed { if has_bit(p.members[m].have, piece) { set_bit(mut p.mask, piece) } }
     } else if masked { p.mask.append_copy(p.members[m].have) }
     for o in p.members[m].owed { clear_bit(mut p.mask, o.piece) }
+    // It would be the first to take an urgent block it has just given back, since quick peers have others to send.
+    if hurried { for d in p.due { if has_bit(p.mask, d.piece) && p.leaves(m, d.piece, now) { clear_bit(mut p.mask, d.piece) } } }
     p.picked.clear()
     let left = want
     if p.members[m].urgent || p.members[m].twin != NONE {
