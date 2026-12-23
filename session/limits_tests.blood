@@ -136,3 +136,123 @@ test "a session keeps the peer classes and filters it is given" {
         assert s.peer_class(class) is .None
     }
 }
+
+/// The lines of libtorrent's recording that start with `word`.
+priv fn recorded_room(word: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for l in codec.repair(std.sys.Fs.read("session/testdata/room.txt")?).split("\n") { if l.starts_with("$word ") { out.push(l.clone()) } }
+    out
+}
+
+/// How many of twelve local peers get into a torrent with a limit of four, by the factor of their class.
+priv fn let_in(factor: i64) -> u32 needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-room")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    p.max_connections = 4
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    let class = s.peer_class(btorrent.policy.LOCAL_CLASS) ?? btorrent.policy.PeerClass { label: "" }
+    class.connection_limit_factor = factor
+    let _ = s.set_peer_class(btorrent.policy.LOCAL_CLASS, move class)
+    let there: u32 = 0
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let peers: Vec<std.os.Fd> = []
+        defer peers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        for name in 1u8..13 {
+            let (fd, _) = call_in(s.listen_port(), hash, name, false)?
+            peers.push_linear(move fd)
+            run_for(mut s, 40_000_000)?
+        }
+        run_for(mut s, 600_000_000)?
+        there = s.peers(t)?.len().to_u32()
+    }
+    there
+}
+
+test "a class with a connection_limit_factor of 200 finds twice the room in a torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let as_told: Vec<str> = []
+        for factor in [100i64, 150, 200] { as_told.push("room torrent limit=4 factor=$factor peers=${let_in(factor)?}") }
+        assert as_told == ["room torrent limit=4 factor=100 peers=4", "room torrent limit=4 factor=150 peers=6", "room torrent limit=4 factor=200 peers=8"]
+        // libtorrent divides where it should multiply, so only 100 is the same there.
+        let there = recorded_room("room")?
+        assert there[0] == as_told[0] && there[1].ends_with("peers=2") && there[2].ends_with("peers=2")
+    }
+}
+
+/// What a seed does to TCP while three peers load over TCP, then one over uTP too, then a fourth over TCP, and
+/// after the one over uTP left.
+priv fn beside_utp(mode: MixedMode) -> Vec<str> needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-mixed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    set.mixed_mode_algorithm = mode
+    let out: Vec<str> = []
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p.clone())?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let peers: Vec<std.os.Fd> = []
+        defer peers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        let other = direct()
+        other.enable_outgoing_tcp = false
+        let (utp, others) = start(Config { settings: other, lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer utp.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = "${dir.path()}/utp"
+            q.download_limit = 200_000
+            q.peers = [std.sys.SocketAddr.localhost(s.listen_port())]
+            for stage in ["tcp-3", "tcp-3-utp-1", "tcp-4-utp-1", "tcp-4"] {
+                let callers = if stage == "tcp-3" { 3u8 } else if stage == "tcp-4-utp-1" { 1 } else { 0 }
+                for _ in 0..callers {
+                    let (fd, _) = call_in(s.listen_port(), hash, peers.len().to_u8() + 1, false)?
+                    peers.push_linear(move fd)
+                    let _ = std.sys.Net.send(peers[peers.len() - 1], [0, 0, 0, 1, 2])?
+                }
+                if stage == "tcp-3-utp-1" { let _ = utp.add(q.clone())? }
+                if stage == "tcp-4" { for id in utp.torrents() { utp.remove(id, false)? } }
+                let end = std.sys.Clock.now() + 2_500_000_000
+                while std.sys.Clock.now() < end {
+                    let _ = s.wait_alerts(5_000_000)?
+                    let _ = utp.wait_alerts(1_000_000)?
+                }
+                let class = s.peer_class(btorrent.policy.TCP_CLASS) ?? btorrent.policy.PeerClass { label: "" }
+                let all = s.peers(t)?
+                out.push("$stage peers=${all.len()} utp=${all.count({ x => btorrent.lane.is_utp(x.transport) })} down_limited=${if class.download_limit > 0 { "1" } else { "0" }} up_limited=${if class.upload_limit > 0 { "1" } else { "0" }}")
+            }
+        }
+    }
+    out
+}
+
+test "TCP is held back beside uTP as in libtorrent, unless the setting prefers TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ours: Vec<str> = []
+        for l in beside_utp(.PeerProportional)? { ours.push("mixed peer_proportional $l") }
+        for l in beside_utp(.PreferTcp)? { ours.push("mixed prefer_tcp $l") }
+        let there = recorded_room("mixed")?
+        for i in 0..there.len() { if ours[i] != there[i] { let _ = dbg("${ours[i]}, and in libtorrent ${there[i]}") } }
+        assert ours == there
+    }
+}
