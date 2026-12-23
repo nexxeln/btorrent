@@ -1,0 +1,132 @@
+namespace btorrent.tracker
+
+/// Peers one answer may hold. libtorrent asks for 200 and takes what comes.
+pub const MAX_PEERS: u64 = 20_000
+
+/// A tracker's reply to an HTTP request. The answer's warning and times count even when it refused.
+pub struct Reply { pub answer: Answer, pub failure: Option<Failure> }
+
+priv fn piece(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv const MOST_SECONDS: i64 = 2147483647
+
+priv fn seconds(n: Option<i64>, otherwise: u32) -> u32 {
+    let .Some(x) = n else { return otherwise }
+    if x < 0 { 0 } else if x > MOST_SECONDS { MOST_SECONDS.to_u32() } else { x.to_u32() }
+}
+
+priv fn count_of(n: Option<i64>) -> Option<u32> {
+    let .Some(x) = n else { return .None }
+    if x < 0 || x > MOST_SECONDS { .None } else { .Some(x.to_u32()) }
+}
+
+/// Reads one entry of a peer list that is not compact.
+pub fn read_peer(n: btorrent.codec.Node) -> NamedPeer fails { btorrent.Fault } {
+    if !(n.kind() is .Some(.Dict)) { fail btorrent.Fault.of(.InvalidPeerDict) }
+    let id: Option<btorrent.PeerId> = .None
+    if n.get_text(b"peer id") is .Some(t) && t.len() == 20 && btorrent.Sha1Hash.read(t) is .Some(h) { id = .Some(btorrent.PeerId { bytes: h.bytes }) }
+    let .Some(host) = n.get_text(b"ip") else { fail btorrent.Fault.of(.InvalidTrackerResponse) }
+    let .Some(port) = n.get_int(b"port") else { fail btorrent.Fault.of(.InvalidTrackerResponse) }
+    if port < 0 || port > 65535 { fail btorrent.Fault.of(.InvalidTrackerResponse) }
+    NamedPeer { host: piece(host), port: port.to_u16(), id }
+}
+
+/// Reads 6 bytes for each peer.
+pub fn push_v4(mut out: Vec<std.sys.SocketAddr>, b: [u8]) {
+    let at: u64 = 0
+    while at + 6 <= b.len() && out.len() < MAX_PEERS {
+        let ip = std.sys.Ipv4Addr.from_octets([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        out.push(.V4 { ip, port: b[at + 4].to_u16() << 8 | b[at + 5].to_u16() })
+        at += 6
+    }
+}
+
+priv fn read_v6(b: [u8], at: u64) -> std.sys.Ipv6Addr {
+    let octets: [u8; 16] = [0; 16]
+    for i in 0u64..16 { octets[i] = b[at + i] }
+    std.sys.Ipv6Addr.from_octets(octets)
+}
+
+/// Reads 18 bytes for each peer.
+pub fn push_v6(mut out: Vec<std.sys.SocketAddr>, b: [u8]) {
+    let at: u64 = 0
+    while at + 18 <= b.len() && out.len() < MAX_PEERS {
+        out.push(.V6 { ip: read_v6(b, at), port: b[at + 16].to_u16() << 8 | b[at + 17].to_u16(), scope_id: 0 })
+        at += 18
+    }
+}
+
+/// Reads the body of an announce's or a scrape's answer. `hash` is the one that was scraped.
+pub fn read_reply(body: [u8], scrape: bool, i2p: bool, hash: btorrent.Sha1Hash) -> Reply {
+    let answer = Answer {}
+    let failure: Option<Failure> = .None
+    let parsed = try btorrent.codec.Node.parse(body, btorrent.codec.Limits {})
+    match parsed {
+        .Ok(doc) => { failure = read_body(doc.root(), scrape, i2p, hash, mut answer) },
+        .Err(fault) => { failure = .Some(Failure { fault: fault.clone(), operation: .Bittorrent }) },
+    }
+    Reply { answer: move answer, failure: move failure }
+}
+
+priv fn refused(code: btorrent.Code) -> Option<Failure> { .Some(Failure.of(code, .Bittorrent)) }
+
+priv fn read_body(e: btorrent.codec.Node, scrape: bool, i2p: bool, hash: btorrent.Sha1Hash, mut a: Answer) -> Option<Failure> {
+    if !(e.kind() is .Some(.Dict)) { return refused(.InvalidTrackerResponse) }
+    a.interval = seconds(e.get_int(b"interval"), 1800)
+    a.min_interval = seconds(e.get_int(b"min interval"), 30)
+    if e.get_text(b"tracker id") is .Some(t) { a.tracker_id = piece(t) }
+    if e.get_text(b"failure reason") is .Some(t) {
+        let f = Failure { fault: btorrent.Fault.of(.TrackerFailure), operation: .Bittorrent, reason: piece(t) }
+        if e.get(b"retry in") is .Some(r) {
+            if r.text() is .Some(word) { f.never = word == b"never" }
+            else if r.int() is .Some(minutes) && minutes > 0 { f.retry = (if minutes > 525600 { 525600 } else { minutes }).to_u32() * 60 }
+        }
+        return .Some(f)
+    }
+    if e.get_text(b"warning message") is .Some(t) { a.warning = piece(t) }
+    if scrape {
+        let .Some(files) = e.get_dict(b"files") else { return refused(.InvalidFilesEntry) }
+        let .Some(f) = files.get_dict(hash.bytes) else { return refused(.InvalidHashEntry) }
+        a.complete = count_of(f.get_int(b"complete"))
+        a.incomplete = count_of(f.get_int(b"incomplete"))
+        a.downloaded = count_of(f.get_int(b"downloaded"))
+        return .None
+    }
+    a.complete = count_of(e.get_int(b"complete"))
+    a.incomplete = count_of(e.get_int(b"incomplete"))
+    a.downloaded = count_of(e.get_int(b"downloaded"))
+    if e.get(b"peers") is .Some(peers) {
+        if peers.text() is .Some(t) {
+            if t.len() % (if i2p { 32u64 } else { 6u64 }) != 0 { return refused(.InvalidPeersEntry) }
+            if i2p { push_i2p(mut a.i2p, t) } else { push_v4(mut a.peers, t) }
+        } else if peers.kind() is .Some(.List) {
+            let last: Option<btorrent.Fault> = .None
+            let next = peers.first()
+            while next is .Some(n) && a.named.len() < MAX_PEERS {
+                let one = try read_peer(n)
+                match one { .Ok(p) => a.named.push(p.clone()), .Err(f) => { last = .Some(f.clone()) } }
+                next = n.after()
+            }
+            if a.named.is_empty() && last is .Some(f) { return .Some(Failure { fault: f.clone(), operation: .Bittorrent }) }
+        }
+    }
+    if e.get_text(b"peers6") is .Some(t) {
+        if t.len() % 18 != 0 { return refused(.InvalidPeersEntry) }
+        push_v6(mut a.peers, t)
+    }
+    if e.get_text(b"external ip") is .Some(t) {
+        if t.len() == 4 { a.external = .Some(.V4(std.sys.Ipv4Addr.from_octets([t[0], t[1], t[2], t[3]]))) }
+        else if t.len() == 16 { a.external = .Some(.V6(read_v6(t, 0))) }
+    }
+    .None
+}
+
+priv fn push_i2p(mut out: Vec<[u8; 32]>, b: [u8]) {
+    let at: u64 = 0
+    while at + 32 <= b.len() && out.len() < MAX_PEERS {
+        let h: [u8; 32] = [0; 32]
+        for i in 0u64..32 { h[i] = b[at + i] }
+        out.push(h)
+        at += 32
+    }
+}

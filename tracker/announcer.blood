@@ -1,0 +1,625 @@
+namespace btorrent.tracker
+
+/// How many trackers a race may be waiting for at once.
+priv const RACE_WIDTH: u64 = 32
+/// Nanoseconds between widening a race.
+priv const RACE_STEP: u64 = 250_000_000
+/// What a torrent without metadata says it has left, so that no tracker takes it for a seed.
+priv const LEFT_UNKNOWN: u64 = 16384
+priv const NO_TIER: i32 = 2147483647
+
+/// What the trackers need to know of a torrent besides its progress.
+@derive(Copy, Eq)
+pub struct Traits {
+    /// Only its trackers may find it peers. They are asked strictly in order.
+    pub private: bool = false
+    /// It has its own certificate, and uses the SSL listen sockets.
+    pub ssl: bool = false
+    pub i2p: bool = false
+    pub apply_ip_filter: bool = true
+}
+
+/// Which trackers a call is about.
+pub enum Which { All, Index(u32), Url(str) }
+
+/// One torrent's trackers, and when to ask each of them.
+///
+/// Trackers are tried in the order libtorrent tries them: the first that works, and the next when
+/// one fails. A public torrent that has heard from none of them after `Rules.race_delay` asks more
+/// of them, twice as many each time, until one answers. No tracker is ever asked before the time it
+/// set.
+pub struct Announcer {
+    priv torrent: btorrent.TorrentId
+    priv hash: btorrent.InfoHash
+    priv peer: btorrent.PeerId
+    priv key: u32
+    priv traits: Traits
+    /// What trackers are sent that gave no id of their own.
+    priv tracker_id: str
+    priv list: List
+    priv allowed: bool
+    priv announcing: bool
+    /// One tracker knows that the download completed, which is enough.
+    priv complete_sent: bool
+    priv deadline: Option<u64>
+    /// When to ask more trackers. `None` once one answered.
+    priv race: Option<u64>
+    priv width: u64
+    /// Trackers past the first one were asked, so all of them have to hear that we stop.
+    priv raced: bool
+    priv complete: Option<u32>
+    priv incomplete: Option<u32>
+    priv downloaded: Option<u32>
+}
+
+/// `key` is a random number that stays the same while the torrent is in the session.
+pub fn Announcer.new(torrent: btorrent.TorrentId, hash: btorrent.InfoHash, peer: btorrent.PeerId, key: u32, traits: Traits) -> Announcer {
+    Announcer {
+        torrent, hash, peer, key, traits,
+        tracker_id: "", list: List.new(), allowed: true, announcing: false, complete_sent: false,
+        deadline: .None, race: .None, width: 1, raced: false,
+        complete: .None, incomplete: .None, downloaded: .None,
+    }
+}
+
+/// Call it when the metadata arrives, which can add a hash and make the torrent private.
+pub fn Announcer.set_traits(mut a: Announcer, hash: btorrent.InfoHash, traits: Traits) {
+    a.hash = hash
+    a.traits = traits
+    if traits.private { a.race = .None }
+}
+
+/// The id to send to trackers that have not given one, from `AddTorrent`.
+pub fn Announcer.set_tracker_id(mut a: Announcer, id: str) { a.tracker_id = id.clone() }
+
+/// Adds the trackers a torrent starts with. Call it before `start`.
+pub fn Announcer.load(mut a: Announcer, trackers: [btorrent.Tracker], source: btorrent.TrackerSource, rules: Rules) {
+    for t in trackers { let _ = a.list.add(t, source) }
+    if rules.prefer_udp { a.list.prefer_udp() }
+}
+
+/// Starts announcing: the torrent was added, resumed or checked. The session counts bytes from here on.
+pub fn Announcer.start(mut a: Announcer, urgent: bool, m: Moment, mut out: Vec<Event>) {
+    if a.announcing { return }
+    a.announcing = true
+    for e in mut a.list.entries {
+        for p in mut e.endpoints {
+            for s in mut p.states {
+                s.start_sent = false
+                s.next_announce = 0
+                s.min_announce = 0
+            }
+        }
+    }
+    a.raced = false
+    a.width = 1
+    a.race = if m.rules.race_delay == 0 || a.traits.private { .None } else { .Some(m.now + m.rules.race_delay) }
+    a.walk(.None, urgent, m, mut out)
+}
+
+/// Tells the trackers that know of us that we stop. Requests that are out still take their answers.
+pub fn Announcer.stop(mut a: Announcer, m: Moment, mut out: Vec<Event>) {
+    if !a.announcing { return }
+    a.announcing = false
+    a.deadline = .None
+    a.race = .None
+    for e in mut a.list.entries {
+        for p in mut e.endpoints {
+            for s in mut p.states {
+                s.next_announce = m.now
+                s.min_announce = m.now
+            }
+        }
+    }
+    a.walk(.Stopped, false, m, mut out)
+}
+
+/// The last piece arrived. Trackers that never heard it are told at once.
+pub fn Announcer.completed(mut a: Announcer, m: Moment, mut out: Vec<Event>) {
+    if !a.announcing { return }
+    for e in mut a.list.entries {
+        for p in mut e.endpoints {
+            if !p.enabled { continue }
+            for s in mut p.states {
+                if s.complete_sent { continue }
+                s.next_announce = m.now
+                s.min_announce = m.now
+            }
+        }
+    }
+    a.walk(.None, false, m, mut out)
+}
+
+/// The torrent was already complete when it was added or checked, so no tracker is told that it completed.
+pub fn Announcer.set_complete_sent(mut a: Announcer) {
+    a.complete_sent = true
+    for e in mut a.list.entries { for p in mut e.endpoints { for s in mut p.states { s.complete_sent = true } } }
+}
+
+/// Lets the torrent announce, or keeps it silent while the queue has no room for it.
+pub fn Announcer.allow(mut a: Announcer, allowed: bool, m: Moment, mut out: Vec<Event>) {
+    if a.allowed == allowed { return }
+    a.allowed = allowed
+    if allowed && a.announcing { a.walk(.None, false, m, mut out) }
+}
+
+/// Tries listen sockets again that a tracker could not be reached from.
+pub fn Announcer.enable_all(mut a: Announcer) {
+    for e in mut a.list.entries { for p in mut e.endpoints { p.enabled = true } }
+}
+
+/// The listen sockets changed. New ones announce at once.
+pub fn Announcer.sockets_changed(mut a: Announcer, m: Moment, mut out: Vec<Event>) {
+    if a.announcing { a.walk(.None, false, m, mut out) }
+}
+
+/// Adds a tracker. False when it was there already, or when there are `MAX_TRACKERS`.
+pub fn Announcer.add(mut a: Announcer, t: btorrent.Tracker, source: btorrent.TrackerSource, m: Moment, mut out: Vec<Event>) -> bool {
+    let added = a.list.add(t, source)
+    if added && a.announcing { a.walk(.None, false, m, mut out) }
+    added
+}
+
+pub fn Announcer.replace(mut a: Announcer, trackers: [btorrent.Tracker], m: Moment, mut out: Vec<Event>) {
+    a.list.replace(trackers, btorrent.TrackerSource { client: true })
+    if m.rules.prefer_udp { a.list.prefer_udp() }
+    if a.announcing { a.walk(.None, false, m, mut out) }
+}
+
+/// Announces now, or as soon as the trackers allow. `ignore_interval` does not wait for them.
+/// Naming one tracker reaches that one, whether or not another works.
+pub fn Announcer.reannounce(mut a: Announcer, which: Which, ignore_interval: bool, urgent: bool, m: Moment, mut out: Vec<Event>) {
+    if !a.announcing { return }
+    if which is .All {
+        for i in 0..a.list.entries.len() { a.trigger(i, ignore_interval, m) }
+        if urgent { a.walk(.None, true, m, mut out) } else { a.update_deadline(m) }
+        return
+    }
+    let .Some(i) = a.which(which) else { return }
+    a.trigger(i, ignore_interval, m)
+    if a.allowed && a.reachable(i, m) { let _ = a.ask_all(i, .None, urgent, m, mut out) }
+    a.update_deadline(m)
+}
+
+/// Asks one tracker for its counts: the one named, else the last that worked, else the first.
+pub fn Announcer.scrape(mut a: Announcer, which: Which, manual: bool, m: Moment, mut out: Vec<Event>) {
+    if a.list.entries.is_empty() { return }
+    let last = if a.list.last_working is .Some(id) { a.list.at(id) ?? 0 } else { 0 }
+    let i = a.which(which) ?? last
+    if !a.reachable(i, m) { return }
+    a.list.entries[i].refresh(m.sockets, a.traits.ssl)
+    for j in 0..a.list.entries[i].endpoints.len() {
+        if !a.list.entries[i].endpoints[j].enabled { continue }
+        for h in 0u64..2 {
+            let .Some(hash) = a.hash_at(h) else { continue }
+            out.push(.Ask(Request {
+                torrent: a.torrent, url: a.list.entries[i].url.clone(), socket: socket_of(a.list.entries[i].endpoints[j], m.sockets),
+                scrape: true, v2: h == 1, hash, peer: a.peer, key: a.key, private: a.traits.private, ssl: a.traits.ssl,
+                filtered: m.rules.filter && a.traits.apply_ip_filter, manual,
+            }))
+        }
+    }
+}
+
+/// When to call `due`, if ever.
+pub fn Announcer.next_deadline(a: Announcer) -> Option<u64> {
+    let .Some(d) = a.deadline else { return a.race }
+    if a.race is .Some(r) && r < d { .Some(r) } else { .Some(d) }
+}
+
+/// Asks the trackers whose time has come.
+pub fn Announcer.due(mut a: Announcer, m: Moment, mut out: Vec<Event>) {
+    if !a.announcing { return }
+    if a.deadline is .Some(d) && d <= m.now {
+        a.deadline = .None
+        a.walk(.None, false, m, mut out)
+    }
+    if a.race is .Some(r) && r <= m.now {
+        a.width = std.num.min(a.width * 2, RACE_WIDTH)
+        a.race = if a.fill(m, mut out) { .Some(m.now + RACE_STEP) } else { .None }
+        a.update_deadline(m)
+    }
+}
+
+/// A tracker answered an announce.
+pub fn Announcer.answered(mut a: Announcer, r: Request, move answer: Answer, m: Moment, mut out: Vec<Event>) {
+    if answer.external is .Some(address) && answer.from is .Some(from) && r.socket is .Some(s) {
+        out.push(.External { local: s.local, address, from })
+    }
+    let local = std.sys.SocketAddr.unspecified(0)
+    if a.place(r) is .Some((i, j)) {
+        let h = side(r.v2)
+        local = a.list.entries[i].endpoints[j].local
+        a.list.entries[i].verified = true
+        a.list.last_working = .Some(a.list.entries[i].id)
+        if r.event is .Completed { a.complete_sent = true }
+        let started = r.event is .Started
+        let completed = r.event is .Completed
+        let next = m.now + answer.interval.to_u64() * SECOND
+        let least = m.now + answer.min_interval.to_u64() * SECOND
+        record(mut a.list.entries[i].endpoints[j].states[h], answer, next, least, started, completed)
+        if !answer.tracker_id.is_empty() && a.list.entries[i].tracker_id != answer.tracker_id {
+            a.list.entries[i].tracker_id = answer.tracker_id.clone()
+            out.push(.Post(.Trackerid { torrent: a.torrent, url: r.url.clone(), local, v2: r.v2, id: answer.tracker_id.clone() }))
+        }
+        a.count(mut out)
+        a.race = .None
+    }
+    a.update_deadline(m)
+    let peers = (answer.peers.len() + answer.named.len() + answer.i2p.len()).to_u32()
+    let Answer { peers: addresses, named, i2p, .. } = move answer
+    for p in move named {
+        if p.id == .Some(a.peer) { continue }
+        if r.socket is .None { out.push(.I2pNamed { peer: move p }) }
+        else if (try std.sys.IpAddr.parse(p.host)) is .Ok(ip) { addresses.push(std.sys.SocketAddr.from_ip(ip, p.port)) }
+        else if m.rules.look_up_peers { out.push(.Named { peer: move p, v2: r.v2 }) }
+    }
+    if !i2p.is_empty() { out.push(.I2pPeers { peers: move i2p }) }
+    if !addresses.is_empty() { out.push(.Peers { peers: move addresses, v2: r.v2 }) }
+    out.push(alert(.TrackerReply { torrent: a.torrent, url: r.url.clone(), local, v2: r.v2, peers }, r.manual))
+}
+
+/// A tracker sent a warning, which comes before its answer or its refusal.
+pub fn Announcer.warned(mut a: Announcer, r: Request, message: str, mut out: Vec<Event>) {
+    let local = std.sys.SocketAddr.unspecified(0)
+    if a.place(r) is .Some((i, j)) {
+        local = a.list.entries[i].endpoints[j].local
+        a.list.entries[i].endpoints[j].states[side(r.v2)].message = message.clone()
+    }
+    out.push(.Post(.TrackerWarning { torrent: a.torrent, url: r.url.clone(), local, v2: r.v2, message: message.clone() }))
+}
+
+/// A tracker answered a scrape.
+pub fn Announcer.scraped(mut a: Announcer, r: Request, answer: Answer, mut out: Vec<Event>) {
+    let local = std.sys.SocketAddr.unspecified(0)
+    if a.place(r) is .Some((i, j)) {
+        local = a.list.entries[i].endpoints[j].local
+        record_counts(mut a.list.entries[i].endpoints[j].states[side(r.v2)], answer)
+        a.count(mut out)
+    }
+    out.push(alert(.ScrapeReply { torrent: a.torrent, url: r.url.clone(), local, v2: r.v2, incomplete: count_or_none(answer.incomplete), complete: count_or_none(answer.complete) }, r.manual))
+}
+
+/// A request failed. The next tracker is asked at once.
+pub fn Announcer.failed(mut a: Announcer, r: Request, failure: Failure, m: Moment, mut out: Vec<Event>) {
+    let local = std.sys.SocketAddr.unspecified(0)
+    let gone = failure.never || (failure.fault.category == "http" && failure.fault.code == 410)
+    let place = a.place(r)
+    if place is .Some((i, j)) { local = a.list.entries[i].endpoints[j].local }
+    if gone && a.list.find(r.url) is .Some(i) { a.list.entries[i].fail_limit = 1 }
+    if r.scrape {
+        out.push(alert(.ScrapeFailed { torrent: a.torrent, url: r.url.clone(), local, v2: r.v2, reason: failure.reason.clone(), error: failure.fault.clone() }, r.manual))
+        a.update_deadline(m)
+        return
+    }
+    let times: u32 = 0
+    if place is .Some((i, j)) {
+        let h = side(r.v2)
+        count_failure(mut a.list.entries[i].endpoints[j].states[h], m.rules.backoff, failure.retry, m.now)
+        a.list.entries[i].endpoints[j].states[h].error = .Some(failure.fault.clone())
+        a.list.entries[i].endpoints[j].states[h].message = failure.reason.clone()
+        times = a.list.entries[i].endpoints[j].states[h].fails
+        if failure.fault.category == "system" && failure.fault.code == std.os.EAFNOSUPPORT { a.list.entries[i].endpoints[j].enabled = false }
+        if a.all_failed(i) { a.list.put_last(i) }
+    }
+    out.push(alert(.TrackerError { torrent: a.torrent, url: r.url.clone(), local, v2: r.v2, times, reason: failure.reason.clone(), operation: failure.operation, error: failure.fault.clone() }, r.manual))
+    let stopped = r.event is .Stopped
+    if stopped || a.announcing {
+        a.walk(if stopped { .Stopped } else { .None }, r.urgent, m, mut out)
+        if !stopped && a.race is .Some(_) && a.width > 1 { let _ = a.fill(m, mut out) }
+    }
+    a.update_deadline(m)
+}
+
+pub fn Announcer.status(a: Announcer) -> Vec<btorrent.TrackerStatus> {
+    let out: Vec<btorrent.TrackerStatus> = Vec.with_capacity(a.list.entries.len())
+    for e in a.list.entries {
+        let endpoints: Vec<btorrent.TrackerEndpoint> = Vec.with_capacity(e.endpoints.len())
+        for p in e.endpoints { endpoints.push(btorrent.TrackerEndpoint { local: p.local, enabled: p.enabled, v1: p.states[0].clone(), v2: p.states[1].clone() }) }
+        out.push(btorrent.TrackerStatus { tracker: tracker_of(e), source: e.source, verified: e.verified, endpoints: move endpoints })
+    }
+    out
+}
+
+/// The trackers as resume data and torrent files hold them.
+pub fn Announcer.trackers(a: Announcer) -> Vec<btorrent.Tracker> {
+    let out: Vec<btorrent.Tracker> = Vec.with_capacity(a.list.entries.len())
+    for e in a.list.entries { out.push(tracker_of(e)) }
+    out
+}
+
+/// The tracker that answered last, or one that has answered and is being asked again.
+pub fn Announcer.current_tracker(a: Announcer) -> str {
+    if a.list.last_working is .Some(id) && a.list.at(id) is .Some(i) { return a.list.entries[i].url.clone() }
+    for e in a.list.entries {
+        if !e.verified { continue }
+        let waiting = true
+        for p in e.endpoints { if !((a.hash_at(0) is .Some(_) && p.states[0].updating) || (a.hash_at(1) is .Some(_) && p.states[1].updating)) { waiting = false } }
+        if waiting { return e.url.clone() }
+    }
+    ""
+}
+
+/// Whether any tracker has answered since it was added. The DHT is only asked right away when none has.
+pub fn Announcer.any_verified(a: Announcer) -> bool {
+    for e in a.list.entries { if e.verified { return true } }
+    false
+}
+
+pub fn Announcer.is_empty(a: Announcer) -> bool { a.list.entries.is_empty() }
+pub fn Announcer.announcing(a: Announcer) -> bool { a.announcing && a.allowed }
+
+priv fn alert(move a: btorrent.Alert, manual: bool) -> Event { if manual { .Answer(move a) } else { .Post(move a) } }
+priv fn count_or_none(c: Option<u32>) -> i32 { if c is .Some(n) { n.to_i32() } else { -1 } }
+priv fn tracker_of(e: Entry) -> btorrent.Tracker { btorrent.Tracker { url: e.url.clone(), tier: e.tier, tracker_id: e.tracker_id.clone(), fail_limit: e.fail_limit } }
+
+priv fn record_counts(mut s: btorrent.TrackerState, answer: Answer) {
+    if answer.complete is .Some(_) { s.complete = answer.complete }
+    if answer.incomplete is .Some(_) { s.incomplete = answer.incomplete }
+    if answer.downloaded is .Some(_) { s.downloaded = answer.downloaded }
+}
+
+priv fn record(mut s: btorrent.TrackerState, answer: Answer, next: u64, least: u64, started: bool, completed: bool) {
+    record_counts(mut s, answer)
+    if started { s.start_sent = true }
+    if completed { s.complete_sent = true }
+    s.next_announce = next
+    s.min_announce = least
+    s.updating = false
+    s.fails = 0
+    s.error = .None
+    s.message = answer.warning.clone()
+}
+
+priv fn larger(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    let .Some(x) = a else { return b }
+    if b is .Some(y) && y > x { b } else { a }
+}
+
+/// Reports the largest counts any tracker gave, when they changed.
+priv fn Announcer.count(mut a: Announcer, mut out: Vec<Event>) {
+    let complete: Option<u32> = .None
+    let incomplete: Option<u32> = .None
+    let downloaded: Option<u32> = .None
+    for e in a.list.entries {
+        for p in e.endpoints {
+            for s in p.states {
+                complete = larger(complete, s.complete)
+                incomplete = larger(incomplete, s.incomplete)
+                downloaded = larger(downloaded, s.downloaded)
+            }
+        }
+    }
+    if a.complete == complete && a.incomplete == incomplete && a.downloaded == downloaded { return }
+    a.complete = complete
+    a.incomplete = incomplete
+    a.downloaded = downloaded
+    out.push(.Counts { complete, incomplete, downloaded })
+}
+
+/// The 20 bytes the v1 or the v2 hash is announced as.
+priv fn Announcer.hash_at(a: Announcer, h: u64) -> Option<btorrent.Sha1Hash> {
+    if h == 0 { return a.hash.v1() }
+    if a.hash.v2() is .Some(b) { .Some(b.truncated()) } else { .None }
+}
+
+priv fn Announcer.which(a: Announcer, which: Which) -> Option<u64> {
+    match which {
+        .All => .None,
+        .Index(i) => if i.to_u64() < a.list.entries.len() { .Some(i.to_u64()) } else { .None },
+        .Url(url) => a.list.find(url),
+    }
+}
+
+/// An I2P torrent only talks to trackers inside I2P, unless the settings allow mixing.
+priv fn Announcer.reachable(a: Announcer, i: u64, m: Moment) -> bool { a.list.entries[i].i2p || !a.traits.i2p || m.rules.i2p_mixed }
+
+/// The tracker and the endpoint a request was for, if both are still there.
+priv fn Announcer.place(a: Announcer, r: Request) -> Option<(u64, u64)> {
+    let .Some(i) = a.list.find(r.url) else { return .None }
+    let id: Option<u32> = if r.socket is .Some(s) { .Some(s.id) } else { .None }
+    for j in 0..a.list.entries[i].endpoints.len() { if a.list.entries[i].endpoints[j].socket == id { return .Some((i, j)) } }
+    .None
+}
+
+priv fn Announcer.all_failed(a: Announcer, i: u64) -> bool {
+    for p in a.list.entries[i].endpoints {
+        for h in 0u64..2 { if a.hash_at(h) is .Some(_) && is_working(p.states[h]) { return false } }
+    }
+    true
+}
+
+priv fn Announcer.trigger(mut a: Announcer, i: u64, ignore_interval: bool, m: Moment) {
+    a.list.entries[i].refresh(m.sockets, a.traits.ssl)
+    for p in mut a.list.entries[i].endpoints {
+        for s in mut p.states {
+            if ignore_interval { s.min_announce = 0 }
+            s.next_announce = std.num.max(m.now, s.min_announce)
+            s.triggered_manually = true
+        }
+    }
+}
+
+priv fn socket_of(p: Endpoint, sockets: [Socket]) -> Option<Socket> {
+    for s in sockets { if p.socket == .Some(s.id) { return .Some(s) } }
+    .None
+}
+
+/// Where `Endpoint.states` keeps the hash.
+priv fn side(v2: bool) -> u64 { if v2 { 1 } else { 0 } }
+
+priv fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Asks tracker i from endpoint j about one hash.
+priv fn Announcer.ask(mut a: Announcer, i: u64, j: u64, h: u64, event: btorrent.AnnounceEvent, urgent: bool, m: Moment, mut out: Vec<Event>) {
+    let .Some(hash) = a.hash_at(h) else { return }
+    let p = m.progress
+    let e = event
+    if e is .None {
+        if p.finished && !p.seed { e = .Paused }
+        else if !a.list.entries[i].endpoints[j].states[h].start_sent { e = .Started }
+        else if p.seed && !a.complete_sent && !a.list.entries[i].endpoints[j].states[h].complete_sent { e = .Completed }
+    }
+    let downloaded = sub(p.downloaded, p.failed)
+    let redundant = p.redundant
+    if !m.rules.true_downloaded {
+        downloaded = sub(downloaded, p.redundant)
+        if p.seed {
+            downloaded = sub(downloaded, p.arriving)
+            redundant += p.arriving
+        }
+    }
+    let socket = socket_of(a.list.entries[i].endpoints[j], m.sockets)
+    let port: u16 = if socket is .Some(s) { s.port } else { 0 }
+    if m.rules.announce_port != 0 { port = m.rules.announce_port }
+    let addresses: Vec<std.sys.IpAddr> = []
+    if a.traits.private && !m.rules.anonymous && !a.list.entries[i].i2p {
+        for s in m.sockets { if s.ssl == a.traits.ssl && !is_unspecified(s.local.ip()) && !btorrent.http.is_local(s.local.ip()) { addresses.push(s.local.ip()) } }
+    }
+    let own = a.list.entries[i].tracker_id
+    let local = a.list.entries[i].endpoints[j].local
+    out.push(.Ask(Request {
+        torrent: a.torrent, url: a.list.entries[i].url.clone(), socket, v2: h == 1, hash, peer: a.peer, event: e,
+        uploaded: p.uploaded, downloaded, left: p.left ?? LEFT_UNKNOWN, corrupt: p.failed, redundant, key: a.key,
+        want: if e is .Stopped { 0 } else { m.rules.want }, port: if port == 0 { 1 } else { port },
+        tracker_id: if own.is_empty() { a.tracker_id.clone() } else { own.clone() }, addresses: move addresses,
+        private: a.traits.private, ssl: a.traits.ssl, filtered: m.rules.filter && a.traits.apply_ip_filter, urgent,
+        manual: a.list.entries[i].endpoints[j].states[h].triggered_manually,
+    }))
+    a.list.entries[i].endpoints[j].states[h].triggered_manually = false
+    a.list.entries[i].endpoints[j].states[h].updating = true
+    a.list.entries[i].endpoints[j].states[h].next_announce = m.now
+    a.list.entries[i].endpoints[j].states[h].min_announce = m.now
+    out.push(.Post(.TrackerAnnounce { torrent: a.torrent, url: a.list.entries[i].url.clone(), local, v2: h == 1, event: e }))
+}
+
+/// Asks tracker i from every endpoint that may ask it now. Answers whether there was one.
+priv fn Announcer.ask_all(mut a: Announcer, i: u64, event: btorrent.AnnounceEvent, urgent: bool, m: Moment, mut out: Vec<Event>) -> bool {
+    a.list.entries[i].refresh(m.sockets, a.traits.ssl)
+    let limit = a.list.entries[i].fail_limit
+    let any = false
+    for j in 0..a.list.entries[i].endpoints.len() {
+        if !a.list.entries[i].endpoints[j].enabled { continue }
+        for h in 0u64..2 {
+            if a.hash_at(h) is .None { continue }
+            if event is .Stopped && !a.list.entries[i].endpoints[j].states[h].start_sent { continue }
+            if !can_announce(a.list.entries[i].endpoints[j].states[h], m.now, m.progress.seed, limit) { continue }
+            a.ask(i, j, h, event, urgent, m, mut out)
+            any = true
+        }
+    }
+    any
+}
+
+/// Asks more trackers until the race is as wide as it should be. False when there are none left to ask.
+priv fn Announcer.fill(mut a: Announcer, m: Moment, mut out: Vec<Event>) -> bool {
+    if !a.allowed { return true }
+    let waiting: u64 = 0
+    for e in a.list.entries {
+        let busy = false
+        for p in e.endpoints { for s in p.states { if s.updating { busy = true } } }
+        if busy { waiting += 1 }
+    }
+    for i in 0..a.list.entries.len() {
+        if waiting >= a.width { return true }
+        if !a.reachable(i, m) { continue }
+        if a.ask_all(i, .None, true, m, mut out) {
+            waiting += 1
+            a.raced = true
+        }
+    }
+    false
+}
+
+/// How far one listen socket has come through the list, for each hash.
+@derive(Copy)
+priv struct Course { socket: Option<u32>, tier: [i32; 2], sent: [bool; 2], done: [bool; 2] }
+
+priv fn course(mut all: Vec<Course>, socket: Option<u32>) -> u64 {
+    for i in 0..all.len() { if all[i].socket == socket { return i } }
+    all.push(Course { socket, tier: [NO_TIER; 2], sent: [false; 2], done: [false; 2] })
+    all.len() - 1
+}
+
+priv fn Announcer.all_done(a: Announcer, all: Vec<Course>) -> bool {
+    for c in all { for h in 0u64..2 { if a.hash_at(h) is .Some(_) && !c.done[h] { return false } } }
+    true
+}
+
+/// Goes through the trackers in order and asks those whose turn it is: the first that works, or more
+/// of them when the settings say so. Every listen socket and every hash goes its own way.
+priv fn Announcer.walk(mut a: Announcer, event: btorrent.AnnounceEvent, urgent: bool, m: Moment, mut out: Vec<Event>) {
+    if a.list.entries.is_empty() { return }
+    let stopped = event is .Stopped
+    if stopped && m.rules.stop_timeout <= 0 { return }
+    if !stopped && !a.allowed { return }
+    let all_tiers = m.rules.all_tiers
+    let all_trackers = m.rules.all_trackers
+    let everyone = stopped && a.raced
+    let courses: Vec<Course> = []
+    for i in 0..a.list.entries.len() {
+        a.list.entries[i].refresh(m.sockets, a.traits.ssl)
+        if !a.reachable(i, m) { continue }
+        let tier = a.list.entries[i].tier.to_i32()
+        let limit = a.list.entries[i].fail_limit
+        for j in 0..a.list.entries[i].endpoints.len() {
+            let c = course(mut courses, a.list.entries[i].endpoints[j].socket)
+            if !a.list.entries[i].endpoints[j].enabled { continue }
+            for h in 0u64..2 {
+                if a.hash_at(h) is .None { continue }
+                if stopped && !a.list.entries[i].endpoints[j].states[h].start_sent { continue }
+                if courses[c].done[h] { continue }
+                if all_tiers && !all_trackers && courses[c].sent[h] && tier <= courses[c].tier[h] && courses[c].tier[h] != NO_TIER { continue }
+                if tier > courses[c].tier[h] && courses[c].sent[h] && !all_tiers && !everyone { continue }
+                let working = is_working(a.list.entries[i].endpoints[j].states[h])
+                if working {
+                    courses[c].tier[h] = tier
+                    courses[c].sent[h] = false
+                }
+                let ready = can_announce(a.list.entries[i].endpoints[j].states[h], m.now, m.progress.seed, limit)
+                if ready { a.ask(i, j, h, event, urgent, m, mut out) }
+                if ready || working { courses[c].sent[h] = true }
+                if working && !all_trackers && !all_tiers && !everyone { courses[c].done[h] = true }
+            }
+        }
+        if a.all_done(courses) { break }
+    }
+    a.update_deadline(m)
+}
+
+/// Finds when the next tracker may be asked, in the same order `walk` asks them.
+priv fn Announcer.update_deadline(mut a: Announcer, m: Moment) {
+    if !a.announcing { return }
+    let all_tiers = m.rules.all_tiers
+    let all_trackers = m.rules.all_trackers
+    let next: Option<u64> = .None
+    let courses: Vec<Course> = []
+    for i in 0..a.list.entries.len() {
+        if !a.reachable(i, m) { continue }
+        let tier = a.list.entries[i].tier.to_i32()
+        let limit = a.list.entries[i].fail_limit.to_u32()
+        for p in a.list.entries[i].endpoints {
+            let c = course(mut courses, p.socket)
+            if !p.enabled { continue }
+            for h in 0u64..2 {
+                if a.hash_at(h) is .None || courses[c].done[h] { continue }
+                if all_tiers && !all_trackers && courses[c].sent[h] && tier <= courses[c].tier[h] && courses[c].tier[h] != NO_TIER { continue }
+                if tier > courses[c].tier[h] {
+                    if !all_tiers { break }
+                    courses[c].sent[h] = false
+                }
+                courses[c].tier[h] = tier
+                if limit != 0 && p.states[h].fails >= limit { continue }
+                if p.states[h].updating { courses[c].sent[h] = true }
+                else if p.states[h].next_announce != 0 {
+                    let at = std.num.max(p.states[h].next_announce, p.states[h].min_announce)
+                    if next is .Some(n) { if at < n { next = .Some(at) } } else { next = .Some(at) }
+                }
+                if is_working(p.states[h]) { courses[c].sent[h] = true }
+                if courses[c].sent[h] && !all_trackers && !all_tiers { courses[c].done[h] = true }
+            }
+        }
+        if a.all_done(courses) { break }
+    }
+    a.deadline = .Some(next ?? m.now + 60 * SECOND)
+}
