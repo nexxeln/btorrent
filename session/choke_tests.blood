@@ -1,0 +1,198 @@
+namespace btorrent
+
+/// What four peers that all want something saw of a seed.
+@derive(Show)
+priv struct Turns {
+    /// Peers that could download at the end, and the most that could at once.
+    pub open: u32 = 0
+    pub most: u32 = 0
+    /// How often each was unchoked.
+    pub turns: Vec<u32> = [0, 0, 0, 0]
+    pub slots: i64 = 0
+    pub unchoked: i64 = 0
+    pub trials: i64 = 0
+}
+
+/// Reads whole messages and notes whether the peer may download. The seed's first answer is a handshake.
+priv fn hear_choke(fd: std.os.Fd, mut input: std.bytes.Bytes, mut open: bool, mut turns: u32) needs { std.sys.Net } {
+    while (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) > 0 {}
+    while input.len() >= 4 {
+        let n = if input.byte(0) == 19 { 64 } else { std.bytes.load_u32_be(input, 0).to_u64() }
+        if input.len() < n + 4 { return }
+        if n == 1 && input.byte(4) == 0 { open = false }
+        if n == 1 && input.byte(4) == 1 { open = true; turns += 1 }
+        input.consume(n + 4)
+    }
+}
+
+/// Seeds to four peers for `time`. Those in `leaving` hang up or lose interest halfway.
+priv fn serve_four(settings: Settings, outside: bool, uploads: Option<u32>, leaving: Vec<u64>, time: u64) -> Turns needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-choke")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let set = settings.clone()
+    set.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    let seen = Turns {}
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        if outside { s.set_peer_class_filter(everyone()) }
+        let t = s.add(p)?.torrent
+        s.set_peer_limits(t, uploads, .None)?
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let peers: Vec<std.os.Fd> = []
+        defer peers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        for name in 1u8..5 {
+            let (fd, _) = call_in(s.listen_port(), hash, name, false)?
+            peers.push_linear(move fd)
+            let _ = std.sys.Net.send(peers[peers.len() - 1], [0, 0, 0, 1, 2])?
+        }
+        let input: Vec<std.bytes.Bytes> = []
+        for _ in 0..4 { input.push(std.bytes.Bytes.new()) }
+        let open = [false, false, false, false]
+        let begin = std.sys.Clock.now()
+        let left = false
+        while std.sys.Clock.now() < begin + time {
+            let _ = s.wait_alerts(5_000_000)?
+            if !left && std.sys.Clock.now() > begin + time / 2 {
+                left = true
+                for i in leaving { let _ = std.sys.Net.send(peers[i], [0, 0, 0, 1, 3])? }
+            }
+            let now: u32 = 0
+            for i in 0..4 {
+                hear_choke(peers[i], mut input[i], mut open[i], mut seen.turns[i])
+                if open[i] { now += 1 }
+            }
+            seen.open = now
+            seen.most = std.num.max(seen.most, now)
+        }
+        let c = s.counters()
+        seen.slots = c.get(.NumUnchokeSlots)
+        seen.unchoked = c.get(.NumPeersUpUnchoked)
+        seen.trials = c.get(.NumPeersUpUnchokedOptimistic)
+    }
+    seen
+}
+
+/// Two slots, one of them for peers that wait, and both given out every second.
+priv fn two_slots() -> Settings {
+    let s = direct()
+    s.unchoke_slots_limit = 2
+    s.unchoke_interval = 1
+    s.optimistic_unchoke_interval = 1
+    s
+}
+
+test "peers that want something take turns when there are fewer slots than peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let seen = serve_four(two_slots(), true, .None, [], 9_000_000_000)?
+        assert seen.slots == 2 && seen.unchoked == 2 && seen.trials == 1
+        for n in seen.turns { assert n >= 1 }
+        assert seen.turns[0] + seen.turns[1] + seen.turns[2] + seen.turns[3] >= 6
+    }
+}
+
+test "a slot that a peer no longer wants goes to one that waits, long before the next round" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = two_slots()
+        set.unchoke_interval = 600
+        set.optimistic_unchoke_interval = 600
+        let seen = serve_four(set, true, .None, [0, 1], 5_000_000_000)?
+        assert seen.open == 2 && seen.most == 2
+        assert seen.turns[2] == 1 && seen.turns[3] == 1
+    }
+}
+
+test "peers on the local network and peers without a limit are all uploaded to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let near = serve_four(two_slots(), false, .None, [], 1_500_000_000)?
+        assert near.open == 4 && near.unchoked == 0 && near.slots == 2
+        let set = two_slots()
+        set.unchoke_slots_limit = -1
+        let all = serve_four(set, true, .None, [], 1_500_000_000)?
+        assert all.open == 4 && all.unchoked == 4 && all.slots == 2147483647
+    }
+}
+
+test "a torrent uploads to no more peers than it may" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = two_slots()
+        set.unchoke_slots_limit = 100
+        let seen = serve_four(set, true, .Some(1), [], 3_000_000_000)?
+        assert seen.open == 1 && seen.unchoked == 1
+    }
+}
+
+/// Runs a seed that has 1 slot and opens more by rate, with two peers that download, until it has 2 slots or 20 s passed.
+priv fn slots_by_rate() -> (i64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let set = direct()
+    set.unchoke_interval = 1
+    set.allow_multiple_connections_per_ip = true
+    set.choking_algorithm = .RateBased
+    set.upload_rate_limit = 50_000
+    set.unchoke_slots_limit = 1
+    set.out_enc_policy = .Forced
+    set.in_enc_policy = .Forced
+    let slow = set.clone()
+    slow.upload_rate_limit = 5000
+    slow.download_rate_limit = 10_000
+    slow.unchoke_slots_limit = 0
+    slow.choking_algorithm = .FixedSlots
+    let (seed, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        seed.set_peer_class_filter(everyone())
+        let there = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let first = seed.counters().get(.NumUnchokeSlots)
+        let (a, a_lanes) = start(Config { settings: slow.clone(), lanes: 1 })?
+        defer a_lanes.close()
+        scope {
+            let a_work = fork { a_lanes.run() }
+            defer a_work.join_ok()
+            defer a.stop()
+            let (b, b_lanes) = start(Config { settings: slow.clone(), lanes: 1 })?
+            defer b_lanes.close()
+            scope {
+                let b_work = fork { b_lanes.run() }
+                defer b_work.join_ok()
+                defer b.stop()
+                let q = p.clone()
+                q.have_pieces = .None
+                q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+                q.save_path = "${to.path()}/a"
+                a.set_peer_class_filter(everyone())
+                let _ = a.add(q.clone())?
+                q.save_path = "${to.path()}/b"
+                b.set_peer_class_filter(everyone())
+                let _ = b.add(q)?
+                let end = std.sys.Clock.now() + 20_000_000_000
+                while seed.counters().get(.NumUnchokeSlots) < 2 && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(5_000_000)?
+                    let _ = a.wait_alerts(5_000_000)?
+                    let _ = b.wait_alerts(5_000_000)?
+                }
+                (first, seed.counters().get(.NumUnchokeSlots))
+            }
+        }
+    }
+}
+
+test "a seed that opens slots by rate gives a second one once its first peer is fast enough" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (first, then) = slots_by_rate()?
+        assert first == 1 && then >= 2
+    }
+}
