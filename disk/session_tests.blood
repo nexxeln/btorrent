@@ -625,3 +625,210 @@ test "an error in the part file stops the torrent, and its status says where the
         }
     }
 }
+
+test "a move to where a file is fails and names the torrent's first file, and a linked folder is as good as any" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-place")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        std.sys.write_text(dir.join("new"), "data")?
+        std.sys.Fs.create_dir(dir.join("real"))?
+        std.sys.Fs.symlink(dir.join("real"), dir.join("linked"))?
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            s.move_storage(t, dir.join("new"), .Replace)?
+            let said = until(mut s, "storage_moved_failed")?
+            assert said is .Some(a) && a is .StorageMovedFailed { path, operation, error, .. } && path == dir.join("t/a")? && operation == .FileRename && error.code == std.os.ENOTDIR
+            assert std.sys.Fs.read(dir.join("new"))?.len() == 4
+            s.move_storage(t, dir.join("linked"), .Replace)?
+            assert until(mut s, "storage_moved")? is .Some(_)
+            assert std.sys.Fs.exists(dir.join("real/t/a"))?
+        }
+    }
+}
+
+test "files close once nobody used them for close_file_interval, and at once when file_pool_size gets smaller" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-idle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = many_files(dir.path())?
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            assert until(mut s, "cache_flushed")? is .Some(_)
+            // Until the session has told the disk the time once, no file has one.
+            let end = std.sys.Clock.now() + 10_000_000_000
+            let timed = false
+            while !timed && std.sys.Clock.now() < end {
+                s.read_piece(t, 0)?
+                assert until(mut s, "read_piece")? is .Some(_)
+                timed = s.file_status(t)?.len() == 16 && s.file_status(t)?.all({ f => f.last_use > 0 })
+            }
+            assert timed && s.counters().get(.FilePoolSize) == 16
+            let settings = s.settings()
+            settings.file_pool_size = 5
+            s.apply(settings.clone())?
+            assert s.file_status(t)?.len() == 5 && s.counters().get(.FilePoolSize) == 5
+            settings.close_file_interval = 1
+            s.apply(settings)?
+            while !s.file_status(t)?.is_empty() && std.sys.Clock.now() < end { let _ = s.wait_alerts(50_000_000)? }
+            assert s.file_status(t)?.is_empty() && s.counters().get(.FilePoolSize) == 0
+        }
+    }
+}
+
+/// 144 files of 1 KiB in 9 pieces.
+priv fn many_files(dir: str) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "root"))?
+    let data = body(144 * 1024, 5)
+    let files: Vec<FileEntry> = []
+    for i in 0u64..144 {
+        std.sys.Fs.write(std.path.join(dir, "root/file-$i"), data.view_of()[i * 1024..(i + 1) * 1024].to_vec())?
+        files.push(FileEntry { path: "root/file-$i", size: 1024, offset: 0 })
+    }
+    let made = NewTorrent.new(files, CreateOptions { format: .V1, piece_length: 16384 })?
+    for i in 0u32..9 { made.set_piece(i, made.hash_piece(i, data.view_of()[i.to_u64() * 16384..(i.to_u64() + 1) * 16384]))? }
+    AddTorrent.from_torrent(made.write()?, dir)?
+}
+
+/// Adds the torrent and answers what the counters say after one turn of the session.
+priv fn add_and_count(mut s: Session, p: AddTorrent) -> (TorrentId, Counters) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, btorrent.device.Device } fails { Error } {
+    let t = s.add(p.clone())?.torrent
+    let _ = s.wait_alerts(1_000_000)?
+    (t, s.counters())
+}
+
+test "a download of many files keeps to file_pool_size, and the counters tell what the disk did" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-from")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let to = std.r#test.TempDir.with_prefix("btorrent-to")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = many_files(from.path())?
+        p.flags.seed_mode = true
+        let few = alone()
+        few.settings.file_pool_size = 5
+        let (seed, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let there = seed.add(p.clone())?.torrent
+            let (leech, others) = start(few)?
+            defer others.close()
+            scope {
+                // Nobody does the leech's jobs yet, so its first one has to wait.
+                let q = p.clone()
+                q.flags.seed_mode = false
+                q.save_path = to.path()
+                let early = try add_and_count(mut leech, q)
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer leech.stop()
+                let (t, c) = early?
+                assert c.get(.NumJobs) == 1 && c.get(.QueuedDiskJobs) == 1 && c.get(.NumFencedCheckFastresume) == 1 && c.get(.NumRunningDiskJobs) == 0 && c.get(.NumRunningThreads) == 0
+                while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+                leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let end = std.sys.Clock.now() + 20_000_000_000
+                let most: u64 = 0
+                while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    let _ = leech.wait_alerts(1_000_000)?
+                    most = std.num.max(most, leech.file_status(t)?.len())
+                }
+                assert leech.status(t)?.state == .Seeding && most <= 5
+                let c = leech.counters()
+                assert c.get(.NumBlocksWritten) == 9 && c.get(.NumWriteOps) >= 144 && c.get(.FilePoolMisses) >= 144 && c.get(.DiskWriteTime) > 0 && c.get(.DiskJobTime) >= c.get(.DiskWriteTime)
+                assert c.get(.NumRunningThreads) > 0
+                let c = seed.counters()
+                // It hashed each piece before it gave it away.
+                assert c.get(.NumBlocksRead) == 9 && c.get(.NumReadBack) == 9 && c.get(.NumReadOps) == 288 && c.get(.FilePoolHits) >= 144
+                assert c.get(.DiskReadTime) > 0 && c.get(.DiskHashTime) > 0
+                let reads: i64 = 0
+                for m in [Metric.DiskReadLatency1, .DiskReadLatency2, .DiskReadLatency3, .DiskReadLatency4, .DiskReadLatency5] { reads += c.get(m) }
+                assert reads > 0
+            }
+        }
+    }
+}
+
+/// Reads one piece and answers its bytes or the code of the error.
+priv fn read_one(mut s: Session, t: TorrentId, piece: u32) -> (Vec<u8>, Option<Fault>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    s.read_piece(t, piece)?
+    if until(mut s, "read_piece")? is .Some(a) && a is .ReadPiece { data, error, .. } { (data.clone(), error.clone()) } else { ([], .None) }
+}
+
+test "in seed mode a piece is hashed once before it is read, and a wrong one is never given out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .V2, .Hybrid] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-unseen")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = sample_torrent(dir.path(), format)?
+            p.have_pieces = .None
+            p.flags.seed_mode = true
+            let bytes = std.sys.Fs.read(dir.join("t/1"))?
+            bytes[100] = bytes[100] ^ 1
+            std.sys.Fs.write(dir.join("t/1"), bytes)?
+            let .Some(m) = p.metainfo else { assert false; return }
+            let .Some(file) = m.layout.files.find_index { f => f.path == "t/1" } else { assert false; return }
+            let bad = m.layout.piece_range(file.to_u32(), 100, 1).0
+            let (s, lanes) = start(alone())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(p.clone())?.torrent
+                while s.status(t)?.state != .Seeding { let _ = s.wait_alerts(100_000_000)? }
+                let first = read_one(mut s, t, 0)?
+                assert first.1 is .None && first.0.len() == m.layout.piece_size(0).to_u64()
+                let hashed = s.counters().get(.NumReadBack)
+                assert hashed > 0 && read_one(mut s, t, 0)? == first && s.counters().get(.NumReadBack) == hashed
+                assert s.status(t)?.flags.seed_mode && s.status(t)?.verified_pieces.count() == 1
+                let wrong = read_one(mut s, t, bad)?
+                assert wrong.0.is_empty() && wrong.1 == .Some(Fault.of(.FailedHashCheck))
+                assert !s.status(t)?.flags.seed_mode
+                while s.status(t)?.state != .Downloading { let _ = s.wait_alerts(100_000_000)? }
+                assert !s.status(t)?.pieces.has(bad.to_u64()) && s.status(t)?.pieces.has(0)
+            }
+        }
+    }
+}
+
+test "in seed mode a piece whose v2 hash is not known is not given out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-unknown")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = sample_torrent(dir.path(), .V2)?
+        let .Some(m) = p.metainfo else { assert false; return }
+        let bare = m.clone()
+        bare.piece_layers = []
+        p.metainfo = .Some(bare)
+        p.have_pieces = .None
+        p.flags.seed_mode = true
+        p.flags.no_verify_files = true
+        let (s, lanes) = start(alone())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            while s.status(t)?.state != .Seeding { let _ = s.wait_alerts(100_000_000)? }
+            assert s.status(t)?.flags.seed_mode
+            let got = read_one(mut s, t, 0)?
+            assert got.0.is_empty() && got.1 == .Some(Fault.of(.FailedHashCheck))
+        }
+    }
+}

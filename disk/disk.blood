@@ -96,11 +96,14 @@ priv fn files_note(f: Files, store: u64, file: u32, work: Work, bytes: u64, from
 priv const SLOTS: u64 = 20
 priv const SLOT: u64 = 30_000_000
 
-/// Notes a whole call of the lanes, which began at `from`. A part of a block counts as one.
-priv fn files_note_call(f: Files, piece: u32, work: Work, length: u64, from: u64) {
+/// Notes a whole call of the lanes for `length` bytes at `start` of a piece of `size` bytes, which
+/// began at `from`. A block that takes several calls counts with the one that has its last byte.
+priv fn files_note_call(f: Files, piece: u32, size: u32, work: Work, start: u32, length: u64, from: u64) {
     let stripe = piece.to_u64() % STRIPES
     let all: [Tally] = f.tallies
-    count(all[stripe * 3 + work_index(work)].blocks, (length + 16383) / 16384)
+    let end = start.to_u64() + length
+    let short: u64 = if end == size.to_u64() && end % 16384 != 0 { 1 } else { 0 }
+    count(all[stripe * 3 + work_index(work)].blocks, end / 16384 - start.to_u64() / 16384 + short)
     if work is .Read {
         let slots: [Atomic<u64>] = f.latency
         count(slots[stripe * SLOTS + slot_of_time(std.perf.now_ns().saturating_sub(from))], 1)
@@ -139,11 +142,12 @@ pub fn Disk.apply(d: Disk, settings: btorrent.Settings) needs { std.sys.Fs } {
 }
 
 /// Tells the disk the time, for `last_use`, and closes files unused for `idle` nanoseconds.
-/// 0 keeps them open.
+/// 0 keeps them open. Folders close once they were kept for their second.
 pub fn Disk.tick(d: Disk, now: u64, idle: u64) needs { std.sys.Fs } {
     d.files.with { f => {
         f.now.store(now, .Relaxed)
-        if idle > 0 { files_drop_where(f) { o => now.saturating_sub(o.used) >= idle } }
+        if idle > 0 { let _ = files_drop_some(f, 0..STRIPES, std.u64.MAX) { o => now.saturating_sub(o.used) >= idle } }
+        files_drop_folders(f, KEPT_FOR)
     } }
 }
 
@@ -258,39 +262,59 @@ priv fn stripe_of(store: u64, file: u32) -> u64 { (store * 31 + file.to_u64()) %
 
 /// A file of a store, which stays open for as long as the caller holds it.
 priv fn files_take(f: Files, of: Store, file: u32, write: bool) -> Shared<Handle> needs { std.sys.Fs } fails { Failure } {
-    let store = of.id
-    let now = f.now.load(.Relaxed)
-    let turn = f.turn.load(.Relaxed)
-    let taken = f.stripes[stripe_of(store, file)].is_locked()
-    let (handle, opened) = Mutex.with_try(f.stripes[stripe_of(store, file)], |mut s| {
+    let i = stripe_of(of.id, file)
+    let taken = f.stripes[i].is_locked()
+    let (found, known) = f.stripes[i].with { mut s =>
         if taken { s.waits += 1 }
-        let at = s.find(store, file)
-        let known = at < s.open.len()
-        if known && (s.open[at].write || !write) {
-            s.hits += 1
-            s.open[at].used = now
-            if s.open[at].turn != turn {
-                s.open[at].turn = turn
-                files_age(f, stripe_of(store, file), s)
-            }
-            (s.open[at].handle.share(), false)
-        } else {
-            let fd = open_file(of, file, write)?
-            s.misses += 1
-            let handle = Shared.new(Handle { raw: std.os.into_raw(move fd), told: Atomic.new(false) })
-            let mine = handle.share()
-            let fresh = Open { store, file, write, turn: turn + 1, used: now, handle: move handle }
-            if known { Open.release(std.mem.replace(mut s.open[at], move fresh)) } else { s.open.push(move fresh) }
-            files_age(f, stripe_of(store, file), s)
-            (move mine, !known)
-        }
-    })
-    if opened {
+        (files_find(f, mut s, i, of.id, file, write), s.find(of.id, file) < s.open.len())
+    }
+    if move found is .Some(h) { return move h }
+    // Another file closes before this one opens, so that no more are open than the settings allow.
+    if !known {
         count(f.open, 1)
-        count(f.turn, 1)
         files_trim(f)
     }
-    handle
+    let added = false
+    let got: Result<Shared<Handle>, Failure> = f.stripes[i].with { mut s =>
+        // Another task may have opened it meanwhile.
+        if move files_find(f, mut s, i, of.id, file, write) is .Some(h) { Result<Shared<Handle>, Failure>.Ok(move h) } else {
+            match move (try open_file(of, file, write)) {
+                .Err(e) => Result<Shared<Handle>, Failure>.Err(e.clone())
+                .Ok(fd) => {
+                    s.misses += 1
+                    let handle = Shared.new(Handle { raw: std.os.into_raw(move fd), told: Atomic.new(false) })
+                    let mine = handle.share()
+                    let at = s.find(of.id, file)
+                    let fresh = Open { store: of.id, file, write, turn: f.turn.load(.Relaxed) + 1, used: f.now.load(.Relaxed), handle: move handle }
+                    if at < s.open.len() { Open.release(std.mem.replace(mut s.open[at], move fresh)) } else {
+                        s.open.push(move fresh)
+                        added = true
+                    }
+                    files_age(f, i, s)
+                    Result<Shared<Handle>, Failure>.Ok(move mine)
+                }
+            }
+        }
+    }
+    if added { count(f.turn, 1) }
+    if added && known { count(f.open, 1) }
+    if !added && !known { let _ = f.open.fetch_sub(1, .Relaxed) }
+    files_trim(f)
+    (move got)?
+}
+
+/// The file if it is open, and for writing if asked. `i` is its stripe.
+priv fn files_find(f: Files, mut s: Stripe, i: u64, store: u64, file: u32, write: bool) -> Option<Shared<Handle>> {
+    let at = s.find(store, file)
+    if at >= s.open.len() || (write && !s.open[at].write) { return .None }
+    let turn = f.turn.load(.Relaxed)
+    s.hits += 1
+    s.open[at].used = f.now.load(.Relaxed)
+    if s.open[at].turn != turn {
+        s.open[at].turn = turn
+        files_age(f, i, s)
+    }
+    .Some(s.open[at].handle.share())
 }
 
 priv fn count(c: Atomic<u64>, n: u64) { let _ = c.fetch_add(n, .Relaxed) }
@@ -321,7 +345,18 @@ priv fn files_trim(f: Files) needs { std.sys.Fs } {
 /// Closes the files `which` picks, and all kept folders.
 priv fn files_drop_where(f: Files, which: (Open) -> bool) needs { std.sys.Fs } {
     let _ = files_drop_some(f, 0..STRIPES, std.u64.MAX) { o => which(o) }
-    for i in 0..KEPT { drop_kept(f.folders[i].with { mut k => std.mem.replace(mut k, .None) }) }
+    files_drop_folders(f, 0)
+}
+
+/// Closes the folders kept for at least `age` nanoseconds.
+priv fn files_drop_folders(f: Files, age: u64) needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    for i in 0..KEPT {
+        drop_kept(f.folders[i].with { mut k =>
+            let old = if k is .Some(x) { now.saturating_sub(x.since) >= age } else { false }
+            if old { std.mem.replace(mut k, .None) } else { Option<Kept>.None }
+        })
+    }
 }
 
 priv fn drop_kept(move k: Option<Kept>) needs { std.sys.Fs } {
@@ -395,10 +430,19 @@ priv fn files_drop_some(f: Files, stripes: std.Range, most: u64, which: (Open) -
     gone
 }
 
+/// The open files of a store at one moment.
 priv fn files_of(f: Files, store: u64) -> Vec<btorrent.OpenFile> {
     let out: Vec<btorrent.OpenFile> = []
-    for i in 0..STRIPES {
-        f.stripes[i].with { mut s => { for o in s.open { if o.store == store && o.file != PART_FILE { out.push(btorrent.OpenFile { file: o.file, writable: o.write, last_use: o.used }) } } } }
-    }
+    files_list(f, store, 0, mut out)
     out
+}
+
+/// Holds stripe `i` while it goes through those after it, so that no file closes in one and another
+/// opens in the next meanwhile. Nothing else holds two stripes.
+priv fn files_list(f: Files, store: u64, i: u64, mut out: Vec<btorrent.OpenFile>) {
+    if i == STRIPES { return }
+    f.stripes[i].with { mut s => {
+        for o in s.open { if o.store == store && o.file != PART_FILE { out.push(btorrent.OpenFile { file: o.file, writable: o.write, last_use: o.used }) } }
+        files_list(f, store, i + 1, mut out)
+    } }
 }
