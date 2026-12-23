@@ -140,5 +140,5 @@ To measure again: `blood build btorrent.disk.bench.main -o dbench`, then `dbench
 
 ## What is not known
 
-- How fast it is on a real disk, on macOS and on Windows. The tests pass there as [platforms](platforms.md) says, but the speeds here are from Linux.
+- How fast it is on a real disk, on macOS and on Windows. [platforms](platforms.md) says which tests pass there, and the speeds here are from Linux.
 - What a disk that fills up during a download does on real Windows. Those tests pass there, but on a simulated disk. Only full allocation of a file larger than the disk was tried on a real one.
