@@ -2,7 +2,7 @@
 /// the same protocols. `docs/carrier.md` says which programs and how.
 namespace btorrent.carrier_check
 
-priv const USAGE: str = "usage:\n  check out <peer> <hash> <level> [<proxy type> <proxy>]\n  check in <address> <hash> <level> <prefer rc4>\n  check udp <proxy> <echo server>\nThe peer seeds 1 MiB whose byte i is 31 i + i / 256, in pieces of 16 KiB. Levels: 1 clear, 2 RC4, 3 both.\nProxy types are libtorrent's numbers. The user and password are me and pw."
+priv const USAGE: str = "usage:\n  check out <peer> <hash> <level> [<proxy type> <proxy>]\n  check in <address> <hash> <level> <prefer rc4>\n  check udp <proxy> <echo server>\n  check i2p <SAM bridge> <hash>\nThe peer seeds 1 MiB whose byte i is 31 i + i / 256, in pieces of 16 KiB. Levels: 1 clear, 2 RC4, 3 both.\nProxy types are libtorrent's numbers. The user and password are me and pw."
 
 priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
 
@@ -67,8 +67,6 @@ priv fn go(args: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } 
     let out = std.bytes.Bytes.new()
     let plain = std.bytes.Bytes.new()
     let options = btorrent.carrier.CryptoOptions { level, prefer_rc4: args.len() > 4 && args[4] == "1" }
-    let known = btorrent.carrier.Skeys.new()
-    known.insert(.V1(hash))
     let incoming = args[0] == "in"
     let fd = if incoming {
         let l = std.sys.Net.listen(at, std.sys.ListenOptions {})?
@@ -90,8 +88,15 @@ priv fn go(args: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } 
             }
         }
     }
-    let early = plain.view_range(0, plain.len()).to_vec()
-    plain.clear()
+    speak(fd, hash, options, incoming, plain)?
+}
+
+/// The encrypted handshake on an open connection, then one block. `early` came with whatever opened it.
+priv fn speak(fd: std.os.Fd, hash: btorrent.Sha1Hash, options: btorrent.carrier.CryptoOptions, incoming: bool, early: [u8]) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let known = btorrent.carrier.Skeys.new()
+    known.insert(.V1(hash))
     let m = if incoming { btorrent.carrier.Mse.accept(btorrent.carrier.Keys.new(random20()?), options, random20()?) } else { btorrent.carrier.Mse.start(btorrent.carrier.Keys.new(random20()?), hash, hello(hash), options, random20()?, mut out) }
     std.sys.Net.send(fd, out)?
     out.clear()
@@ -114,6 +119,73 @@ priv fn go(args: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } 
     std.sys.Net.send(fd, next)?
     fetch(fd, mut cipher, mut plain)?
     say("block is right")?
+}
+
+/// Feeds a stream over I2P until it is open.
+priv fn open_sam(fd: std.os.Fd, mut s: btorrent.carrier.Sam, mut out: std.bytes.Bytes, mut plain: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    loop {
+        std.sys.Net.send(fd, out)?
+        out.clear()
+        if s.feed(read(fd)?, mut out, mut plain)? == .Done { return }
+    }
+}
+
+/// Makes a destination, plays the tracker there, and fetches a block from the first that announces.
+priv fn i2p(args: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    let router = std.sys.SocketAddr.parse(args[1])?
+    let hash = btorrent.Sha1Hash.read(std.enc.hex_decode_vec(args[2])?).ok_or(std.Malformed { at: 2 })?
+    let s = btorrent.Settings {}
+    s.i2p_hostname = "router"
+    s.i2p_port = router.port().to_i64()
+    s.i2p_inbound_length = 0
+    s.i2p_outbound_length = 0
+    let steps: Vec<btorrent.carrier.Step> = []
+    let bridge = btorrent.carrier.Bridge.start(s, random20()?, mut steps).ok_or(std.Malformed { at: 0 })?
+    bridge.resolved([router.ip()], 0, mut steps)
+    let fd = std.sys.Net.connect(router, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, bridge.connected())?
+    bridge.look_up("nobody.i2p", mut steps)
+    let named = false
+    while !named {
+        steps.clear()
+        bridge.received(read(fd)?, 0, mut steps)
+        for x in steps {
+            match x {
+                .Send(b) => std.sys.Net.send(fd, b)?,
+                .Report { fault, .. } => fail fault.clone(),
+                .Up => say("bridge up")?,
+                .Named { fault, .. } => {
+                    named = true
+                    say("nobody: ${if fault is .Some(f) { f.message.clone() } else { "found" }}")?
+                },
+                _ => {},
+            }
+        }
+    }
+    say("destination ${btorrent.carrier.i2p_name(btorrent.carrier.i2p_hash(bridge.local()).ok_or(std.Malformed { at: 8 })?)}")?
+
+    let out = std.bytes.Bytes.new()
+    let request = std.bytes.Bytes.new()
+    let visitor = btorrent.carrier.Sam.accept(bridge.id(), mut out)
+    let web = std.sys.Net.connect(router, .None)?
+    defer std.sys.Net.close_quiet(move web)
+    open_sam(web, mut visitor, mut out, mut request)?
+    while !std.text.from_utf8_lossy(request).contains("\r\n\r\n") { request.push_bytes(read(web)?) }
+    let asked = std.text.from_utf8_lossy(request)
+    let who = asked.split("&ip=")
+    if who.len() < 2 { fail std.Malformed { at: 6 } }
+    let peer = who[1].split(".i2p")[0].clone()
+    if btorrent.carrier.i2p_hash(peer) != btorrent.carrier.i2p_hash(visitor.peer()) { fail std.Malformed { at: 7 } }
+    say("the peer announced itself")?
+    std.sys.Net.send(web, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 27\r\n\r\nd8:intervali1800e5:peers0:e"))?
+
+    let early = std.bytes.Bytes.new()
+    let stream = btorrent.carrier.Sam.connect(bridge.id(), peer, mut out)?
+    let to = std.sys.Net.connect(router, .None)?
+    defer std.sys.Net.close_quiet(move to)
+    open_sam(to, mut stream, mut out, mut early)?
+    speak(to, hash, btorrent.carrier.CryptoOptions { level: .Rc4 }, false, early)?
 }
 
 /// Sends one datagram through the proxy to an echo server and waits for it to come back.
@@ -161,12 +233,12 @@ priv fn udp(args: Vec<str>) needs { std.sys.Net, std.sys.Stdio } fails { std.sys
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
-    if args.len() < 3 || (args[0] != "udp" && args.len() < 4) {
+    if args.len() < 3 || (args[0] != "udp" && args[0] != "i2p" && args.len() < 4) {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     try {
-        if args[0] == "udp" { udp(args)? } else { go(args)? }
+        if args[0] == "udp" { udp(args)? } else if args[0] == "i2p" { i2p(args)? } else { go(args)? }
         0
     } catch {
         btorrent.Fault { category, code, message } => { std.sys.Stdio.eprintln("$category $code: $message"); 1 },
