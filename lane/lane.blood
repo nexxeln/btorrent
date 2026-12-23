@@ -168,9 +168,15 @@ priv fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held:
         },
         .Accept { peer, torrent } => {
             let .Some(slot) = l.slots.lookup(peer) else { return true }
-            if find(held.view_linear(), torrent) is .Some(_) && l.conns[slot].phase == .Waiting {
+            if find(held.view_linear(), torrent) is .Some(i) && l.conns[slot].phase == .Waiting {
                 l.conns[slot].torrent = torrent
                 l.conns[slot].phase = .Shaking
+                let info = held.view_linear()[i].home.with({ home => home.info })
+                if l.conns[slot].features.v2() && info.v2() is .None && held.view_linear()[i].home.with({ home => home.files() is .Some(_) }) {
+                    l.close(slot, btorrent.Fault.of(.InvalidInfoHash), .Bittorrent, held, mut poller)
+                    return true
+                }
+                if info.v2() is .Some(h) && (l.conns[slot].features.v2() || h.truncated() == l.conns[slot].named) { l.conns[slot].v2 = true }
                 l.greet(slot, held)
                 let none = std.bytes.Bytes.new()
                 l.shake(slot, held, none, mut poller)
@@ -191,8 +197,14 @@ priv fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held:
         },
         .RequestNow { peer, leases } => {
             if l.slots.lookup(peer) is .Some(slot) {
-                for i in 0..leases.len() { if leases[leases.len() - 1 - i].count > 0 { l.conns[slot].wants.push_front(leases[leases.len() - 1 - i]) } }
+                l.conns[slot].hurry(leases)
                 l.conns[slot].hungry = false
+                l.push(slot, held, mut poller)
+            }
+        },
+        .Send { peer, messages } => {
+            if l.slots.lookup(peer) is .Some(slot) && l.conns[slot].phase == .Open {
+                l.conns[slot].out.push_bytes(messages)
                 l.push(slot, held, mut poller)
             }
         },
@@ -200,7 +212,7 @@ priv fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held:
             if l.slots.lookup(peer) is .Some(slot) {
                 if find(held.view_linear(), l.conns[slot].torrent) is .Some(i) {
                     held[i].home.with({ home =>
-                        if home.files() is .Some(content) { l.conns[slot].cancel(lease, content.store.layout(), mut l.events) }
+                        if home.files() is .Some(content) { l.conns[slot].cancel(lease, content, mut l.events) }
                     })
                 }
                 l.push(slot, held, mut poller)
@@ -237,7 +249,7 @@ priv fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held:
                 }
             }
         },
-        .Extended { .. } | .Meter { .. } | .Grant { .. } => {},
+        .Meter { .. } | .Grant { .. } => {},
         .Stop => return false,
     }
     true
@@ -349,7 +361,7 @@ priv fn Lane.connected(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.
 priv fn Lane.greet(mut l: Lane, slot: u64, held: Vec<Held>) {
     let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return }
     held.view_linear()[i].home.with({ home =>
-        btorrent.wire.write_handshake(mut l.conns[slot].out, btorrent.wire.Features.ours(false), home.info.best(), home.id)
+        l.conns[slot].greet(home)
     })
 }
 
@@ -363,10 +375,10 @@ priv fn Lane.shake(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut pol
     match btorrent.wire.Handshake.read(l.conns[slot].early) {
         .Partial => {},
         .Foreign => l.close(slot, btorrent.Fault.of(.InvalidInfoHash), .Bittorrent, held, mut poller),
-        .Named { hash, .. } => l.name(slot, hash),
+        .Named { features, hash } => l.name(slot, features, hash),
         .Whole { features, hash, id } => {
             if l.conns[slot].torrent is .None {
-                l.name(slot, hash)
+                l.name(slot, features, hash)
                 return
             }
             let known = false
@@ -374,6 +386,7 @@ priv fn Lane.shake(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut pol
                 let h = held.view_linear()[i]
                 known = h.home.with({ home => home.info.matches(hash) })
                 if known {
+                    if h.home.with({ home => home.info.v2() }) is .Some(v2) && v2.truncated() == hash { l.conns[slot].v2 = true }
                     l.conns[slot].open(features, h.home.with({ home => home.piece_count() }), h.done)
                 }
             }
@@ -392,9 +405,11 @@ priv fn Lane.shake(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut pol
 priv const EARLY: u64 = 65536
 
 /// Tells the session which torrent an incoming peer wants.
-priv fn Lane.name(mut l: Lane, slot: u64, hash: btorrent.Sha1Hash) {
+priv fn Lane.name(mut l: Lane, slot: u64, features: btorrent.wire.Features, hash: btorrent.Sha1Hash) {
     if l.conns[slot].outgoing || l.conns[slot].torrent is .Some(_) { return }
     l.conns[slot].phase = .Waiting
+    l.conns[slot].features = features
+    l.conns[slot].named = hash
     l.events.push(.Incoming { peer: l.conns[slot].peer, address: l.conns[slot].address, transport: .Tcp, hash })
 }
 
@@ -441,7 +456,7 @@ priv fn Lane.push(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.P
         if l.conns[slot].phase == .Open && find(held.view_linear(), l.conns[slot].torrent) is .Some(i) {
             let failed: Option<btorrent.disk.Failure> = held.view_linear()[i].home.with({ home =>
                 let .Some(content) = home.files() else { return .None }
-                l.conns[slot].refill(content.store.layout(), mut l.events)
+                l.conns[slot].refill(content, mut l.events)
                 try {
                     l.conns[slot].upload(content)?
                     .None

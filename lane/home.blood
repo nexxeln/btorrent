@@ -8,15 +8,72 @@ namespace btorrent.lane
 pub struct Content {
     /// 20 bytes for each piece, empty for a v2-only torrent.
     pub hashes: Vec<u8>
+    /// Pieces have a v2 hash too.
+    pub v2: bool
     pub store: btorrent.disk.Store
     priv pieces: std.sync.Mutex<Pieces>
 }
 
-/// `done` holds the pieces that are on disk and checked.
-pub fn Content.new(move hashes: Vec<u8>, move store: btorrent.disk.Store, done: btorrent.Bitfield) -> Content {
+/// `hashes` holds the v1 piece hashes. `layers` holds each piece's v2 hash: from the file's piece layer,
+/// or the file's root when the file is no longer than a piece, or zero when it is not known yet. Either
+/// is empty for a torrent without that version. `done` holds the pieces that are on disk and checked.
+pub fn Content.new(move hashes: Vec<u8>, move layers: Vec<btorrent.Sha256Hash>, move store: btorrent.disk.Store, done: btorrent.Bitfield) -> Content {
     let v1 = hashes.len() > 0
-    Content { hashes: move hashes, store: move store, pieces: std.sync.Mutex.new(Pieces.new(done, v1, false)) }
+    let v2 = layers.len() > 0
+    Content { hashes: move hashes, v2, store: move store, pieces: std.sync.Mutex.new(Pieces.new(done, v1, move layers)) }
 }
+
+/// Takes the v2 hash of a piece that peers sent and a proof confirmed. If the piece was waiting for it,
+/// the verdict is what `Event.Passed` or `Event.Failed` would have said.
+pub fn Content.learn(c: Content, piece: u32, hash: btorrent.Sha256Hash) -> Verdict {
+    let v = c.pieces.with({ mut p => p.learn(piece, hash) })
+    if v is .Passed(_) { c.store.passed(piece) }
+    v
+}
+
+/// Bytes of the piece that a peer sends. Without v1 hashes, padding after a file is not part of it.
+pub fn Content.size(c: Content, piece: u32) -> u32 {
+    if c.hashes.len() == 0 { c.data_size(piece) } else { c.store.layout().piece_size(piece) }
+}
+
+/// Bytes from the piece's start to its end or its first file's end, which is what v2 hashes cover.
+pub fn Content.data_size(c: Content, piece: u32) -> u32 {
+    let l = c.store.layout()
+    let size = l.piece_size(piece)
+    let at = piece.to_u64() * l.piece_length.to_u64()
+    let .Some(file) = l.file_at(at) else { return size }
+    let end = l.files[file.to_u64()].offset + l.files[file.to_u64()].size
+    if end - at < size { (end - at).to_u32() } else { size }
+}
+
+pub fn Content.shape(c: Content, piece: u32) -> Shape {
+    let l = c.store.layout()
+    let size = c.size(piece)
+    let blocks = blocks_in(size)
+    if !c.v2 { return Shape { blocks, data: blocks_in(size - c.padding(piece, size)) } }
+    let data = blocks_in(c.data_size(piece))
+    let width = l.piece_length / btorrent.BLOCK
+    if l.file_at(piece.to_u64() * l.piece_length.to_u64()) is .Some(f) && l.files[f.to_u64()].size <= l.piece_length.to_u64() {
+        width = 1
+        while width < data { width *= 2 }
+    }
+    Shape { blocks, data, width: if width == 0 { 1 } else { width } }
+}
+
+/// Bytes of padding at the end of a piece.
+pub fn Content.padding(c: Content, piece: u32, size: u32) -> u32 {
+    let l = c.store.layout()
+    let end = piece.to_u64() * l.piece_length.to_u64() + size.to_u64()
+    let pad: u64 = 0
+    while pad < size {
+        let .Some(f) = l.file_at(end - pad - 1) else { break }
+        if !l.files[f.to_u64()].pad { break }
+        pad = end - l.files[f.to_u64()].offset
+    }
+    if pad < size { pad.to_u32() } else { size }
+}
+
+priv fn blocks_in(size: u32) -> u32 { (size + btorrent.BLOCK - 1) / btorrent.BLOCK }
 
 /// One torrent as the lanes see it.
 pub struct Home {
@@ -44,7 +101,7 @@ pub fn Home.files(h: Home) -> Option<view Content> from { h } {
 /// Bytes in a piece, or 0 when there is no such piece or no metadata yet.
 pub fn Home.piece_size(h: Home, piece: u32) -> u32 {
     let held = h.content.view_linear()
-    if held.len() == 0 { 0 } else { held[0].store.layout().piece_size(piece) }
+    if held.len() == 0 { 0 } else { held[0].size(piece) }
 }
 
 pub fn Home.piece_count(h: Home) -> Option<u32> {
@@ -56,7 +113,7 @@ pub fn Home.piece_count(h: Home) -> Option<u32> {
 pub fn Home.close(move h: Home) needs { std.sys.Fs } {
     let Home { torrent: _, info: _, id: _, content } = move h
     content.drain_with({ move c =>
-        let Content { hashes: _, store, pieces } = move c
+        let Content { hashes: _, v2: _, store, pieces } = move c
         let _ = try store.finish()
         let _ = std.sync.Mutex.into_inner(move pieces)
     })
@@ -64,27 +121,42 @@ pub fn Home.close(move h: Home) needs { std.sys.Fs } {
 
 priv struct Slot { torrent: btorrent.TorrentId, home: std.sync.Shared<Home> }
 
-/// The homes of all torrents. The session fills the table, and lanes take shared handles from it.
-pub struct Homes { priv slots: std.sync.Mutex<Vec<Slot>> }
+priv struct Table {
+    slots: Vec<Slot>
+    /// What encrypted peers call our torrents.
+    names: btorrent.carrier.Skeys
+}
 
-pub fn Homes.new() -> Homes { Homes { slots: std.sync.Mutex.new(Vec.new_linear<Slot>()) } }
+/// The homes of all torrents. The session fills the table, and lanes take shared handles from it.
+pub struct Homes { priv table: std.sync.Mutex<Table> }
+
+pub fn Homes.new() -> Homes { Homes { table: std.sync.Mutex.new(Table { slots: Vec.new_linear<Slot>(), names: btorrent.carrier.Skeys.new() }) } }
+
+/// The torrent an encrypted peer named, as `carrier.Progress.Torrent` gives it.
+pub fn Homes.named(h: Homes, name: btorrent.Sha1Hash) -> Option<btorrent.Sha1Hash> { h.table.with({ t => t.names.find(name) }) }
 
 /// Adds a torrent's home, or replaces it. Lanes that hold the old one keep it until their next
 /// `Attach`, and the last holder closes its files.
 pub fn Homes.put(h: Homes, move home: Home) needs { std.sys.Fs } {
     let torrent = home.torrent
     h.remove(torrent)
+    let info = home.info
     let slot = Slot { torrent, home: std.sync.Shared.new(move home) }
-    h.slots.with({ mut v => v.push_linear(move slot) })
+    h.table.with({ mut t =>
+        t.names.insert(info)
+        t.slots.push_linear(move slot)
+    })
 }
 
 /// Drops a torrent's home from the table. The files close when the last lane lets go too.
 pub fn Homes.remove(h: Homes, torrent: btorrent.TorrentId) needs { std.sys.Fs } {
     let found = Vec.new_linear<Slot>()
-    h.slots.with({ mut v =>
-        for i in 0..v.len_linear() {
-            if v.view_linear()[i].torrent == torrent {
-                match move (try v.swap_remove(i)) { .Ok(s) => found.push_linear(move s), .Err(_) => {} }
+    h.table.with({ mut t =>
+        for i in 0..t.slots.len_linear() {
+            if t.slots.view_linear()[i].torrent == torrent {
+                let info = t.slots.view_linear()[i].home.with({ home => home.info })
+                t.names.remove(info)
+                match move (try t.slots.swap_remove(i)) { .Ok(s) => found.push_linear(move s), .Err(_) => {} }
                 return
             }
         }
@@ -98,15 +170,15 @@ priv fn release(move s: Slot) needs { std.sys.Fs } {
 }
 
 pub fn Homes.get(h: Homes, torrent: btorrent.TorrentId) -> Option<std.sync.Shared<Home>> {
-    h.slots.with({ v =>
-        for s in v.view_linear() { if s.torrent == torrent { return .Some(s.home.share()) } }
+    h.table.with({ t =>
+        for s in t.slots.view_linear() { if s.torrent == torrent { return .Some(s.home.share()) } }
         .None
     })
 }
 
 /// Gives up the table and closes every torrent still in it. No lane may be running.
 pub fn Homes.close(move h: Homes) needs { std.sys.Fs } {
-    let Homes { slots } = move h
-    let all = std.sync.Mutex.into_inner(move slots)
-    all.drain_with({ move s => release(move s) })
+    let Homes { table } = move h
+    let Table { slots, names: _ } = std.sync.Mutex.into_inner(move table)
+    slots.drain_with({ move s => release(move s) })
 }

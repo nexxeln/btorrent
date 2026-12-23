@@ -11,7 +11,19 @@ namespace btorrent.lane
 @derive(Copy, Eq)
 priv enum Mark { Free, Taken, Written }
 
+/// A piece's blocks.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub blocks: u32 = 0
+    /// Blocks before this one hold data. Those from it on are padding that nobody sends.
+    pub data: u32 = 0
+    /// Leaves of the piece's v2 merkle tree, with the empty ones that fill it up. 0 without v2.
+    pub width: u32 = 0
+}
+
 priv struct Open {
+    /// Tells this attempt at the piece from later ones.
+    turn: u32
     marks: Vec<Mark>
     /// Who sent each block.
     from: Vec<Peer>
@@ -24,6 +36,9 @@ priv struct Open {
     held: bool
     /// The SHA-256 of each block, for v2 torrents.
     leaves: Vec<btorrent.Sha256Hash>
+    width: u32
+    /// What the finished piece hashed to, while its v2 hash is not known yet.
+    root: Option<btorrent.Sha256Hash>
 }
 
 /// The pieces of one torrent.
@@ -31,13 +46,16 @@ pub struct Pieces {
     priv open: Map<u32, Open>
     priv done: btorrent.Bitfield
     priv v1: bool
-    priv v2: bool
+    /// The v2 hash of each piece, zero while it is not known. Empty without v2.
+    priv layers: Vec<btorrent.Sha256Hash>
+    priv turn: u32
 }
 
 /// Whether a connection may write a block.
 pub enum Claim {
     /// It may. `sha` holds the piece's hash so far when this block is the next to hash.
-    Ours { sha: Option<std.crypto.Sha1> }
+    /// `turn` names this attempt at the piece.
+    Ours { turn: u32, sha: Option<std.crypto.Sha1> }
     /// The block is here already, or on its way from another peer.
     Taken
 }
@@ -47,13 +65,24 @@ pub enum Step {
     Nothing
     /// Read these blocks back, hash them and call `Pieces.hashed`.
     Read { first: u32, count: u32, sha: std.crypto.Sha1 }
-    /// The piece is whole. Compare its hashes and call `Pieces.finish`.
-    Check { sha: Option<btorrent.Sha1Hash>, leaves: Vec<btorrent.Sha256Hash> }
+    /// The piece is whole. Compare its v1 hash, find its v2 root and call `Pieces.settle`.
+    Check { sha: Option<btorrent.Sha1Hash>, leaves: Vec<btorrent.Sha256Hash>, width: u32 }
 }
 
-/// `done` holds the pieces that need no blocks.
-pub fn Pieces.new(done: btorrent.Bitfield, v1: bool, v2: bool) -> Pieces {
-    Pieces { open: Map.new(), done: done.clone(), v1, v2 }
+/// What became of a whole piece.
+@derive(Eq, Show)
+pub enum Verdict {
+    Passed { from: Vec<Peer> }
+    Failed { from: Vec<Peer> }
+    /// The v1 and v2 hashes of a hybrid torrent describe different data.
+    Inconsistent
+    /// Its v2 hash is not known yet. `Pieces.learn` decides.
+    Waiting
+}
+
+/// `done` holds the pieces that need no blocks. `layers` is empty for a torrent without v2.
+pub fn Pieces.new(done: btorrent.Bitfield, v1: bool, move layers: Vec<btorrent.Sha256Hash>) -> Pieces {
+    Pieces { open: Map.new(), done: done.clone(), v1, layers: move layers, turn: 0 }
 }
 
 pub fn Pieces.is_done(p: Pieces, piece: u32) -> bool { p.done.has(piece.to_u64()) }
@@ -61,24 +90,31 @@ pub fn Pieces.is_done(p: Pieces, piece: u32) -> bool { p.done.has(piece.to_u64()
 /// Pieces with some blocks here.
 pub fn Pieces.in_progress(p: Pieces) -> u64 { p.open.len() }
 
-/// Takes a block for `peer`. `blocks` is how many the piece has.
-pub fn Pieces.claim(mut p: Pieces, piece: u32, block: u32, blocks: u32, peer: Peer) -> Claim {
-    if p.done.has(piece.to_u64()) || block >= blocks { return .Taken }
+/// Whether `claim` needs no shape, because blocks of the piece are here or it is done.
+pub fn Pieces.knows(p: Pieces, piece: u32) -> bool { p.done.has(piece.to_u64()) || p.open.contains(piece) }
+
+/// Takes a block for `peer`. `x` describes the piece, and may be empty if `knows` is true.
+pub fn Pieces.claim(mut p: Pieces, piece: u32, block: u32, peer: Peer, x: Shape) -> Claim {
+    if p.done.has(piece.to_u64()) { return .Taken }
     if !p.open.contains(piece) {
-        let leaves: Vec<btorrent.Sha256Hash> = if p.v2 { Vec.filled(blocks.to_u64(), btorrent.Sha256Hash.zero()) } else { [] }
-        let n = blocks.to_u64()
-        p.open.insert(piece, Open { marks: Vec.filled(n, .Free), from: Vec.filled(n, peer), left: blocks, sha: std.crypto.Sha1.new(), hashed: 0, held: false, leaves: move leaves })
+        if block >= x.data { return .Taken }
+        let n = x.blocks.to_u64()
+        let marks: Vec<Mark> = Vec.filled(n, .Free)
+        for i in x.data..x.blocks { marks[i.to_u64()] = .Written }
+        let leaves: Vec<btorrent.Sha256Hash> = if x.width > 0 { Vec.filled(x.data.to_u64(), btorrent.Sha256Hash.zero()) } else { [] }
+        p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+        p.open.insert(piece, Open { turn: p.turn, marks: move marks, from: Vec.filled(x.data.to_u64(), peer), left: x.data, sha: std.crypto.Sha1.new(), hashed: 0, held: false, leaves: move leaves, width: x.width, root: .None })
     }
     let v1 = p.v1
     let claim: Claim = .Taken
     let _ = p.open.modify(piece, |mut o| {
         let i = block.to_u64()
-        if o.marks[i] == .Free {
+        if i < o.marks.len() && o.marks[i] == .Free {
             o.marks[i] = .Taken
             o.from[i] = peer
             let next = v1 && !o.held && o.hashed == block
             if next { o.held = true }
-            claim = .Ours(if next { .Some(o.sha) } else { .None })
+            claim = .Ours { turn: o.turn, sha: if next { .Some(o.sha) } else { .None } }
         }
     })
     claim
@@ -86,42 +122,56 @@ pub fn Pieces.claim(mut p: Pieces, piece: u32, block: u32, blocks: u32, peer: Pe
 
 /// Gives back a block whose connection closed before it was whole. `hashing` says whether `claim`
 /// handed out the piece's hash with it.
-pub fn Pieces.release(mut p: Pieces, piece: u32, block: u32, hashing: bool) {
+pub fn Pieces.release(mut p: Pieces, piece: u32, turn: u32, block: u32, hashing: bool) {
     let _ = p.open.modify(piece, |mut o| {
-        o.marks[block.to_u64()] = .Free
-        if hashing { o.held = false }
+        if o.turn == turn {
+            o.marks[block.to_u64()] = .Free
+            if hashing { o.held = false }
+        }
     })
 }
 
 /// Notes that a claimed block is written. `sha` is the piece's hash with this block added, if
 /// `claim` handed it out. `leaf` is the block's own SHA-256, for a v2 torrent.
-pub fn Pieces.wrote(mut p: Pieces, piece: u32, block: u32, sha: Option<std.crypto.Sha1>, leaf: Option<btorrent.Sha256Hash>) -> Step {
+pub fn Pieces.wrote(mut p: Pieces, piece: u32, turn: u32, block: u32, sha: Option<std.crypto.Sha1>, leaf: Option<btorrent.Sha256Hash>) -> Step {
     let v1 = p.v1
     let step: Step = .Nothing
     let _ = p.open.modify(piece, |mut o| {
-        o.marks[block.to_u64()] = .Written
-        o.left -= 1
-        if leaf is .Some(h) { o.leaves[block.to_u64()] = h }
-        if sha is .Some(s) {
-            o.sha = s
-            o.hashed = block + 1
-            o.held = false
+        if o.turn == turn {
+            o.marks[block.to_u64()] = .Written
+            o.left -= 1
+            if leaf is .Some(h) && o.leaves.len() > 0 { o.leaves[block.to_u64()] = h }
+            if sha is .Some(s) {
+                o.sha = s
+                o.hashed = block + 1
+                o.held = false
+            }
+            step = o.advance(v1)
         }
-        step = o.advance(v1)
     })
     step
 }
 
 /// Notes that the blocks a `Step.Read` named are hashed.
-pub fn Pieces.hashed(mut p: Pieces, piece: u32, to: u32, sha: std.crypto.Sha1) -> Step {
+pub fn Pieces.hashed(mut p: Pieces, piece: u32, turn: u32, to: u32, sha: std.crypto.Sha1) -> Step {
     let step: Step = .Nothing
     let _ = p.open.modify(piece, |mut o| {
-        o.sha = sha
-        o.hashed = to
-        o.held = false
-        step = o.advance(true)
+        if o.turn == turn {
+            o.sha = sha
+            o.hashed = to
+            o.held = false
+            step = o.advance(true)
+        }
     })
     step
+}
+
+/// Forgets every block of a piece whose data the disk could not take or give. Blocks still on their
+/// way to it are dropped as they end.
+pub fn Pieces.reset(mut p: Pieces, piece: u32, turn: u32) {
+    let same = false
+    let _ = p.open.modify(piece, |mut o| { same = o.turn == turn })
+    if same { let _ = p.open.remove(piece) }
 }
 
 priv fn Open.advance(mut o: Open, v1: bool) -> Step {
@@ -139,14 +189,69 @@ priv fn Open.advance(mut o: Open, v1: bool) -> Step {
         let last = o.sha
         .Some(btorrent.Sha1Hash { bytes: last.finish() })
     } else { .None }
-    .Check { sha, leaves: std.mem.take(mut o.leaves) }
+    .Check { sha, leaves: std.mem.take(mut o.leaves), width: o.width }
 }
 
-/// Closes a piece after its check and answers who sent it. A piece that failed starts over.
-pub fn Pieces.finish(mut p: Pieces, piece: u32, passed: bool) -> Vec<Peer> {
+/// Judges a whole piece. `sha` says whether its v1 hash is right, `root` is its v2 hash; each is
+/// `None` when the torrent has no such hashes. A piece that failed starts over.
+pub fn Pieces.settle(mut p: Pieces, piece: u32, sha: Option<bool>, root: Option<btorrent.Sha256Hash>) -> Verdict {
+    if root is .Some(r) {
+        let want = if piece < p.layers.len() { p.layers[piece.to_u64()] } else { btorrent.Sha256Hash.zero() }
+        if want == btorrent.Sha256Hash.zero() {
+            // The v1 hash alone decides for a hybrid torrent whose v2 hashes never came.
+            if sha is .None {
+                let _ = p.open.modify(piece, |mut o| { o.root = .Some(r) })
+                return .Waiting
+            }
+        } else if sha is .Some(ok) && ok != (r == want) {
+            let _ = p.open.remove(piece)
+            return .Inconsistent
+        } else if r != want {
+            return .Failed(p.finish(piece, false))
+        }
+    }
+    if sha ?? true { .Passed(p.finish(piece, true)) } else { .Failed(p.finish(piece, false)) }
+}
+
+/// Takes the v2 hash of a piece that came after the metadata. Judges the piece if it waited for it.
+pub fn Pieces.learn(mut p: Pieces, piece: u32, hash: btorrent.Sha256Hash) -> Verdict {
+    if piece >= p.layers.len() { return .Waiting }
+    p.layers[piece.to_u64()] = hash
+    let root: Option<btorrent.Sha256Hash> = .None
+    let _ = p.open.modify(piece, |mut o| { root = o.root })
+    if root is .None { return .Waiting }
+    p.settle(piece, .None, root)
+}
+
+/// Closes a piece and answers who sent it.
+priv fn Pieces.finish(mut p: Pieces, piece: u32, passed: bool) -> Vec<Peer> {
     if passed { p.done.insert(piece.to_u64()) }
     let from: Vec<Peer> = match move p.open.remove(piece) { .Some(o) => o.from.clone(), .None => [] }
     from.sort()
     from.dedup()
     from
+}
+
+/// The root of a merkle tree with `width` leaves, a power of two. Leaves past the end are zeros.
+pub fn merkle_root(leaves: [btorrent.Sha256Hash], width: u32) -> btorrent.Sha256Hash {
+    let nodes = leaves.to_vec()
+    let empty = btorrent.Sha256Hash.zero()
+    let w = width
+    while w > 1 {
+        let up: Vec<btorrent.Sha256Hash> = []
+        for i in 0..(nodes.len() + 1) / 2 {
+            up.push(pair(nodes[i * 2], if i * 2 + 1 < nodes.len() { nodes[i * 2 + 1] } else { empty }))
+        }
+        nodes = move up
+        empty = pair(empty, empty)
+        w = w / 2
+    }
+    if nodes.len() > 0 { nodes[0] } else { empty }
+}
+
+priv fn pair(a: btorrent.Sha256Hash, b: btorrent.Sha256Hash) -> btorrent.Sha256Hash {
+    let h = std.crypto.Sha256.new()
+    h.update(a.bytes)
+    h.update(b.bytes)
+    btorrent.Sha256Hash { bytes: h.finish() }
 }
