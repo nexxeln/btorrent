@@ -1428,3 +1428,152 @@ test "a silent tracker is given up after the time in the settings" {
     assert udp >= 7 * SECOND && udp < 8 * SECOND
     assert http >= 30 * SECOND && http < 31 * SECOND
 }
+
+/// What the first tracker's v1 announce came to: failures, the error, and the seconds until the next
+/// announce is due and until one is allowed.
+priv fn outcome(w: World) -> (u32, str, u64, u64) {
+    let s = v1_states(w, 0)[0].clone()
+    let error = if s.error is .Some(f) { f.message.clone() } else { "" }
+    (s.fails, error, if s.next_announce > w.now { (s.next_announce - w.now) / SECOND } else { 0 }, if s.min_announce > w.now { (s.min_announce - w.now) / SECOND } else { 0 })
+}
+
+/// One tracker at 3.0.0.1 over HTTP, asked for this many seconds.
+priv fn alone(reply: str, seconds: u64, change: |mut btorrent.Settings|) -> World {
+    let w = World.new()
+    change(mut w.settings)
+    w.apply()
+    w.web("3.0.0.1", "/announce", [reply.clone()])
+    let t = w.torrent(["http://3.0.0.1:8080/announce"])
+    w.start(t)
+    w.run(seconds * SECOND)
+    w
+}
+
+priv const FULL: str = "d8:completei5e10:incompletei6e8:intervali1800e5:peers0:10:tracker id4:a b&e"
+
+test "an announce leaves a tracker as libtorrent leaves it" {
+    let w = alone(ok(FULL), 1, |_| {})
+    assert outcome(w) == (0, "", 1799, 29)
+    let s = v1_states(w, 0)[0].clone()
+    assert s.start_sent && !s.updating && !s.complete_sent && !s.triggered_manually
+    assert s.complete == .Some(5) && s.incomplete == .Some(6) && s.downloaded is .None
+    let e = w.torrents[0].status()[0].clone()
+    assert e.verified && e.tracker.tracker_id == "a b&" && e.tracker.fail_limit == 0 && e.tracker.tier == 0
+    assert e.endpoints[0].enabled && e.endpoints[0].local == address("123.0.0.3", 6881)
+}
+
+test "a refusal without a time keeps us away for the default interval" {
+    let w = alone(ok("d14:failure reason4:teste"), 7, |s| { s.tracker_backoff = 0; s.min_announce_interval = 1 })
+    let (fails, error, next, _) = outcome(w)
+    assert fails == 1 && error == "tracker sent a failure message"
+    assert next == 1792 || next == 1793
+}
+
+test "min_announce_interval raises an interval, and the least time still holds" {
+    let w = alone(ok("d8:intervali1e5:peers0:e"), 7, |s| { s.min_announce_interval = 2 })
+    assert w.seen.len() == 1
+    let (_, _, next, least) = outcome(w)
+    assert next == 0 && (least == 22 || least == 23)
+    let v = alone(ok("d8:intervali1e12:min intervali1e5:peers0:e"), 9, |s| { s.min_announce_interval = 2 })
+    assert v.seen.len() == 4 || v.seen.len() == 5
+}
+
+test "a silent HTTP tracker times out after tracker_completion_timeout" {
+    let w = alone(STALL.clone(), 4, |s| { s.tracker_completion_timeout = 3 })
+    let (fails, error, next, _) = outcome(w)
+    assert fails == 1 && error == "timed out"
+    assert next == 16
+}
+
+test "a silent UDP tracker times out after tracker_receive_timeout, and rests for 30 seconds" {
+    let w = World.new()
+    w.settings.tracker_receive_timeout = 2
+    w.apply()
+    let u = w.udp("3.0.0.1", 80)
+    w.udps[u].silent = true
+    let t = w.torrent(["udp://3.0.0.1:80"])
+    w.start(t)
+    w.run(3 * SECOND)
+    let (fails, error, next, _) = outcome(w)
+    assert fails == 1 && error == "timed out"
+    assert next == 29
+}
+
+test "a UDP tracker without an address rests for 30 seconds" {
+    let w = World.new()
+    let t = w.torrent(["udp://dead.invalid:80"])
+    w.start(t)
+    w.run(3 * SECOND)
+    let (fails, error, next, _) = outcome(w)
+    assert fails == 1 && error == "Host not found (authoritative)"
+    assert next == 27
+}
+
+test "a tracker in a protocol nobody knows fails at once" {
+    let w = World.new()
+    let t = w.torrent(["foo://127.0.0.1/a"])
+    w.start(t)
+    w.run(SECOND)
+    assert outcome(w) == (1, "unsupported URL protocol", 16, 0)
+}
+
+test "a UDP tracker leaves the least time at a minute" {
+    let w = World.new()
+    let _ = w.udp("3.0.0.1", 80)
+    let t = w.torrent(["udp://3.0.0.1:80"])
+    w.start(t)
+    w.run(SECOND)
+    assert outcome(w) == (0, "", 1799, 59)
+}
+
+test "announce_crypto_support says that we take encrypted connections" {
+    assert alone(ok(FULL), 1, |_| {}).seen_with("&no_peer_id=1&supportcrypto=1&redundant=0") == 1
+    assert alone(ok(FULL), 1, |s| { s.announce_crypto_support = false }).seen_with("&no_peer_id=1&redundant=0") == 1
+}
+
+test "udp_tracker_token_expiry decides how long a connection is used" {
+    let w = World.new()
+    w.settings.udp_tracker_token_expiry = 1
+    w.apply()
+    let _ = w.udp("3.0.0.1", 80)
+    let t = w.torrent(["udp://3.0.0.1:80"])
+    w.start(t)
+    w.run(2 * SECOND)
+    w.scrape(t, true)
+    w.run(500 * MS)
+    w.stop(t)
+    w.run(SECOND)
+    let actions: Vec<u32> = []
+    for s in w.seen { actions.push(std.bytes.load_u32_be(s.packet, 8)) }
+    assert actions == [0, 1, 0, 2, 1]
+}
+
+test "prefer_udp_trackers moves UDP trackers forward" {
+    for on in [true, false] {
+        let w = World.new()
+        w.settings.prefer_udp_trackers = on
+        let t = w.torrent(["http://a.com/announce", "udp://a.com/announce"])
+        assert w.torrents[t].trackers()[0].url.starts_with(if on { "udp" } else { "http" })
+    }
+}
+
+test "the bytes of trackers and the requests that wait are counted" {
+    let w = World.new()
+    w.settings.max_concurrent_http_announces = 1
+    w.apply()
+    w.web("3.0.0.1", "/announce", [ok(NO_PEERS)])
+    for _ in 0u64..3 {
+        let t = w.torrent(["http://3.0.0.1:8080/announce"])
+        w.start(t)
+    }
+    assert w.manager.totals().queued == 2
+    w.run(SECOND)
+    assert w.manager.totals().queued == 0
+    let before = w.manager.totals()
+    assert before.sent > 3 * 300 && before.received > 3 * NO_PEERS.len()
+    let _ = w.udp("3.0.0.2", 80)
+    let u = w.torrent(["udp://3.0.0.2:80"])
+    w.start(u)
+    w.run(SECOND)
+    assert w.manager.totals().sent - before.sent == 16 + 28 + 101 + 28
+}
