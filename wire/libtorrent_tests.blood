@@ -1,6 +1,7 @@
 /// Holds `Peer` against what libtorrent 2.1.2 itself answered. `wire/testdata/peer.txt` records a real
 /// session talking to scripted peers: `>` is what the peer sent, `<` what came back, `x` the error the
-/// connection ended with, `w` the error and seconds of a silent wait, and `c` the counters that moved.
+/// connection ended with, `w` the error and seconds of a silent wait, `c` the counters that moved,
+/// `i` what `get_peer_info` said at the end and `s` the seconds until a peer that sent nothing was snubbed.
 /// `78*5` is five bytes of 0x78, and `@10*3` is 10 17 1e: each byte 7 more than the last, modulo 251.
 namespace btorrent.wire
 
@@ -76,8 +77,14 @@ priv fn Replay.new(head: str, ours: btorrent.PeerId, info: [u8]) -> Replay fails
             "allowed_fast_set_size" => s.allowed_fast_set_size = n,
             "handshake_timeout" => s.handshake_timeout = n,
             "peer_timeout" => s.peer_timeout = n,
+            "request_timeout" => s.request_timeout = n,
             "inactivity_timeout" => s.inactivity_timeout = n,
             "connections_limit" => crowded = true,
+            "support_share_mode" => s.support_share_mode = n != 0,
+            "anonymous_mode" => s.anonymous_mode = n != 0,
+            "send_redundant_have" => s.send_redundant_have = n != 0,
+            "max_allowed_in_request_queue" => s.max_allowed_in_request_queue = n,
+            "handshake_client_version" => s.handshake_client_version = "other",
             _ => {},
         }
     }
@@ -87,9 +94,9 @@ priv fn Replay.new(head: str, ours: btorrent.PeerId, info: [u8]) -> Replay fails
         btorrent.InfoHash.Hybrid { v1: btorrent.Sha1Hash { bytes: std.crypto.sha1(info) }, v2: btorrent.Sha256Hash { bytes: std.crypto.sha256(info) } }
     }
     let seeds = mode == "seed" || mode == "super"
-    let hello = Hello {
-        client: "recorder", metadata_size: if mode == "magnet" { 0 } else { info.len().to_u32() }, upload_only: mode == "seed"
-    }
+    let hello = Hello.from(s)
+    hello.metadata_size = if mode == "magnet" { 0 } else { info.len().to_u32() }
+    hello.upload_only = mode == "seed"
     let t = Swarm.new(hash, ours, PeerSettings.from(s), hello)
     if mode != "magnet" {
         let m = btorrent.Metainfo.from_info(info, hash, btorrent.TorrentLimits {})?
@@ -200,7 +207,14 @@ priv fn Replay.decide(mut r: Replay, message: [u8]) -> bool fails { btorrent.Fau
             r.p.sent(q.length.to_u64(), r.now)
         },
         2 => r.p.interest(r.t, true, r.now, mut r.out, mut r.desk)?,
-        3 => r.p.interest(r.t, false, r.now, mut r.out, mut r.desk)?,
+        3 => {
+            // The piece has just passed, and the setting keeps the news of it from this peer.
+            if r.name == "keeps-quiet-of-pieces-the-peer-has" {
+                r.t.got(3)
+                r.p.have(r.t, 3, r.now, mut r.out, mut r.desk)
+            }
+            r.p.interest(r.t, false, r.now, mut r.out, mut r.desk)?
+        },
         4 => {
             let piece = std.bytes.load_u32_be(message, 5)
             r.t.got(piece)
@@ -272,6 +286,8 @@ priv fn Replay.miscounts(r: Replay, line: str) -> str {
         let peers = n.starts_with("peer.")
         if !peers && !n.starts_with("ses.num_incoming_") && !n.starts_with("ses.num_outgoing_") { continue }
         if peers && !counted(n) { continue }
+        // These two count another connection as well, but only ours got a pex message.
+        if (r.name == "introduces" || r.name == "pex") && n != "ses.num_outgoing_pex" { continue }
         // The gauges fall when a connection ends.
         if r.ended.is_some() && all[i].gauge { continue }
         let off = if ours[i] > theirs[i] { ours[i] - theirs[i] } else { theirs[i] - ours[i] }
@@ -283,6 +299,29 @@ priv fn Replay.miscounts(r: Replay, line: str) -> str {
     }
     out
 }
+
+/// Where our account of the peer differs from libtorrent's.
+priv fn Replay.misinforms(r: Replay, line: str) -> str {
+    let v = r.p.vitals(r.t, r.now)
+    let ours: Vec<(str, str)> = [
+        ("interesting", flag(v.interesting)), ("choked", flag(v.choked)), ("remote_interested", flag(v.remote_interested))
+        ("remote_choked", flag(v.remote_choked)), ("supports_extensions", flag(v.supports_extensions)), ("outgoing_connection", flag(r.p.outgoing))
+        ("seed", flag(v.seed)), ("snubbed", flag(v.snubbed)), ("upload_only", flag(v.upload_only)), ("num_pieces", "${v.pieces}")
+        ("progress_ppm", "${v.progress_ppm}"), ("total_download", "${v.total_download}"), ("total_upload", "${v.total_upload}")
+        ("download_queue_length", "${v.download_queue}"), ("upload_queue_length", "${v.upload_queue}"), ("queue_bytes", "${v.queue_bytes}")
+        ("timed_out_requests", "${v.timed_out}"), ("downloading_piece_index", if v.arriving is .Some((q, _)) { "${q.piece}" } else { "-1" })
+    ]
+    let out = ""
+    let fields = line.split(" ")[1..]
+    assert fields.len() == ours.len()
+    for i in 0..ours.len() {
+        let want = "${ours[i].0}=${ours[i].1}"
+        if fields[i] != want { out.push(" $want not ${fields[i]}") }
+    }
+    out
+}
+
+priv fn flag(b: bool) -> str { if b { "1" } else { "0" } }
 
 /// The `peer` metrics that a connection moves itself.
 priv const COUNTED: [str; 12] = [
@@ -327,9 +366,18 @@ priv fn play(scenario: str, infos: [Vec<u8>]) -> str fails { std.Malformed, btor
             if !same { return "line ${i - 1}: ${std.enc.hex_str(r.out)}" }
             let ends = i < lines.len() && lines[i].starts_with("x")
             if r.ended.is_some() != ends && !(ends && lines[i].starts_with("x libtorrent 98")) { return "line ${i}: ended ${r.ended}" }
+        } else if words[0] == "s" {
+            let from = r.now
+            while !r.p.snubbed && r.now < from + 20 * SECOND {
+                r.now += TENTH
+                r.p.tick(r.t, Load {}, r.now, mut r.out, mut r.desk)?
+            }
+            let took = (r.now - from) / TENTH + 4
+            if took < 28 || took > 45 || words[1] != "3.0" { return "snubbed after $took tenths" }
+        } else if words[0] == "i" {
+            let wrong = r.misinforms(l)
+            if wrong != "" { return "info$wrong" }
         } else if words[0] == "c" {
-            // These two count another connection as well.
-            if r.name == "introduces" || r.name == "pex" { continue }
             let wrong = r.miscounts(l)
             if wrong != "" { return "counts$wrong" }
         } else if words[0] == "x" {
@@ -376,7 +424,7 @@ test "a connection answers byte for byte as libtorrent does" {
             let where = play(p, infos)?
             if where != "" { differ.push("${p.split(" ")[1]} $where") }
         }
-        assert n == 97
+        assert n == 104
         assert differ == [
             // libtorrent unchokes a peer for asking and serves it. The session unchokes later here.
             "request-before-interest line 4: 0000000d10000000020000000500000010"
@@ -389,10 +437,17 @@ test "a connection answers byte for byte as libtorrent does" {
 test "errors and close reasons are libtorrent's" {
     provide { std.sys.SystemFs } {
         let n: u64 = 0
+        let reasons: u64 = 0
         for line in recording("errors.txt")?.split("\n") {
             let words = line.split("\t")
             if words.len() == 2 {
                 let who = words[0].split(" ")
+                if who[0] == "reason" {
+                    let r = CloseReason.of(words[1].parse_i64()?.to_u16())
+                    assert r.name() == who[1] && "${r.number()}" == words[1]
+                    reasons += 1
+                    continue
+                }
                 // Nothing here gives errors in the `generic` category.
                 if who[0] == "generic" { continue }
                 assert "${close_reason(btorrent.Fault { category: who[0].clone(), code: who[1].parse_i64()?.to_i32(), message: "" })}" == words[1]
@@ -408,6 +463,6 @@ test "errors and close reasons are libtorrent's" {
             assert "${close_reason(btorrent.Fault.of(c))}" == words[1]
             assert CloseReason.of(CloseReason.for_code(c).number()) == CloseReason.for_code(c)
         }
-        assert n == 169
+        assert n == 169 && reasons == 50
     }
 }
