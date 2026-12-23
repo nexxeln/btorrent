@@ -352,3 +352,127 @@ test "a torrent needs a save path and the hash of its own metadata" {
         }
     }
 }
+
+priv fn all_but_first() -> Bitfield {
+    let b = Bitfield.new(10)
+    for i in 1u64..10 { b.insert(i) }
+    b
+}
+
+/// What a seed mode case starts with. `lost` says how many files are gone: none, the second, or all.
+@derive(Copy)
+priv struct SeedCase { skip: bool = false, have: u64 = 0, first: bool = true, low: bool = false, lost: u32 = 0, longer: bool = false, blind: bool = false, stays: bool = true }
+
+test "seed mode is kept only when nothing speaks against it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let cases: Vec<(str, SeedCase)> = [
+            ("nothing else", SeedCase {}),
+            ("a longer file", SeedCase { longer: true }),
+            ("no look at the files", SeedCase { lost: 3, blind: true }),
+            ("a skipped file", SeedCase { skip: true, stays: false }),
+            ("one piece missing", SeedCase { have: 10, first: false, stays: false }),
+            ("a skipped piece", SeedCase { low: true, stays: false }),
+            ("a file missing", SeedCase { lost: 1, stays: false }),
+            ("all files missing", SeedCase { lost: 3, stays: false }),
+            ("a file and a piece missing", SeedCase { lost: 1, have: 10, first: false, stays: false }),
+            ("a file missing with all pieces", SeedCase { lost: 1, have: 10, stays: false }),
+        ]
+        for (name, c) in cases {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-seed")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            lay_files(dir.path())?
+            if c.lost == 1 { std.sys.Fs.remove(dir.join("test_resume/tmp2"))? }
+            if c.lost == 3 { for f in ["tmp1", "tmp2", "tmp3"] { std.sys.Fs.remove(dir.join("test_resume/$f"))? } }
+            if c.longer { std.sys.Fs.write(dir.join("test_resume/tmp2"), Vec.filled(131082, 0u8))? }
+            let (s, lanes) = start(local())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let p = AddTorrent { metainfo: .Some(three_files()?), save_path: dir.path(), flags: TorrentFlags { seed_mode: true, ..no_flags() } }
+                p.flags.no_verify_files = c.blind
+                if c.skip { p.file_priorities = [Priority.SKIP] }
+                if c.have > 0 { p.have_pieces = .Some(if c.first { Bitfield.full(10) } else { all_but_first() }) }
+                if c.low {
+                    p.piece_priorities = Vec.filled(10, Priority.LOW)
+                    p.piece_priorities[0] = Priority.SKIP
+                }
+                let id = s.add(p)?.torrent
+                let seeded = false
+                let finished = false
+                let checked = false
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while !checked && std.sys.Clock.now() < end {
+                    for a in s.wait_alerts(100_000_000)? {
+                        match a.alert {
+                            .StateChanged { to, .. } => { if to == .Seeding { seeded = true } },
+                            .TorrentFinished { .. } => { finished = true },
+                            .TorrentChecked { .. } => { checked = true },
+                            _ => {},
+                        }
+                    }
+                }
+                let got = s.status(id)?
+                let want = if c.stays { "true true true true State.Seeding" } else { "true false false false State.Downloading" }
+                assert "$name: $checked $seeded $finished ${got.flags.seed_mode} ${got.state}" == "$name: $want"
+            }
+        }
+    }
+}
+
+test "a seed that skips a file keeps all its pieces but leaves seed mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-skip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        lay_files(dir.path())?
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = AddTorrent { metainfo: .Some(three_files()?), save_path: dir.path(), flags: TorrentFlags { seed_mode: true, ..no_flags() }, file_priorities: [Priority.SKIP], have_pieces: .Some(Bitfield.full(10)) }
+            let id = s.add(p)?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            let got = s.status(id)?
+            assert got.state == .Seeding && !got.flags.seed_mode
+        }
+    }
+}
+
+test "pieces with all their blocks are checked and become whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-blocks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        lay_files(dir.path())?
+        for case in 0..4 {
+            let (s, lanes) = start(local())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let p = true_files(.Hybrid)?
+                p.save_path = dir.path()
+                p.flags = no_flags()
+                match case {
+                    0 => { p.have_pieces = .Some(Bitfield.full(10)) },
+                    1 => {},
+                    2 => {
+                        p.have_pieces = .Some(all_but_first())
+                        p.partial_pieces = [PartialPiece { piece: 0, blocks: Bitfield.full(8) }]
+                    },
+                    _ => {
+                        p.have_pieces = .Some(Bitfield.new(10))
+                        for i in 0u32..10 { p.partial_pieces.push(PartialPiece { piece: i, blocks: Bitfield.full(8) }) }
+                    },
+                }
+                let id = s.add(p)?.torrent
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while s.status(id)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(100_000_000)? }
+                assert "$case ${s.status(id)?.state} ${s.status(id)?.num_pieces}" == "$case State.Seeding 10"
+            }
+        }
+    }
+}

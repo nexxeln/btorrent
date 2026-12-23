@@ -19,7 +19,7 @@ fn Session.open_files(mut s: Session, i: u64) -> bool needs { std.sys.Fs } {
         }
         let opened = try { btorrent.disk.Store.open(s.disk, m.layout.clone(), s.torrents[i].save_path, options)? }
         match move opened {
-            .Ok(store) => content.push_linear(btorrent.lane.Content.of(m, move store, s.torrents[i].done)),
+            .Ok(store) => content.push_linear(btorrent.lane.Content.of(m, move store, s.torrents[i].done, s.torrents[i].flags.disable_v1_hashes)),
             .Err(e) => { failure = .Some(e) },
         }
     }
@@ -49,19 +49,58 @@ fn Session.send_job(mut s: Session, torrent: TorrentId, move job: btorrent.disk.
 }
 
 /// Has the disk look at the files before the lanes get the torrent. `all` checks every piece again.
-fn Session.load(mut s: Session, i: u64, all: bool) {
+fn Session.load(mut s: Session, i: u64, all: bool) needs { std.sys.Fs } {
     let .Some(m) = s.torrents[i].metainfo else { return }
     let metainfo = m.clone()
+    if s.torrents[i].flags.disable_v1_hashes && m.info_hash.v2() is .Some(_) { metainfo.pieces_at = .None }
     let t = s.torrents[i]
+    let seed = !all && t.seeds_unproven()
+    let blind = !all && t.flags.no_verify_files
     let known = t.origin.have_pieces is .Some(_) || t.done.count() > 0
+    let whole: Vec<u32> = []
+    for p in t.origin.partial_pieces {
+        let i = p.piece.to_u64()
+        if p.piece >= m.layout.pieces() || t.done.has(i) { continue }
+        let blocks = (m.layout.piece_size(p.piece).to_u64() + BLOCK.to_u64() - 1) / BLOCK.to_u64()
+        if p.blocks.len() >= blocks && p.blocks.count() >= blocks { whole.push(p.piece) }
+    }
     let resume = btorrent.disk.Resume {
-        have: if known { .Some(t.done.clone()) } else { .None }, seed: t.flags.seed_mode, trust: s.config.settings.no_recheck_incomplete_resume
+        have: if known && !seed { .Some(t.done.clone()) } else { .None }, seed, whole, trust: s.config.settings.no_recheck_incomplete_resume
     }
     let tasks = std.num.max(s.config.settings.hashing_threads, 1).to_u64()
     let torrent = t.id
+    s.torrents[i].flags.seed_mode = seed
+    if blind {
+        if !seed { s.fabric.with({ f => f.vouch(torrent, s.torrents[i].done) }) }
+        s.ready(i, s.torrents[i].done.clone(), seed)
+        return
+    }
     s.torrents[i].loading = true
     s.enter(i, if all { .CheckingFiles } else { .CheckingResumeData })
     s.send_job(torrent, if all { .Check { metainfo: move metainfo, tasks } } else { .Load { resume, metainfo: move metainfo, tasks } })
+}
+
+/// Gives the torrent to the lanes with these pieces, or with all of them for an `unproven` seed.
+priv fn Session.ready(mut s: Session, i: u64, pieces: Bitfield, unproven: bool) needs { std.sys.Fs } {
+    let torrent = s.torrents[i].id
+    s.torrents[i].flags.seed_mode = unproven
+    s.torrents[i].done = if unproven { Bitfield.full(pieces.len()) } else { pieces.clone() }
+    s.torrents[i].proven = Bitfield.new(0)
+    if unproven {
+        s.torrents[i].proven = Bitfield.new(pieces.len())
+        if s.torrents[i].origin.verified_pieces is .Some(v) { for p in 0..std.num.min(v.len(), pieces.len()) { if v.has(p) { s.torrents[i].proven.insert(p) } } }
+        s.fabric.with({ f => f.vouch(torrent, s.torrents[i].proven) })
+    }
+    s.torrents[i].home = true
+    s.begin(i)
+}
+
+/// Notes a piece of an unproven seed that matched its hash.
+fn Session.proven(mut s: Session, i: u64, piece: u32) {
+    if !s.torrents[i].flags.seed_mode { return }
+    s.torrents[i].proven.insert(piece.to_u64())
+    s.torrents[i].unsaved.progress = true
+    if s.torrents[i].proven.is_full() { s.torrents[i].flags.seed_mode = false }
 }
 
 /// Moves a torrent to a state and says so.
@@ -85,11 +124,9 @@ fn Session.heed_disk(mut s: Session, r: btorrent.disk.Report, now: u64) needs { 
             let .Some(i) = s.spot(torrent) else { return }
             s.torrents[i].loading = false
             match r.done {
-                .Loaded { pieces, oversized, .. } => {
-                    s.torrents[i].done = pieces.clone()
-                    s.torrents[i].home = true
+                .Loaded { pieces, oversized, unproven, .. } => {
                     if !oversized.is_empty() { s.alerts.post(.OversizedFile { torrent }) }
-                    s.begin(i)
+                    s.ready(i, pieces, unproven)
                 },
                 .Failed { failure } => s.disk_failed(i, failure),
                 _ => {},
@@ -195,6 +232,7 @@ pub fn Session.recheck(mut s: Session, id: TorrentId) needs { std.sys.Fs } fails
     s.torrents[i].fault = .None
     s.torrents[i].fault_file = .None
     s.torrents[i].recheck = true
+    s.torrents[i].flags.seed_mode = false
     s.torrents[i].unsaved.config = true
     let _ = s.withdraw(i, Leaving { torrent: id, name: s.torrents[i].name.clone(), hash: s.torrents[i].hash, lanes: 0, removed: false, delete: false, quiet: true })
 }
