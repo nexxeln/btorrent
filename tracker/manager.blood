@@ -6,8 +6,8 @@ priv const MAX_ADDRESSES: u64 = 16
 priv const NEXT_ADDRESS: u64 = 250_000_000
 /// A connect older than this is sent again when another request needs it, in case it was lost.
 priv const STALE_CONNECT: u64 = SECOND
-/// When a packet without an answer is sent again, counted from the first time.
-priv const AGAIN: [u64; 2] = [SECOND, 3 * SECOND]
+/// When a packet without an answer is sent again, in delays from the first time.
+priv const AGAIN: [u64; 2] = [1, 3]
 /// UDP trackers that are remembered for not answering.
 priv const MOST_SILENT: u64 = 4096
 /// Seconds a UDP tracker is left alone after a failure, at least.
@@ -59,6 +59,7 @@ pub struct Totals { pub sent: u64 = 0, pub received: u64 = 0, pub queued: u64 = 
 priv struct Limits {
     completion: u64
     receive: u64
+    resend: u64
     stop: u64
     token_expiry: u64
     least_interval: u32
@@ -81,6 +82,7 @@ priv fn Limits.of(s: btorrent.Settings) -> Limits {
     Limits {
         completion: seconds_of(s.tracker_completion_timeout),
         receive: seconds_of(s.tracker_receive_timeout),
+        resend: at_most(at_least_0(s.udp_tracker_resend_delay), 3_600_000) * 1_000_000,
         stop: seconds_of(s.stop_tracker_timeout),
         token_expiry: seconds_of(s.udp_tracker_token_expiry),
         least_interval: at_most(at_least_0(s.min_announce_interval), 2147483647).to_u32(),
@@ -112,14 +114,15 @@ priv struct Sent { target: Target, link: u64, transaction: u32, until: u64, reus
 
 /// When a packet goes out again if no answer comes.
 @derive(Copy)
-priv struct Again { first: u64, times: u64, at: Option<u64> }
+priv struct Again { first: u64, delay: u64, times: u64, at: Option<u64> }
 
-priv fn Again.never() -> Again { Again { first: 0, times: 0, at: .None } }
-priv fn Again.from(now: u64) -> Again { Again { first: now, times: 0, at: .Some(now + AGAIN[0]) } }
+priv fn Again.never() -> Again { Again { first: 0, delay: 0, times: 0, at: .None } }
+/// A delay of 0 means never.
+priv fn Again.from(now: u64, delay: u64) -> Again { if delay == 0 { Again.never() } else { Again { first: now, delay, times: 0, at: .Some(now + AGAIN[0] * delay) } } }
 priv fn Again.is_due(a: Again, now: u64) -> bool { if a.at is .Some(t) { t <= now } else { false } }
 priv fn Again.next(a: Again) -> Again {
     let n = a.times + 1
-    Again { first: a.first, times: n, at: if n < AGAIN.len() { .Some(a.first + AGAIN[n]) } else { .None } }
+    Again { times: n, at: if n < AGAIN.len() { .Some(a.first + AGAIN[n] * a.delay) } else { .None }, ..a }
 }
 
 /// A connection one job waits for.
@@ -614,7 +617,7 @@ priv fn Manager.connect(mut m: Manager, s: u64, target: Target, now: u64, mut ou
     m.jobs[s].waits.push(Wait { link: link_id, until: now + receive })
     if fresh || now - m.links[l].sent_at >= STALE_CONNECT {
         m.links[l].sent_at = now
-        if fresh && !m.silent.contains(m.links[l].key) { m.links[l].again = Again.from(now) }
+        if fresh && !m.silent.contains(m.links[l].key) { m.links[l].again = Again.from(now, m.limits.resend) }
         let b = std.bytes.Bytes.with_capacity(16)
         btorrent.tracker.udp.write_connect(mut b, m.links[l].transaction)
         m.send(socket.id, target, move b, mut out)
@@ -658,14 +661,18 @@ priv fn Manager.send_packet(mut m: Manager, socket: u32, target: Target, move pa
     else { out.push(.SendNamed { socket, host: target.host.clone(), port: target.port, packet: move packet }) }
 }
 
-/// Whether the job's packets go out again when no answer comes. Scrapes and goodbyes can do without.
+/// Whether a connect for the job goes out again when no answer comes. Scrapes and goodbyes can do without.
 priv fn Manager.insists(m: Manager, s: u64) -> bool { !m.jobs[s].request.scrape && !is_stop(m.jobs[s].request) }
+
+/// Whether the job's announce does. `completed` does not: when only the answer got lost, a tracker that
+/// does not compare the two could count two downloads.
+priv fn Manager.repeats(m: Manager, s: u64) -> bool { m.insists(s) && !(m.jobs[s].request.event is .Completed) }
 
 /// Sends what may have been lost once more: the same packet, so that the tracker can tell.
 priv fn Manager.send_again(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) {
     if !m.insists(s) { return }
     let sent = m.jobs[s].sent.clone()
-    if sent is .Some(x) && m.jobs[s].again.is_due(now) && m.jobs[s].request.socket is .Some(socket) {
+    if sent is .Some(x) && m.repeats(s) && m.jobs[s].again.is_due(now) && m.jobs[s].request.socket is .Some(socket) {
         m.jobs[s].again = m.jobs[s].again.next()
         let packet = m.jobs[s].packet.clone()
         m.send_packet(socket.id, x.target, move packet, mut out)
@@ -716,7 +723,7 @@ priv fn Manager.send_request(mut m: Manager, s: u64, l: u64, reused: bool, now: 
     let packet = std.bytes.Bytes.into_vec(move b)
     m.send_packet(m.links[l].socket, target, packet.clone(), mut out)
     m.jobs[s].packet = move packet
-    m.jobs[s].again = if m.silent.contains(m.links[l].key) { Again.never() } else { Again.from(now) }
+    m.jobs[s].again = if m.silent.contains(m.links[l].key) { Again.never() } else { Again.from(now, m.limits.resend) }
     let link = m.links[l].id
     m.jobs[s].sent = .Some(Sent { target: move target, link, transaction, until: now + limit(m.limits.receive), reused })
     m.schedule(s)
@@ -813,7 +820,7 @@ priv fn Manager.schedule(mut m: Manager, s: u64) {
     let insists = m.insists(s)
     if m.jobs[s].sent is .Some(x) {
         at = std.num.min(at, x.until)
-        if insists && m.jobs[s].again.at is .Some(t) { at = std.num.min(at, t) }
+        if m.repeats(s) && m.jobs[s].again.at is .Some(t) { at = std.num.min(at, t) }
     }
     for w in m.jobs[s].waits {
         at = std.num.min(at, w.until)
