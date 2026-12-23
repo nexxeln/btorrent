@@ -18,40 +18,59 @@ priv struct Files {
     turn: Atomic<u64>
     now: Atomic<u64>
     stores: Atomic<u64>
+    tallies: Vec<Tally>
 }
 
-priv struct Stripe { open: Vec<Open>, stats: Stats }
+priv struct Stripe { open: Vec<Open>, hits: u64, misses: u64 }
 
 priv struct Open { store: u64, file: u32, write: bool, turn: u64, used: u64, handle: Shared<Handle> }
 
 /// An open descriptor. The last one to let go of it closes it.
 priv struct Handle { raw: i32 }
 
-/// What the disk did so far.
+/// What the disk did so far. Times are in nanoseconds, summed over all lanes.
 @derive(Copy, Eq, Show, Default)
 pub struct Stats {
     /// Calls that found their file open, and calls that opened it.
     pub hits: u64 = 0
     pub misses: u64 = 0
-    pub read_ops: u64 = 0
-    pub write_ops: u64 = 0
+    /// Calls to the system that read for a peer or the user.
+    pub reads: u64 = 0
     pub bytes_read: u64 = 0
+    pub read_time: u64 = 0
+    pub writes: u64 = 0
     pub bytes_written: u64 = 0
+    pub write_time: u64 = 0
+    /// Reads of pieces to hash them.
+    pub read_backs: u64 = 0
+    pub bytes_read_back: u64 = 0
+    pub read_back_time: u64 = 0
 }
 
-priv fn Stats.add(mut a: Stats, b: Stats) {
-    a.hits += b.hits
-    a.misses += b.misses
-    a.read_ops += b.read_ops
-    a.write_ops += b.write_ops
-    a.bytes_read += b.bytes_read
-    a.bytes_written += b.bytes_written
+/// Why bytes are read or written.
+@derive(Copy, Eq)
+priv enum Work { Read, Write, Hash }
+
+/// Calls, bytes and time of each kind of work, kept apart by stripe so that lanes don't share them.
+priv struct Tally { calls: Atomic<u64>, bytes: Atomic<u64>, time: Atomic<u64> }
+
+priv fn Tally.new() -> Tally { Tally { calls: Atomic.new(0), bytes: Atomic.new(0), time: Atomic.new(0) } }
+
+/// Notes a call that began at `from`, a time of `std.perf.now_ns`.
+priv fn files_note(f: Files, store: u64, file: u32, work: Work, bytes: u64, from: u64) {
+    let all: [Tally] = f.tallies
+    let i = stripe_of(store, file) * 3 + (match work { .Read => 0u64, .Write => 1, .Hash => 2 })
+    count(all[i].calls, 1)
+    count(all[i].bytes, bytes)
+    count(all[i].time, std.perf.now_ns().saturating_sub(from))
 }
 
 pub fn Disk.new(settings: btorrent.Settings) -> Disk {
     let stripes: Vec<Mutex<Stripe>> = []
-    for _ in 0..STRIPES { stripes.push(Mutex.new(Stripe { open: [], stats: Stats {} })) }
-    Disk { files: Shared.new(Files { stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0) }) }
+    for _ in 0..STRIPES { stripes.push(Mutex.new(Stripe { open: [], hits: 0, misses: 0 })) }
+    let tallies: Vec<Tally> = []
+    for _ in 0..STRIPES * 3 { tallies.push(Tally.new()) }
+    Disk { files: Shared.new(Files { stripes: move stripes, limit: Atomic.new(pool_size(settings)), open: Atomic.new(0), turn: Atomic.new(0), now: Atomic.new(0), stores: Atomic.new(0), tallies: move tallies }) }
 }
 
 priv fn pool_size(s: btorrent.Settings) -> u64 { if s.file_pool_size < 1 { 1 } else { s.file_pool_size.to_u64() } }
@@ -79,9 +98,23 @@ pub fn Disk.open_files(d: Disk) -> u64 { d.files.with { f => f.open.load(.Relaxe
 pub fn Disk.stats(d: Disk) -> Stats { d.files.with { f => files_sum(f) } }
 
 priv fn files_sum(f: Files) -> Stats {
-    let all = Stats {}
-    for i in 0..STRIPES { all.add(f.stripes[i].with { mut s => s.stats }) }
-    all
+    let s = Stats {}
+    let all: [Tally] = f.tallies
+    for i in 0..STRIPES {
+        let (hits, misses) = f.stripes[i].with { mut x => (x.hits, x.misses) }
+        s.hits += hits
+        s.misses += misses
+        s.reads += all[i * 3].calls.load(.Relaxed)
+        s.bytes_read += all[i * 3].bytes.load(.Relaxed)
+        s.read_time += all[i * 3].time.load(.Relaxed)
+        s.writes += all[i * 3 + 1].calls.load(.Relaxed)
+        s.bytes_written += all[i * 3 + 1].bytes.load(.Relaxed)
+        s.write_time += all[i * 3 + 1].time.load(.Relaxed)
+        s.read_backs += all[i * 3 + 2].calls.load(.Relaxed)
+        s.bytes_read_back += all[i * 3 + 2].bytes.load(.Relaxed)
+        s.read_back_time += all[i * 3 + 2].time.load(.Relaxed)
+    }
+    s
 }
 
 /// Closes every file still open. Call it after the last [[Store.finish]].
@@ -94,9 +127,9 @@ pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
 /// Lets go of the table. The last one to do so finds it empty: a store closes its files first.
 priv fn files_release(move files: Shared<Files>) needs { std.sys.Fs } {
     files.release_with { move f => {
-        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _ } = move f
+        let Files { stripes, limit: _, open: _, turn: _, now: _, stores: _, tallies: _ } = move f
         Vec.drain_with(move stripes) { move m => {
-            let Stripe { open, stats: _ } = Mutex.into_inner(move m)
+            let Stripe { open, hits: _, misses: _ } = Mutex.into_inner(move m)
             Vec.drain_with(move open) { move o => Open.release(move o) }
         } }
     } }
@@ -131,13 +164,13 @@ priv fn files_take(f: Files, of: Store, file: u32, write: bool) -> Shared<Handle
         let at = s.find(store, file)
         let known = at < s.open.len()
         if known && (s.open[at].write || !write) {
-            s.stats.hits += 1
+            s.hits += 1
             s.open[at].turn = turn
             s.open[at].used = now
             (s.open[at].handle.share(), false)
         } else {
             let fd = open_file(of, file, write)?
-            s.stats.misses += 1
+            s.misses += 1
             let handle = Shared.new(Handle { raw: std.os.into_raw(move fd) })
             let mine = handle.share()
             let fresh = Open { store, file, write, turn: turn + 1, used: now, handle: move handle }
