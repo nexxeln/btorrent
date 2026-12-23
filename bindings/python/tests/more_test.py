@@ -1,11 +1,13 @@
 """Tests of our own, for alerts that libtorrent's tests leave out, and for its bugs that we fix.
 
-Those in `AlertsTest`, `RouterTest` and `DhtTest` pass on libtorrent's module too. `FixedTest` has what
-fails there. `docs/better.md` lists the bugs. `PathTest` has what btorrent cannot do.
+Those in `AlertsTest`, `RouterTest` and `DhtTest` pass on libtorrent's module too. `FixedTest` and `PathTest`
+have what fails there. `docs/better.md` lists the bugs.
 """
 
 import ctypes
 import datetime
+import errno
+import http.server
 import os
 import re
 import socket
@@ -15,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import warnings
 
 import libtorrent as lt
@@ -35,6 +38,29 @@ class MoreTest(unittest.TestCase):
                 if isinstance(a, kind) and wanted(a):
                     return a
 
+    def made(self, *files, flags=0):
+        """A torrent with these files, whose bytes are all the same, and the folder they are in."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, size in files:
+            path = os.path.join(folder.name, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(b"x" * size)
+        maker = lt.create_torrent([lt.create_file_entry(name, size) for name, size in files], 16384, flags)
+        lt.set_piece_hashes(maker, folder.name)
+        return maker, folder.name
+
+    def params(self, maker, folder):
+        p = lt.load_torrent_buffer(lt.bencode(maker.generate()))
+        p.save_path = folder
+        return p
+
+    def seeding(self, session, maker, folder):
+        h = session.add_torrent(self.params(maker, folder))
+        for _ in lib.loop_until_timeout(10, msg="the torrent seeds"):
+            if h.status().is_seeding:
+                return h
 
     def add(self, session, name=b"a"):
         """A magnet link with nobody to load it from."""
@@ -48,6 +74,21 @@ class MoreTest(unittest.TestCase):
 
 
 class AlertsTest(MoreTest):
+    def test_nameless(self):
+        """Alerts call a torrent without a name by its hash, the v2 one if it has one."""
+        for link, name in (("btih:" + "ab" * 20, "ab" * 20), ("btih:%s&xt=urn:btmh:1220%s" % ("ab" * 20, "cd" * 32), "cd" * 32)):
+            s = self.start()
+            h = s.add_torrent(self.magnet(link))
+            h.pause()
+            self.assertEqual(self.wait_for(s, lt.torrent_paused_alert).torrent_name, name)
+            self.assertEqual(h.status().name, "")
+
+    def magnet(self, link):
+        p = lt.parse_magnet_uri("magnet:?xt=urn:" + link)
+        p.save_path = "/tmp"
+        p.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
+        return p
+
     def test_udp_error(self):
         s = self.start()
         port = s.listen_port()
@@ -55,7 +96,7 @@ class AlertsTest(MoreTest):
             closed.bind(("127.0.0.1", 0))
             nobody = closed.getsockname()
         # An error waits on the session's socket once it sent something to a port where nobody listens.
-        for name in os.listdir("/proc/self/fd"):
+        for name in os.listdir("/dev/fd"):
             try:
                 x = socket.socket(fileno=os.dup(int(name)))
             except OSError:
@@ -66,7 +107,7 @@ class AlertsTest(MoreTest):
                     x.send(b"x")
         a = self.wait_for(s, lt.udp_error_alert)
         self.assertEqual(a.endpoint, ("127.0.0.1", port))
-        self.assertEqual(a.error.value(), 111)
+        self.assertEqual(a.error.value(), errno.ECONNREFUSED)
         self.assertEqual(a.error.category(), lt.system_category())
 
     def test_torrent_log(self):
@@ -201,32 +242,55 @@ class DhtTest(MoreTest):
 
 
 class FixedTest(MoreTest):
-    def made(self, *files, flags=0):
-        """A torrent with these files, whose bytes are all the same, and the folder they are in."""
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        for name, size in files:
-            path = os.path.join(folder.name, name)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(b"x" * size)
-        maker = lt.create_torrent([lt.create_file_entry(name, size) for name, size in files], 16384, flags)
-        lt.set_piece_hashes(maker, folder.name)
-        return maker, folder.name
-
-    def params(self, maker, folder):
-        p = lt.load_torrent_buffer(lt.bencode(maker.generate()))
-        p.save_path = folder
-        return p
-
-    def seeding(self, session, maker, folder):
-        h = session.add_torrent(self.params(maker, folder))
-        for _ in lib.loop_until_timeout(10, msg="the torrent seeds"):
-            if h.status().is_seeding:
-                return h
-
     def test_file_entry_flags(self):
         self.assertEqual(lt.create_file_entry("a", 1, lt.file_flags_t.flag_hidden).flags, lt.file_flags_t.flag_hidden)
+
+    def test_scripts(self):
+        """Web servers with a script that hands out pieces (BEP 17), which libtorrent's calls ignore."""
+        asked = []
+
+        class Script(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                body = b"x" * min(16384, 40000 - 16384 * int(q["piece"][0]))
+                if "ranges" in q:
+                    body = b"".join(body[int(a) : int(b) + 1] for a, b in (r.split("-") for r in q["ranges"][0].split(",")))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Script)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/seed" % server.server_port
+        maker, _ = self.made(("a", 40000))
+        warnings.simplefilter("ignore", DeprecationWarning)
+        maker.add_http_seed(url)
+        d = maker.generate()
+        self.assertEqual(d[b"httpseeds"], [url.encode()])
+        plain = lt.torrent_info({b"info": d[b"info"]})
+        plain.add_http_seed(url)
+        for how in ("file", "info", "call"):
+            asked.clear()
+            with tempfile.TemporaryDirectory() as folder:
+                ti = plain if how == "info" else lt.torrent_info(d if how == "file" else {b"info": d[b"info"]})
+                h = self.start().add_torrent({"ti": ti, "save_path": folder})
+                if how == "call":
+                    self.assertEqual(h.http_seeds(), [])
+                    h.add_http_seed(url)
+                self.assertEqual(h.http_seeds(), [url])
+                for _ in lib.loop_until_timeout(15, msg="downloading"):
+                    if h.status().is_seeding:
+                        break
+                self.assertTrue(asked)
+                h.remove_http_seed(url)
+                self.assertEqual(h.http_seeds(), [])
 
     def test_buffers(self):
         """The bytes of a torrent file are those that the dictionaries give."""
@@ -323,18 +387,62 @@ class FixedTest(MoreTest):
 
 
 class PathTest(MoreTest):
-    """libtorrent uses a path that is not UTF-8, and only its Python module cannot read it back. btorrent
-    cannot use one, because Blood's text is UTF-8. It says so, and never uses another path instead."""
+    """Names whose bytes are not UTF-8. libtorrent uses them, but its Python module cannot read them back."""
 
-    def test_path_not_text(self):
+    def test_torrent(self):
+        """Files with such names are found, hashed and written into the torrent with every byte."""
+        with tempfile.TemporaryDirectory() as folder:
+            top = os.fsencode(folder) + b"/t"
+            os.makedirs(top + b"/\xfed")
+            for name in (b"/\xff.txt", b"/\xfed/b", b"/c\xc3\xa9"):
+                with open(top + name, "wb") as f:
+                    f.write(b"x" * 20000)
+            os.symlink(b"\xff.txt", top + b"/\xfal")
+            files = lt.list_files(os.fsdecode(top), flags=lt.create_torrent.symlinks)
+            self.assertEqual({os.fsencode(f.filename) for f in files}, {b"t/\xff.txt", b"t/\xfed/b", b"t/c\xc3\xa9", b"t/\xfal"})
+            for kind in (lt.create_torrent.v1_only, 0, lt.create_torrent.v2_only):
+                maker = lt.create_torrent(files, 16384, kind | lt.create_torrent.symlinks)
+                lt.set_piece_hashes(maker, folder)
+                info = maker.generate()[b"info"]
+                if kind != lt.create_torrent.v2_only:
+                    paths = [b"/".join(f[b"path"]) for f in info[b"files"] if b"p" not in f.get(b"attr", b"")]
+                    self.assertEqual(set(paths), {b"\xff.txt", b"\xfed/b", b"c\xc3\xa9", b"\xfal"})
+                    self.assertEqual([f[b"symlink path"] for f in info[b"files"] if b"symlink path" in f], [[b"\xff.txt"]])
+                if kind != lt.create_torrent.v1_only:
+                    self.assertEqual(list(info[b"file tree"]), [b"c\xc3\xa9", b"\xfal", b"\xfed", b"\xff.txt"])
+
+    def test_download(self):
+        """A torrent goes into such a folder, gets such a name, moves, and is found again from its resume data."""
+        maker, source = self.made(("t/a", 40000))
+        seed = self.start()
+        self.seeding(seed, maker, source)
         s = self.start()
         with tempfile.TemporaryDirectory() as folder:
-            bad = os.fsencode(folder) + b"/\xff"
-            p = lt.add_torrent_params()
-            p.info_hashes = lt.info_hash_t(lt.sha1_hash(b"b" * 20))
-            p.save_path = bad
-            for refused in (lambda: s.add_torrent(p), lambda: self.add(s).move_storage(bad)):
-                with self.assertRaises(RuntimeError) as e:
-                    refused()
-                self.assertIn("multibyte", str(e.exception))
-            self.assertEqual(os.listdir(folder), [])
+            top = os.fsencode(folder)
+            p = self.params(maker, top + b"/\xfds")
+            h = s.add_torrent(p)
+            self.assertEqual(os.fsencode(h.status().save_path), top + b"/\xfds")
+            h.connect_peer(("127.0.0.1", seed.listen_port()))
+            for _ in lib.loop_until_timeout(15, msg="downloading"):
+                if h.status().is_seeding:
+                    break
+            h.rename_file(0, os.fsdecode(b"t/\xfca"))
+            a = self.wait_for(s, lt.file_renamed_alert)
+            self.assertEqual(os.fsencode(a.new_name()), b"t/\xfca")
+            a.message()
+            h.move_storage(top + b"/m\xfb/n")
+            a = self.wait_for(s, lt.storage_moved_alert)
+            self.assertEqual(os.fsencode(a.storage_path()), top + b"/m\xfb/n")
+            with open(top + b"/m\xfb/n/t/\xfca", "rb") as f:
+                self.assertEqual(f.read(), b"x" * 40000)
+            self.assertFalse(os.path.exists(top + b"/\xfds/t"))
+            h.save_resume_data(lt.save_resume_flags_t.save_info_dict | lt.save_resume_flags_t.flush_disk_cache)
+            kept = lt.write_resume_data_buf(self.wait_for(s, lt.save_resume_data_alert).params)
+            d = lt.bdecode(kept)
+            self.assertEqual((d[b"save_path"], d[b"mapped_files"]), (top + b"/m\xfb/n", [b"t/\xfca"]))
+            s.remove_torrent(h)
+            back = self.start().add_torrent(lt.read_resume_data(kept))
+            for _ in lib.loop_until_timeout(10, msg="the torrent seeds"):
+                if back.status().is_seeding:
+                    break
+            self.assertEqual({0: b"t/\xfca"}, {k: os.fsencode(v) for k, v in lt.read_resume_data(kept).renamed_files.items()})

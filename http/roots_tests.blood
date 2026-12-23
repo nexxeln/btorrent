@@ -1,0 +1,236 @@
+/// The certificates that servers are checked against are read late, once, and beside the session.
+namespace btorrent.http
+
+/// How long the machine of these tests takes to read its list, in nanoseconds.
+priv const SLOW: u64 = 300_000_000
+
+/// A machine that counts how often its list is read.
+priv layer Slowly(reads: std.sync.Shared<std.sync.Atomic<u32>>, list: str): std.sys.TlsRoots needs { std.sys.Clock } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        reads.with({ r => { let _ = r.fetch_add(1, .AcqRel) } })
+        std.sys.Clock.sleep(std.time.nanos(SLOW))
+        if list == "none" { fail std.sys.io_of(std.os.EACCES, "/etc/ssl/certs") }
+        .Der { certs: if list == "empty" { [] } else { [std.text.from_hex(HTTPS_ROOT) ?? []] }, ca_only: false, denied: [] }
+    }
+}
+
+/// Whom a session asks, and who says which servers to trust.
+priv struct LateAsk {
+    tracker: bool = false
+    seed: bool = false
+    /// The machine's list: good, empty or none.
+    list: str = "good"
+    /// Whether the program gives a list of its own, and whether the server's certificate is in it.
+    own: Option<bool> = .None
+    checks: bool = true
+    /// The program gives its list only while the machine's is being read.
+    during: bool = false
+}
+
+/// What came of it.
+priv struct Late {
+    reads: u32 = 0
+    /// How long `start` took, and the longest call of the session after it.
+    start: u64 = 0
+    longest: u64 = 0
+    finished: bool = false
+    /// How long it took to finish.
+    took: u64 = 0
+    /// How many certificates the session shared in the end.
+    shared: u64 = 0
+    /// The errors of the tracker and the web seed.
+    said: Vec<str> = []
+    /// What the server was asked once it was trusted.
+    requests: Vec<str> = []
+}
+
+priv fn trusted_late(a: LateAsk) -> Late needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError } {
+    let count = std.sync.Shared.new_atomic(0u32)
+    defer std.sync.Shared.release_atomic(move count)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let port = std.sys.Net.local_port(door)?
+    let over = std.sync.Atomic.new(false)
+    let told = std.sync.Mutex.new(Told {})
+    let out = Late {}
+    scope {
+        let site = fork { let _: Option<()> = try https_site(door, .None, port, over, told) }
+        defer site.join_ok()
+        defer over.store(true, .Release)
+        provide { Slowly(count, a.list.clone()) } { out = never_fails(a, port) }
+    }
+    out.reads = count.with({ c => c.load(.Acquire) })
+    out.requests = std.sync.Mutex.into_inner(move told).requests
+    out
+}
+
+priv fn give_own(s: btorrent.Session, good: bool) {
+    let list = tls.TrustStore.new()
+    if good { let _: Option<()> = try list.insert_der(std.text.from_hex(HTTPS_ROOT) ?? []) }
+    let mine = std.sync.Shared.new(move list)
+    s.trust_roots(mine)
+    std.sync.Shared.release(move mine)
+}
+
+/// So that the server is always told to stop.
+priv fn never_fails(a: LateAsk, port: u16) -> Late needs { std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } {
+    try { ask_late(a, port)? } catch {
+        std.sys.IoError { path, .. } => Late { said: ["the test failed on $path"] },
+        btorrent.Error { message, .. } => Late { said: ["the test failed: $message"] },
+        btorrent.Fault { message, .. } => Late { said: ["the test failed: $message"] },
+    }
+}
+
+/// Runs a session with one torrent of one file until the server's answer is known.
+priv fn ask_late(a: LateAsk, port: u16) -> Late needs { std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, btorrent.Error, btorrent.Fault } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-roots")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let file = test_file(3216)
+    let made = btorrent.NewTorrent.new([btorrent.FileEntry { path: "test_file", size: file.len(), offset: 0 }], btorrent.CreateOptions { format: .V1, piece_length: 16384 })?
+    made.set_piece(0, made.hash_piece(0, file))?
+    let add = btorrent.AddTorrent.from_torrent(made.write()?, "${dir.path()}")?
+    add.flags = btorrent.TorrentFlags { paused: false, auto_managed: false }
+    if a.tracker { add.trackers = [btorrent.Tracker { url: "https://127.0.0.1:$port/announce" }] }
+    if a.seed { add.web_seeds = ["https://127.0.0.1:$port/test_file"] }
+    let settings = btorrent.Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false, validate_https_trackers: a.checks }
+    let out = Late {}
+    let began = std.sys.Clock.now()
+    let (s, lanes) = btorrent.start(btorrent.Config { settings, lanes: 2 })?
+    out.start = std.sys.Clock.now() - began
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        if a.own is .Some(good) && !a.during { give_own(s, good) }
+        let _ = s.add(move add)?
+        let added = std.sys.Clock.now()
+        let given = !a.during
+        let end = std.sys.Clock.now() + if a.tracker || a.seed { 10 * SECOND_NS } else { 500_000_000 }
+        while std.sys.Clock.now() < end && !out.finished && out.said.is_empty() {
+            let from = std.sys.Clock.now()
+            for x in s.wait_alerts(5_000_000)? {
+                match x.alert {
+                    .TrackerError { error, .. } => out.said.push("tracker: ${error.code} ${error.message}"),
+                    .UrlSeed { error, .. } => out.said.push("seed: ${error.code} ${error.message}"),
+                    .PeerDisconnected { error, .. } => out.said.push("seed: ${error.code} ${error.message}"),
+                    .TorrentFinished { .. } => out.finished = true,
+                    _ => {},
+                }
+            }
+            out.longest = std.num.max(out.longest, std.sys.Clock.now() - from)
+            if !given && from - added > SLOW / 3 {
+                give_own(s, a.own ?? false)
+                given = true
+            }
+        }
+        out.took = std.sys.Clock.now() - added
+        if move s.trusted_roots() is .Some(all) {
+            out.shared = all.with({ x => x.len() })
+            std.sync.Shared.release(move all)
+        }
+    }
+    out
+}
+
+/// Shows everything when it is not `right`.
+priv fn Late.is(l: Late, right: bool) -> bool {
+    if !right { let _ = std.dbg("${l.reads} reads, start ${l.start}, longest ${l.longest}, finished ${l.finished}, ${l.said}, ${l.requests}", 0) }
+    right
+}
+
+test "a session without HTTPS never reads the certificates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let l = trusted_late(LateAsk {})?
+        assert l.is(l.reads == 0 && l.start < SLOW && l.shared == 0)
+    }
+}
+
+test "the first HTTPS tracker and web seed have the certificates read once, while the session goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let tracker = trusted_late(LateAsk { tracker: true })?
+        assert tracker.is(tracker.reads == 1 && tracker.start < SLOW && tracker.longest < SLOW / 2)
+        assert tracker.is(tracker.said.len() == 1 && tracker.said[0].contains("404") && tracker.requests.len() == 1)
+        let seed = trusted_late(LateAsk { seed: true })?
+        assert seed.is(seed.reads == 1 && seed.start < SLOW && seed.longest < SLOW / 2 && seed.finished && seed.shared == 1)
+        let both = trusted_late(LateAsk { tracker: true, seed: true })?
+        assert both.is(both.reads == 1)
+    }
+}
+
+test "without certificates no HTTPS server is trusted, and the error says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (list, own, why) in [("none", Option<bool>.None, "could not be read"), ("empty", .None, "this machine has no trusted certificates"), ("good", .Some(false), "the program trusts no certificates")] {
+            for a in [LateAsk { tracker: true, list: list.clone(), own }, LateAsk { seed: true, list: list.clone(), own }] {
+                let l = trusted_late(a)?
+                assert l.is(l.requests.is_empty() && !l.finished && l.said.len() == 1)
+                assert l.is(l.said[0].contains("certificate verify failed") && l.said[0].contains(why))
+                assert l.is(l.reads == if own is .None { 1u32 } else { 0 })
+            }
+        }
+    }
+}
+
+test "a program's own certificates are used instead of the machine's, which are not read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let l = trusted_late(LateAsk { seed: true, list: "none", own: .Some(true) })?
+        assert l.is(l.reads == 0 && l.finished && l.shared == 1)
+    }
+}
+
+test "a program's own certificates count at once when they come while the machine's are read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let l = trusted_late(LateAsk { seed: true, list: "none", own: .Some(true), during: true })?
+        assert l.is(l.reads == 1 && l.finished && l.took < SLOW && l.shared == 1)
+    }
+}
+
+test "a session that checks no server reads no certificates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let l = trusted_late(LateAsk { seed: true, checks: false })?
+        assert l.is(l.reads == 0 && l.finished)
+    }
+}
+
+test "a list is asked for once, again after it was missing, and never when the program gave one" {
+    let r = Roots.new()
+    defer r.close()
+    assert r.is_settled() && r.want() && !r.want() && !r.is_settled()
+    let none: Result<tls.TrustStore, str> = .Err("denied")
+    r.found(mut none)
+    assert r.is_settled() && r.want() && !r.want()
+    let list = tls.TrustStore.new()
+    let given = std.sync.Shared.new(move list)
+    defer std.sync.Shared.release(move given)
+    r.give(given)
+    assert r.is_settled() && !r.want()
+    let late: Result<tls.TrustStore, str> = .Err("denied")
+    r.found(mut late)
+    assert !r.want()
+}
+
+test "a server that floods a connection while the certificates are read is given up" {
+    let roots = Roots.new()
+    let s = Shields.new([5; 32], std.sync.Shared.new(move roots))
+    defer s.close()
+    let own = tls.ServerIdentity { chain: [std.text.from_hex(HTTPS_LEAF) ?? []], key: tls.ServerKey.ed25519(tls.array32(std.text.from_hex(HTTPS_KEY) ?? [])), names: ["localhost"] }
+    let site = tls.TlsServer.from_config(tls.ServerConfig { identities: [own], fallback: .Some(0) })?
+    defer site.close()
+    let (up, down, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    s.start(3, "localhost", 1_800_000_000, mut up)?
+    assert s.asks
+    match move (try site.handshake([7; 32]).step(mut up, mut down)) {
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort() },
+        .Ok(.Established { session, .. }) => session.abort(),
+        .Err(_) => {},
+    }
+    assert down.len() > 0
+    assert !s.take(3, down, mut plain, mut up)?.ready
+    assert s.all[0].waits && s.resumed().is_empty()
+    let more: Vec<u8> = []
+    for _ in 0u32..65_536 { more.push(0) }
+    for _ in 0u32..4 { let _ = s.take(3, more, mut plain, mut up)? }
+    let last = try { s.take(3, more, mut plain, mut up)? }
+    assert last is .Err(btorrent.Fault { category: "asio.ssl", .. }) && plain.is_empty()
+}

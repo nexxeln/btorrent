@@ -1,0 +1,149 @@
+/// Sessions that look names up at DNS servers of their own.
+namespace btorrent
+
+/// Notes what the system is asked, and knows every name.
+priv layer Overheard(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sync.Shared.with_mutex(asked, |mut a: Vec<str>| { a.push(host.clone()) })
+        ["127.0.0.1"]
+    }
+}
+
+priv fn note_names(udp: std.os.Fd, over: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let log: Vec<str> = []
+    let b = std.bytes.Bytes.new()
+    while !over.load(.Acquire) {
+        while (try std.sys.Net.recv_from(udp, mut b, 2048)) is .Ok(d) {
+            if btorrent.http.answer_question(b, 0x8180, |_| .Some([127, 0, 0, 1])) is .Some(a) {
+                let name = a.0.split(" ")[1].clone()
+                if !log.contains(name) { log.push(name) }
+                let _ = try std.sys.Net.send_to(udp, d.addr, a.1)
+            }
+            b.clear()
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    log.sort()
+    log
+}
+
+/// Runs a session that needs many names. Answers which the server and the system were asked for, and what the
+/// tracker's first error was.
+priv fn names_wanted(change: |mut Settings, u16| -> ()) -> (Vec<str>, Vec<str>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-names")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    p.have_pieces = .None
+    p.save_path = "${dir.path()}/to"
+    let udp = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let port = std.sys.Net.local_port(udp)?
+    // Nobody takes connections here.
+    let shut = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move shut)
+    let no = std.sys.Net.local_port(shut)?
+    let set = Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: true, dht_bootstrap_nodes: "node.test:$no", webtorrent_stun_server: "stun.test:$no", i2p_hostname: "bridge.test", i2p_port: no.to_i64(), stop_tracker_timeout: 0, dns_servers: "127.0.0.1:$port" }
+    change(mut set, port)
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let over = std.sync.Atomic.new(false)
+    let log: Vec<str> = []
+    let error = ""
+    let refused = false
+    scope {
+        let server = fork { note_names(udp, over) }
+        let went: Result<(), Error> = provide { Overheard(asked) } {
+            try {
+                let (s, lanes) = start(Config { settings: set.clone(), lanes: 1 })?
+                defer lanes.close()
+                scope {
+                    let work = fork { lanes.run() }
+                    defer work.join_ok()
+                    defer s.stop()
+                    p.web_seeds = ["http://web.test:$no/"]
+                    p.trackers = [Tracker { url: "http://tracker.test:$no/announce" }, Tracker { url: "udp://udp.test:$no/announce", tier: 1 }, Tracker { url: "ws://ws.test:$no/announce", tier: 2 }]
+                    let _ = s.add(p.clone())?
+                    let end = std.sys.Clock.now() + 3_000_000_000
+                    while std.sys.Clock.now() < end {
+                        for a in s.wait_alerts(5_000_000)? { if a.alert is .TrackerError { .. } && error.is_empty() { error = a.message() } }
+                    }
+                    // Nonsense changes nothing.
+                    let bad = s.config.settings.clone()
+                    bad.dns_servers = "not an address"
+                    refused = (try s.apply(bad)) is .Err(e) && e.kind == .InvalidInput && s.config.settings.dns_servers == set.dns_servers
+                }
+            }
+        }
+        over.store(true, .Release)
+        log = server.join_ok()
+        went?
+    }
+    let system = std.sync.Shared.with_mutex(asked, |mut a: Vec<str>| -> Vec<str> { a.clone() })
+    if !refused { system.push("the session took nonsense") }
+    (log, system, error)
+}
+
+test "a session with dns_servers looks every name up there and never asks the system" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (log, system, _) = names_wanted(|mut s, _p| { s.announce_to_all_trackers = true; s.announce_to_all_tiers = true })?
+        std.sys.Stdio.eprintln("$log $system")
+        assert system.is_empty()
+        for x in ["bridge.test", "node.test", "tracker.test", "udp.test", "web.test", "ws.test"] { assert log.contains(x) }
+        // The same without an answer.
+        let (none, asked, error) = names_wanted(|mut s, _p| { s.dns_servers = "127.0.0.9:9" })?
+        std.sys.Stdio.eprintln("$none $asked $error")
+        assert none.is_empty() && asked.is_empty() && error.contains("try again later")
+        // A proxy looks names up itself, and only its own is asked for.
+        let (own, others, _) = names_wanted(|mut s, _p| { s.proxy_type = .Socks5; s.proxy_hostname = "proxy.test"; s.proxy_port = 9; s.i2p_hostname = "" })?
+        std.sys.Stdio.eprintln("$own $others")
+        let one: Vec<str> = ["proxy.test"]
+        assert own == one && others.is_empty()
+    }
+}
+
+/// The system's lookups, each of which waits for `go`.
+priv layer Unhurried(go: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        go.with({ g => while !g.load(.Acquire) { let _ = std.sync.WaitFlag.new().wait_timeout(100_000) } })
+        ["127.0.0.1"]
+    }
+}
+
+/// Waits until so many tasks look names up, and answers how many do.
+priv fn lookups_at(mut s: Session, want: u32) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while s.fabric.with({ f => f.names.tasks() }) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+    for _ in 0..20 { let _ = s.wait_alerts(2_000_000)? }
+    s.fabric.with({ f => f.names.tasks() })
+}
+
+test "a session has tasks for name lookups only while names wait" {
+    let go = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move go)
+    let out: Vec<u32> = []
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        provide { Unhurried(go) } {
+            let (s, lanes) = start(Config { settings: Settings { listen_interfaces: "127.0.0.1:0", enable_dht: false, stop_tracker_timeout: 0 }, lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                defer go.with({ g => g.store(true, .Release) })
+                out.push(lookups_at(mut s, 0)?)
+                for i in 1u8..9 {
+                    let p = AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [i; 20] })), save_path: "/tmp", trackers: [Tracker { url: "http://t$i.test:9/announce" }] }
+                    p.flags.paused = false
+                    p.flags.auto_managed = false
+                    let _ = s.add(p)?
+                }
+                out.push(lookups_at(mut s, 4)?)
+                go.with({ g => g.store(true, .Release) })
+                out.push(lookups_at(mut s, 0)?)
+            }
+        }
+    }
+    let want: Vec<u32> = [0, 4, 0]
+    assert "$out" == "$want"
+}

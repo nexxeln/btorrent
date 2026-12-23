@@ -1,0 +1,148 @@
+/// Questions to a DNS server, and what its answers say (RFC 1035). Only the addresses of a host are asked for.
+namespace btorrent.http
+
+/// Which addresses of a host are asked for.
+@derive(Copy, Eq, Show)
+pub enum Record { V4, V6 }
+
+priv fn Record.code(r: Record) -> u16 { match r { .V4 => 1, .V6 => 28 } }
+
+/// What an answer says.
+@derive(Eq, Show)
+pub enum Said {
+    /// The host's addresses. Empty when it has none of that family.
+    Addresses(Vec<std.sys.IpAddr>)
+    /// There is no host of that name.
+    NoHost
+    /// It was cut off, so ask again over TCP.
+    Cut
+    /// The server could not or would not answer.
+    Refused
+}
+
+priv const ALIAS: u16 = 5
+priv const LONGEST_NAME: u64 = 253
+priv const LONGEST_LABEL: u64 = 63
+priv const DNS_HEAD: u64 = 12
+/// Aliases followed for one host.
+priv const MOST_ALIASES: u32 = 16
+
+/// The host's name as messages have it, in small letters. None when no server could know it.
+priv fn wire_name(host: str) -> Option<Vec<u8>> {
+    let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+    if name.is_empty() || name.len() > LONGEST_NAME { return .None }
+    let out: Vec<u8> = []
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > LONGEST_LABEL { return .None }
+        out.push(label.len().to_u8())
+        for b in std.bytes.of_str(label) { out.push(small(b)) }
+    }
+    out.push(0)
+    .Some(out)
+}
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Asks for a host's addresses. `number` has to be random. False when no server could know such a name.
+pub fn write_question(mut out: std.bytes.Bytes, number: u16, host: str, record: Record) -> bool {
+    let .Some(name) = wire_name(host) else { return false }
+    out.push_u16_be(number)
+    // The server is to ask others where it doesn't know.
+    for x in [0x0100u16, 1, 0, 0, 0] { out.push_u16_be(x) }
+    out.push_bytes(name)
+    out.push_u16_be(record.code())
+    out.push_u16_be(1)
+    true
+}
+
+/// Reads the answer to a question. None when `b` is something else, or broken, and then the real one may still come.
+pub fn read_answer(b: [u8], number: u16, host: str, record: Record) -> Option<Said> {
+    if b.len < DNS_HEAD || std.bytes.load_u16_be(b, 0) != number { return .None }
+    let (flags, questions, answers) = (std.bytes.load_u16_be(b, 2), std.bytes.load_u16_be(b, 4), std.bytes.load_u16_be(b, 6))
+    // It has to be an answer, of the plain kind.
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 { return .None }
+    let code = flags & 15
+    let own = wire_name(host)?
+    // Some servers refuse without repeating the question. That only makes us ask the next one.
+    if questions == 0 && code != 0 && code != 3 && answers == 0 { return .Some(.Refused) }
+    if questions != 1 { return .None }
+    let at = DNS_HEAD
+    let asked = read_name(b, mut at)?
+    if asked != own || at + 4 > b.len || std.bytes.load_u16_be(b, at) != record.code() || std.bytes.load_u16_be(b, at + 2) != 1 { return .None }
+    at += 4
+    if code == 3 { return .Some(.NoHost) }
+    if code != 0 { return .Some(.Refused) }
+    if flags & 0x0200 != 0 { return .Some(.Cut) }
+    let aliases: Vec<(Vec<u8>, Vec<u8>)> = []
+    let found: Vec<(Vec<u8>, std.sys.IpAddr)> = []
+    for _ in 0..answers {
+        let owner = read_name(b, mut at)?
+        if at + 10 > b.len { return .None }
+        let (kind, class, size) = (std.bytes.load_u16_be(b, at), std.bytes.load_u16_be(b, at + 2), std.bytes.load_u16_be(b, at + 8).to_u64())
+        at += 10
+        let end = at + size
+        if end > b.len { return .None }
+        if class == 1 && kind == ALIAS {
+            let from = at
+            aliases.push((owner, read_name(b, mut from)?))
+        } else if class == 1 && kind == record.code() {
+            found.push((owner, address_at(b[at..end], record)?))
+        }
+        at = end
+    }
+    // Only what the name leads to counts, whatever else the server adds.
+    let name = own
+    for _ in 0..MOST_ALIASES {
+        let all: Vec<std.sys.IpAddr> = []
+        for x in found { if x.0 == name && !all.contains(x.1) { all.push(x.1) } }
+        if !all.is_empty() { return .Some(.Addresses(all)) }
+        let .Some(i) = aliases.find_index({ x => x.0 == name }) else { break }
+        name = aliases[i].1.clone()
+    }
+    .Some(.Addresses([]))
+}
+
+priv fn address_at(b: [u8], record: Record) -> Option<std.sys.IpAddr> {
+    match record {
+        .V4 => {
+            if b.len != 4 { return .None }
+            .Some(.V4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(b, 0) }))
+        },
+        .V6 => {
+            if b.len != 16 { return .None }
+            let o: [u8; 16] = [0; 16]
+            for i in 0u64..16 { o[i] = b[i] }
+            .Some(.V6(std.sys.Ipv6Addr.from_octets(o)))
+        },
+    }
+}
+
+/// Reads the name at `at` in small letters, and moves past it. A name can go on at an earlier place of the message.
+priv fn read_name(b: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i = at
+    // Each jump has to go further back than the one before, so it ends.
+    let least = at
+    let jumped = false
+    loop {
+        if i >= b.len { return .None }
+        let n = b[i].to_u64()
+        if n >= 0xc0 {
+            if i + 2 > b.len { return .None }
+            let to = (n & 0x3f) << 8 | b[i + 1].to_u64()
+            if !jumped { at = i + 2 }
+            jumped = true
+            if to >= least { return .None }
+            least = to
+            i = to
+            continue
+        }
+        if n > LONGEST_LABEL || i + 1 + n > b.len || out.len() + 1 + n > LONGEST_NAME + 2 { return .None }
+        out.push(n.to_u8())
+        for k in i + 1..i + 1 + n { out.push(small(b[k])) }
+        i += 1 + n
+        if n == 0 { break }
+    }
+    if !jumped { at = i }
+    .Some(out)
+}

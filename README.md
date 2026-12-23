@@ -87,7 +87,17 @@ blood build fetch.main -o fetch --release
 - Name your program when you check. A bare `blood check` also goes through btorrent's own test programs, which ask for more than the lines above allow.
 - The first build takes about a minute on 4 processors.
 
-[Coming from libtorrent](docs/from-libtorrent.md) says what each of its calls is here.
+[Coming from libtorrent](docs/from-libtorrent.md) says what each of its calls is here, and [what works better](docs/better.md) lists the differences and the settings that take them back.
+
+### Try it without a torrent
+
+In a clone of this repository, one program makes a torrent of a file, seeds it and downloads it over 127.0.0.1:
+
+```sh
+blood pkg fetch
+blood build btorrent.examples.local.main -o .blood/local
+.blood/local LICENSE /tmp/copy
+```
 
 ## From Python or C
 
@@ -104,7 +114,7 @@ PYTHONPATH=bindings/python python3 your_program.py
 
 ## How fast it is
 
-Measured on 23 December 2026 beside libtorrent 2.1.2, with a slightly newer version of this code. The two took turns, and each number is the middle one of 11 runs, or of 22 for the memory. The machine was virtual, with 16 processors (AMD EPYC 9xx4) and Linux 6.18.
+Measured on 23 December 2026 beside libtorrent 2.1.2. The two took turns, and each number is the middle one of 11 runs, or of 22 for the memory. The machine was virtual, with 16 processors (AMD EPYC 9xx4) and Linux 6.18.
 
 | | btorrent | libtorrent 2.1.2 |
 |---|---|---|
@@ -116,13 +126,13 @@ Measured on 23 December 2026 beside libtorrent 2.1.2, with a slightly newer vers
 - **These numbers measure the program, not your download.** The seeds were local and the files stayed in memory, so neither a line nor a disk held anything up.
 - **The machine matters.** On an older one with Linux 6.1, earlier versions were about as fast as libtorrent: 0.95 to 1.13 times its speed.
 - **On a quick network both start alike:** 0.71 s against 0.73 s with 30 ms delay and no loss.
-- Both ran over TCP. libtorrent had the fastest of 40 sets of settings that we tried. Its test program isn't in this repository, so you can't repeat the comparison yet.
+- Both ran over TCP. libtorrent had the fastest of 40 sets of settings that we tried. Its test program isn't in this repository, so you can't repeat the comparison yet. [The harness](docs/harness.md) says what was run.
 
 ## What was tested
 
 - **On the internet:** downloads of Debian and Ubuntu images, from torrent files and magnet links, over IPv4. All had the right checksums.
 - **Beside libtorrent 2.1.2:** both libraries got the same calls, and their alerts, requests and downloads were compared. libtorrent's own tests were ported too.
-- **What is covered:** `parity/` lists 7,350 names, settings, alerts and tests of libtorrent 2.1.2. 7,288 of them are proven by a test here. To count them again: `blood pkg fetch && blood build btorrent.parity.main -o .blood/parity && .blood/parity`. 110 more were left out, because libtorrent 2.1.2 doesn't have them, never uses them or skips them in its own tests. `parity/dropped.tsv` gives the reason for each.
+- **What is covered:** `parity/` lists 7,350 names, settings, alerts and tests of libtorrent 2.1.2. 7,329 of them are proven by a test here. To count them again: `blood pkg fetch && blood build btorrent.parity.main -o .blood/parity && .blood/parity`. 110 more were left out, because libtorrent 2.1.2 doesn't have them, never uses them or skips them in its own tests. `parity/dropped.tsv` gives the reason for each.
 
 ## What isn't proven
 
@@ -131,9 +141,13 @@ Measured on 23 December 2026 beside libtorrent 2.1.2, with a slightly newer vers
 - **IPv6 on the internet.** It was only tested on local networks.
 - **WebRTC between two networks.** It was only tested on one machine.
 - **TLS.** HTTPS trackers, web seeds, SSL torrents and WebRTC use cryptography written in Blood, which Blood calls early and unaudited. Nobody has audited ours either.
-- **Keeping to a VPN.** Don't rely on btorrent alone for your privacy. On Linux, btorrent opens its own connections only through the interface you name in `outgoing_interfaces`, and only from an address of that interface. But the system looks up host names over any interface. When a late packet arrives for a connection that is already gone, the system itself may refuse it over another interface, which only a firewall can prevent. When a VPN sets its route after its address, the DHT, UDP trackers and uTP stay silent until the session listens again. Only TCP works then. Start the session once the VPN is up, or call `Session.reopen_network_sockets` then.
-- **Windows isn't ready to rely on.** On Windows Server 2025, 2,295 of 2,468 tests passed on 23 December 2026. Some of the 173 others test what only Linux has or expect Linux's paths, but not all have been looked into, and some are probably faults of btorrent. For example, a session that changes its port can end up with none. Downloading and seeding between two sessions on one machine worked, and so did a C program that uses the library. The Python module has never been run there. A session can't be tied to a network interface, connections fail when `outgoing_port` is set, and peers on the local network aren't found.
-- **macOS.** Linux is what we test. On a Mac the tests were run by hand, and nearly all passed.
+- **Keeping to a VPN.** Don't rely on btorrent alone for your privacy. On Linux, btorrent opens its own connections only through the interface you name in `outgoing_interfaces`, and only from an address of that interface. But the system looks up host names over any interface unless you set `dns_servers`. When a late packet arrives for a connection that is already gone, the system itself may refuse it over another interface, which only a firewall can prevent. When a VPN sets its route after its address, the DHT, UDP trackers and uTP stay silent until the session listens again. Only TCP works then. Start the session once the VPN is up, or call `Session.reopen_network_sockets` then.
+- **Windows isn't ready to rely on.** On Windows Server 2025, 2,383 of 2,528 tests passed on 23 December 2026, before the last three fixes. Some of the 145 others test what only Linux has or expect Linux's paths, but not all have been looked into, and some are probably faults of btorrent. For example, `make_torrent` and `client_test` don't take whole paths such as `C:\films`, and a session that changed its port could end up with none. Downloading and seeding between two sessions on one machine worked, and so did a C program that uses the library. The Python module loads there, and 503 of the 554 tests of libtorrent's that pass on Linux passed. Making a torrent from a path with `\` fails. A session can't be tied to a network interface, connections fail when `outgoing_port` is set, and peers on the local network aren't found.
+- **macOS.** Linux is what we test. On a Mac the tests were run by hand, and nearly all passed. [Linux, macOS and Windows](docs/platforms.md) has the details of both.
+
+## How it is built
+
+[The design](docs/design.md) has the shape of the whole and a table of its parts, each with a page of its own.
 
 ## Tests
 

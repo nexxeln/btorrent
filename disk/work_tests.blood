@@ -25,21 +25,24 @@ test "jobs run in the order they were sent, and each ends in a report" {
         defer std.sync.Channel.release(move reports)
         let id = btorrent.TorrentId { number: 1 }
         let folder = std.path.join(dir.path(), "to")
-        jobs.send(id, .Load { resume: Resume {}, metainfo: torrent_of(small_layout(), data), tasks: 2 })
-        jobs.send(id, .Read { piece: 0 })
-        jobs.send(id, .Rename { file: 0, name: "t/first" })
-        jobs.send(id, .Move { folder: folder.clone(), mode: .Replace })
-        jobs.send(btorrent.TorrentId { number: 2 }, .Flush)
-        jobs.send(id, .Rename { file: 1, name: "../x" })
-        jobs.send(id, .Delete { files: true })
+        // One task for each torrent.
+        assert jobs.send(id, .Load { resume: Resume {}, metainfo: torrent_of(small_layout(), data), tasks: 2 })
+        assert !jobs.send(id, .Read { piece: 0 })
+        assert !jobs.send(id, .Rename { file: 0, name: "t/first" })
+        assert !jobs.send(id, .Move { folder: folder.clone(), mode: .Replace })
+        assert jobs.send(btorrent.TorrentId { number: 2 }, .Flush)
+        assert !jobs.send(id, .Rename { file: 1, name: "../x" })
+        assert !jobs.send(id, .Delete { files: true })
         let c = btorrent.Counters.new()
         jobs.count(mut c)
         assert c.get(.NumJobs) == 7 && c.get(.QueuedDiskJobs) == 7 && c.get(.NumRunningDiskJobs) == 0 && c.get(.NumReadJobs) == 1
         assert c.get(.NumFencedMoveStorage) == 1 && c.get(.NumFencedRenameFile) == 2 && c.get(.NumFencedDeleteFiles) == 1 && c.get(.NumFencedCheckFastresume) == 1
+        // libtorrent counts looking at resume data as saving it, and file priorities as writing out a piece.
+        assert c.get(.NumFencedFlushStorage) == 1 && c.get(.NumFencedSaveResumeData) == 0 && c.get(.NumFencedFlushPiece) == 0 && c.get(.NumFencedFlushHashed) == 0
         jobs.stop()
         scope {
-            let work = fork { jobs.serve(0, one, reports, waker) }
-            jobs.serve(1, one, reports, waker)
+            let work = fork { jobs.serve(one, reports, waker) }
+            jobs.serve(one, reports, waker)
             work.join_ok()
         }
         assert reports.len() == 7
@@ -169,49 +172,55 @@ test "a check that is held goes on from the piece where it stopped" {
     }
 }
 
-priv fn take_all(j: Jobs, index: u32, done: Atomic<u64>) {
-    j.came()
-    defer j.went()
-    while j.next(index) is .Some(orders) { count(done, orders.len()) }
+/// Does the jobs that wait, each only once `go` is set. Notes how many are held, and how many are done.
+priv fn hold_all(j: Jobs, held: Atomic<u64>, done: Atomic<u64>, go: Atomic<bool>) {
+    let last: Option<btorrent.TorrentId> = .None
+    while j.next(last) is .Some(orders) {
+        let _ = held.fetch_add(1, .AcqRel)
+        while !go.load(.Acquire) { std.sync.WaitFlag.new().wait_timeout(100_000) }
+        let _ = held.fetch_sub(1, .AcqRel)
+        for o in orders { last = .Some(o.torrent) }
+        count(done, orders.len())
+    }
+}
+
+/// Tasks that work now, and those there would be in half a second more.
+priv fn at_work(j: Jobs, want: i64) -> i64 {
+    let c = btorrent.Counters.new()
+    let end = std.perf.now_ns() + 10_000_000_000
+    j.count(mut c)
+    while c.get(.NumRunningThreads) != want && std.perf.now_ns() < end {
+        let _ = std.sync.WaitFlag.new().wait_timeout(100_000)
+        j.count(mut c)
+    }
+    let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000)
+    j.count(mut c)
+    c.get(.NumRunningThreads)
 }
 
 test "jobs run on as many tasks as asked for, which end once the jobs sent before are done" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let j = Jobs.new(3)
         defer j.close()
-        assert j.tasks() == 3
-        let done = Atomic.new(0u64)
-        for i in 0u32..30 { j.send(btorrent.TorrentId { number: i }, .Flush) }
-        let c = btorrent.Counters.new()
+        let (held, done, go) = (Atomic.new(0u64), Atomic.new(0u64), Atomic.new(false))
+        assert at_work(j, 0) == 0
+        let (tasks, busy): (u64, i64) = (0, 0)
+        for i in 0u32..30 { if j.send(btorrent.TorrentId { number: i }, .Flush) { tasks += 1 } }
         scope {
-            let a = fork { take_all(j, 0, done) }
+            let a = fork { hold_all(j, held, done, go) }
             defer a.join_ok()
-            let b = fork { take_all(j, 1, done) }
+            let b = fork { hold_all(j, held, done, go) }
             defer b.join_ok()
-            let d = fork { take_all(j, 2, done) }
+            let d = fork { hold_all(j, held, done, go) }
             defer d.join_ok()
-            defer j.stop()
-            let end = std.perf.now_ns() + 10_000_000_000
-            while c.get(.NumRunningThreads) < 3 && std.perf.now_ns() < end { j.count(mut c) }
-            for i in 0u32..30 { j.send(btorrent.TorrentId { number: i }, .Flush) }
+            defer go.store(true, .Release)
+            busy = at_work(j, 3)
+            for i in 0u32..30 { if j.send(btorrent.TorrentId { number: i }, .Flush) { tasks += 1 } }
+            j.stop()
+            if j.send(btorrent.TorrentId { number: 1 }, .Flush) { tasks += 1 }
         }
-        assert c.get(.NumRunningThreads) == 3
-        j.count(mut c)
-        assert done.load(.Acquire) == 60 && c.get(.NumRunningThreads) == 0
-    }
-}
-
-/// Holds a job until told to go on, and notes how many are held.
-priv fn hold_all(j: Jobs, index: u32, held: Atomic<u64>, most: Atomic<u64>, go: Atomic<bool>) {
-    j.came()
-    defer j.went()
-    while j.next(index) is .Some(_) {
-        j.enter()
-        let n = held.fetch_add(1, .AcqRel) + 1
-        while most.load(.Acquire) < n { let _ = most.compare_exchange(most.load(.Acquire), n, .AcqRel, .Acquire) }
-        while !go.load(.Acquire) { std.sync.WaitFlag.new().wait_timeout(100_000) }
-        let _ = held.fetch_sub(1, .AcqRel)
-        j.leave()
+        assert tasks == 3 && busy == 3
+        assert done.load(.Acquire) == 60 && at_work(j, 0) == 0
     }
 }
 
@@ -219,35 +228,37 @@ test "no more tasks work than allowed, also when that changes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let j = Jobs.new(4)
         defer j.close()
-        j.allow(3)
-        let (held, most, go) = (Atomic.new(0u64), Atomic.new(0u64), Atomic.new(false))
-        let c = btorrent.Counters.new()
-        let seen: Vec<(i64, u64)> = []
+        let (held, done, go) = (Atomic.new(0u64), Atomic.new(0u64), Atomic.new(false))
+        let seen: Vec<i64> = []
+        // More than ever may work.
+        assert j.allow(100) == 0
         scope {
-            let a = fork { hold_all(j, 0, held, most, go) }
-            defer a.join_ok()
-            let b = fork { hold_all(j, 1, held, most, go) }
-            defer b.join_ok()
-            let d = fork { hold_all(j, 2, held, most, go) }
-            defer d.join_ok()
-            let e = fork { hold_all(j, 3, held, most, go) }
-            defer e.join_ok()
-            defer j.stop()
-            defer go.store(true, .Release)
-            let end = std.perf.now_ns() + 10_000_000_000
-            for (limit, busy) in [(3u32, 3u64), (2, 2), (4, 4), (1, 1)] {
-                j.allow(limit)
-                go.store(true, .Release)
-                while held.load(.Acquire) > 0 && std.perf.now_ns() < end {}
-                most.store(0, .Release)
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let sent: u64 = 0
+            for (limit, busy) in [(3u32, 3i64), (2, 2), (4, 4), (1, 1), (0, 1), (100, 4)] {
+                // Nothing waits, so nobody is called.
+                let more = j.allow(limit)
                 go.store(false, .Release)
-                for i in 0u32..4 { j.send(btorrent.TorrentId { number: i }, .Flush) }
-                while held.load(.Acquire) < busy && std.perf.now_ns() < end {}
-                let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000)
-                j.count(mut c)
-                seen.push((c.get(.NumRunningThreads), most.load(.Acquire)))
+                for i in 0u32..6 { if j.send(btorrent.TorrentId { number: i }, .Flush) { more += 1 } }
+                sent += 6
+                for _ in 0..more { tasks.push_linear(fork { hold_all(j, held, done, go) }) }
+                seen.push(at_work(j, busy))
+                go.store(true, .Release)
+                seen.push(at_work(j, 0))
             }
+            // A higher limit counts at once for jobs that wait, and a lower one when a job ends.
+            go.store(false, .Release)
+            let _ = j.allow(1)
+            let more: u64 = 0
+            for i in 0u32..6 { if j.send(btorrent.TorrentId { number: i }, .Flush) { more += 1 } }
+            more += j.allow(3)
+            for _ in 0..more { tasks.push_linear(fork { hold_all(j, held, done, go) }) }
+            seen.push(at_work(j, 3))
+            let _ = j.allow(1)
+            go.store(true, .Release)
+            for t in move tasks { t.join_ok() }
+            assert done.load(.Acquire) == sent + 6
         }
-        assert seen == [(3, 3), (2, 2), (4, 4), (1, 1)]
+        assert seen == [3, 0, 2, 0, 4, 0, 1, 0, 1, 0, 4, 0, 3]
     }
 }

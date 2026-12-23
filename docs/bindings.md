@@ -5,8 +5,10 @@
 ## Using it from C
 
 ```sh
+blood pkg fetch
 blood build btorrent.c --emit cdylib -o libbtorrent.so
 cc -I bindings/c/include program.c libbtorrent.so -o program
+LD_LIBRARY_PATH=. ./program
 ```
 
 `include/libtorrent.h` declares what libtorrent's header does. A program has to be compiled again with this header, because four functions are inline in it: `session_create`, `session_add_torrent`, `session_set_settings` and `torrent_set_settings` take a list of tags of any length, and Blood has no such functions. They hand over the tags one by one.
@@ -22,6 +24,7 @@ It behaves as libtorrent's library, except here:
 ## Using it from Python
 
 ```sh
+blood pkg fetch
 python3 bindings/python/build.py
 PYTHONPATH=bindings/python python3 program.py
 ```
@@ -30,10 +33,13 @@ It needs Python 3 and nothing else: `ctypes` calls the library, so there is no C
 
 A call that btorrent cannot do yet raises `NotImplementedError`. Values that libtorrent's module fails to hand out are given, such as `write_torrent_file_buf` and `peer_info_alert.peer_info`. `peer_info.download_queue_time` is in whole seconds, where libtorrent loses a factor of 1000. `dht_put_mutable_item` sends nothing when the two keys do not belong together, where libtorrent sends what every node refuses. `tests/testdata/differ.txt` lists the names whose answers differ, with the reason.
 
-Two things do not work and are not on that list:
+Settings that only btorrent has can be given by name, such as `peer_transport_order`. `default_settings` and `get_settings` leave them out, so that they list what libtorrent's do.
 
-- Paths that are not UTF-8. btorrent's paths are text. Only `set_piece_hashes` takes a folder with such a name.
-- Many sessions in one process. Each takes about eight threads of a pool that all share. On 4 processors the 40th no longer listens.
+**Paths that are not UTF-8** come and go as `os.fsdecode` and `os.fsencode` write them, or as bytes. Only `file_storage` fails for such a name, as a test of libtorrent's wants it. The C functions take a save path as its bytes.
+
+One thing does not work and is not on that list:
+
+- Many sessions in one process. Each keeps two threads of a pool of 254 that all share, so the 127th no longer works.
 
 ## How it is made
 

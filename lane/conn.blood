@@ -62,6 +62,10 @@ pub struct Conn {
     roomy: bool
     /// A TCP socket that connects while uTP does too, or -1.
     rival: i32
+    /// It began over TCP, and uTP joins when that fails or takes too long.
+    utp_joins: bool
+    /// It began over TCP, and uTP did join.
+    came_over: bool
     /// TCP may take over from uTP until one of them has connected.
     may_fall_back: bool
     /// TCP took over, and whether uTP had failed by then.
@@ -138,6 +142,8 @@ pub struct Conn {
     handed: Handed
     /// A block to send that the disk could not give yet.
     unread: Option<btorrent.Request>
+    /// Bytes of its blocks in loads that are not settled.
+    loaded: u64
     /// Blocks kept since the last event that says so.
     kept: Vec<Lease>
     /// What the session was told last.
@@ -172,17 +178,17 @@ priv fn protocol(move fault: btorrent.Fault) -> Failure { Failure { fault: move 
 
 pub fn Conn.new(name: Peer, turn: u32, address: std.sys.SocketAddr, transport: btorrent.Transport, outgoing: bool, settings: btorrent.wire.PeerSettings, now: u64) -> Conn {
     Conn {
-        name, live: false, fd: -1, cramped: 0, roomy: false, rival: -1, may_fall_back: false, fell_back: .None, utp: .None, rtc: .None, standing: .None, turn, opened: now, patience: 0, phase: if outgoing { .Connecting } else { .Shaking }, address, transport, torrent: .None
+        name, live: false, fd: -1, cramped: 0, roomy: false, rival: -1, utp_joins: false, came_over: false, may_fall_back: false, fell_back: .None, utp: .None, rtc: .None, standing: .None, turn, opened: now, patience: 0, phase: if outgoing { .Connecting } else { .Shaking }, address, transport, torrent: .None
         encrypt: false, v2: false, settled: outgoing, early: std.bytes.Bytes.new(), through: false, tunnel: [], sam: [], destination: "", seal: [], cipher: [], veil: .None, inside: 0, sealed: false, shaken: false
         p: btorrent.wire.Peer.new(outgoing, settings, now)
         out: std.bytes.Bytes.new(), sent: 0, coded: 0, room: LEAST_ROOM, held_back: 0, away: false, lent: false, blocks_out: 0, interest: std.sys.Interest.empty()
-        arriving: .None, partial: std.bytes.Bytes.new(), stall: [], asked: [], paused: false, handed: Handed {}, unread: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asks_down: false, asks_up: false, moved: Moved {}, busy: false, seed: []
+        arriving: .None, partial: std.bytes.Bytes.new(), stall: [], asked: [], paused: false, handed: Handed {}, unread: .None, loaded: 0, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asks_down: false, asks_up: false, moved: Moved {}, busy: false, seed: []
     }
 }
 
 /// Whether another lane may read from it: it has a socket of its own, and what comes is neither encrypted nor
 /// metered.
-fn Conn.can_lend(c: Conn) -> bool { !c.away && c.phase == .Open && c.may_read() && c.down_left is .None && !c.handed.incoming && c.cipher.is_empty() && c.veil is .None && c.seed.is_empty() && !c.has_no_socket() }
+fn Conn.can_lend(c: Conn) -> bool { !c.away && (c.phase == .Open || (c.phase == .Fetching && !c.seed[0].dial.tls)) && c.may_read() && c.down_left is .None && !c.handed.incoming && c.cipher.is_empty() && c.veil is .None && !c.has_no_socket() }
 
 /// It shares a UDP port with others, so the poller doesn't watch it.
 fn Conn.has_no_socket(c: Conn) -> bool { c.utp is .Some(_) || c.rtc is .Some(_) }
@@ -270,7 +276,7 @@ pub struct Bench {
     /// Whether it wants performance warnings.
     warns: bool = false
     /// Bytes that may wait for the disk before one comes, and how many did when this read began.
-    most_queued: u64 = 0
+    most_queued: u64 = std.u64.MAX
     queued: u64 = 0
 }
 
@@ -350,7 +356,7 @@ priv fn Conn.act(mut c: Conn, e: btorrent.wire.PeerEvent, input: [u8], home: Hom
             let .Some(content) = home.files() else { return false }
             let .Some(a) = c.regain(content, mut b) else { return false }
             if !a.away { return c.accept(a, content, home, start, input[from..to], done, mut b)? }
-            c.gather(a, input, start, from, to, done, mut b)
+            c.gather(a, input[from..to], start, .Some(from), done, mut b)
         },
         .Block { request, asked } => c.begin(request, asked, home, mut b),
         .Choked => b.events.push(.Choked { peer: c.name, on: true }),
@@ -435,7 +441,7 @@ fn Conn.accept(mut c: Conn, a: Arriving, content: Content, home: Home, start: u3
     let whole = std.mem.replace(mut c.partial, std.bytes.Bytes.new())
     let mine = c.claimed(content, a.piece, a.block, turn, sha, a.asked, a.length, mut b)
     if mine.away {
-        c.gather(mine, whole, a.block * btorrent.BLOCK + 1, 0, whole.len().to_u32(), true, mut b)
+        c.gather(mine, whole, a.block * btorrent.BLOCK, .None, true, mut b)
         return false
     }
     c.accept(mine, content, home, a.block * btorrent.BLOCK, whole, true, mut b)?
@@ -498,7 +504,7 @@ priv fn Conn.tell_haves(mut c: Conn, mut events: Vec<Event>) {
 
 pub fn Conn.describe(c: Conn, t: btorrent.wire.Swarm, now: u64) -> Report {
     let (reading, writing) = c.waits()
-    Report { peer: c.name, reading, writing, read_quota: quota(c.down_left), write_quota: quota(c.up_left), vitals: c.p.vitals(t, now), unsent: std.num.min(c.queued(), std.u32.MAX.to_u64()).to_u32(), room: std.num.min(c.out.cap(), std.u32.MAX.to_u64()).to_u32() }
+    Report { peer: c.name, reading, writing, read_quota: quota(c.down_left), write_quota: quota(c.up_left), vitals: c.p.vitals(t, now), unsent: std.num.min(c.queued(), std.u32.MAX.to_u64()).to_u32(), room: std.num.min(c.out.cap(), std.u32.MAX.to_u64()).to_u32(), to_disk: c.loaded + (if c.stall.len() > 0 { c.stall[0].bytes.len() } else { 0 }), from_disk: if c.unread is .Some(r) { r.length } else { 0 } }
 }
 
 /// Tells the session everything the peer has, if the piece count is known.

@@ -1,7 +1,8 @@
 # Coming from libtorrent
 
 What each call of `lt::session` and `lt::torrent_handle` is here. The parity list has the rest: a row in
-`parity/rows/` for every public name of libtorrent 2.1.2, with a note where ours is called something else.
+`parity/rows/` for every public name of libtorrent 2.1.2, with a note where ours is called something else. What works
+better here is in [better.md](better.md).
 
 ## What is different
 

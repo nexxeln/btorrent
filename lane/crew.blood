@@ -64,8 +64,9 @@ pub struct Load {
     counted: bool
     /// Hash the blocks too, where it is their turn.
     hash: bool
-    /// Bytes of it that count in `Crew.queued`.
+    /// What of it counts in `Crew.queued` and `Crew.loads`.
     queued: u64
+    blocks: u64
     /// Who read it.
     by: u32
 }
@@ -117,6 +118,16 @@ priv struct Tray {
     busy: u64
 }
 
+/// What waits for a job that has the files, summed over all lanes: peers that are read from no further, peers
+/// whose block could not be read, loads, and pieces to hash. And the bytes such peers sent.
+priv struct Waiting { stalls: Atomic<u64>, reads: Atomic<u64>, loads: Atomic<u64>, hashes: Atomic<u64>, bytes: Atomic<u64> }
+
+/// What one lane has in `Waiting`.
+@derive(Copy, Eq)
+pub struct Waits { stalls: u64 = 0, reads: u64 = 0, loads: u64 = 0, hashes: u64 = 0, bytes: u64 = 0 }
+
+priv const LOAD: u64 = 1 << 32
+
 pub struct Crew {
     trays: std.sync.Mutex<Vec<Tray>>
     /// Buffers that are out.
@@ -125,16 +136,48 @@ pub struct Crew {
     most: Atomic<u64>
     /// Buffers that came back, each with the lane that used it last. At most `BUFFERS`, or as many as are out.
     spare: std.sync.Mutex<Vec<(u32, std.bytes.Bytes)>>
-    /// Bytes in loads that are not settled yet. Only counted for performance warnings.
+    /// Bytes in loads that are not settled yet.
     queued: Atomic<u64>
+    /// When a lane last had more to do than it can do alone.
+    wanted: Atomic<u64>
+    /// Those loads times `LOAD` and their blocks, together so that a load changes it once.
+    loads: Atomic<u64>
+    /// Loads that are being written now.
+    writing: Atomic<u64>
+    waiting: Waiting
     /// Every read goes out, however small and early. For tests.
     eager: Atomic<bool>
 }
 
-pub fn Crew.new() -> Crew { Crew { trays: std.sync.Mutex.new(Vec.new_linear<Tray>()), out: Atomic.new(0), most: Atomic.new(BUFFERS_TO_READ), spare: std.sync.Mutex.new([]), queued: Atomic.new(0), eager: Atomic.new(false) } }
+pub fn Crew.new() -> Crew { Crew { trays: std.sync.Mutex.new(Vec.new_linear<Tray>()), out: Atomic.new(0), most: Atomic.new(BUFFERS_TO_READ), spare: std.sync.Mutex.new([]), queued: Atomic.new(0), wanted: Atomic.new(0), loads: Atomic.new(0), writing: Atomic.new(0), waiting: Waiting { stalls: Atomic.new(0), reads: Atomic.new(0), loads: Atomic.new(0), hashes: Atomic.new(0), bytes: Atomic.new(0) }, eager: Atomic.new(false) } }
+
+/// Tells what waits now in a lane that had said `was`.
+priv fn Crew.tell(c: Crew, was: Waits, now: Waits) {
+    shift(c.waiting.stalls, was.stalls, now.stalls)
+    shift(c.waiting.reads, was.reads, now.reads)
+    shift(c.waiting.loads, was.loads, now.loads)
+    shift(c.waiting.hashes, was.hashes, now.hashes)
+    shift(c.waiting.bytes, was.bytes, now.bytes)
+}
+
+priv fn shift(a: Atomic<u64>, from: u64, to: u64) { if to > from { let _ = a.fetch_add(to - from, .Relaxed) } else if from > to { let _ = a.fetch_sub(from - to, .Relaxed) } }
+
+/// Sets the counters of blocks that are here and not in the files, and of peers that wait for the disk.
+pub fn Crew.count(c: Crew, mut to: btorrent.Counters) {
+    let loads = c.loads.load(.Relaxed)
+    let (stalls, reads, hashes) = (c.waiting.stalls.load(.Relaxed), c.waiting.reads.load(.Relaxed), c.waiting.hashes.load(.Relaxed))
+    let writes = stalls + c.waiting.loads.load(.Relaxed)
+    let blocks = loads % LOAD + stalls
+    let set: Vec<(btorrent.Metric, u64)> = [
+        (.QueuedWriteBytes, c.queued.load(.Relaxed) + c.waiting.bytes.load(.Relaxed)), (.NumWriteJobs, loads / LOAD + stalls), (.NumWritingThreads, c.writing.load(.Relaxed)),
+        (.DiskBlocksInUse, blocks), (.CachedBlocks, blocks), (.NumUnhashed, blocks), (.NumPeersDownDisk, stalls), (.NumPeersUpDisk, reads),
+        (.NumFencedRead, reads), (.NumFencedWrite, writes), (.NumFencedHash, hashes), (.BlockedDiskJobs, reads + writes + hashes),
+    ]
+    for (m, n) in set { to.set(m, n.to_i64()) }
+}
 
 pub fn Crew.close(move c: Crew) needs { std.sys.Fs } {
-    let Crew { trays, out: _, most: _, spare, queued: _, eager: _ } = move c
+    let Crew { trays, spare, .. } = move c
     let _ = std.sync.Mutex.into_inner(move spare)
     let all = std.sync.Mutex.into_inner(move trays)
     all.drain_with({ move t =>
@@ -167,7 +210,7 @@ priv fn leave_home(move h: std.sync.Shared<Home>) needs { std.sys.Fs } { std.syn
 
 /// Lets go of a load, and answers its buffer.
 priv fn unload(move x: Load) -> std.bytes.Bytes needs { std.sys.Fs } {
-    let Load { peer: _, torrent: _, home, bytes, head: _, segs: _, failures: _, counted: _, hash: _, queued: _, by: _ } = move x
+    let Load { peer: _, torrent: _, home, bytes, head: _, segs: _, failures: _, counted: _, hash: _, queued: _, blocks: _, by: _ } = move x
     leave_home(move home)
     bytes
 }
@@ -321,8 +364,10 @@ pub fn perform(move j: Job, mut scratch: std.bytes.Bytes, c: Crew, me: u32) -> A
     match move j {
         .Write { load } => {
             let x = move load
+            let _ = c.writing.fetch_add(1, .Relaxed)
             x.join()
             x.write()
+            let _ = c.writing.fetch_sub(1, .Relaxed)
             .Wrote { load: move x }
         },
         .Hash { home, owed } => {
@@ -564,13 +609,14 @@ pub fn Errands.close(move e: Errands) needs { std.sys.Fs } {
     late.drain_with({ move x => { let _ = unload(move x) } })
 }
 
-/// Keeps bytes of a block that goes out with a load. `from` to `to` is where they are in `input`.
-/// Only whole blocks go out, so one that is cut waits in the connection.
-pub fn Conn.gather(mut c: Conn, a: Arriving, input: [u8], start: u32, from: u32, to: u32, done: bool, mut b: Bench) {
-    let head = !b.hands || start != a.block * btorrent.BLOCK || !done
-    let (x, y) = (from, to)
+/// Keeps bytes of a block that goes out with a load. `place` is where they are in what the lane read, if they came
+/// from there. Only whole blocks go out, so one that is cut waits in the connection.
+pub fn Conn.gather(mut c: Conn, a: Arriving, bytes: [u8], start: u32, place: Option<u32>, done: bool, mut b: Bench) {
+    let head = place is .None || !b.hands || start != a.block * btorrent.BLOCK || !done
+    let x = place ?? 0
+    let y = x + bytes.len().to_u32()
     if head {
-        c.partial.push_bytes(input[from..to])
+        c.partial.push_bytes(bytes)
         if !done { return }
         x = b.head.len().to_u32()
         b.head.push_bytes(c.partial)
@@ -585,7 +631,8 @@ pub fn Conn.gather(mut c: Conn, a: Arriving, input: [u8], start: u32, from: u32,
 /// Whether the blocks of a read of `n` bytes are written together, by this lane or another, and not each as
 /// it is read. One call for many blocks matters once several lanes write to a file: only one can at a time.
 fn Lane.gathers(mut l: Lane, homes: Homes, n: u64) -> bool {
-    if l.lanes < 2 { return false }
+    // At `max_queued_disk_bytes` each lane writes what it reads before it reads more.
+    if l.lanes < 2 || homes.crew.queued.load(.Relaxed) >= l.b.most_queued { return false }
     let now = l.b.now
     if homes.crew.eager.load(.Relaxed) { return true }
     if n < LARGE { return false }
@@ -595,7 +642,10 @@ fn Lane.gathers(mut l: Lane, homes: Homes, n: u64) -> bool {
         homes.crew.say_busy(l.index, now)
     }
     // A load that found its files busy keeps its buffer. Until it is written, blocks wait in the socket.
-    now - l.errands.since >= WARM && l.errands.late.is_empty_linear()
+    if now - l.errands.since < WARM { return false }
+    // Lanes that share a task can help only once each has its own.
+    if now > homes.crew.wanted.load(.Relaxed) + SAY && now > homes.crew.wanted.swap(now, .AcqRel) + BUSY { homes.harbor.ring(0) }
+    l.errands.late.is_empty_linear()
 }
 
 /// Sends the blocks of the last read to the files, through another lane if one is free. `rx` holds that
@@ -616,10 +666,14 @@ fn Lane.send_off(mut l: Lane, peer: Peer, torrent: Option<btorrent.TorrentId>, h
     let counted = landed || (gathered && (size >= RECEIVE || homes.crew.eager.load(.Relaxed)) && homes.crew.reserve(l.index, l.b.now))
     let bytes = if gathered { std.mem.replace(mut rx, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
     l.errands.out.push(t)
-    let load = Load { peer, torrent: t, home: move home, bytes: move bytes, head: move head, segs: move segs, failures: [], counted, hash: l.near is .Some(_) || !homes.crew.has_hands(l.index, l.b.now), queued: 0, by: l.near ?? l.index }
+    let load = Load { peer, torrent: t, home: move home, bytes: move bytes, head: move head, segs: move segs, failures: [], counted, hash: l.near is .Some(_) || !homes.crew.has_hands(l.index, l.b.now), queued: 0, blocks: 0, by: l.near ?? l.index }
+    for s in load.segs { load.queued += (s.to - s.from).to_u64() }
+    load.blocks = load.segs.len()
+    let before = homes.crew.queued.fetch_add(load.queued, .Relaxed)
+    let _ = homes.crew.loads.fetch_add(LOAD + load.blocks, .Relaxed)
+    if l.slots.lookup(peer) is .Some(slot) { l.conns[slot].loaded += load.queued }
     if l.b.warns {
-        for s in load.segs { load.queued += (s.to - s.from).to_u64() }
-        if overflows(homes.crew.queued.fetch_add(load.queued, .Relaxed), load.queued, l.b.most_queued) { l.b.events.push(.Warned { torrent: t, warning: .TooHighDiskQueueLimit }) }
+        if overflows(before, load.queued, l.b.most_queued) { l.b.events.push(.Warned { torrent: t, warning: .TooHighDiskQueueLimit }) }
     }
     let job: Job = .Write { load: move load }
     let back: Option<Job> = if counted { homes.post(l.index, l.b.now, move job, size, file, l.near) } else { .Some(move job) }
@@ -684,7 +738,7 @@ fn Lane.lend_reader(mut l: Lane, slot: u64, skip: u64, held: Vec<Held>, homes: H
     if !l.conns[slot].can_lend() || !l.errands.late.is_empty_linear() || (l.b.now - l.errands.since < WARM && !homes.crew.eager.load(.Relaxed)) { return }
     let .Some(torrent) = l.conns[slot].torrent else { return }
     if !homes.crew.reserve_read(l.index, l.b.now) { return }
-    let job: Job = .Receive { read: Read { peer: l.conns[slot].name, torrent, fd: l.conns[slot].fd, bytes: std.bytes.Bytes.new(), got: .Ok(0), by: 0, most: l.conns[slot].p.whole_pieces(skip, WIDE) } }
+    let job: Job = .Receive { read: Read { peer: l.conns[slot].name, torrent, fd: l.conns[slot].fd, bytes: std.bytes.Bytes.new(), got: .Ok(0), by: 0, most: l.read_end(slot, skip, WIDE, held) } }
     match move homes.post(l.index, l.b.now, move job, RECEIVE, .None) {
         .None => {
             l.conns[slot].away = true
@@ -806,7 +860,10 @@ priv fn give_back(h: Home, s: Seg) { if h.files() is .Some(c) { c.pieces.with({ 
 
 priv fn Lane.drop_load(mut l: Lane, move x: Load, homes: Homes) needs { std.sys.Fs } {
     let (torrent, counted, by) = (x.torrent, x.counted, x.by)
-    if x.queued > 0 { let _ = homes.crew.queued.fetch_sub(x.queued, .Relaxed) }
+    let _ = homes.crew.queued.fetch_sub(x.queued, .Relaxed)
+    let _ = homes.crew.loads.fetch_sub(LOAD + x.blocks, .Relaxed)
+    // A web server that was called again has the name of the connection that this came from, and nothing out itself.
+    if l.slots.lookup(x.peer) is .Some(slot) { l.conns[slot].loaded = l.conns[slot].loaded.saturating_sub(x.queued) }
     let bytes = unload(move x)
     if counted {
         homes.crew.take_back(move bytes, by)
@@ -842,12 +899,33 @@ fn Lane.detached(mut l: Lane, torrent: btorrent.TorrentId, homes: Homes) needs {
     for x in move late { if x.torrent == torrent { l.drop_load(move x, homes) } else { l.errands.late.push_linear(move x) } }
 }
 
+/// Tells what waits for a job that has the files, when that changed.
+fn Lane.tell_waits(mut l: Lane, homes: Homes) {
+    let now = Waits {}
+    if !l.stalled.is_empty() || !l.b.owed.is_empty() || !l.errands.late.is_empty_linear() {
+        now.loads = l.errands.late.len_linear()
+        now.hashes = l.b.owed.len()
+        for slot in l.stalled {
+            if l.conns[slot].stall.len() > 0 {
+                now.stalls += 1
+                now.bytes += l.conns[slot].stall[0].bytes.len()
+            }
+            if l.conns[slot].unread is .Some(_) { now.reads += 1 }
+        }
+    }
+    if now == l.waits { return }
+    homes.crew.tell(l.waits, now)
+    l.waits = now
+}
+
 /// Tries the loads again that found their files busy.
 fn Lane.rewrite(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
     let late = std.mem.replace(mut l.errands.late, Vec.new_linear<Load>())
     for x in move late {
         let load = move x
+        let _ = homes.crew.writing.fetch_add(1, .Relaxed)
         load.write()
+        let _ = homes.crew.writing.fetch_sub(1, .Relaxed)
         l.settle_load(move load, held, homes, mut poller)
     }
 }

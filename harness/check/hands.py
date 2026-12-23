@@ -270,3 +270,19 @@ def view(h, torrent, folder, peer, first, count, limit=60):
             elif a.what() == "piece_finished":
                 order.append(a.piece_index)
     return order, read
+
+
+def capped(h, files, limits):
+    """What `connections_limit` becomes in a session that starts while the process may have `files` files open, and
+    then with each of the other limits."""
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_NOFILE, (files, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+    from node import QUIET
+
+    session, out = h.lt.session(dict(QUIET, connections_limit=limits[0])), []
+    out.append(session.get_settings()["connections_limit"])
+    for limit in limits[1:]:
+        session.apply_settings({"connections_limit": limit})
+        out.append(session.get_settings()["connections_limit"])
+    return out

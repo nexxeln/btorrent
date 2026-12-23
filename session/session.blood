@@ -50,6 +50,8 @@ pub linear struct Session {
     /// What to listen on once `closing` answers of lanes have come.
     priv opening: Vec<btorrent.nat.ListenEndpoint>
     priv closing: u32
+    /// How many UDP ports somebody else took before the lanes opened them, since the session last began to listen.
+    priv lost_ports: u32
     /// Hears of new and lost addresses, -1 without one.
     priv watch: i32
     /// Whether that socket could not be had, which was said then.
@@ -99,7 +101,10 @@ pub linear struct Session {
 }
 
 /// Ends `Session.wait_alerts` early, from any task. Whoever got it releases it.
-pub struct Waker { priv asked: std.sync.Shared<std.sync.Atomic<bool>>, priv waker: std.sys.Waker }
+///
+/// A queue that does not know btorrent can hold shares of both parts. It does what `wake` does: sets `asked` with
+/// `.Release`, and only then wakes `waker`. A session that finds `asked` unset goes on waiting.
+pub struct Waker { pub asked: std.sync.Shared<std.sync.Atomic<bool>>, pub waker: std.sys.Waker }
 
 pub fn Waker.wake(w: Waker) {
     w.asked.with({ a => a.store(true, .Release) })
@@ -141,18 +146,18 @@ pub struct Added { pub torrent: TorrentId, pub existed: bool }
 /// }
 /// ```
 pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { Error } {
+    let _ = btorrent.http.dns_servers(config.settings.dns_servers)?
     fit_for_dht(mut config.settings)
+    fit_for_files(mut config.settings, true)
     let kept = SessionState.new()
     if !config.state.is_empty() { kept = try { SessionState.read(config.state, StateParts { settings: false })? } catch { f => fail Error.native(f) } }
     config.state = []
     let lanes = if config.lanes > 0 { config.lanes } else { std.tasks.Tasks.width().to_u32() }
-    // Each waits for a disk most of the time, and the lanes write pieces themselves. `aio_threads` says how many may work.
-    let workers = lanes
-    let here = try { std.sys.Fs.resolve(".")? } catch { e => fail Error.native(Fault.system(e)) }
+    let here = try { btorrent.disk.raw_resolve(".")? } catch { e => fail Error.native(Fault.system(e)) }
     let secret = try { std.sys.Random.bytes(32)? } catch { e => fail Error.native(Fault.system(std.sys.io_of(e.code, ""))) }
     let poller = try { std.sys.Poll.open()? } catch { e => fail Error.native(Fault.system(e)) }
     let waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch { e => fail Error.native(Fault.system(e)) }
-    let made = try { btorrent.session.Fabric.new(lanes, workers, waker.share())? }
+    let made = try { btorrent.session.Fabric.new(lanes, lanes, waker.share())? }
     let fabric = match move made {
         .Ok(f) => std.sync.Shared.new(move f),
         .Err(e) => {
@@ -160,17 +165,17 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
             fail Error.native(Fault.system(e))
         },
     }
-    fabric.with({ f => f.homes.trust(trusted_roots()) })
     let key: [u8; 32] = std.crypto.sha256(secret)
     let proxy = btorrent.session.ProxyWay.new(config.settings)
-    let trackers = btorrent.session.Trackers.new(key, fabric.with({ f => f.homes.trusted() }), config.settings)
+    let trackers = btorrent.session.Trackers.new(key, fabric.with({ f => f.homes.roots.share() }), config.settings)
     trackers.set_badges(fabric.with({ f => f.homes.share_badges() }))
-    fabric.with({ f => f.jobs.allow(disk_tasks(config.settings)) })
+    fabric.with({ f => f.allow_jobs(disk_tasks(config.settings)) })
+    fabric.with({ f => f.names.follow(config.settings, false) })
     let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
     let disk = btorrent.disk.Disk.new(config.settings)
     // A file that is opened before the first tick would otherwise count as unused since the machine started.
     disk.tick(std.sys.Clock.now(), 0)
-    let shared = Lanes { count: lanes, workers, fabric: fabric.share() }
+    let shared = Lanes { count: lanes, fabric: fabric.share() }
     let paused = config.paused
     let first = first_turnover(config.settings, std.sys.Clock.now())
     let s = Session {
@@ -182,7 +187,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
         choker: btorrent.policy.Choker.new(std.sys.Clock.now()),
         line: btorrent.session.Line.new(),
         guests: [], turnover: btorrent.policy.Turnover.new(first),
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], gates: btorrent.session.Gates.new(), turns: btorrent.nat.LsdTurns.new(), listened: 0, opening: [], closing: 0, watch: -1, watch_failed: false, trackers: move trackers, proxy: move proxy, seed_names: [], i2p: btorrent.session.I2pWay.new(), i2p_names: [], ticked: std.sys.Clock.now(), beaten: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], gates: btorrent.session.Gates.new(), turns: btorrent.nat.LsdTurns.new(), listened: 0, opening: [], closing: 0, lost_ports: 0, watch: -1, watch_failed: false, trackers: move trackers, proxy: move proxy, seed_names: [], i2p: btorrent.session.I2pWay.new(), i2p_names: [], ticked: std.sys.Clock.now(), beaten: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
         classes: btorrent.policy.PeerClasses.new(std.sys.Clock.now()), shared: 0, charged: 0, early: [], offline: false, rerouting: false, here, counted: std.sys.Clock.now(),
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
@@ -205,33 +210,67 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
 
 priv fn disk_tasks(s: Settings) -> u32 { std.num.clamp(s.aio_threads, 1, std.u32.MAX.to_i64()).to_u32() }
 
-/// The certificates of this machine. Without any, no HTTPS tracker is trusted.
-priv fn trusted_roots() -> tls.TrustStore needs { std.sys.TlsRoots } {
-    match move (try tls.TrustStore.system()) { .Ok(x) => move x, .Err(_) => tls.TrustStore.new() }
-}
+/// Checks HTTPS trackers and web seeds against the program's own certificates from now on, without a copy of them.
+/// Before the first of these connections this also spares reading the machine's list, which takes long on some
+/// systems. With an empty list no server is trusted.
+pub fn Session.trust_roots(s: Session, roots: std.sync.Shared<tls.TrustStore>) { s.fabric.with({ f => f.give_roots(roots) }) }
 
-/// Host names looked up at once.
-priv const RESOLVERS: u32 = 4
+/// The certificates that `trust_roots` gave or that were read for the first HTTPS connection, to share them. `None`
+/// while there are none.
+pub fn Session.trusted_roots(s: Session) -> Option<std.sync.Shared<tls.TrustStore>> { s.fabric.with({ f => f.homes.roots.with({ r => r.list() }) }) }
 
 /// The tasks that own connections, files being written and hashing.
-pub struct Lanes { priv count: u32, priv workers: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
+pub struct Lanes { priv count: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
 
 /// Moves bytes until `Session.stop`. Run it in a task beside the one that owns the session.
-pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } {
+pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } {
+    let free = std.sync.Channel.unbounded<u32>()
+    defer std.sync.Channel.release(move free)
     scope {
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0u32..l.count { tasks.push_linear(fork { serve(l) }) }
-        for _ in 0u32..l.workers { tasks.push_linear(fork { work(l) }) }
-        for _ in 0u32..RESOLVERS { tasks.push_linear(fork { look_up(l) }) }
-        for t in move tasks { t.join_ok() }
+        let first = fork { serve(l) }
+        // This task has nothing else to do, so it starts the others when they are needed. A place is used again
+        // once the task there ended.
+        let places: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while l.fabric.with({ f => f.called() }) is .Some(h) {
+            let place = free.try_recv().ok() ?? places.len().to_u32()
+            match h {
+                .Lane => places.push(fork { serve_apart(l, place, free) }),
+                .Disk => places.push(fork { work(l, place, free) }),
+                .Name => places.push(fork { look_up(l, place, free) }),
+                .Roots => places.push(fork { read_roots(l, place, free) }),
+            }
+            // The one that ended goes, and the last takes its place.
+            if place.to_u64() + 1 < places.len() && move (try places.swap_remove(place.to_u64())) is .Ok(old) { std.tasks.Task.join_ok(move old) }
+        }
+        for t in move places { std.tasks.Task.join_ok(move t) }
+        first.join_ok()
     }
 }
 
-priv fn serve(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { l.fabric.with({ f => f.serve(l.count) }) }
+priv fn serve(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { l.fabric.with({ f => f.serve() }) }
 
-priv fn work(l: Lanes) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } { l.fabric.with({ f => f.work() }) }
+/// Runs a lane for as long as it needs a task of its own, and then gives its place back.
+priv fn serve_apart(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.serve_apart() })
+}
 
-priv fn look_up(l: Lanes) needs { std.sys.Dns } { l.fabric.with({ f => f.look_up() }) }
+/// Does disk jobs, and then gives its place back.
+priv fn work(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.work() })
+}
+
+priv fn read_roots(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.TlsRoots } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.read_roots() })
+}
+
+/// Looks names up until none waits, and then gives its place back.
+priv fn look_up(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.look_up() })
+}
 
 /// Ends `Lanes.run` for a session that can't be stopped any more, because the task that owned it trapped. Always
 /// call `Session.stop` instead while there is one. Jobs that began are finished.
@@ -239,13 +278,13 @@ pub fn Lanes.halt(l: Lanes) {
     l.fabric.with({ f =>
         for lane in 0..l.count { f.tell(lane.to_u64(), [.Stop]) }
         f.jobs.stop()
-        f.stop_names()
+        f.names.stop()
     })
 }
 
 /// Gives up the lanes, once `Lanes.run` has returned.
 pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
-    let Lanes { count: _, workers: _, fabric } = move l
+    let Lanes { count: _, fabric } = move l
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
 }
 
@@ -259,7 +298,7 @@ pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.
     s.fabric.with({ f =>
         for t in s.torrents { if t.loading { f.stop_check(t.id) } }
         f.jobs.stop()
-        f.stop_names()
+        f.names.stop()
     })
     let Session {
         ports: _,
@@ -695,10 +734,12 @@ pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 
 /// Changes the settings.
 pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let _ = btorrent.http.dns_servers(settings.dns_servers)?
     let others = settings.dht_bootstrap_nodes != s.config.settings.dht_bootstrap_nodes
     let slots = settings.unchoke_slots_limit != s.config.settings.unchoke_slots_limit
-    let crowd = settings.connections_limit != s.config.settings.connections_limit
     fit_for_dht(mut settings)
+    fit_for_files(mut settings, false)
+    let crowd = settings.connections_limit != s.config.settings.connections_limit
     // Whatever left by another way ends first, or the same peer would see us both ways. `turn` goes on once it has.
     let unknown = btorrent.session.reroutes(s.config.settings, settings)
     let rerouted = unknown || settings.outgoing_interfaces != s.config.settings.outgoing_interfaces
@@ -706,6 +747,8 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     let was = s.offline
     s.rerouting = rerouted || s.rerouting
     s.offline = s.rerouting
+    let waits = s.offline
+    s.fabric.with({ f => f.names.follow(settings, waits) })
     s.alerts.configure(settings.alert_mask, settings.alert_queue_size)
     s.links.all(.Configure { settings: std.Box.new(settings.clone()) })
     if s.logs() {
@@ -716,7 +759,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     let ports = settings.no_connect_privileged_ports && !s.config.settings.no_connect_privileged_ports
     s.disk.apply(settings)
     let tasks = disk_tasks(settings)
-    s.fabric.with({ f => f.jobs.allow(tasks) })
+    s.fabric.with({ f => f.allow_jobs(tasks) })
     let before = s.config.settings.clone()
     s.config.settings = move settings
     if ports { for i in 0..s.torrents.len() { s.sift_privileged(i) } }
@@ -734,6 +777,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     if unknown {
         s.secret = std.slice.to_vec(std.crypto.sha256(s.secret))
         s.forget_dht_ids()
+        for t in s.torrents { s.trackers.rename(t.id, s.peer_id(t.id), s.tracker_key(t.id)) }
     }
     s.configure_dht(others)
     if s.offline {
@@ -782,7 +826,12 @@ pub fn Session.counters(s: Session) -> Counters {
     s.trackers.count(mut c)
     s.count_dht(mut c)
     s.disk.count(mut c)
-    s.fabric.with({ f => f.jobs.count(mut c) })
+    s.fabric.with({ f =>
+        f.homes.crew.count(mut c)
+        f.jobs.count(mut c)
+    })
+    // A torrent that stops waits for whatever still uses its files.
+    c.set(.NumFencedStopTorrent, s.leaving.len().to_i64())
     c
 }
 

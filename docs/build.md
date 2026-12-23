@@ -23,4 +23,4 @@ parity list.
 | `mmap-disk-io` | There is one way to the disk, which reads and writes at a place in the file. A program that wants another gives its own `std.sys.Fs`. |
 | `picker-debugging` | It checks the piece picker while a program runs. The tests do that here, with random peers and pieces. |
 | `predictive-pieces`, `share-mode`, `streaming` | They leave a feature out to save space. All three are always there, and cost nothing until a program uses them. |
-| `utp-log` | The counters and `status` say how a connection is doing, and a trace shows every packet. |
+| `utp-log` | The counters and `status` say how a connection is doing, and a trace shows every packet: see [utp](utp.md). |

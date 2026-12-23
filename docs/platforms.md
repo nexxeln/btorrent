@@ -1,0 +1,31 @@
+# Linux, macOS and Windows
+
+btorrent is made for Linux on x86-64. This is what has been shown on the others:
+
+| System | Compiled | Linked | Run |
+|---|---|---|---|
+| macOS (`aarch64-apple-darwin`) | yes | yes, on a Mac | on macOS 26.6.2 with Apple silicon, by hand on 23 December 2026 |
+| Windows (`x86_64-pc-windows-msvc`) | yes | yes, against MinGW's libraries | in Wine, and on Windows Server 2025 by hand on 23 December 2026 |
+
+`session/check/platform.sh` keeps it so, and CI runs it on Linux. A Linux and a Windows program take the same steps and must come to the same results: make a torrent, download it over TCP and uTP, rename and move it, start again from what was saved, check it, and upload it. A C program must also print there what it prints on libtorrent.
+
+**The runs by hand** used the same program, `session/check/platform.blood`. Every step worked on both systems over TCP and uTP, with both sides on one machine, and the files matched.
+
+**The tests on a Mac:** `session/check/macos.sh` runs them. On 23 December 2026, 2,498 of 2,499 passed on macOS 26.6.2 in one run of six minutes, 5 of them by saying what macOS can't do. The one that failed, "over a wide way uTP sends every packet once", looks at real time: it failed in each of the last three whole runs and passed all 8 times by itself. Which of its counts is off is not known. What can't work there says so in the script's last lines, with the reason: names that are not UTF-8, which the disk refuses, tests that build their own network on Linux, system calls that macOS lacks, and two tests of libtorrent that leave macOS out themselves. Nothing runs on real macOS or Windows by itself, so only a new run by hand would notice when that breaks.
+
+**The tests on Windows** ran by hand on the same day on Windows Server 2025: 2,383 of 2,528 passed, before the last three fixes. Of the other 145, 39 are tests of the tools, many of them because of paths such as `C:\films`, and 21 are tests of `device/`, mostly of system calls that btorrent has only for Linux and macOS. The rest are not sorted yet, and some are probably faults of btorrent.
+
+Compiling alone is not enough for Windows. Blood accepts a call to a C function that Windows does not have, and only linking finds it.
+
+## What is different outside Linux
+
+- **On Windows a session cannot be tied to a network interface.** One that is told to use only certain interfaces fails rather than use another. macOS can do it.
+- **Joined sends and receives** are Linux only. Reading routes and watching for new addresses work on Linux and macOS.
+- **Peers that connect in are all on one lane.** Windows gives an address to one socket, so only the first lane listens for TCP. macOS lets all lanes listen, but gives every connection to the one that listened last.
+- **All lanes share one UDP socket on macOS and Windows.** The first lane reads it and hands the others what is theirs.
+- **On Windows a lane without work wakes once a second,** because Blood can lose a wake-up there ([better](better.md), "Open").
+- **Checking a file changes its access time on macOS,** which has no way to leave it alone.
+- **Paths that are not UTF-8** work on Linux only.
+- **Folders are found by their path,** not by an open handle. Links are refused as on Linux, but a program that swaps a folder for a link at the right moment is not noticed.
+- **Names are changed on Windows as libtorrent changes them:** the characters Windows bars become `_`, and dots and spaces at the end go away. A torrent made on Linux can therefore have other file names there.
+- **macOS may keep a program out of the local network.** On one Mac, sending to a multicast group failed with "No route to host" for a normal user and worked as root. It looks like the system's permission for the local network, which an app has to ask its user for. Without it, local discovery and UPnP find nobody.

@@ -737,7 +737,10 @@ test "a download of many files keeps to file_pool_size, and the counters tell wh
         p.flags.seed_mode = true
         let few = alone()
         few.settings.file_pool_size = 5
-        let (seed, lanes) = start(alone())?
+        // The seed keeps all files open, so that each piece it reads is in files that it hashed just before.
+        let all = alone()
+        all.settings.file_pool_size = 500
+        let (seed, lanes) = start(all)?
         defer lanes.close()
         scope {
             let work = fork { lanes.run() }
@@ -769,7 +772,6 @@ test "a download of many files keeps to file_pool_size, and the counters tell wh
                 assert leech.status(t)?.state == .Seeding && most <= 5
                 let c = leech.counters()
                 assert c.get(.NumBlocksWritten) == 9 && c.get(.NumBlocksHashed) == 9 && c.get(.NumWriteOps) >= 144 && c.get(.FilePoolMisses) >= 144 && c.get(.DiskWriteTime) > 0 && c.get(.DiskJobTime) >= c.get(.DiskWriteTime)
-                assert c.get(.NumRunningThreads) > 0
                 let c = seed.counters()
                 // It hashed each piece before it gave it away.
                 assert c.get(.NumBlocksRead) == 9 && c.get(.NumReadBack) == 9 && c.get(.NumBlocksHashed) == 9 && c.get(.NumReadOps) == 288 && c.get(.FilePoolHits) >= 144
@@ -947,22 +949,74 @@ test "a removed download leaves its file when only its part file is to go" {
     }
 }
 
-test "as many disk tasks run as aio_threads says, and none once the session stopped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+/// Makes four torrents of one file each in `dir`, whose files a rename keeps from others.
+priv fn four_torrents(mut s: Session, dir: std.r#test.TempDir) -> Vec<TorrentId> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let all: Vec<TorrentId> = []
+    for i in 0u32..4 {
+        let p = torrent_of(dir.path(), [("f$i", 40_000 + i.to_u64())], CreateOptions { format: .V1, piece_length: 16384 })?
+        p.flags.paused = false
+        p.flags.auto_managed = false
+        all.push(s.add(p)?.torrent)
+    }
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let busy = false
+        for t in all { if s.status(t)?.state != .Seeding { busy = true } }
+        if !busy { break }
+        let _ = s.wait_alerts(1_000_000)?
+    }
+    all
+}
+
+/// Waits until so many disk tasks work, and answers how many do.
+priv fn disk_tasks_at(mut s: Session, want: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while s.counters().get(.NumRunningThreads) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+    s.counters().get(.NumRunningThreads)
+}
+
+/// Has four torrents renamed at once while renames wait, with each of these `aio_threads` in turn and 4 lanes. Answers how many
+/// disk tasks worked before, during and after each.
+priv fn working(limits: Vec<i64>) -> Vec<(i64, i64, i64)> needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-tasks")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let (go, writes) = (std.sync.Shared.new_atomic(true), std.sync.Shared.new_atomic(true))
+    defer std.sync.Shared.release_atomic(move go)
+    defer std.sync.Shared.release_atomic(move writes)
+    let out: Vec<(i64, i64, i64)> = []
+    provide { Kept(go, writes) } {
         let config = alone()
         config.lanes = 4
-        config.settings.aio_threads = 3
+        config.settings.aio_threads = limits[0]
+        let settings = config.settings.clone()
         let (s, lanes) = start(config)?
         defer lanes.close()
         scope {
             let work = fork { lanes.run() }
             defer work.join_ok()
             defer s.stop()
-            let end = std.sys.Clock.now() + 10_000_000_000
-            while s.counters().get(.NumRunningThreads) < 3 && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
-            assert s.counters().get(.NumRunningThreads) == 3
+            defer go.with({ g => g.store(true, .Release) })
+            let all = four_torrents(mut s, dir)?
+            for n in 0..limits.len() {
+                let limit = limits[n]
+                settings.aio_threads = limit
+                s.apply(settings.clone())?
+                let before = disk_tasks_at(mut s, 0)?
+                go.with({ g => g.store(false, .Release) })
+                for t in all { s.rename_file(t, 0, "g$n-${t.number}")? }
+                let during = disk_tasks_at(mut s, std.num.clamp(limit, 1, 4))?
+                for _ in 0..5 { let _ = s.wait_alerts(2_000_000)? }
+                during = std.num.max(during, s.counters().get(.NumRunningThreads))
+                go.with({ g => g.store(true, .Release) })
+                out.push((before, during, disk_tasks_at(mut s, 0)?))
+            }
         }
     }
+    out
+}
+
+test "as many disk tasks run as aio_threads says, and none while there is nothing to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert working([3])? == [(0, 3, 0)] }
 }
 
 test "a web seed can be taken from a torrent that has no metadata yet" {
@@ -1074,26 +1128,7 @@ test "a session can be handed to a function that stops it" {
 }
 
 test "aio_threads can change while the session runs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
-        let config = alone()
-        config.lanes = 4
-        config.settings.aio_threads = 2
-        let settings = config.settings.clone()
-        let (s, lanes) = start(config)?
-        defer lanes.close()
-        scope {
-            let work = fork { lanes.run() }
-            defer work.join_ok()
-            defer s.stop()
-            for (asked, want) in [(2i64, 2i64), (3, 3), (1, 1), (0, 1), (100, 4)] {
-                settings.aio_threads = asked
-                s.apply(settings.clone())?
-                let end = std.sys.Clock.now() + 10_000_000_000
-                while s.counters().get(.NumRunningThreads) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
-                assert s.counters().get(.NumRunningThreads) == want
-            }
-        }
-    }
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert working([2, 3, 1, 0, 100])? == [(0, 2, 0), (0, 3, 0), (0, 1, 0), (0, 1, 0), (0, 4, 0)] }
 }
 
 /// What libtorrent did, by the start of the line. `docs/disk.md` says how that was recorded.
@@ -1242,45 +1277,61 @@ test "while files are checked a session answers and downloads another torrent, a
     }
 }
 
-/// Whether some piece was found while an earlier one was not, in `rounds` checks.
-priv fn found_out_of_order(p: AddTorrent, tasks: i64, rounds: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { Error, Fault, std.sys.IoError } {
-    let config = alone()
-    config.settings.hashing_threads = tasks
-    let (s, lanes) = start(config)?
-    defer lanes.close()
-    scope {
-        let work = fork { lanes.run() }
-        defer work.join_ok()
-        defer s.stop()
-        let t = s.add(p.clone())?.torrent
-        let odd = false
-        for round in 0..rounds {
-            if odd { break }
-            if round > 0 { s.recheck(t)? }
-            let checked = false
-            let end = std.sys.Clock.now() + 30_000_000_000
-            while !checked && std.sys.Clock.now() < end {
-                for a in s.wait_alerts(1_000_000)? { if a.alert is .TorrentChecked { .. } { checked = true } }
-                let st = s.status(t)?
-                if st.state != .CheckingFiles { continue }
-                let gap = false
-                for i in 0..st.pieces.len() {
-                    if !st.pieces.has(i) { gap = true } else if gap { odd = true }
-                }
-            }
+/// Files where the first reads wait for each other, until `tasks` are inside at once and 50 ms more have passed. A bit in
+/// `crowds` says for each number of reads whether as many were ever inside.
+priv layer Gathered(tasks: u64, inside: std.sync.Shared<std.sync.Atomic<u64>>, crowds: std.sync.Shared<std.sync.Atomic<u64>>, open: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = inside.with({ x => x.fetch_add(1, .AcqRel) }) + 1
+        let _ = crowds.with({ x => x.fetch_or(1u64 << std.num.min(n, 63).to_u32(), .AcqRel) })
+        defer { let _ = inside.with({ x => x.fetch_sub(1, .AcqRel) }) }
+        let end = std.sys.Clock.now() + 15_000_000_000
+        while !open.with({ x => x.load(.Acquire) }) {
+            if inside.with({ x => x.load(.Acquire) }) >= tasks || std.sys.Clock.now() > end {
+                std.sys.Clock.sleep(std.time.millis(50))
+                open.with({ x => x.store(true, .Release) })
+            } else { std.sys.Clock.sleep(std.time.millis(1)) }
         }
-        odd
+        std.sys.Fs.read_at(fd, at, len, mut into)?
     }
+    ..
+}
+
+/// How many tasks read at once at most while a torrent is checked, and what became of it.
+priv fn readers(p: AddTorrent, tasks: i64) -> (u64, State) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let inside = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move inside)
+    let crowds = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move crowds)
+    let open = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move open)
+    let state = State.CheckingFiles
+    provide { Gathered(tasks.to_u64(), inside, crowds, open) } {
+        let config = alone()
+        config.settings.hashing_threads = tasks
+        let (s, lanes) = start(config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            state = s.status(t)?.state
+        }
+    }
+    (63 - crowds.with({ x => x.load(.Acquire) }).leading_zeros(), state)
 }
 
 test "hashing_threads says how many tasks check a torrent" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
-        let dir = long_check()?
+        let dir = std.r#test.TempDir.with_prefix("btorrent-readers")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let p = links_to_one(dir.path())?
-        // One task finds the pieces in order. Several are in different places at once.
-        let (one, four) = (found_out_of_order(p, 1, 2)?, found_out_of_order(p, 4, 20)?)
-        assert !one && four
+        let p = torrent_of(dir.path(), [("f", 40_000_000)], CreateOptions { format: .V1, piece_length: 262144 })?
+        p.have_pieces = .None
+        p.flags.paused = false
+        p.flags.auto_managed = false
+        for tasks in [1i64, 2, 4] { assert readers(p, tasks)? == (tasks.to_u64(), State.Seeding) }
     }
 }
 
@@ -1413,5 +1464,272 @@ test "num_blocks_hashed counts every block that was hashed, as it came or read b
                 }
             }
         }
+    }
+}
+
+/// Files where a rename waits for `go`, and a write of more than a block for `writes`.
+priv layer Kept(go: std.sync.Shared<std.sync.Atomic<bool>>, writes: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        while !go.with({ g => g.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        while bytes.len() > BLOCK.to_u64() && !writes.with({ g => g.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// Who has slow files while one session downloads from another.
+@derive(Copy, Eq, Show)
+priv enum Who { Seed, Leech, Lanes, Writes, Stop }
+
+/// What the counters and the peer's description said while the files were kept, and what the counters
+/// said when all was done.
+priv struct Waited { during: Counters, after: Counters, peer: Option<PeerInfo>, state: State }
+
+/// Of the counters, those that only move while something waits.
+priv const WAITS: [Metric; 14] = [
+    .BlockedDiskJobs, .CachedBlocks, .DiskBlocksInUse, .NumUnhashed, .NumWriteJobs, .NumWritingThreads, .QueuedWriteBytes, .NumPeersUpDisk, .NumPeersDownDisk
+    .NumFencedRead, .NumFencedWrite, .NumFencedMoveStorage, .NumFencedStopTorrent, .NumFencedHash
+]
+
+/// Whether a job has the torrent's files or waits for the last who uses them.
+priv fn taken(s: Session, t: TorrentId) -> bool needs { std.sys.Fs } {
+    let .Some(home) = move s.fabric.with({ f => f.homes.get(t) }) else { return false }
+    let busy = home.with({ h => if h.files() is .Some(c) { is_shut(c.store) } else { false } })
+    std.sync.Shared.release_with(move home, { move h => h.close() })
+    busy
+}
+
+priv fn is_shut(s: btorrent.disk.Store) -> bool needs { std.sys.Fs } {
+    let scratch = std.bytes.Bytes.new()
+    match (try s.read_back(0, 0, 16, mut scratch)) { .Ok(_) => false, .Err(e) => e.is_busy() }
+}
+
+/// Downloads 20 MB, and keeps the files of one side to a job or a write until `sign` counts.
+priv fn waited(who: Who, sign: Metric) -> Waited needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-kept")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-kept")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = torrent_of(from.path(), [("f", 20_000_000)], CreateOptions { format: .V1, piece_length: 65536 })?
+    p.flags.paused = false
+    p.flags.auto_managed = false
+    let go = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move go)
+    let slow = who == .Writes || who == .Stop
+    let writes = std.sync.Shared.new_atomic(!slow)
+    defer std.sync.Shared.release_atomic(move writes)
+    let many = slow || who == .Lanes
+    let out = Waited { during: Counters.new(), after: Counters.new(), peer: .None, state: .Downloading }
+    provide { Kept(go, writes) } {
+        let (seed, lanes) = start(Config { settings: alone().settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer seed.stop()
+            let there = seed.add(p.clone())?.torrent
+            while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+            let (s, others) = start(Config { settings: alone().settings, lanes: if many { 2 } else { 1 } })?
+            defer others.close()
+            if many { s.fabric.with({ f => f.homes.crew.eager.store(true, .Relaxed) }) }
+            scope {
+                let more = fork { others.run() }
+                defer more.join_ok()
+                defer s.stop()
+                // Whatever fails, nothing may wait for ever.
+                defer go.with({ g => g.store(true, .Release) })
+                defer writes.with({ g => g.store(true, .Release) })
+                let q = p.clone()
+                q.have_pieces = .None
+                q.save_path = to.path()
+                let t = s.add(q)?.torrent
+                // A slow download is read a block at a time, and no write of one block waits.
+                if !slow { s.set_limits(t, 10_000_000, 0)? }
+                s.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+                let end = std.sys.Clock.now() + 20_000_000_000
+                let (moved, seen) = (false, false)
+                while (!seen || (if who == .Stop { s.counters().get(sign) > 0 } else { s.status(t)?.state != .Seeding })) && std.sys.Clock.now() < end {
+                    let _ = seed.wait_alerts(1_000_000)?
+                    let _ = s.wait_alerts(1_000_000)?
+                    if !moved && !slow && s.status(t)?.num_pieces > 3 {
+                        moved = true
+                        if who == .Seed { seed.move_storage(there, from.join("new")?, .Replace)? } else { s.move_storage(t, to.join("new")?, .Replace)? }
+                    }
+                    if seen { continue }
+                    let c = if who == .Seed { seed.counters() } else { s.counters() }
+                    let peers = if who == .Seed { seed.peers(there)? } else { s.peers(t)? }
+                    if who == .Stop && !moved && c.get(.NumWritingThreads) > 0 {
+                        moved = true
+                        s.pause(t)?
+                    }
+                    if c.get(sign) == 0 || (peers.is_empty() && who != .Stop) { continue }
+                    if who == .Seed && peers[0].writing != .Disk || who == .Leech && peers[0].reading != .Disk { continue }
+                    seen = true
+                    out.during = c
+                    out.peer = peers.get_cloned(0)
+                    go.with({ g => g.store(true, .Release) })
+                    writes.with({ g => g.store(true, .Release) })
+                    s.set_limits(t, 0, 0)?
+                }
+                out.state = s.status(t)?.state
+                out.after = if who == .Seed { seed.counters() } else { s.counters() }
+            }
+        }
+    }
+    out
+}
+
+test "blocks and peers that wait while a job or a write has the files are counted, and no longer once it is done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (who, sign) in [(Who.Seed, Metric.NumFencedRead), (.Leech, .NumFencedWrite), (.Lanes, .NumFencedWrite), (.Writes, .NumWritingThreads), (.Stop, .NumFencedStopTorrent)] {
+            let w = waited(who, sign)?
+            let c = w.during
+            // Nothing had to wait, which is no answer.
+            assert w.state == .Seeding || who == .Stop
+            for m in WAITS { assert w.after.get(m) == 0 }
+            if who == .Stop {
+                assert c.get(.NumFencedStopTorrent) == 1
+                continue
+            }
+            let .Some(peer) = w.peer else { fail Error.of(.TimedOut) }
+            if who == .Seed {
+                assert c.get(.NumFencedRead) == 1 && c.get(.BlockedDiskJobs) == 1 && c.get(.NumPeersUpDisk) == 1 && c.get(.NumFencedWrite) == 0
+                assert peer.writing == .Disk && peer.from_disk == 16384 && c.get(.NumFencedMoveStorage) == 1
+            } else {
+                assert c.get(.NumWriteJobs) > 0 && c.get(.DiskBlocksInUse) > 0 && c.get(.CachedBlocks) > 0 && c.get(.NumUnhashed) > 0 && c.get(.QueuedWriteBytes) > 0
+                assert c.get(.NumFencedRead) == 0 && c.get(.NumPeersUpDisk) == 0
+            }
+            if who == .Leech { assert peer.reading == .Disk && peer.to_disk > 0 && c.get(.NumPeersDownDisk) == 1 && c.get(.NumFencedWrite) == 1 }
+            if who == .Lanes { assert c.get(.NumFencedWrite) > 0 && c.get(.BlockedDiskJobs) >= c.get(.NumFencedWrite) && c.get(.NumFencedMoveStorage) == 1 }
+        }
+    }
+}
+
+/// Files where a rename waits for `go`, and a write while `hold` is set. Then `held` says that one does.
+priv layer Halted(go: std.sync.Shared<std.sync.Atomic<bool>>, hold: std.sync.Shared<std.sync.Atomic<bool>>, held: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        while !go.with({ g => g.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        while hold.with({ g => g.load(.Acquire) }) {
+            held.with({ g => g.store(true, .Release) })
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// Waits until the session counts `want`, and says whether it did in time.
+priv fn counts(mut s: Session, m: Metric, want: i64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while s.counters().get(m) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+    s.counters().get(m) == want
+}
+
+/// Has a peer send the only piece of a torrent from its last block to its first, so that three blocks have to be
+/// read back before the piece is hashed. A move takes the files after the last write and before that.
+/// Answers what the counters said meanwhile and afterwards.
+priv fn hash_that_waits() -> (Counters, Counters, State) needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-halted")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let whole = body(65536, 5)
+    let made = NewTorrent.new([FileEntry { path: "f", size: 65536, offset: 0 }], CreateOptions { format: .V1, piece_length: 65536 })?
+    made.set_piece(0, made.hash_piece(0, whole))?
+    let p = AddTorrent.from_torrent(made.write()?, dir.join("to")?)?
+    p.flags = TorrentFlags { paused: false, auto_managed: false }
+    let go = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move go)
+    let hold = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move hold)
+    let held = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move held)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let _ = try std.sys.Net.set_nonblocking(door, true)
+    p.peers = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(door) ?? 0)]
+    let out = (Counters.new(), Counters.new(), State.Downloading)
+    provide { Halted(go, hold, held) } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            // Whatever fails, nothing may wait for ever.
+            defer go.with({ g => g.store(true, .Release) })
+            defer hold.with({ g => g.store(false, .Release) })
+            let t = s.add(p)?.torrent
+            let end = std.sys.Clock.now() + 10_000_000_000
+            let line = loop {
+                if move (try std.sys.Net.accept_nonblocking(door)) is .Ok(l) { break move l }
+                if std.sys.Clock.now() > end { fail Error.of(.TimedOut) }
+                let _ = s.wait_alerts(1_000_000)?
+            }
+            defer std.sys.Net.close_quiet(move line)
+            let _ = try std.sys.Net.set_nonblocking(line, true)
+            let input = std.bytes.Bytes.new()
+            let (greeted, asked): (bool, Vec<u32>) = (false, [])
+            while asked.len() < 4 {
+                if std.sys.Clock.now() > end { fail Error.of(.TimedOut) }
+                let _ = s.wait_alerts(1_000_000)?
+                let _ = try std.sys.Net.recv_upto(line, mut input, 65536)
+                if !greeted && input.len() >= 68 {
+                    greeted = true
+                    let hash = Sha1Hash { bytes: [0; 20] }
+                    for i in 0u64..20 { hash.bytes[i] = input.byte(28 + i) }
+                    let first = std.bytes.Bytes.new()
+                    btorrent.wire.write_handshake(mut first, btorrent.wire.Features { bits: 0 }, hash, PeerId { bytes: ['h'; 20] })
+                    let all = Bitfield.new(1)
+                    all.insert(0)
+                    btorrent.wire.write_bitfield(mut first, all)
+                    btorrent.wire.write_unchoke(mut first)
+                    std.sys.Net.send(line, first)?
+                    input.consume(68)
+                }
+                while greeted && input.len() >= 4 && input.len() >= 4 + std.bytes.load_u32_be(input, 0).to_u64() {
+                    let n = std.bytes.load_u32_be(input, 0).to_u64()
+                    if n == 13 && input.byte(4) == 6 {
+                        let from = std.bytes.load_u32_be(input, 9)
+                        if !asked.contains(from) { asked.push(from) }
+                    }
+                    input.consume(4 + n)
+                }
+            }
+            for n in 0u32..4 {
+                let from = (3 - n) * BLOCK
+                if n == 3 { hold.with({ g => g.store(true, .Release) }) }
+                let block = std.bytes.Bytes.new()
+                btorrent.wire.write_piece(mut block, Request { piece: 0, start: from, length: BLOCK })
+                block.push_bytes(whole[from.to_u64()..(from + BLOCK).to_u64()])
+                std.sys.Net.send(line, block)?
+                if n < 3 && !counts(mut s, .NumBlocksWritten, n.to_i64() + 1)? { fail Error.of(.TimedOut) }
+            }
+            while !held.with({ g => g.load(.Acquire) }) && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            s.move_storage(t, dir.join("new")?, .Replace)?
+            // From now on the move waits for the write, and nobody else gets to the files.
+            while !taken(s, t) && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            hold.with({ g => g.store(false, .Release) })
+            let _ = counts(mut s, .NumFencedHash, 1)?
+            out.0 = s.counters()
+            go.with({ g => g.store(true, .Release) })
+            while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            out.1 = s.counters()
+            out.2 = s.status(t)?.state
+        }
+    }
+    out
+}
+
+test "a piece that waits to be hashed while a move has the files is counted, and no longer once it is done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (during, after, state) = hash_that_waits()?
+        assert during.get(.NumFencedHash) == 1 && during.get(.BlockedDiskJobs) == 1 && during.get(.NumFencedMoveStorage) == 1 && during.get(.NumBlocksWritten) == 4
+        assert state == .Seeding
+        for m in WAITS { assert after.get(m) == 0 }
     }
 }

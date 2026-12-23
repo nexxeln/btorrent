@@ -1,0 +1,269 @@
+/// Lanes that share one task while little happens, and get one each when there is much to do. A thread that only
+/// waits costs memory too, and a client is idle most of the time.
+///
+/// The first task has every lane at first. All their sockets are in its poller, and it does each lane's work in turn.
+/// When that takes half of its time, every lane but the first moves to a task and a poller of its own. Once no lane
+/// has had much to do for five seconds, they come back, and their tasks end.
+///
+/// Peers, listeners and the split of UDP datagrams stay as they are, because a lane moves with all it has.
+namespace btorrent.lane
+
+/// How long the first task looks at its own load.
+priv const LOOK: u64 = 5_000_000
+/// How long lanes stay apart after the last of them had much to do.
+priv const CALM: u64 = 5_000_000_000
+/// The most of that, for a load that is too much for one task and too little to see in each lane.
+priv const MOST_CALM: u64 = 80_000_000_000
+/// How long a lane may wait for a task of its own.
+priv const TASK_WAIT: u64 = 50_000_000
+/// How long a lane that is apart looks at its load.
+priv const GLANCE: u64 = 100_000_000
+
+/// What a task is for that `Lanes.run` starts. It is there only while it has something to do, because an idle one would
+/// hold a thread. Each does what waits and ends.
+@derive(Copy, Eq, Show)
+pub enum Hand {
+    /// Runs a lane that needs a task of its own, with [[Together.apart]].
+    Lane
+    /// Does disk jobs.
+    Disk
+    /// Looks host names up.
+    Name
+    /// Reads the certificates that web servers are checked against.
+    Roots
+}
+
+/// What the tasks of all lanes share.
+pub struct Together {
+    /// Lanes on their way to a task of their own.
+    priv leaving: std.sync.Channel<Berth>
+    /// Lanes on their way back to the first task.
+    priv coming: std.sync.Channel<Berth>
+    /// Tasks to start, for the lanes and for others.
+    priv calls: std.sync.Channel<Hand>
+    /// Lanes that have a task of their own, or are on their way.
+    priv away: Atomic<u32>
+    priv first: std.sys.Waker
+    /// How long the first task looks at its load, and how long lanes stay apart without a reason.
+    priv look: Atomic<u64>
+    priv calm: Atomic<u64>
+    /// How often a lane got a task of its own.
+    priv moves: Atomic<u32>
+}
+
+/// `first` wakes the poller that the first task gets.
+pub fn Together.new(move first: std.sys.Waker) -> Together {
+    Together { leaving: std.sync.Channel.unbounded(), coming: std.sync.Channel.unbounded(), calls: std.sync.Channel.unbounded(), away: Atomic.new(0), first: move first, look: Atomic.new(LOOK), calm: Atomic.new(CALM), moves: Atomic.new(0) }
+}
+
+pub fn Together.close(move t: Together) needs { std.sys.Fs } {
+    let Together { leaving, coming, calls, away: _, first, look: _, calm: _, moves: _ } = move t
+    leaving.close_drain({ move x => x.drop() })
+    coming.close_drain({ move x => x.drop() })
+    std.sync.Channel.release(move calls)
+    first.release()
+}
+
+/// Has lanes move after a millisecond, whatever they have to do. For tests.
+pub fn Together.hurry(t: Together) {
+    t.look.store(0, .Relaxed)
+    t.calm.store(1_000_000, .Relaxed)
+}
+
+/// Has lanes come back this long after the last of them had much to do. For tests.
+pub fn Together.calm_after(t: Together, calm: u64) { t.calm.store(calm, .Relaxed) }
+
+pub fn Together.moves(t: Together) -> u32 { t.moves.load(.Relaxed) }
+
+/// How many lanes have a task of their own.
+pub fn Together.away(t: Together) -> u32 { t.away.load(.Acquire) }
+
+/// Asks for a task.
+pub fn Together.call(t: Together, h: Hand) { let _ = t.calls.send(h) }
+
+/// The next task to start. Waits for one, and answers `None` once all lanes have ended.
+pub fn Together.called(t: Together) -> Option<Hand> { (try t.calls.recv()).ok() }
+
+/// Says that all lanes have ended. Nobody starts a task after those already asked for.
+pub fn Together.over(t: Together) { t.calls.close() }
+
+priv fn Berth.drop(move x: Berth) needs { std.sys.Fs } {
+    let Berth { l, held } = move x
+    held.drain_with({ move h => let_go(move h) })
+    l.end()
+}
+
+/// Takes all of the lane's sockets out of a poller.
+fn Lane.leave_poller(l: Lane, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    for x in l.listeners { if x.fd >= 0 && x.rests is .None { let _ = try { std.sys.Poll.deregister(mut poller, x.fd)? } catch { _ => () } } }
+    for c in l.conns {
+        if c.live && c.fd >= 0 && !c.interest.is_empty() { let _ = try { std.sys.Poll.deregister(mut poller, c.fd)? } catch { _ => () } }
+        if c.rival >= 0 { let _ = try { std.sys.Poll.deregister(mut poller, c.rival)? } catch { _ => () } }
+    }
+    for p in l.ports { if p.fd >= 0 && !p.watches().is_empty() { let _ = try { std.sys.Poll.deregister(mut poller, p.fd)? } catch { _ => () } } }
+}
+
+/// Puts all of the lane's sockets into a poller. Connections that it has no room for are closed.
+fn Lane.enter_poller(mut l: Lane, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+    for i in 0..l.listeners.len() {
+        if l.listeners[i].fd >= 0 && l.listeners[i].rests is .None { try { std.sys.Poll.register(mut poller, l.listeners[i].fd, l.mark_of(LISTENERS + i), std.sys.Interest.of(.Readable))? } catch { _ => { l.listeners[i].rests = .Some(l.b.now + REPORT) } } }
+    }
+    for p in 0..l.ports.len() {
+        if l.ports[p].fd >= 0 && !l.ports[p].watches().is_empty() { let _ = try { std.sys.Poll.register(mut poller, l.ports[p].fd, l.mark_of(PORTS + p), l.ports[p].watches())? } catch { _ => () } }
+    }
+    for i in 0..l.conns.len() {
+        if !l.conns[i].live { continue }
+        if l.conns[i].rival >= 0 { try { std.sys.Poll.register(mut poller, l.conns[i].rival, std.sys.Token { raw: RIVAL | token(l, i).raw }, std.sys.Interest.of(.Writable))? } catch { _ => l.drop_rival(i, mut poller) } }
+        let wants = l.conns[i].interest
+        l.conns[i].interest = std.sys.Interest.empty()
+        if l.conns[i].fd >= 0 { l.mind(i, wants, held, mut poller) }
+    }
+}
+
+/// Has another task take a lane over.
+priv fn pass(c: std.sync.Channel<Berth>, move x: Berth) needs { std.sys.Fs } {
+    if move c.send(move x) is .Err(e) { match move e { .Full { item } | .Closed { item } => item.drop() } }
+}
+
+/// How much of its time a task is awake.
+priv struct Pulse { since: u64, slept: u64 }
+
+/// Whether the task was awake for more than one part in `parts` of the last `look`. `.None` until that has passed.
+priv fn Pulse.beat(mut p: Pulse, now: u64, look: u64, parts: u64) -> Option<bool> {
+    let all = now - p.since
+    if all < look { return .None }
+    let busy = (all - std.num.min(p.slept, all)) * parts > all
+    p.since = now
+    p.slept = 0
+    .Some(busy)
+}
+
+/// Waits for news and says how long that took.
+priv fn Pulse.wait(mut p: Pulse, most: Option<u64>, mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>) -> u64 needs { std.sys.Poll, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let _ = try { std.sys.Poll.wait(mut poller, mut ready, most)? } catch { _ => 0 }
+    let now = std.sys.Clock.now()
+    p.slept += now - from
+    now
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { .Some(std.num.min(x, b ?? x)) } else { b } }
+
+/// Runs all lanes until each got `Command.Stop`, those that are apart aside.
+pub fn Together.run(t: Together, mut poller: std.sys.Poller, commands: [std.sync.Channel<Vec<Command>>], events: std.sync.Channel<Vec<Event>>, session: std.sys.Waker, homes: Homes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    let lanes = commands.len().to_u32()
+    let here = Vec.new_linear<Berth>()
+    for i in 0..lanes {
+        let x = Berth.new(i, lanes, homes)
+        x.l.enroll(homes, mut poller)
+        here.push_linear(move x)
+    }
+    let rx = std.bytes.Bytes.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    let pulse = Pulse { since: now, slept: 0 }
+    let (parted, met): (u64, u64) = (now, 0)
+    let stopping = false
+    loop {
+        // A program may have no thread to spare. Then the lanes that got none go on here.
+        if t.leaving.len() > 0 && std.sys.Clock.now() - parted >= TASK_WAIT { while move t.leaving.try_recv() is .Ok(x) { pass(t.coming, move x) } }
+        while move t.coming.try_recv() is .Ok(x) {
+            met = now
+            let y = move x
+            y.l.enroll(homes, mut poller)
+            y.l.enter_poller(y.held, mut poller)
+            here.push_linear(move y)
+            // Nobody helps while all share a task.
+            if t.away.fetch_sub(1, .AcqRel) == 1 { homes.crew.leave(0) }
+        }
+        let i: u64 = 0
+        while i < here.len_linear() {
+            if here[i].turn(commands[here.view_linear()[i].l.index.to_u64()], events, session, homes, mut rx, mut poller) {
+                i += 1
+                continue
+            }
+            if !stopping {
+                // A lane that ends waits for those that work for it, and none of them may be in this task.
+                stopping = true
+                homes.crew.leave(0)
+                let _ = homes.help(0, std.u32.MAX, mut here[i].l.b.scratch)
+            }
+            if move (try here.swap_remove(i)) is .Ok(x) { x.finish(events, session, homes, mut poller, mut ready) }
+        }
+        if here.is_empty_linear() && t.away() == 0 { break }
+        let most: Option<u64> = .None
+        for x in here.view_linear() { most = sooner(most, x.l.patience()) }
+        if t.leaving.len() > 0 { most = sooner(most, .Some(TASK_WAIT)) }
+        now = pulse.wait(most, mut poller, mut ready)
+        for x in mut here { x.l.b.now = now }
+        for e in ready {
+            if e.token == std.sys.WAKE_TOKEN { continue }
+            for x in mut here { if x.l.index == owner(e.token) { x.answer(e, homes, mut rx, mut poller) } }
+        }
+        let look = t.look.load(.Relaxed)
+        let busy = pulse.beat(now, look, 2) ?? false
+        if look == 0 { busy = true }
+        if stopping || here.len_linear() < 2 || !(busy || homes.crew.wanted.load(.Acquire) > parted) { continue }
+        // Without a descriptor for a poller they come right back.
+        if met > 0 && now - met < 20 * look { continue }
+        // One task is too little again so soon, so they stay apart for longer.
+        if met > 0 && now - met < 2 * CALM && look > 0 { t.calm.store(std.num.min(t.calm.load(.Relaxed) * 2, MOST_CALM), .Relaxed) }
+        parted = std.sys.Clock.now()
+        homes.crew.join(0)
+        let stay = Vec.new_linear<Berth>()
+        for x in move here {
+            if x.l.index == 0 {
+                stay.push_linear(move x)
+                continue
+            }
+            x.l.leave_poller(mut poller)
+            let _ = t.away.fetch_add(1, .AcqRel)
+            let _ = t.moves.fetch_add(1, .Relaxed)
+            pass(t.leaving, move x)
+            t.call(.Lane)
+        }
+        here = move stay
+    }
+    here.drain_with({ move x => x.drop() })
+    t.over()
+}
+
+/// Runs one of the lanes that leave the first task, until it stops or all of them have little to do.
+pub fn Together.apart(t: Together, commands: [std.sync.Channel<Vec<Command>>], events: std.sync.Channel<Vec<Event>>, session: std.sys.Waker, homes: Homes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    let .Ok(first) = move t.leaving.try_recv() else { return }
+    let x = move first
+    let .Ok(own) = move (try std.sys.Poll.open()) else {
+        pass(t.coming, move x)
+        t.first.wake()
+        return
+    }
+    let poller = move own
+    let index = x.l.index
+    x.l.enroll(homes, mut poller)
+    x.l.enter_poller(x.held, mut poller)
+    homes.crew.join(index)
+    let rx = std.bytes.Bytes.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    let (pulse, busy) = (Pulse { since: now, slept: 0 }, now)
+    loop {
+        if !x.turn(commands[index.to_u64()], events, session, homes, mut rx, mut poller) {
+            x.finish(events, session, homes, mut poller, mut ready)
+            let _ = t.away.fetch_sub(1, .AcqRel)
+            break
+        }
+        let calm = t.calm.load(.Relaxed)
+        now = pulse.wait(sooner(.Some(calm), x.l.patience()), mut poller, mut ready)
+        x.l.b.now = now
+        for e in ready { x.answer(e, homes, mut rx, mut poller) }
+        if ((pulse.beat(now, GLANCE, 10) ?? false) && t.look.load(.Relaxed) > 0) || !x.l.errands.out.is_empty() || !x.l.errands.late.is_empty_linear() || !x.l.parked.is_empty() { busy = now }
+        if now - std.num.max(busy, std.num.min(homes.crew.wanted.load(.Acquire), now)) < calm { continue }
+        homes.crew.leave(index)
+        let _ = homes.help(index, std.u32.MAX, mut x.l.b.scratch)
+        x.l.leave_poller(mut poller)
+        pass(t.coming, move x)
+        break
+    }
+    t.first.wake()
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+}

@@ -2,7 +2,8 @@
 # btorrent as a macOS and a Windows program, from Linux. The macOS one is compiled and no more: it is never linked and
 # never runs. The Windows one is linked against MinGW's libraries and runs in Wine beside a Linux one. Both have to do the
 # same: make a torrent, download it over TCP and uTP, rename and move it, start again from what was saved, check it,
-# and upload it to the other. A C program has to print there what it prints on libtorrent. Real Windows never runs it either.
+# and upload it to the other. A C program has to print there what it prints on libtorrent. docs/platforms.md has the runs on
+# real machines, which were by hand.
 #
 # Needs wine and wine64, mingw-w64-x86-64-dev, gcc-mingw-w64-x86-64-win32-runtime and clang-20 with lld.
 set -euo pipefail
@@ -93,7 +94,7 @@ same "what it prints, on btorrent for Windows and on libtorrent" "$work/calls.tx
 
 echo "== runs on Linux and in Wine"
 blood build btorrent.platform_check.main -o "$work/here" >/dev/null
-LIB=$lib blood build btorrent.platform_check.main --target x86_64-pc-windows-msvc -o "$work/there.exe" >/dev/null
+LIB=$lib blood build btorrent.platform_check.main --symbols --target x86_64-pc-windows-msvc -o "$work/there.exe" > "$work/there.log" 2>&1 || { cat "$work/there.log"; exit 1; }
 here() { "$work/here" "$@"; }
 there() { wine "$work/there.exe" "$@"; }
 cd "$work"
@@ -116,7 +117,26 @@ echo "allowed true, trusted true, longer than it is false" | cmp - there.txt
 echo "only Windows takes a file's length for written"
 
 port=7300
-ready() { for _ in $(seq 900); do if grep -q uploads "$1"; then return; fi; sleep 0.1; done; echo "$1 never got ready"; cat "$1"; exit 1; }
+ready() {
+  for _ in $(seq 900); do if grep -q uploads "$1"; then return; fi; sleep 0.1; done
+  echo "$1 never got ready"; cat "$1"; where_it_waits; exit 1
+}
+# Which functions each thread of the Windows program is in. Wine gives the addresses and the linker's list the names.
+where_it_waits() {
+  local id; id=$(winedbg --command "info proc" 2>/dev/null | tr -d '\r=>' | awk '/there.exe/ { print $1; exit }')
+  if [ -z "$id" ]; then echo "the Windows program has ended"; return; fi
+  "${BLOOD_CC/clang/llvm-pdbutil}" dump -publics "$work/there.pdb" > "$work/names.txt" 2>/dev/null || true
+  timeout 60 winedbg --command "bt all" "0x$id" 2>/dev/null | tr -d '\r' | python3 -c '
+import bisect, re, sys
+text = open(sys.argv[1], errors="replace").read()
+all = sorted((int(at), name) for name, at in re.findall(r"S_PUB32 .*?`(.*)`\n.*addr = 0001:(\d+)", text))
+for line in sys.stdin:
+    m = re.search(r"in there \(\+0x([0-9a-f]+)\)", line)
+    # The code begins 0x1000 bytes into the program.
+    i = bisect.bisect(all, (int(m[1], 16) - 0x1000, chr(0x10ffff))) - 1 if m else -1
+    print("  " + re.sub(r"(_[0-9a-f]{12,}|[$]).*", "", all[i][1].replace("blood$", "")) if i >= 0 else line.rstrip()[:120])
+' "$work/names.txt" | head -600 || true
+}
 for way in tcp utp; do
   port=$((port + 10))
   seed=127.0.0.1:$port

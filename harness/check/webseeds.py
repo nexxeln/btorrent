@@ -3,6 +3,7 @@
 import re
 import socket
 import threading
+import time
 
 import hands
 import peers
@@ -63,3 +64,41 @@ def fetched(library, torrent):
 
 for name, torrent in (("one file", ONE), ("several files", MANY)):
     check("a web server with %s gives all of it, and hears the same from both" % name)(lambda t=torrent: tell.differ(fetched(THEIRS, t), fetched(OURS, t)))
+
+
+class Elsewhere(Files):
+    """A web server that sends everybody to `other`."""
+
+    def __init__(self):
+        super().__init__(None)
+        self.other = None
+
+    def serve(self, c):
+        f = c.makefile("rb")
+        while line := f.readline():
+            path = line.decode("latin1").split()[1]
+            while f.readline().strip():
+                pass
+            self.heads.append(path)
+            try:
+                c.sendall(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: %s\r\n\r\n" % (self.other.url[:-1] + path).encode())
+            except OSError:
+                return  # One redirect was enough.
+
+
+def sent_round(library):
+    """How often two servers that redirect to each other are asked in the first four seconds, and in the four after."""
+    a, b = Elsewhere(), Elsewhere()
+    a.other, b.other = b, a
+    with peers.folder() as target, Node(library) as n:
+        n.do(hands.add, MANY.bytes, target, url_seeds=[a.url])
+        time.sleep(4)
+        soon = len(a.heads) + len(b.heads)
+        time.sleep(4)
+    return soon, len(a.heads) + len(b.heads) - soon
+
+
+@check("libtorrent asks web servers that redirect to each other every second, and btorrent leaves them alone")
+def circle():
+    (_, theirs), (first, ours) = sent_round(THEIRS), sent_round(OURS)
+    return ([] if theirs >= 4 else ["libtorrent stopped too"]) + ([] if first > 0 and ours == 0 else ["btorrent asked %d times, then %d" % (first, ours)])
