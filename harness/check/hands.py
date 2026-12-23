@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import resource
 import time
 
 FLAGS = ("seed_mode", "upload_mode", "share_mode", "apply_ip_filter", "paused", "auto_managed", "sequential_download")
@@ -172,3 +173,23 @@ def watch(h, seconds, start):
             break
         time.sleep(0.1)
     return out
+
+
+def starve(h):
+    """Has the session follow the machine's addresses when the process may not open one more file, and gives what it
+    said of that."""
+    h.session.apply_settings({"enable_ip_notifier": False})
+    h.wait(lambda _: False, 0.5)
+    seen, taken = len(h.alerts), []
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+    try:
+        while True:
+            taken.append(os.open("/dev/null", os.O_RDONLY))
+    except OSError:
+        pass
+    for connections in (100, 101):
+        h.session.apply_settings({"enable_ip_notifier": True, "connections_limit": connections})
+    h.wait(lambda _: False, 0.5)
+    for fd in taken:
+        os.close(fd)
+    return h.alerts[seen:]

@@ -184,18 +184,22 @@ def logged():
     return tell.differ(one(THEIRS), one(OURS))
 
 
+EVEN = tell.Torrent([("a", 31 * 65536)], 65536)
+
+
 def shared(library, target):
     """What a session in share mode holds after each piece that it gave away. One peer has everything, and five
-    others take pieces from it one at a time."""
+    others take pieces from it one at a time. All pieces are of one size, because libtorrent counts a short last
+    piece as a whole one and then waits for more than it can get back."""
     with folder() as target_folder, Node(library, **at(SEED), **TCP, share_mode_target=target, close_redundant_connections=False) as a:
-        a.do(hands.add, BIG.bytes, target_folder, (), ("share_mode",))
+        a.do(hands.add, EVEN.bytes, target_folder, (), ("share_mode",))
         a.do(hands.heard, ("torrent_checked",))
         port, held, lines = a.do(hands.port), [], []
         # First the one that has everything: libtorrent decides when a peer comes, and not when it hears what it has.
-        seed = Fake(BIG, "5.6.7.8", (SEED, port))
-        seed.offer(BIG.data)
+        seed = Fake(EVEN, "5.6.7.8", (SEED, port))
+        seed.offer(EVEN.data)
         seed.listen(0.3, seed.answer)
-        others = [Fake(BIG, "5.6.7.%d" % i, (SEED, port)) for i in range(2, 7)]
+        others = [Fake(EVEN, "5.6.7.%d" % i, (SEED, port)) for i in range(2, 7)]
 
         def pump(ready, limit):
             end = time.monotonic() + limit
@@ -218,7 +222,7 @@ def shared(library, target):
             if not taker:
                 break
             f, p = taker
-            size = min(BIG.piece, len(BIG.data) - p * BIG.piece)
+            size = min(EVEN.piece, len(EVEN.data) - p * EVEN.piece)
             for start in range(0, size, 16384):
                 f.message(REQUEST, struct.pack(">III", p, start, min(16384, size - start)))
             f.got.add(p)
@@ -283,3 +287,12 @@ def spoken(library, seeds):
 
 for seeds in (True, False):
     check("the peer log tells of the same messages when a peer %s" % ("asks" if seeds else "gives"))(lambda s=seeds: tell.beside(spoken, s))
+
+
+def starved(library):
+    with Node(library, **at(SEED)) as a:
+        # libtorrent adds the line of its source.
+        return [tell.masked(tell.words(x), (r" \[system:24 at .*?'open'\]", "")) for x in a.do(hands.starve) if x["what"] == "session_error"]
+
+
+check("a session says that it cannot follow the machine's addresses")(lambda: tell.beside(starved))
