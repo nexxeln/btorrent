@@ -1277,45 +1277,61 @@ test "while files are checked a session answers and downloads another torrent, a
     }
 }
 
-/// Whether some piece was found while an earlier one was not, in `rounds` checks.
-priv fn found_out_of_order(p: AddTorrent, tasks: i64, rounds: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { Error, Fault, std.sys.IoError } {
-    let config = alone()
-    config.settings.hashing_threads = tasks
-    let (s, lanes) = start(config)?
-    defer lanes.close()
-    scope {
-        let work = fork { lanes.run() }
-        defer work.join_ok()
-        defer s.stop()
-        let t = s.add(p.clone())?.torrent
-        let odd = false
-        for round in 0..rounds {
-            if odd { break }
-            if round > 0 { s.recheck(t)? }
-            let checked = false
-            let end = std.sys.Clock.now() + 30_000_000_000
-            while !checked && std.sys.Clock.now() < end {
-                for a in s.wait_alerts(1_000_000)? { if a.alert is .TorrentChecked { .. } { checked = true } }
-                let st = s.status(t)?
-                if st.state != .CheckingFiles { continue }
-                let gap = false
-                for i in 0..st.pieces.len() {
-                    if !st.pieces.has(i) { gap = true } else if gap { odd = true }
-                }
-            }
+/// Files where the first reads wait for each other, until `tasks` are inside at once and 50 ms more have passed. A bit in
+/// `crowds` says for each number of reads whether as many were ever inside.
+priv layer Gathered(tasks: u64, inside: std.sync.Shared<std.sync.Atomic<u64>>, crowds: std.sync.Shared<std.sync.Atomic<u64>>, open: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = inside.with({ x => x.fetch_add(1, .AcqRel) }) + 1
+        let _ = crowds.with({ x => x.fetch_or(1u64 << std.num.min(n, 63).to_u32(), .AcqRel) })
+        defer { let _ = inside.with({ x => x.fetch_sub(1, .AcqRel) }) }
+        let end = std.sys.Clock.now() + 15_000_000_000
+        while !open.with({ x => x.load(.Acquire) }) {
+            if inside.with({ x => x.load(.Acquire) }) >= tasks || std.sys.Clock.now() > end {
+                std.sys.Clock.sleep(std.time.millis(50))
+                open.with({ x => x.store(true, .Release) })
+            } else { std.sys.Clock.sleep(std.time.millis(1)) }
         }
-        odd
+        std.sys.Fs.read_at(fd, at, len, mut into)?
     }
+    ..
+}
+
+/// How many tasks read at once at most while a torrent is checked, and what became of it.
+priv fn readers(p: AddTorrent, tasks: i64) -> (u64, State) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let inside = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move inside)
+    let crowds = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move crowds)
+    let open = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move open)
+    let state = State.CheckingFiles
+    provide { Gathered(tasks.to_u64(), inside, crowds, open) } {
+        let config = alone()
+        config.settings.hashing_threads = tasks
+        let (s, lanes) = start(config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p.clone())?.torrent
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            state = s.status(t)?.state
+        }
+    }
+    (63 - crowds.with({ x => x.load(.Acquire) }).leading_zeros(), state)
 }
 
 test "hashing_threads says how many tasks check a torrent" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
-        let dir = long_check()?
+        let dir = std.r#test.TempDir.with_prefix("btorrent-readers")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let p = links_to_one(dir.path())?
-        // One task finds the pieces in order. Several are in different places at once.
-        let (one, four) = (found_out_of_order(p, 1, 2)?, found_out_of_order(p, 4, 20)?)
-        assert !one && four
+        let p = torrent_of(dir.path(), [("f", 40_000_000)], CreateOptions { format: .V1, piece_length: 262144 })?
+        p.have_pieces = .None
+        p.flags.paused = false
+        p.flags.auto_managed = false
+        for tasks in [1i64, 2, 4] { assert readers(p, tasks)? == (tasks.to_u64(), State.Seeding) }
     }
 }
 
