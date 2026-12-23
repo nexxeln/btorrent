@@ -215,7 +215,7 @@ def paced(giver, taker, up={}, down={}):
     took, least = sent[-1][0], sent[-1][1] / LIMIT
     if not 0 < seen[-1][1] - len(BIG.data) < len(BIG.data) // 100:
         wrong.append("the status counts %d bytes" % seen[-1][1])
-    if took < least - 0.5 or (OURS in (giver, taker) and took > 1.25 * least + 1):
+    if took < least - 0.5 or (OURS in (giver, taker) and took > 1.27 * least):
         wrong.append("it took %.2f s, and %d bytes at %d a second take %.2f s" % (took, sent[-1][1], LIMIT, least))
     return ["%s to %s: %s" % (giver, taker, x) for x in wrong]
 
