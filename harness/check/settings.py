@@ -11,7 +11,7 @@ import tell
 import trackers
 from fake import BITFIELD, HAVE, PIECE, REQUEST, UNCHOKE, Fake
 from node import Node, OURS, THEIRS
-from peers import BIG, SETTLED, TCP, at, crowd, folder, pair, peerless, staying
+from peers import BIG, CROWD, SETTLED, TCP, at, crowd, folder, pair, peerless, staying
 from tell import LEECH, SEED, SERVER, bencode, check
 
 
@@ -50,6 +50,30 @@ def refused(library, address, forbid):
         time.sleep(1.5)
         names = ["peer." + x for x in ("perm_peers", "no_access_peers", "connection_attempts", "missed_connection_attempts", "connect_timeouts", "error_outgoing_peers", "error_peers", "disconnected_peers")]
         return peerless(a.do(hands.heard, ("peer_disconnected",))) + ["%s %d" % (n, a.do(counter, n)) for n in names]
+
+
+def met(library, case):
+    """What a seed counts when five peers connect to it, of which it turns some away at once."""
+    more = {"limit": {"connections_limit": 2, "connections_slack": 1}}.get(case, {})
+    with folder(BIG) as source, Node(library, **at(SEED), **TCP, **more) as a:
+        if case != "no torrent":
+            a.do(hands.add, BIG.bytes, source)
+            assert a.do(hands.seeding)
+        if case == "filter":
+            a.do(hands.block, "5.6.7.2", "5.6.7.4")
+        if case == "paused":
+            a.do(hands.call, "pause", of=0)
+            a.do(hands.heard, ("torrent_paused",))
+        fakes = []
+        for address in CROWD[:5]:
+            fakes.append(Fake(BIG, address, (SEED, a.do(hands.port))))
+            fakes[-1].listen(0.3)
+        time.sleep(1.5)
+        told = [x for x in a.do(hands.rest, 0.5) if x["what"] == "incoming_connection"]
+        return ["%s: %d peers counted, %d alerts" % (case, a.do(counter, "peer.incoming_connections"), len(told))]
+
+
+beside("incoming_connections counts only peers that got in", met, "nothing", "filter", "limit", "no torrent", "paused")
 
 
 # The route to 7.9.9.9 is prohibited, see libtorrent.sh.
