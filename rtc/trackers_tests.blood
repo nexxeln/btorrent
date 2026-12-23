@@ -1,0 +1,310 @@
+namespace btorrent.rtc
+
+priv const TRACKER: str = "wss://tracker.example/announce"
+priv const HASH: btorrent.Sha1Hash = btorrent.Sha1Hash { bytes: [0xcd; 20] }
+
+priv fn request(torrent: u32, peer: u8) -> btorrent.tracker.Request {
+    btorrent.tracker.Request { torrent: btorrent.TorrentId { number: torrent }, url: TRACKER, socket: .None, hash: HASH, peer: btorrent.PeerId { bytes: [peer; 20] }, event: .Started, left: 5, want: 3 }
+}
+
+/// What a client says, unmasked: each frame's kind and content.
+priv fn unmasked(wire: [u8]) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    let at: u64 = 0
+    while wire.len - at >= 6 {
+        let len: u64 = (wire[at + 1] & 0x7f).to_u64()
+        let from: u64 = at + 2
+        if len == 126 { len = std.bytes.load_u16_be(wire, from).to_u64(); from += 2 } else if len == 127 { len = std.bytes.load_u64_be(wire, from); from += 8 }
+        let key: [u8] = wire[from..from + 4]
+        out.push((wire[at] & 15, [wire[from + 4 + i] ^ key[i & 3] for i in 0..len]))
+        at = from + 4 + len
+    }
+    out
+}
+
+/// One session, and the socket it has to the tracker.
+priv struct Side { r: Rtc, own: std.sys.SocketAddr, socket: u32, number: u64, up: bool, said: Vec<Vec<u8>>, events: Vec<Event>, answered: Vec<u32>, failed: Vec<(i32, btorrent.Operation)>, steps: Vec<str> }
+
+/// Two sessions, the network between them, and a tracker that both use.
+priv struct Swarm { a: Side, b: Side, now: u64, mail: Vec<(bool, std.sys.SocketAddr, Vec<u8>)>, interval: u32, silent: bool }
+
+priv fn side(n: u8, move rules: TrackerRules) -> Side {
+    let r = Rtc.new(Options {}, move rules, [n; 32], 1_800_000_000, SECOND)
+    let own: std.sys.SocketAddr = addr("10.0.0.$n:6881")
+    r.peers.set_network([Local { id: n.to_u32(), address: own }], [])
+    Side { r, own, socket: n.to_u32(), number: 0, up: false, said: [], events: [], answered: [], failed: [], steps: [] }
+}
+
+priv fn swarm() -> Swarm { Swarm { a: side(1, TrackerRules { user_agent: "btorrent/test" }), b: side(2, TrackerRules {}), now: SECOND, mail: [], interval: 5, silent: false } }
+
+priv fn Swarm.end(move w: Swarm) {
+    let Swarm { a, b, .. } = w
+    let Side { r, .. } = a
+    r.end()
+    let Side { r: q, .. } = b
+    q.end()
+}
+
+/// Does what one side wants done, and hands it the answers.
+priv fn Side.work(mut s: Side, move out: Output, move tasks: Vec<Task>, now: u64, silent: bool) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let sent: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+    while !out.runs.is_empty() || !tasks.is_empty() || !out.events.is_empty() {
+        for q in out.runs { for i in 0..q.count() { sent.push((q.to, out.datagram(q, i).to_vec())) } }
+        out.clear()
+        for e in std.mem.replace<Vec<Event>>(mut out.events, []) { s.events.push(e.clone()) }
+        let todo: Vec<Task> = std.mem.replace<Vec<Task>>(mut tasks, [])
+        for t in move todo {
+            match t {
+                .Drop { number } => { s.steps.push("drop"); if number == s.number { s.up = false } }
+                .Answered { answer, .. } => s.answered.push(answer.interval)
+                .Failed { failure, .. } => s.failed.push((failure.fault.code, failure.operation))
+                .Step { number, step } => match step {
+                    .Resolve(host) => {
+                        s.steps.push("resolve $host")
+                        s.r.heard(number, .Resolved(.Ok([addr("7.7.7.6:1").ip(), addr("7.7.7.7:1").ip()])), now, mut out, mut tasks)
+                    }
+                    .Connect(d) => {
+                        s.steps.push("connect ${d.address ?? addr("0.0.0.0:0").ip()} ${d.port} ${d.tls} ${d.tunnel}")
+                        s.number = number
+                        s.up = !silent
+                        if !silent { s.r.heard(number, .Connected, now, mut out, mut tasks) }
+                    }
+                    .Send(bytes) => {
+                        let text: str = std.text.from_utf8_lossy(bytes.view_of())
+                        if text.starts_with("GET ") {
+                            s.steps.push(if text.contains("User-Agent: btorrent/test") { "named" } else { "unnamed" })
+                            let key: str = text.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0]
+                            let welcome = std.bytes.Bytes.new()
+                            welcome.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_of(key)}\r\n\r\n")
+                            s.r.heard(number, .Feed(move welcome), now, mut out, mut tasks)
+                        } else { for (kind, body) in unmasked(bytes) { if kind == FRAME_TEXT { s.said.push(body.clone()) } else { s.steps.push("frame $kind") } } }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        s.r.flush(now, mut out, mut tasks)
+    }
+    sent
+}
+
+priv fn Side.hear(mut s: Side, message: str, now: u64) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let (out, tasks): (Output, Vec<Task>) = (Output.new(), [])
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(served(true, FRAME_TEXT, message))
+    s.r.heard(s.number, .Feed(move bytes), now, mut out, mut tasks)
+    s.work(move out, move tasks, now, false)
+}
+
+priv fn Side.ask(mut s: Side, move q: btorrent.tracker.Request, now: u64) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let (out, tasks): (Output, Vec<Task>) = (Output.new(), [])
+    s.r.ask(move q, now, mut out, mut tasks)
+    s.work(move out, move tasks, now, false)
+}
+
+priv fn Swarm.post(mut w: Swarm, sent: Vec<(std.sys.SocketAddr, Vec<u8>)>) { for (to, data) in sent { w.mail.push((to == w.a.own, if to == w.a.own { w.b.own } else { w.a.own }, data.clone())) } }
+
+/// What a tracker does with a message of one peer: it answers an announce, and passes offers and answers to
+/// the other.
+priv fn Swarm.track(mut w: Swarm, from_a: bool, message: [u8]) {
+    let v: std.json.Value = try { std.json.Value.parse_bytes(message)? } catch { _ => return }
+    let hash: str = (v.get_view("info_hash") ?? return).encode()
+    let peer: str = (v.get_view("peer_id") ?? return).encode()
+    let to_other: Vec<str> = []
+    if v.get_view("offers") is .Some(offers) {
+        for i in 0..offers.len() {
+            let o = offers.at_view(i) ?? continue
+            to_other.push("{\"action\":\"announce\",\"info_hash\":$hash,\"peer_id\":$peer,\"offer_id\":${(o.get_view("offer_id") ?? continue).encode()},\"offer\":${(o.get_view("offer") ?? continue).encode()}}")
+        }
+        let answer: str = "{\"action\":\"announce\",\"interval\":${w.interval},\"info_hash\":$hash,\"complete\":1,\"incomplete\":2}"
+        let sent = if from_a { w.a.hear(answer, w.now) } else { w.b.hear(answer, w.now) }
+        w.post(sent)
+    }
+    if v.get_view("answer") is .Some(answer) {
+        to_other.push("{\"action\":\"announce\",\"info_hash\":$hash,\"peer_id\":$peer,\"offer_id\":${(v.get_view("offer_id") ?? return).encode()},\"answer\":${answer.encode()}}")
+    }
+    for m in to_other {
+        let sent = if from_a { w.b.hear(m, w.now) } else { w.a.hear(m, w.now) }
+        w.post(sent)
+    }
+}
+
+priv fn Swarm.run(mut w: Swarm, ms: u64) {
+    for _ in 0..ms {
+        w.now += MILLI
+        for (to_a, from, data) in std.mem.replace<Vec<(bool, std.sys.SocketAddr, Vec<u8>)>>(mut w.mail, []) {
+            let (out, tasks): (Output, Vec<Task>) = (Output.new(), [])
+            let sent = if to_a {
+                let _ = w.a.r.peers.packet(1, from, data, w.now, mut out)
+                w.a.r.flush(w.now, mut out, mut tasks)
+                w.a.work(move out, move tasks, w.now, w.silent)
+            } else {
+                let _ = w.b.r.peers.packet(2, from, data, w.now, mut out)
+                w.b.r.flush(w.now, mut out, mut tasks)
+                w.b.work(move out, move tasks, w.now, w.silent)
+            }
+            w.post(sent)
+        }
+        for m in std.mem.replace<Vec<Vec<u8>>>(mut w.a.said, []) { w.track(true, m) }
+        for m in std.mem.replace<Vec<Vec<u8>>>(mut w.b.said, []) { w.track(false, m) }
+        if w.a.r.next_deadline() is .Some(t) && t <= w.now { let sent = w.a.tick(w.now, w.silent); w.post(sent) }
+        if w.b.r.next_deadline() is .Some(t) && t <= w.now { let sent = w.b.tick(w.now, w.silent); w.post(sent) }
+    }
+}
+
+priv fn Side.tick(mut s: Side, now: u64, silent: bool) -> Vec<(std.sys.SocketAddr, Vec<u8>)> {
+    let (out, tasks): (Output, Vec<Task>) = (Output.new(), [])
+    s.r.tick(now, mut out, mut tasks)
+    s.work(move out, move tasks, now, silent)
+}
+
+test "two sessions find each other through a WebSocket tracker and exchange data" {
+    let w = swarm()
+    let one = w.a.ask(request(1, 'a'), w.now)
+    w.post(one)
+    let two = w.b.ask(request(9, 'b'), w.now)
+    w.post(two)
+    w.run(300)
+    assert w.a.steps == ["resolve tracker.example", "connect 7.7.7.7 443 true false", "named"]
+    // The tracker said 5 seconds, and min_websocket_announce_interval is 60.
+    assert w.a.answered == [60u32] && w.b.answered == [60u32] && w.a.failed.is_empty()
+    assert w.b.steps[2] == "unnamed"
+    let (a, b): (Vec<Id>, Vec<Id>) = (connected(w.a.events), connected(w.b.events))
+    assert a.len() == 1 && b.len() == 1
+    for e in w.a.events {
+        assert !(e is .Offers { .. } | .Answered { .. })
+        if e is .Connected { peer, torrent, .. } { assert peer.bytes == ['b'; 20] && torrent.number == 1 }
+    }
+    assert w.a.r.peers.send(a[0], "hello") == 5
+    w.now += MILLI
+    let sent = w.a.tick(w.now, false)
+    w.post(sent)
+    w.run(10)
+    let heard = std.bytes.Bytes.new()
+    assert w.b.r.peers.receive(b[0], mut heard) == 5
+    w.end()
+}
+
+test "torrents share a connection, which is kept up, and left when the last one goes" {
+    let w = swarm()
+    let _ = w.a.ask(request(1, 'a'), w.now)
+    let second = request(2, 'a')
+    second.hash = btorrent.Sha1Hash { bytes: [2; 20] }
+    let _ = w.a.ask(move second, w.now)
+    w.run(100)
+    assert w.a.answered.len() == 2 && w.a.steps.len() == 3
+    w.run(10_100)
+    assert w.a.steps.len() == 4 && w.a.steps[3] == "frame 9"
+    let tasks: Vec<Task> = []
+    w.a.r.forget(btorrent.TorrentId { number: 1 }, w.now, mut tasks)
+    assert tasks.is_empty()
+    w.a.r.forget(btorrent.TorrentId { number: 2 }, w.now, mut tasks)
+    assert tasks.len() == 2 && tasks[1] is .Drop { .. }
+    assert w.a.r.lines.is_empty() && w.a.r.peers.len() == 0
+    w.end()
+}
+
+/// What `heard` leads to, as (code, operation) of the failed requests. The first request was sent, and
+/// the second waits behind it if `open` is false.
+priv fn failing(open: bool, move what: btorrent.http.Heard) -> Vec<(i32, btorrent.Operation)> {
+    let s = side(1, TrackerRules {})
+    let (out, tasks): (Output, Vec<Task>) = (Output.new(), [])
+    s.r.ask(request(1, 'a'), SECOND, mut out, mut tasks)
+    if open {
+        let _ = s.work(move out, move tasks, SECOND, false)
+        out = Output.new()
+        tasks = []
+    } else { tasks = [] }
+    s.r.heard(1, move what, SECOND, mut out, mut tasks)
+    let _ = s.work(move out, move tasks, SECOND, true)
+    let failed: Vec<(i32, btorrent.Operation)> = s.failed.clone()
+    let Side { r, .. } = s
+    r.end()
+    failed
+}
+
+priv fn wire(bytes: [u8]) -> btorrent.http.Heard {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    .Feed(move b)
+}
+
+test "requests that were sent fail with the reason, and those that were not are called off" {
+    let refused = btorrent.Fault { category: "system", code: std.os.ECONNREFUSED, message: "Connection refused" }
+    assert failing(false, .Resolved(.Err(refused.clone()))) == [(125, .Unknown)]
+    assert failing(true, .Failed(refused.clone())) == [(std.os.ECONNREFUSED, .SockRead)]
+    assert failing(true, .Closed) == [(2, .SockRead)]
+    // An answer that makes no sense, a goodbye, and a frame that breaks the rules.
+    assert failing(true, wire(served(true, FRAME_TEXT, "{}"))) == [(btorrent.Fault.of(.InvalidTrackerResponse).code, .Handshake)]
+    assert failing(true, wire(served(true, FRAME_CLOSE, ""))) == [(125, .Unknown)]
+    assert failing(true, wire([0xff, 0])) == [(22, .SockRead)]
+}
+
+test "requests that can't be made are refused, and name no tracker to anybody" {
+    let rules = TrackerRules { proxy: btorrent.http.Proxy { kind: .Socks5, host: "proxy", port: 1080 } }
+    let s = side(1, move rules)
+    let bad: Vec<(str, bool, u32, btorrent.Code)> = [
+        ("ws://xn--trcker-4wa.example/announce", false, 3, .BlockedByIdna)
+        (TRACKER, true, 3, .RequiresSslConnection)
+        (TRACKER, false, 0, .TorrentAborted)
+    ]
+    for (url, ssl, want, code) in bad {
+        let q = request(1, 'a')
+        q.url = url.clone()
+        q.ssl = ssl
+        q.want = want
+        let _ = s.ask(move q, SECOND)
+        assert s.failed.len() == 1 && s.failed[0].0 == btorrent.Fault.of(code).code && s.steps.is_empty()
+        s.failed = []
+    }
+    // The proxy looks the name up and carries the connection.
+    let _ = s.ask(request(1, 'a'), SECOND)
+    assert s.steps[0] == "connect 0.0.0.0 443 true true"
+    let Side { r, .. } = s
+    r.end()
+    let v = side(1, TrackerRules {})
+    let own = request(1, 'a')
+    own.url = "ws://127.0.0.1:8080/admin"
+    let _ = v.ask(move own, SECOND)
+    assert v.steps == ["drop"] && v.failed == [(125, btorrent.Operation.Unknown)]
+    let Side { r: q, .. } = v
+    q.end()
+}
+
+test "a tracker that falls silent is given up, and a session that ends calls everything off" {
+    let w = swarm()
+    let _ = w.a.ask(request(1, 'a'), w.now)
+    w.a.said = []
+    // Nobody answers: the request fails after 30 seconds, and the connection after 60.
+    w.silent = true
+    w.run(29_000)
+    assert w.a.failed.is_empty()
+    w.run(2_000)
+    assert w.a.failed == [(btorrent.Fault.of(.TimedOut).code, btorrent.Operation.SockRead)] && w.a.up
+    w.run(30_000)
+    assert !w.a.up
+    let _ = w.b.ask(request(1, 'b'), w.now)
+    let tasks: Vec<Task> = []
+    w.b.r.abort(w.now, mut tasks)
+    assert tasks[0] is .Failed { failure, .. } && failure.fault.code == btorrent.Fault.of(.AnnounceSkipped).code
+    assert w.b.r.lines.is_empty()
+    w.end()
+}
+
+test "any message of a tracker is taken without harm" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let s = side(1, TrackerRules {})
+    let _ = s.ask(request(1, 'a'), SECOND)
+    let seeds: Vec<Vec<u8>> = [
+        served(true, FRAME_TEXT, "{\"interval\":120,\"info_hash\":\"\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\"}")
+        served(true, FRAME_TEXT, "{\"offer\":{\"type\":\"offer\",\"sdp\":\"v=0\"},\"offer_id\":\"yyyyyyyyyyyyyyyyyyyy\",\"peer_id\":\"-LT2000-p!SALH(DnYsi\",\"info_hash\":\"\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\u{cd}\"}")
+    ]
+    for _ in 0u64..60 {
+        let (out, tasks): (Output, Vec<Task>) = (Output.new(), [])
+        s.r.heard(s.number, wire(mangle(mut g, seeds[g.below(2)])), SECOND, mut out, mut tasks)
+        let _ = s.work(move out, move tasks, SECOND, false)
+        if !s.up { let _ = s.ask(request(1, 'a'), SECOND) }
+    }
+    let Side { r, .. } = s
+    r.end()
+}

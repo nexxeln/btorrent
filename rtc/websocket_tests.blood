@@ -1,0 +1,147 @@
+namespace btorrent.rtc
+
+priv fn unhex(s: str) -> Vec<u8> { try { std.enc.hex_decode_vec(s)? } catch { _ => [] } }
+
+/// A frame as a server sends it.
+priv fn served(last: bool, kind: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte((if last { 0x80u8 } else { 0u8 }) | kind)
+    if body.len < 126 { out.push_byte(body.len.to_u8()) } else if body.len < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(body.len)
+    }
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn welcome(w: WebSocket) -> str { "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: ${accept_of(w.key)}\r\n\r\n" }
+
+priv fn opened(seed: [u8; 32]) -> WebSocket {
+    let w = WebSocket.new(seed)
+    let (messages, out): (Vec<Vec<u8>>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
+    let _ = try { w.feed(welcome(w), mut messages, mut out)? } catch { _ => () }
+    w
+}
+
+/// Feeds bytes and answers the messages, or the number of the error.
+priv fn fed(mut w: WebSocket, data: [u8], mut out: std.bytes.Bytes) -> (Vec<Vec<u8>>, i32) {
+    let messages: Vec<Vec<u8>> = []
+    let code: i32 = try { w.feed(data, mut messages, mut out)?; 0 } catch { f => f.code }
+    (messages, code)
+}
+
+test "the examples of RFC 6455 hold" {
+    // §1.3
+    assert accept_of("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let out = std.bytes.Bytes.new()
+    let w = opened([1; 32])
+    // §5.7: "Hello" whole, then in two parts, then in a ping, which the masked pong answers.
+    let (one, code): (Vec<Vec<u8>>, i32) = fed(mut w, unhex("810548656c6c6f"), mut out)
+    assert code == 0 && one == [b"Hello".to_vec()]
+    let (two, _): (Vec<Vec<u8>>, i32) = fed(mut w, unhex("010348656c80026c6f"), mut out)
+    assert two == [b"Hello".to_vec()] && out.is_empty()
+    let (none, _): (Vec<Vec<u8>>, i32) = fed(mut w, unhex("890548656c6c6f"), mut out)
+    assert none.is_empty() && out.len() == 11 && out.byte(0) == 0x8a && out.byte(1) == 0x85
+    let key: Vec<u8> = out.view_range(2, 6).to_vec()
+    assert [out.byte(6 + i) ^ key[i & 3] for i in 0u64..5] == b"Hello".to_vec()
+    // 256 bytes and 64 KiB of binary data.
+    let (big, _): (Vec<Vec<u8>>, i32) = fed(mut w, served(true, 2, std.Vec.filled<u8>(256, 7)), mut out)
+    assert big.len() == 1 && big[0].len() == 256 && served(true, 2, big[0])[0..4] == unhex("827e0100").view_of()
+    let (huge, _): (Vec<Vec<u8>>, i32) = fed(mut w, served(true, 2, std.Vec.filled<u8>(65536, 7)), mut out)
+    assert huge.len() == 1 && served(true, 2, huge[0])[0..10] == unhex("827f0000000000010000").view_of()
+}
+
+test "the request asks for a WebSocket, and names us only when it may" {
+    let url: btorrent.http.Url = btorrent.http.Url.parse("wss://tracker.example:8443/announce?x=1")?
+    let w = WebSocket.new([1; 32])
+    let (named, anonymous) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    w.greet(url, "btorrent/0.1", mut named)
+    w.greet(url, "", mut anonymous)
+    let text: str = named.into_str_lossy()
+    assert text.starts_with("GET /announce?x=1 HTTP/1.1\r\nHost: tracker.example:8443\r\n") && text.ends_with("User-Agent: btorrent/0.1\r\n\r\n")
+    assert !anonymous.into_str_lossy().contains("User-Agent")
+    assert std.enc.base64_decode_vec(w.key, .Standard)?.len() == 16
+}
+
+test "a server that does not agree is refused, with the error libtorrent has for it" {
+    let good: str = welcome(WebSocket.new([1; 32]))
+    let cases: Vec<(str, str, i32)> = [
+        ("101 Switching Protocols", "200 OK", 18)
+        ("Connection: keep-alive, Upgrade\r\n", "", 8)
+        ("keep-alive, Upgrade", "keep-alive", 9)
+        ("Upgrade: WebSocket\r\n", "", 10)
+        ("Upgrade: WebSocket", "Upgrade: h2c", 11)
+        ("Sec-WebSocket-Accept", "Something-Else", 16)
+        ("Accept: ", "Accept: x", 17)
+    ]
+    for (from, to, want) in cases {
+        let w = WebSocket.new([1; 32])
+        let out = std.bytes.Bytes.new()
+        let (_, code): (Vec<Vec<u8>>, i32) = fed(mut w, good.replace(from, to), mut out)
+        assert code == want && !w.is_open()
+    }
+}
+
+test "frames that break the rules end the connection, with the error libtorrent has for it" {
+    let cases: Vec<(str, i32)> = [
+        ("c10141", 22), ("8301", 19), ("8b00", 19), ("8001", 21), ("01014181014 1", 20), ("0900", 23), ("897e0080", 24), ("8181000000", 26)
+        ("817e0001", 27), ("817f0000000000000001", 27), ("817f8000000000000000", 27), ("817f0000000000020001", 2), ("8101ff", 28)
+        ("880100", 30), ("880203e7", 29), ("880203ec", 29), ("880303e8ff", 31)
+    ]
+    for (bytes, want) in cases {
+        let w = opened([1; 32])
+        let out = std.bytes.Bytes.new()
+        let (_, code): (Vec<Vec<u8>>, i32) = fed(mut w, unhex(bytes.replace(" ", "")), mut out)
+        assert code == want
+    }
+}
+
+test "goodbyes are answered once, and nothing is said after them" {
+    let w = opened([1; 32])
+    let out = std.bytes.Bytes.new()
+    let (_, code): (Vec<Vec<u8>>, i32) = fed(mut w, unhex("880203e8810141"), mut out)
+    assert code == 0 && w.is_closed() && !w.is_open() && out.len() == 8 && out.byte(0) == 0x88
+    w.send("x", mut out)
+    w.ping(mut out)
+    assert out.len() == 8
+    let v = opened([1; 32])
+    out.clear()
+    v.close(mut out)
+    let (_, again): (Vec<Vec<u8>>, i32) = fed(mut v, unhex("8800"), mut out)
+    assert again == 0 && v.is_closed() && out.len() == 6
+}
+
+test "messages arrive the same however the bytes are cut, and any bytes do no harm" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(welcome(WebSocket.new([1; 32])))
+    let want: Vec<Vec<u8>> = []
+    for _ in 0..g.below(6) {
+        let m: Vec<u8> = [(32 + g.below(90)).to_u8() for _ in 0..g.below(300)]
+        let cut: u64 = g.below(m.len() + 1)
+        wire.push_bytes(served(false, 1, m.view_of()[0..cut]))
+        if g.below(2) == 0 { wire.push_bytes(served(true, 9, "x")) }
+        wire.push_bytes(served(true, 0, m.view_of()[cut..m.len()]))
+        want.push(m)
+    }
+    for damaged in [false, true] {
+        let w = WebSocket.new([1; 32])
+        let data: Vec<u8> = wire.view_of().to_vec()
+        if damaged { for _ in 0u64..4 { data[g.below(data.len())] = g.below(256).to_u8() } }
+        let got: Vec<Vec<u8>> = []
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < data.len() {
+            let n: u64 = std.num.min<u64>(1 + g.below(40), data.len() - at)
+            let (some, code): (Vec<Vec<u8>>, i32) = fed(mut w, data.view_of()[at..at + n], mut out)
+            for m in some { got.push(m.clone()) }
+            at += n
+            assert w.rx.len() <= MAX_MESSAGE + 14 + 40
+            if code != 0 { assert damaged; break }
+        }
+        if !damaged { assert got == want }
+    }
+}

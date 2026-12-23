@@ -1,0 +1,450 @@
+/// WebTorrent for a session: trackers spoken to over WebSockets, and the peers they lead to.
+namespace btorrent.rtc
+
+/// What the trackers want done.
+pub enum Task {
+    /// Give `step` to `http.Fetches.carry` for connection `number`, and what it hears to `Rtc.heard`.
+    /// The way goes through `Fetches`, so its proxies and its address filter hold.
+    Step { number: u64, step: btorrent.http.Step }
+    /// Nothing more is wanted of connection `number`: `http.Fetches.cancel`.
+    Drop { number: u64 }
+    /// Give these to the `Announcer` of `request.torrent`.
+    Answered { request: btorrent.tracker.Request, answer: btorrent.tracker.Answer }
+    Failed { request: btorrent.tracker.Request, failure: btorrent.tracker.Failure }
+}
+
+/// The settings the trackers follow.
+@derive(Eq)
+pub struct TrackerRules {
+    /// Seconds a request may take, 0 for ever.
+    pub completion: u32 = 30
+    /// The least seconds between announces, whatever a tracker says.
+    pub least_interval: u32 = 60
+    pub user_agent: str = ""
+    /// Tell only the trackers of private torrents which program this is.
+    pub anonymous: bool = false
+    pub allow_idna: bool = false
+    /// Refuse this machine's own addresses unless the path starts with `/announce`.
+    pub guard_loopback: bool = true
+    pub proxy: btorrent.http.Proxy = btorrent.http.Proxy {}
+}
+
+priv fn seconds(x: i64) -> u32 { std.num.clamp<i64>(x, 0, 2147483647).to_u32() }
+
+pub fn TrackerRules.of(s: btorrent.Settings) -> TrackerRules {
+    TrackerRules {
+        completion: seconds(s.tracker_completion_timeout), least_interval: seconds(s.min_websocket_announce_interval), user_agent: s.user_agent.clone()
+        anonymous: s.anonymous_mode, allow_idna: s.allow_idna, guard_loopback: s.ssrf_mitigation
+        proxy: if s.proxy_tracker_connections { btorrent.http.Proxy.of(s) } else { btorrent.http.Proxy {} }
+    }
+}
+
+pub fn Options.of(s: btorrent.Settings) -> Options {
+    Options { connection_timeout: std.num.max<u32>(seconds(s.webtorrent_connection_timeout), 1), max_offers: seconds(s.max_webtorrent_offers) }
+}
+
+/// A ping goes out when nothing else did for this long, as in libtorrent.
+priv const PING_AFTER: u64 = 10 * SECOND
+/// A tracker that says nothing for this long, not even to a ping, is gone.
+priv const SILENCE: u64 = 60 * SECOND
+/// How long a tracker is remembered after its connection ended, for answers that are still to come.
+priv const REMEMBER: u64 = 120 * SECOND
+/// Seconds before a tracker that failed is asked again.
+priv const RETRY: u32 = 120
+
+@derive(Copy, Eq)
+priv enum LineState { Idle, Resolving, Dialing, Greeting, Open }
+
+/// Something to say once the connection stands.
+priv enum Said {
+    Ask { request: btorrent.tracker.Request, offers: Vec<Offer> }
+    Reply { hash: btorrent.Sha1Hash, from: btorrent.PeerId, answer: Answer }
+}
+
+/// A request that was sent. It stays when it is answered, to tell whose the offers are that follow.
+priv struct Asked { request: btorrent.tracker.Request, until: u64, open: bool, quota: u32 }
+
+/// The connection to one tracker, which all torrents share.
+priv struct Line {
+    key: u32
+    url: str
+    /// The name of the connection there is. Each new one gets another.
+    number: u64 = 0
+    state: LineState = .Idle
+    target: btorrent.http.Url
+    addresses: Vec<std.sys.IpAddr> = []
+    socket: WebSocket
+    waiting: Vec<Said> = []
+    asked: Vec<Asked> = []
+    /// When connecting took too long.
+    until: u64 = 18446744073709551615
+    said_at: u64 = 0
+    heard_at: u64 = 0
+    ended_at: u64 = 0
+}
+
+/// Every WebRTC peer and WebSocket tracker of a session. It does no IO.
+///
+/// 1. Give datagrams to `peers.packet`, requests of `tracker.Action.Signal` to `ask`, and what `Fetches`
+///    hears for a `Task.Step` to `heard`.
+/// 2. Read and write open connections through `peers`.
+/// 3. Call `flush`, or `tick` when `next_deadline` says so. Do the tasks, handle `out.events`, and send
+///    `out`.
+///
+/// `Event.Offers` and `Event.Answered` never come out: they go to the trackers.
+pub struct Rtc {
+    pub peers: Peers
+    priv rules: TrackerRules
+    priv lines: Vec<Line> = []
+    /// Requests that wait for their offers.
+    priv wanted: Vec<btorrent.tracker.Request> = []
+    priv keys: u32 = 0
+    priv numbers: u64 = 0
+    priv seed: [u8; 32]
+}
+
+/// `seed` must be 32 fresh random bytes, and `wall` the Unix time in seconds at `now`.
+pub fn Rtc.new(options: Options, move rules: TrackerRules, seed: [u8; 32], wall: i64, now: u64) -> Rtc {
+    Rtc { peers: Peers.new(options, btorrent.tls.v12.draw(seed, "peers"), wall, now), rules: move rules, seed: btorrent.tls.v12.draw(seed, "trackers") }
+}
+
+/// Drops everything without a word, and wipes the keys.
+pub fn Rtc.end(move r: Rtc) {
+    let Rtc { peers, .. } = r
+    peers.end()
+}
+
+/// Takes new rules. They hold for connections made from now on.
+pub fn Rtc.set_rules(mut r: Rtc, move rules: TrackerRules) { r.rules = move rules }
+
+/// What libtorrent calls off requests with.
+priv const ECANCELED: i32 = 125
+
+priv fn canceled() -> btorrent.Fault { system(ECANCELED) }
+
+/// Carries out a request to a `ws` or `wss` tracker. It ends in one `Answered` or `Failed`.
+pub fn Rtc.ask(mut r: Rtc, move request: btorrent.tracker.Request, now: u64, mut out: Output, mut tasks: Vec<Task>) {
+    let parsed: Result<btorrent.http.Url, btorrent.Fault> = try { btorrent.http.Url.parse(request.url)? }
+    let refused: Option<btorrent.tracker.Failure> = match parsed {
+        .Err(f) => .Some(btorrent.tracker.Failure { fault: f.clone(), operation: .ParseAddress })
+        .Ok(u) => {
+            if !r.rules.allow_idna && btorrent.http.is_idna(u.host) { .Some(btorrent.tracker.Failure.of(.BlockedByIdna, .ParseAddress)) }
+            // The torrent's own certificate would have to sign the tracker's, and its peers all speak TLS.
+            else if request.ssl { .Some(btorrent.tracker.Failure.of(.RequiresSslConnection, .SslHandshake)) }
+            else if request.want == 0 { .Some(btorrent.tracker.Failure.of(.TorrentAborted, .Connect)) }
+            else { .None }
+        }
+    }
+    if refused is .Some(failure) {
+        tasks.push(.Failed { request: move request, failure })
+        return
+    }
+    let (torrent, want): (btorrent.TorrentId, u32) = (request.torrent, request.want)
+    r.wanted.push(move request)
+    r.peers.invite(torrent, want, now, mut out)
+    r.route(now, mut out, mut tasks)
+}
+
+/// Passes on what `peers` has for the trackers.
+priv fn Rtc.route(mut r: Rtc, now: u64, mut out: Output, mut tasks: Vec<Task>) {
+    if !out.events.any({ e => e is .Offers { .. } | .Answered { .. } }) { return }
+    for e in std.mem.replace<Vec<Event>>(mut out.events, []) {
+        match e {
+            .Offers { torrent, offers } => {
+                let first: Option<u64> = .None
+                for i in 0..r.wanted.len() { if first is .None && r.wanted[i].torrent == torrent { first = .Some(i) } }
+                let .Some(i) = first else { continue }
+                let request: btorrent.tracker.Request = r.wanted.remove(i) ?? continue
+                let l: u64 = r.line(request.url)
+                r.lines[l].waiting.push(.Ask { request, offers: offers.clone() })
+                r.go(l, now, mut tasks)
+            }
+            .Answered { torrent, tracker, answer } => {
+                for l in 0..r.lines.len() {
+                    if r.lines[l].key != tracker { continue }
+                    let from: Option<btorrent.tracker.Request> = .None
+                    for a in r.lines[l].asked { if a.request.torrent == torrent { from = .Some(a.request.clone()) } }
+                    if from is .Some(q) {
+                        r.lines[l].waiting.push(.Reply { hash: q.hash, from: q.peer, answer: answer.clone() })
+                        r.go(l, now, mut tasks)
+                    }
+                    break
+                }
+            }
+            _ => out.events.push(e.clone())
+        }
+    }
+}
+
+/// The line to a tracker, which may be new.
+priv fn Rtc.line(mut r: Rtc, url: str) -> u64 {
+    for i in 0..r.lines.len() { if r.lines[i].url == url { return i } }
+    r.keys += 1
+    let target: btorrent.http.Url = try { btorrent.http.Url.parse(url)? } catch { _ => btorrent.http.Url { scheme: "ws", auth: "", host: "", port: .None, path: "/" } }
+    r.lines.push(Line { key: r.keys, url: url.clone(), target, socket: WebSocket.new([0; 32]) })
+    r.lines.len() - 1
+}
+
+/// Says what waits, or connects first.
+priv fn Rtc.go(mut r: Rtc, l: u64, now: u64, mut tasks: Vec<Task>) {
+    if r.lines[l].state == .Open { return r.speak(l, now, mut tasks) }
+    if r.lines[l].state != .Idle { return }
+    r.numbers += 1
+    r.lines[l].number = r.numbers
+    r.lines[l].socket = WebSocket.new(btorrent.tls.v12.draw(r.seed, "websocket ${r.numbers}"))
+    r.lines[l].until = r.patience(now)
+    r.lines[l].addresses = []
+    let host: str = r.lines[l].target.host.clone()
+    let literal: Option<std.sys.IpAddr> = (try std.sys.IpAddr.parse(host)).ok()
+    if btorrent.carrier.is_i2p(host) || r.rules.proxy.resolves() { return r.dial(l, literal, mut tasks) }
+    if literal is .Some(ip) { return r.resolved(l, [ip], now, mut tasks) }
+    r.lines[l].state = .Resolving
+    tasks.push(.Step { number: r.numbers, step: .Resolve(host) })
+}
+
+priv fn Rtc.patience(r: Rtc, now: u64) -> u64 { if r.rules.completion == 0 { std.u64.MAX } else { now + r.rules.completion.to_u64() * SECOND } }
+
+priv fn Rtc.dial(mut r: Rtc, l: u64, address: Option<std.sys.IpAddr>, mut tasks: Vec<Task>) {
+    let u: btorrent.http.Url = r.lines[l].target.clone()
+    let p: btorrent.http.Proxy = r.rules.proxy.clone()
+    r.lines[l].state = .Dialing
+    tasks.push(.Step { number: r.lines[l].number, step: .Connect(btorrent.http.Dial {
+        host: u.host.clone(), port: u.port_or_default(), address, tls: u.is_tls()
+        tunnel: !(p.kind is .None) || btorrent.carrier.is_i2p(u.host), name_host: p.send_host && p.is_http()
+    }) })
+}
+
+priv fn is_own(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.octets()[0] == 127
+        // An IPv4 address can come in IPv6 clothes.
+        .V6(a) => a == std.sys.Ipv6Addr.LOCALHOST || (std.bytes.eq(a.octets()[0..12], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255]) && a.octets()[12] == 127)
+    }
+}
+
+priv fn Rtc.resolved(mut r: Rtc, l: u64, found: Vec<std.sys.IpAddr>, now: u64, mut tasks: Vec<Task>) {
+    if found.is_empty() { return r.fail_line(l, btorrent.http.host_not_found(), .Connect, now, mut tasks) }
+    let guard: bool = r.rules.guard_loopback && !r.lines[l].target.path.starts_with("/announce")
+    let left: Vec<std.sys.IpAddr> = [ip for ip in found if !(guard && is_own(ip))]
+    if left.is_empty() { return r.fail_line(l, btorrent.Fault.of(.SsrfMitigation), .Connect, now, mut tasks) }
+    r.lines[l].addresses = left
+    let _ = r.next_address(l, mut tasks)
+}
+
+/// Tries the next address, the last one first as libtorrent does. `false` when none is left.
+priv fn Rtc.next_address(mut r: Rtc, l: u64, mut tasks: Vec<Task>) -> bool {
+    let .Some(ip) = (try r.lines[l].addresses.pop()).ok() else { return false }
+    r.dial(l, .Some(ip), mut tasks)
+    true
+}
+
+/// Takes what a connection heard.
+pub fn Rtc.heard(mut r: Rtc, number: u64, move what: btorrent.http.Heard, now: u64, mut out: Output, mut tasks: Vec<Task>) {
+    let l: u64 = r.lines.len()
+    for i in 0..r.lines.len() { if r.lines[i].number == number && r.lines[i].state != .Idle { l = i } }
+    if l == r.lines.len() { return }
+    let state: LineState = r.lines[l].state
+    match what {
+        .Resolved(result) => {
+            if state != .Resolving { return }
+            match result {
+                .Ok(found) => r.resolved(l, found, now, mut tasks)
+                .Err(f) => r.fail_line(l, f, .Connect, now, mut tasks)
+            }
+        }
+        .Connected => {
+            if state != .Dialing { return }
+            let agent: str = if r.rules.anonymous && !r.is_private(l) { "" } else { r.rules.user_agent.clone() }
+            let hello = std.bytes.Bytes.new()
+            r.lines[l].socket.greet(r.lines[l].target, agent, mut hello)
+            r.lines[l].state = .Greeting
+            r.lines[l].said_at = now
+            r.lines[l].heard_at = now
+            tasks.push(.Step { number, step: .Send(move hello) })
+        }
+        .Failed(f) => {
+            if state == .Dialing && r.next_address(l, mut tasks) { return }
+            r.fail_line(l, f, if state == .Open { .SockRead } else { .Connect }, now, mut tasks)
+        }
+        .Closed => r.fail_line(l, btorrent.http.end_of_file(), if state == .Open { .SockRead } else { .Connect }, now, mut tasks)
+        .Feed(bytes) => {
+            if state != .Greeting && state != .Open { return }
+            r.lines[l].heard_at = now
+            let messages: Vec<Vec<u8>> = []
+            let reply = std.bytes.Bytes.new()
+            let went: Result<(), btorrent.Fault> = try { r.lines[l].socket.feed(bytes, mut messages, mut reply)? }
+            r.put(l, move reply, now, mut tasks)
+            if state == .Greeting && (r.lines[l].socket.is_open() || r.lines[l].socket.is_closed()) {
+                r.lines[l].state = .Open
+                r.lines[l].until = std.u64.MAX
+                r.speak(l, now, mut tasks)
+            }
+            for m in messages {
+                let read: Result<Reply, btorrent.Fault> = try { read_reply(m)? }
+                match read {
+                    .Ok(reply) => r.told(l, reply, now, mut out, mut tasks)
+                    .Err(f) => return r.fail_line(l, f, .Handshake, now, mut tasks)
+                }
+            }
+            if went is .Err(f) { return r.fail_line(l, f, if state == .Open { .SockRead } else { .Connect }, now, mut tasks) }
+            if r.lines[l].socket.is_closed() { return r.fail_line(l, canceled(), .Unknown, now, mut tasks) }
+            r.route(now, mut out, mut tasks)
+        }
+    }
+}
+
+priv fn Rtc.is_private(r: Rtc, l: u64) -> bool { r.lines[l].waiting.any { s => s is .Ask { request, .. } && request.private } }
+
+/// Handles a message of a tracker.
+priv fn Rtc.told(mut r: Rtc, l: u64, reply: Reply, now: u64, mut out: Output, mut tasks: Vec<Task>) {
+    let ours: Option<u64> = .None
+    for i in 0..r.lines[l].asked.len() { if r.lines[l].asked[i].request.hash == reply.hash { ours = .Some(i) } }
+    let .Some(i) = ours else { return }
+    let torrent: btorrent.TorrentId = r.lines[l].asked[i].request.torrent
+    if reply.offer is .Some(offer) && r.lines[l].asked[i].quota > 0 {
+        r.lines[l].asked[i].quota -= 1
+        r.peers.offered(torrent, r.lines[l].key, offer, now, mut out)
+    }
+    if reply.answer is .Some(answer) { r.peers.answered(answer, now, mut out) }
+    if reply.announce is .Some(a) {
+        for k in 0..r.lines[l].asked.len() {
+            if !r.lines[l].asked[k].open || r.lines[l].asked[k].request.hash != reply.hash { continue }
+            r.lines[l].asked[k].open = false
+            let answer: btorrent.tracker.Answer = a.clone()
+            answer.interval = std.num.max<u32>(answer.interval, r.rules.least_interval)
+            tasks.push(.Answered { request: r.lines[l].asked[k].request.clone(), answer })
+            break
+        }
+    }
+}
+
+/// Sends bytes on line `l`, if there are any.
+priv fn Rtc.put(mut r: Rtc, l: u64, move bytes: std.bytes.Bytes, now: u64, mut tasks: Vec<Task>) {
+    if bytes.is_empty() { return }
+    r.lines[l].said_at = now
+    tasks.push(.Step { number: r.lines[l].number, step: .Send(move bytes) })
+}
+
+/// Says everything that waits.
+priv fn Rtc.speak(mut r: Rtc, l: u64, now: u64, mut tasks: Vec<Task>) {
+    if !r.lines[l].socket.is_open() { return }
+    let bytes = std.bytes.Bytes.new()
+    let until: u64 = r.patience(now)
+    for said in std.mem.replace<Vec<Said>>(mut r.lines[l].waiting, []) {
+        let text = std.bytes.Bytes.new()
+        match said {
+            .Ask { request, offers } => {
+                write_announce(mut text, request, offers)
+                let asked: Vec<Asked> = std.mem.replace<Vec<Asked>>(mut r.lines[l].asked, [])
+                for a in move asked { if a.open || a.request.hash != request.hash { r.lines[l].asked.push(move a) } }
+                r.lines[l].asked.push(Asked { request: request.clone(), until, open: true, quota: request.want })
+            }
+            .Reply { hash, from, answer } => write_answer(mut text, hash, from, answer)
+        }
+        r.lines[l].socket.send(text, mut bytes)
+    }
+    r.put(l, move bytes, now, mut tasks)
+}
+
+/// Ends a connection. Requests that were sent fail with the reason, and those that were not are called
+/// off, as in libtorrent.
+priv fn Rtc.fail_line(mut r: Rtc, l: u64, fault: btorrent.Fault, operation: btorrent.Operation, now: u64, mut tasks: Vec<Task>) {
+    tasks.push(.Drop { number: r.lines[l].number })
+    r.lines[l].state = .Idle
+    r.lines[l].until = std.u64.MAX
+    r.lines[l].ended_at = now
+    for said in std.mem.replace<Vec<Said>>(mut r.lines[l].waiting, []) {
+        if said is .Ask { request, .. } {
+            tasks.push(.Failed { request: request.clone(), failure: btorrent.tracker.Failure { fault: canceled(), operation: .Unknown, reason: fault.message.clone(), retry: RETRY } })
+        }
+    }
+    for i in 0..r.lines[l].asked.len() {
+        if !r.lines[l].asked[i].open { continue }
+        r.lines[l].asked[i].open = false
+        tasks.push(.Failed { request: r.lines[l].asked[i].request.clone(), failure: btorrent.tracker.Failure { fault: fault.clone(), operation, reason: fault.message.clone(), retry: RETRY } })
+    }
+}
+
+/// Drops what a torrent that is gone still wants: its requests, its offers and its unfinished connections.
+/// A tracker that no other torrent uses is left.
+pub fn Rtc.forget(mut r: Rtc, torrent: btorrent.TorrentId, now: u64, mut tasks: Vec<Task>) {
+    r.peers.forget(torrent)
+    r.wanted.retain { w => w.torrent != torrent }
+    for l in 0..r.lines.len() {
+        let before: u64 = r.lines[l].asked.len() + r.lines[l].waiting.len()
+        let asked: Vec<Asked> = std.mem.replace<Vec<Asked>>(mut r.lines[l].asked, [])
+        for a in move asked { if a.request.torrent != torrent { r.lines[l].asked.push(move a) } }
+        let waiting: Vec<Said> = std.mem.replace<Vec<Said>>(mut r.lines[l].waiting, [])
+        for s in move waiting { if !(s is .Ask { request, .. } && request.torrent == torrent) { r.lines[l].waiting.push(move s) } }
+        if before > 0 && r.lines[l].asked.is_empty() && r.lines[l].waiting.is_empty() { r.leave(l, now, mut tasks) }
+    }
+    r.lines.retain { l => l.state != .Idle || !l.asked.is_empty() || !l.waiting.is_empty() }
+}
+
+/// Says goodbye and hangs up.
+priv fn Rtc.leave(mut r: Rtc, l: u64, now: u64, mut tasks: Vec<Task>) {
+    if r.lines[l].state == .Idle { return }
+    let bytes = std.bytes.Bytes.new()
+    r.lines[l].socket.close(mut bytes)
+    r.put(l, move bytes, now, mut tasks)
+    tasks.push(.Drop { number: r.lines[l].number })
+    r.lines[l].state = .Idle
+    r.lines[l].ended_at = now
+}
+
+/// Leaves every tracker, for a session that ends. Requests on their way fail.
+pub fn Rtc.abort(mut r: Rtc, now: u64, mut tasks: Vec<Task>) {
+    for w in std.mem.replace<Vec<btorrent.tracker.Request>>(mut r.wanted, []) { tasks.push(.Failed { request: w.clone(), failure: skipped() }) }
+    for l in 0..r.lines.len() {
+        for said in std.mem.replace<Vec<Said>>(mut r.lines[l].waiting, []) { if said is .Ask { request, .. } { tasks.push(.Failed { request: request.clone(), failure: skipped() }) } }
+        for a in std.mem.replace<Vec<Asked>>(mut r.lines[l].asked, []) { if a.open { tasks.push(.Failed { request: a.request.clone(), failure: skipped() }) } }
+        r.leave(l, now, mut tasks)
+    }
+    r.lines = []
+}
+
+priv fn skipped() -> btorrent.tracker.Failure { btorrent.tracker.Failure.of(.AnnounceSkipped, .Bittorrent) }
+
+/// Ends a batch: sends what is left to say, to peers and trackers.
+pub fn Rtc.flush(mut r: Rtc, now: u64, mut out: Output, mut tasks: Vec<Task>) {
+    r.peers.flush(now, mut out)
+    r.route(now, mut out, mut tasks)
+}
+
+/// When `tick` has something to do.
+pub fn Rtc.next_deadline(r: Rtc) -> Option<u64> {
+    let at: u64 = r.peers.next_deadline() ?? std.u64.MAX
+    for l in r.lines { at = std.num.min<u64>(at, l.due()) }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+priv fn Line.due(l: Line) -> u64 {
+    if l.state == .Idle { return l.ended_at + REMEMBER }
+    let at: u64 = l.until
+    if l.state == .Open { at = std.num.min<u64>(l.said_at + PING_AFTER, l.heard_at + SILENCE) }
+    for a in l.asked { if a.open { at = std.num.min<u64>(at, a.until) } }
+    at
+}
+
+/// Does what the time calls for.
+pub fn Rtc.tick(mut r: Rtc, now: u64, mut out: Output, mut tasks: Vec<Task>) {
+    r.peers.tick(now, mut out)
+    r.route(now, mut out, mut tasks)
+    for l in 0..r.lines.len() {
+        if r.lines[l].state == .Idle || r.lines[l].due() > now { continue }
+        if now >= r.lines[l].until { r.fail_line(l, btorrent.Fault.of(.TimedOut), .Connect, now, mut tasks); continue }
+        if r.lines[l].state != .Open { continue }
+        if now >= r.lines[l].heard_at + SILENCE { r.fail_line(l, btorrent.Fault.of(.TimedOut), .SockRead, now, mut tasks); continue }
+        for i in 0..r.lines[l].asked.len() {
+            if !r.lines[l].asked[i].open || now < r.lines[l].asked[i].until { continue }
+            r.lines[l].asked[i].open = false
+            tasks.push(.Failed { request: r.lines[l].asked[i].request.clone(), failure: btorrent.tracker.Failure { retry: RETRY, ..btorrent.tracker.Failure.of(.TimedOut, .SockRead) } })
+        }
+        if now >= r.lines[l].said_at + PING_AFTER {
+            let bytes = std.bytes.Bytes.new()
+            r.lines[l].socket.ping(mut bytes)
+            r.put(l, move bytes, now, mut tasks)
+        }
+    }
+    r.lines.retain { l => l.state != .Idle || now < l.ended_at + REMEMBER }
+}
