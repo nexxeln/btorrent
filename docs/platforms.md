@@ -21,7 +21,7 @@ Compiling alone is not enough for Windows. Blood accepts a call to a C function 
 
 - **On Windows an interface is named as libtorrent names it,** `{GUID}`. `Device.interfaces` gives that name with the one people see, `friendly_name`. A session tied to an interface sets `IP_UNICAST_IF` or `IPV6_UNICAST_IF` and also binds each socket to an address there. `session/check/vpn_windows.ps1` is the check that nothing leaves by another one, and it passed four times on Windows Server 2025 on 23 December 2026. Wine can't show it, because Linux sends from an address through any interface.
 - **On Windows the session looks for new addresses and routes** every five seconds, because nothing tells it of them.
-- **On Windows no two programs can share the port for local discovery,** because std binds each port for one program alone.
+- **On Windows several connections can leave from the one port in `outgoing_port`,** as on Linux and macOS. For that the port is shared, so another program can use it too. Ports the session listens on stay its own.
 - **Joined sends and receives** are Linux only.
 - **Peers that connect in are all on one lane.** Windows gives an address to one socket, so only the first lane listens for TCP. macOS lets all lanes listen, but gives every connection to the one that listened last.
 - **All lanes share one UDP socket on macOS and Windows.** The first lane reads it and hands the others what is theirs.
