@@ -696,3 +696,91 @@ test "a session's state has the settings of its DHT, and an id of its own instea
         }
     }
 }
+
+/// Notes what it is told, and has one peer for every torrent.
+priv struct Notes { ids: u64, announced: Vec<(Sha1Hash, std.sys.SocketAddr, bool)>, ticks: u64 }
+
+impl btorrent.dht.Storage for Notes {
+    fn set_ids(mut s: Notes, ids: [btorrent.dht.Id]) { s.ids = ids.len() }
+    fn peers(s: Notes, q: btorrent.dht.PeersQuery, options: btorrent.dht.Options, dice: u64, mut out: btorrent.dht.PeersAnswer) {
+        out.found = true
+        out.peers.push(btorrent.dht.Endpoint.of(std.sys.SocketAddr.localhost(4660)))
+    }
+    fn announce(mut s: Notes, hash: btorrent.dht.Id, peer: btorrent.dht.Endpoint, name: [u8], seed: bool, options: btorrent.dht.Options, now: u64) { s.announced.push((hash.hash(), peer.socket(), seed)) }
+    fn immutable(s: Notes, target: btorrent.dht.Id) -> Option<view btorrent.dht.StoredItem> { .None }
+    fn put_immutable(mut s: Notes, target: btorrent.dht.Id, value: [u8], from: btorrent.dht.Ip, options: btorrent.dht.Options, now: u64) {}
+    fn mutable(s: Notes, target: btorrent.dht.Id) -> Option<view btorrent.dht.StoredItem> { .None }
+    fn put_mutable(mut s: Notes, move item: btorrent.dht.StoredItem, from: btorrent.dht.Ip, options: btorrent.dht.Options, now: u64) {}
+    fn sample(mut s: Notes, options: btorrent.dht.Options, dice: u64, now: u64, mut out: Vec<btorrent.dht.Id>) {}
+    fn tick(mut s: Notes, options: btorrent.dht.Options, now: u64) { s.ticks += 1 }
+    fn counts(s: Notes) -> btorrent.dht.StoreCounts { btorrent.dht.StoreCounts { peers: s.announced.len() } }
+}
+
+/// Sends a query to the session, which has the program's store at hand. Answers what came back.
+priv fn ask_with(mut s: Session, mut store: Notes, node: std.os.Fd, query: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error, std.sys.IoError } {
+    let _ = std.sys.Net.send_to(node, std.sys.SocketAddr.localhost(s.listen_port()), query)?
+    let into = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(10_000_000)?
+        s.serve_dht_store(mut store)
+        into.clear()
+        while (try std.sys.Net.recv_from(node, mut into, 2048)) is .Ok(_) {
+            if contains(into, b"1:y1:r") { return into.view_of().to_vec() }
+            into.clear()
+        }
+    }
+    []
+}
+
+test "a program keeps what the DHT stores in a store of its own, from the next start on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let node = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        std.sys.Net.set_nonblocking(node, true)?
+        // Asked for while the DHT is off, while it runs, and before the session starts.
+        for (n, name) in [(0u64, "off"), (1, "running"), (2, "from the start")] {
+            let c = dht_config("127.0.0.1", "")
+            c.settings.enable_dht = n != 0
+            c.own_dht_store = n == 2
+            let (on, off) = (c.settings.clone(), c.settings.clone())
+            on.enable_dht = true
+            off.enable_dht = false
+            let (s, lanes) = start(move c)?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let store = Notes { ids: 0, announced: [], ticks: 0 }
+                let end = std.sys.Clock.now() + 5_000_000_000
+                if n == 1 {
+                    while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+                    s.set_own_dht_store(true)
+                    let own = ask_with(mut s, mut store, node, b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaa9:info_hash20:hhhhhhhhhhhhhhhhhhhhe1:q9:get_peers1:t2:001:y1:qe")?
+                    assert !contains(own, b"6:values") && store.ids == 0
+                    s.apply(move off)?
+                    run_for(mut s, 100_000_000)?
+                }
+                if n == 0 {
+                    s.set_own_dht_store(true)
+                    s.serve_dht_store(mut store)
+                    assert store.ids == 0
+                }
+                if n != 2 { s.apply(move on)? }
+                while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+                let r = ask_with(mut s, mut store, node, b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaa9:info_hash20:hhhhhhhhhhhhhhhhhhhhe1:q9:get_peers1:t2:011:y1:qe")?
+                assert "$name ${contains(r, b"6:valuesl6:\x7f\x00\x00\x01\x124e")} ${store.ids} ${store.ticks > 0}" == "$name true 1 true"
+                let (doc, _) = btorrent.codec.Node.parse_partly(r, btorrent.codec.Limits {})
+                let .Some(body) = doc.root().get("r") else { fail Error.invalid("no answer") }
+                let .Some(token) = body.get_text("token") else { fail Error.invalid("no token") }
+                let q = b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaa9:info_hash20:hhhhhhhhhhhhhhhhhhhh4:porti7e4:seedi1e5:token4:".to_vec()
+                q.push_bytes(token)
+                q.push_bytes(b"e1:q13:announce_peer1:t2:021:y1:qe")
+                assert !ask_with(mut s, mut store, node, q)?.is_empty()
+                assert store.announced == [(Sha1Hash { bytes: ['h'; 20] }, std.sys.SocketAddr.localhost(7), true)]
+                assert s.counters().get(.DhtPeers) == 1
+            }
+        }
+    }
+}
