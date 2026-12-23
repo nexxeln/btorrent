@@ -1,0 +1,1411 @@
+/// What state every piece and block is in, and which blocks to ask for next.
+///
+/// Pieces that can be asked for sit in `order`, sorted by rank: priority, then how few peers have
+/// them, then whether they are started. Pieces of one rank are shuffled, so peers of a swarm spread
+/// out. A change moves a piece across the borders between ranks, which costs the same for any number
+/// of pieces. A change to many pieces at once marks the list `dirty`, and the next pick sorts it.
+namespace btorrent.picker
+
+/// Blocks in the largest piece allowed.
+pub const MAX_BLOCKS: u32 = 32767
+/// Blocks in the stretch of pieces that `How.extents` keeps together.
+priv const EXTENT: u32 = 256
+/// The rank of a piece that is not in `order`, and the place of a piece that is on disk.
+priv const HERE: u32 = 4294967295
+priv const NO_SLOT: u16 = 65535
+
+// Where a piece is. The first four are also the lists in `Pieces.lists`.
+priv const PARTIAL: u8 = 0
+priv const FULL: u8 = 1
+priv const DONE: u8 = 2
+priv const SKIPPED: u8 = 3
+priv const OPEN: u8 = 4
+/// Started, but only by slow peers that pick in reverse.
+priv const PARTIAL_REVERSE: u8 = 5
+priv const FULL_REVERSE: u8 = 6
+
+/// One piece: its place in `order` or `HERE`, and how many peers have it, seeds aside.
+@derive(Copy)
+priv struct Spot { place: u32, peers: u16, state: u8, priority: u8 }
+
+/// A started piece. Its blocks are at `slot * per_piece` in `who` and `marks`.
+@derive(Copy)
+priv struct Down {
+    piece: u32
+    /// Its place in its list.
+    at: u32
+    finished: u16 = 0
+    writing: u16 = 0
+    requested: u16 = 0
+    /// Its hash is right, though not every block is on disk.
+    passed: bool = false
+    /// Nothing may be asked for until `restore`.
+    locked: bool = false
+    hashing: bool = false
+}
+
+/// The blocks chosen so far.
+priv struct Work {
+    out: Vec<Block>
+    /// Used only when nothing better is left.
+    backup: Vec<Block>
+    /// Pieces already looked at.
+    seen: Vec<u32>
+}
+
+pub struct Pieces {
+    priv total: u64
+    priv piece_size: u32
+    priv per_piece: u32
+    priv in_last: u32
+    priv spots: Vec<Spot>
+    /// Pieces that are neither here nor skipped.
+    priv wanted: Vec<u64>
+    priv order: Vec<u32>
+    /// Where each rank ends in `order`.
+    priv ends: Vec<u32>
+    priv dirty: bool
+    priv seeds: u32
+    /// Each piece's slot in `downs`, or `NO_SLOT`.
+    priv slots: Vec<u16>
+    priv downs: Vec<Down>
+    priv free: Vec<u16>
+    priv lists: Vec<Vec<u32>>
+    /// The peer last asked for each block, or the one that sent it.
+    priv who: Vec<u32>
+    /// Each block's state in the low two bits, and above them how many peers are asked for it.
+    priv marks: Vec<u16>
+    priv pads: Map<u32, u32>
+    priv extents: Vec<u32>
+    priv pad: u64
+    priv have_pad: u64
+    priv skipped_pad: u64
+    priv have_skipped_pad: u64
+    priv skipped: u32
+    priv have_skipped: u32
+    priv here: u32
+    /// Every piece before `first`, and from `end` on, is here or skipped.
+    priv first: u32
+    priv end: u32
+    priv random: std.rand.Rng
+    priv work: Work
+    priv keys: Vec<u64>
+}
+
+/// Fails with `InvalidPieceSize` when a piece has more than `MAX_BLOCKS` blocks.
+pub fn Pieces.new(total: u64, piece_size: u32, seed: u64) -> Pieces fails { btorrent.Fault } {
+    let p = Pieces {
+        total: 0, piece_size: 0, per_piece: 0, in_last: 0, spots: [], wanted: [], order: [], ends: [],
+        dirty: true, seeds: 0, slots: [], downs: [], free: [], lists: [[], [], [], []], who: [], marks: [],
+        pads: Map.new(), extents: [], pad: 0, have_pad: 0, skipped_pad: 0, have_skipped_pad: 0,
+        skipped: 0, have_skipped: 0, here: 0, first: 0, end: 0,
+        random: std.rand.seeded(seed), work: Work { out: [], backup: [], seen: [] }, keys: [],
+    }
+    p.resize(total, piece_size)?
+    p
+}
+
+/// Starts over with no piece here. Priorities stay.
+pub fn Pieces.resize(mut p: Pieces, total: u64, piece_size: u32) fails { btorrent.Fault } {
+    if total == 0 || piece_size == 0 { fail btorrent.Fault.of(.InvalidPieceSize) }
+    let size = piece_size.to_u64()
+    let unit = std.num.min(piece_size, btorrent.BLOCK).to_u64()
+    let blocks = (size + unit - 1) / unit
+    let pieces = (total + size - 1) / size
+    if blocks > MAX_BLOCKS || pieces >= HERE / 2 { fail btorrent.Fault.of(.InvalidPieceSize) }
+    let n = pieces.to_u32()
+    p.total = total
+    p.piece_size = piece_size
+    p.per_piece = blocks.to_u32()
+    let tail = (total % size + unit - 1) / unit
+    p.in_last = if tail == 0 { p.per_piece } else { tail.to_u32() }
+    let old = std.mem.take(mut p.spots)
+    p.spots = Vec.with_capacity(pieces)
+    p.wanted = full_words(n)
+    for i in 0..n {
+        let priority = if i < old.len() { old[i].priority } else { btorrent.Priority.NORMAL.level }
+        p.spots.push(Spot { place: 0, peers: 0, state: OPEN, priority })
+        if priority == 0 { clear_bit(mut p.wanted, i) }
+    }
+    p.slots = Vec.filled(pieces, NO_SLOT)
+    p.downs.clear()
+    p.free.clear()
+    for i in 0u64..4 { p.lists[i].clear() }
+    p.who.clear()
+    p.marks.clear()
+    p.extents.clear()
+    p.skipped += p.have_skipped
+    p.have_skipped = 0
+    p.here = 0
+    p.have_pad = 0
+    p.skipped_pad += p.have_skipped_pad
+    p.have_skipped_pad = 0
+    p.dirty = true
+    p.first = 0
+    p.end = n
+    p.move_ends()
+}
+
+pub fn Pieces.len(p: Pieces) -> u32 { p.spots.len().to_u32() }
+pub fn Pieces.blocks_in(p: Pieces, piece: u32) -> u32 { if piece + 1 == p.len() { p.in_last } else { p.per_piece } }
+priv fn Pieces.unit(p: Pieces) -> u32 { std.num.min(p.piece_size, btorrent.BLOCK) }
+
+/// Blocks with something in them, which come before the padding.
+priv fn Pieces.payload_blocks(p: Pieces, piece: u32) -> u32 { p.blocks_in(piece) - p.pad_in(piece) / p.unit() }
+
+pub fn Pieces.size_of(p: Pieces, piece: u32) -> u32 {
+    if piece + 1 < p.len() { return p.piece_size }
+    (p.total - (p.len() - 1).to_u64() * p.piece_size.to_u64()).to_u32()
+}
+
+/// A piece's place in the order to ask in: lower first, `HERE` for one not to ask for.
+@inline
+priv fn rank(s: Spot, seeds: u32) -> u32 {
+    if s.priority == 0 || s.place == HERE || s.state == FULL || s.state == DONE || (s.peers == 0 && seeds == 0) { return HERE }
+    let less: u32 = if s.state == OPEN { 2 } else if s.state >= PARTIAL_REVERSE { 1 } else { 3 }
+    (s.peers.to_u32() + 1) * (8 - s.priority.to_u32()) * 3 - less
+}
+
+@inline
+priv fn list_of(state: u8) -> u8 { if state >= PARTIAL_REVERSE { state - PARTIAL_REVERSE } else { state } }
+
+// ---- the order ----
+
+priv fn Pieces.rank_of(p: Pieces, piece: u32) -> u32 { rank(p.spots[piece], p.seeds) }
+
+/// Puts a piece in the order at a random place within its rank.
+priv fn Pieces.add(mut p: Pieces, piece: u32) {
+    let r = p.rank_of(piece)
+    if r == HERE { return }
+    while p.ends.len() <= r { p.ends.push(p.order.len().to_u32()) }
+    let hole = p.order.len().to_u32()
+    p.order.push(piece)
+    let k = p.ends.len()
+    while k > r + 1 {
+        k -= 1
+        let start = p.ends[k - 1]
+        p.ends[k] += 1
+        if start != hole {
+            let moved = p.order[start]
+            p.order[hole] = moved
+            p.spots[moved].place = hole
+            hole = start
+        }
+    }
+    p.ends[r] += 1
+    p.settle(r, piece, hole)
+}
+
+/// Writes a piece at `place`, the last of its rank, and swaps it with a random one of that rank.
+@inline
+priv fn Pieces.settle(mut p: Pieces, r: u32, piece: u32, place: u32) {
+    let start = if r == 0 { 0u32 } else { p.ends[r - 1] }
+    let count = p.ends[r] - start
+    let at = place
+    if count > 1 {
+        let other = start + p.random.below(count.to_u64()).to_u32()
+        if other != place {
+            let moved = p.order[other]
+            p.order[place] = moved
+            p.spots[moved].place = place
+            at = other
+        }
+    }
+    p.order[at] = piece
+    p.spots[piece].place = at
+}
+
+/// Takes out the piece at `place`, which was in rank `r`.
+priv fn Pieces.remove(mut p: Pieces, r: u32, place: u32) {
+    let hole = place
+    for k in r.to_u64()..p.ends.len() {
+        p.ends[k] -= 1
+        let last = p.ends[k]
+        if last != hole {
+            let moved = p.order[last]
+            p.order[hole] = moved
+            p.spots[moved].place = hole
+            hole = last
+        }
+    }
+    p.order.truncate(p.order.len() - 1)
+}
+
+/// Moves a piece whose rank was `r` to where it belongs now.
+priv fn Pieces.shift(mut p: Pieces, piece: u32, r: u32) {
+    if p.dirty { return }
+    let now = p.rank_of(piece)
+    if now == r { return }
+    if r == HERE { return p.add(piece) }
+    let hole = p.spots[piece].place
+    if now == HERE { return p.remove(r, hole) }
+    if now < r {
+        let k = r
+        while k > now {
+            k -= 1
+            let first = p.ends[k]
+            p.ends[k] += 1
+            if first != hole {
+                let moved = p.order[first]
+                p.order[hole] = moved
+                p.spots[moved].place = hole
+                hole = first
+            }
+        }
+    } else {
+        while p.ends.len() <= now { p.ends.push(p.order.len().to_u32()) }
+        for k in r..now {
+            p.ends[k] -= 1
+            let last = p.ends[k]
+            if last != hole {
+                let moved = p.order[last]
+                p.order[hole] = moved
+                p.spots[moved].place = hole
+                hole = last
+            }
+        }
+    }
+    p.settle(now, piece, hole)
+}
+
+/// Sorts every piece into the order again.
+priv fn Pieces.rebuild(mut p: Pieces) {
+    if !p.dirty { return }
+    p.ends.clear()
+    for i in 0..p.spots.len() {
+        let r = rank(p.spots[i], p.seeds)
+        if r == HERE { continue }
+        while p.ends.len() <= r { p.ends.push(0) }
+        p.ends[r] += 1
+    }
+    let total: u32 = 0
+    for k in 0..p.ends.len() {
+        let n = p.ends[k]
+        p.ends[k] = total
+        total += n
+    }
+    p.order.clear()
+    p.order = Vec.filled(total.to_u64(), 0)
+    for i in 0..p.spots.len() {
+        let r = rank(p.spots[i], p.seeds)
+        if r == HERE { continue }
+        p.order[p.ends[r]] = i.to_u32()
+        p.ends[r] += 1
+    }
+    let start: u32 = 0
+    for k in 0..p.ends.len() {
+        let end = p.ends[k]
+        let left = end - start
+        while left > 1 {
+            let j = p.random.below(left.to_u64()).to_u32()
+            left -= 1
+            p.order.swap((start + left).to_u64(), (start + j).to_u64())
+        }
+        start = end
+    }
+    for i in 0..p.order.len() { p.spots[p.order[i]].place = i.to_u32() }
+    p.dirty = false
+}
+
+// ---- who has what ----
+
+/// A peer has one more piece.
+pub fn Pieces.peer_has(mut p: Pieces, piece: u32) {
+    let r = p.rank_of(piece)
+    p.spots[piece].peers += 1
+    p.shift(piece, r)
+}
+
+/// A peer that had a piece does not have it any more.
+pub fn Pieces.peer_lost(mut p: Pieces, piece: u32) {
+    if p.spots[piece].peers == 0 { p.count_one_seed() }
+    if p.spots[piece].peers == 0 { return }
+    let r = p.rank_of(piece)
+    p.spots[piece].peers -= 1
+    p.shift(piece, r)
+}
+
+/// Counts one seed piece by piece from now on, because it lost one.
+priv fn Pieces.count_one_seed(mut p: Pieces) {
+    if p.seeds == 0 { return }
+    p.seeds -= 1
+    for s in mut p.spots { s.peers += 1 }
+    p.dirty = true
+}
+
+pub fn Pieces.seed_joined(mut p: Pieces) {
+    p.seeds += 1
+    if p.seeds == 1 { p.dirty = true }
+}
+
+pub fn Pieces.seed_left(mut p: Pieces) {
+    if p.seeds > 0 {
+        p.seeds -= 1
+        if p.seeds == 0 { p.dirty = true }
+        return
+    }
+    for s in mut p.spots { if s.peers > 0 { s.peers -= 1 } }
+    p.dirty = true
+}
+
+/// Changes to few pieces move just those. Changes to many sort the list at the next pick.
+priv fn Pieces.few(p: Pieces, bits: [u64]) -> bool {
+    !p.dirty && count_bits(bits) < std.num.min(50, p.len().to_u64() / 2)
+}
+
+/// A peer joined with these pieces.
+pub fn Pieces.peer_joined(mut p: Pieces, bits: [u64]) {
+    let count = count_bits(bits)
+    if count == 0 { return }
+    if count == p.len() { return p.seed_joined() }
+    let few = p.few(bits)
+    for w in 0..bits.len() {
+        let x = bits[w]
+        while x != 0 {
+            let bit = x.leading_zeros()
+            x &= ~((1u64 << 63) >> bit)
+            let piece = (w * 64 + bit).to_u32()
+            if few { p.peer_has(piece) } else { p.spots[piece].peers += 1 }
+        }
+    }
+    if !few { p.dirty = true }
+}
+
+/// A peer left that had these pieces.
+pub fn Pieces.peer_left(mut p: Pieces, bits: [u64]) {
+    let count = count_bits(bits)
+    if count == 0 { return }
+    if count == p.len() { return p.seed_left() }
+    let few = p.few(bits)
+    for w in 0..bits.len() {
+        let x = bits[w]
+        while x != 0 {
+            let bit = x.leading_zeros()
+            x &= ~((1u64 << 63) >> bit)
+            let piece = (w * 64 + bit).to_u32()
+            if few {
+                p.peer_lost(piece)
+            } else {
+                if p.spots[piece].peers == 0 { p.count_one_seed() }
+                if p.spots[piece].peers > 0 { p.spots[piece].peers -= 1 }
+            }
+        }
+    }
+    if !few { p.dirty = true }
+}
+
+/// Connected peers that have a piece.
+pub fn Pieces.availability(p: Pieces, piece: u32) -> u32 { p.spots[piece].peers.to_u32() + p.seeds }
+
+/// How many full copies there are, with this one, as a whole number and thousandths.
+pub fn Pieces.copies(p: Pieces) -> (u32, u32) {
+    let least: u32 = std.u32.MAX
+    let at_least: u64 = 0
+    let more: u64 = 0
+    for s in p.spots {
+        let n = s.peers.to_u32() + (if s.place == HERE { 1u32 } else { 0 })
+        if n < least {
+            least = n
+            more += at_least
+            at_least = 1
+        } else if n == least {
+            at_least += 1
+        } else {
+            more += 1
+        }
+    }
+    (least + p.seeds, (more * 1000 / p.spots.len()).to_u32())
+}
+
+// ---- started pieces ----
+
+@inline
+priv fn Pieces.base(p: Pieces, slot: u32) -> u64 { slot.to_u64() * p.per_piece.to_u64() }
+
+/// Starts a piece. Blocks of padding count as finished.
+priv fn Pieces.start(mut p: Pieces, piece: u32, state: u8) -> u32 {
+    let r = p.rank_of(piece)
+    p.spots[piece].state = state
+    p.shift(piece, r)
+    let slot: u32 = if p.free.try_pop() is .Some(s) { s.to_u32() } else {
+        let s = p.downs.len().to_u32()
+        p.downs.push(Down { piece, at: 0 })
+        for _ in 0..p.per_piece {
+            p.who.push(NONE)
+            p.marks.push(0)
+        }
+        s
+    }
+    let d = Down { piece, at: p.lists[0].len().to_u32() }
+    let payload = p.payload_blocks(piece)
+    let base = p.base(slot)
+    for i in 0..p.blocks_in(piece) {
+        p.who[base + i.to_u64()] = NONE
+        p.marks[base + i.to_u64()] = if i >= payload { 3 } else { 0 }
+    }
+    d.finished = (p.blocks_in(piece) - payload).to_u16()
+    p.downs[slot] = d
+    p.lists[0].push(slot)
+    p.slots[piece] = slot.to_u16()
+    p.sort_state(slot)
+    slot
+}
+
+priv fn Pieces.unlist(mut p: Pieces, list: u8, at: u32) {
+    let last = p.lists[list].len() - 1
+    let moved = p.lists[list][last]
+    p.lists[list][at] = moved
+    p.downs[moved].at = at
+    p.lists[list].truncate(last)
+}
+
+/// Forgets what was started of a piece.
+priv fn Pieces.stop(mut p: Pieces, slot: u32) {
+    let d = p.downs[slot]
+    p.unlist(list_of(p.spots[d.piece].state), d.at)
+    p.spots[d.piece].state = OPEN
+    p.slots[d.piece] = NO_SLOT
+    p.free.push(slot.to_u16())
+}
+
+/// Forgets a piece and puts it back in the order.
+priv fn Pieces.reopen(mut p: Pieces, slot: u32) {
+    let piece = p.downs[slot].piece
+    let r = p.rank_of(piece)
+    p.stop(slot)
+    p.shift(piece, r)
+}
+
+/// Moves a started piece to the list that fits its blocks.
+priv fn Pieces.sort_state(mut p: Pieces, slot: u32) {
+    let d = p.downs[slot]
+    let s = p.spots[d.piece]
+    let blocks = p.blocks_in(d.piece)
+    let busy = d.requested.to_u32() + d.finished.to_u32() + d.writing.to_u32()
+    let reverse = s.state >= PARTIAL_REVERSE
+    let state = if s.priority == 0 { SKIPPED }
+        else if busy == 0 && !d.hashing { return }
+        else if busy < blocks { if reverse { PARTIAL_REVERSE } else { PARTIAL } }
+        else if d.requested > 0 { if reverse { FULL_REVERSE } else { FULL } }
+        else { DONE }
+    if state == s.state { return }
+    let r = p.rank_of(d.piece)
+    p.unlist(list_of(s.state), d.at)
+    p.spots[d.piece].state = state
+    let list = list_of(state)
+    p.downs[slot].at = p.lists[list].len().to_u32()
+    p.lists[list].push(slot)
+    p.shift(d.piece, r)
+}
+
+@inline
+priv fn Pieces.slot(p: Pieces, piece: u32) -> Option<u32> {
+    let s = p.slots[piece]
+    if s == NO_SLOT { .None } else { .Some(s.to_u32()) }
+}
+
+@inline
+priv fn state_of(mark: u16) -> BlockState {
+    match mark & 3 { 0 => .Open, 1 => .Requested, 2 => .Writing, _ => .Finished }
+}
+
+/// A block's state. Every block of a piece that is on disk is `Finished`.
+pub fn Pieces.block_state(p: Pieces, b: Block) -> BlockState {
+    if p.spots[b.piece].place == HERE { return .Finished }
+    let .Some(slot) = p.slot(b.piece) else { return .Open }
+    state_of(p.marks[p.base(slot) + b.block.to_u64()])
+}
+
+/// Peers that are asked for a block now.
+pub fn Pieces.requests(p: Pieces, b: Block) -> u32 {
+    let .Some(slot) = p.slot(b.piece) else { return 0 }
+    (p.marks[p.base(slot) + b.block.to_u64()] >> 2).to_u32()
+}
+
+/// The peer that was asked for a block or sent it, or `NONE`.
+pub fn Pieces.sender(p: Pieces, b: Block) -> u32 {
+    let .Some(slot) = p.slot(b.piece) else { return NONE }
+    let at = p.base(slot) + b.block.to_u64()
+    if p.marks[at] & 3 == 0 { NONE } else { p.who[at] }
+}
+
+/// Every block's sender, `NONE` where there is none.
+pub fn Pieces.senders(p: Pieces, piece: u32) -> Vec<u32> {
+    let blocks = p.blocks_in(piece)
+    let .Some(slot) = p.slot(piece) else { return Vec.filled(blocks.to_u64(), NONE) }
+    let base = p.base(slot)
+    [p.who[base + i.to_u64()] for i in 0..blocks]
+}
+
+pub fn Pieces.progress(p: Pieces, piece: u32) -> Progress {
+    if p.spots[piece].place == HERE { return Progress { piece, finished: p.blocks_in(piece), writing: 0, requested: 0 } }
+    let .Some(slot) = p.slot(piece) else { return Progress { piece, finished: 0, writing: 0, requested: 0 } }
+    let d = p.downs[slot]
+    Progress { piece, finished: d.finished.to_u32(), writing: d.writing.to_u32(), requested: d.requested.to_u32() }
+}
+
+/// Every started piece.
+pub fn Pieces.started(p: Pieces) -> Vec<Progress> {
+    let out: Vec<Progress> = []
+    for list in p.lists { for slot in list { out.push(p.progress(p.downs[slot].piece)) } }
+    out
+}
+
+pub fn Pieces.started_count(p: Pieces) -> Started {
+    Started {
+        partial: p.lists[0].len().to_u32(), full: p.lists[1].len().to_u32(),
+        finished: p.lists[2].len().to_u32(), skipped: p.lists[3].len().to_u32(),
+    }
+}
+
+pub fn Pieces.is_started(p: Pieces, piece: u32) -> bool { p.spots[piece].state != OPEN }
+
+// ---- what happens to blocks ----
+
+/// A peer is asked for a block. Answers false when the block is already here.
+pub fn Pieces.request(mut p: Pieces, b: Block, peer: u32, how: How) -> bool {
+    let s = p.spots[b.piece]
+    if s.place == HERE { return false }
+    if s.state == OPEN {
+        if how.extents { p.note_extent(b.piece) }
+        let slot = p.start(b.piece, if how.reverse { PARTIAL_REVERSE } else { PARTIAL })
+        let at = p.base(slot) + b.block.to_u64()
+        if p.marks[at] & 3 == 3 { return false }
+        p.marks[at] = 5
+        p.who[at] = peer
+        p.downs[slot].requested += 1
+        p.sort_state(slot)
+        return true
+    }
+    let slot = p.slots[b.piece].to_u32()
+    let at = p.base(slot) + b.block.to_u64()
+    let mark = p.marks[at]
+    if mark & 3 >= 2 { return false }
+    if how.reverse && (s.state == PARTIAL || s.state == FULL) && p.downs[slot].requested == 0 {
+        p.turn(b.piece, s.state + PARTIAL_REVERSE)
+    }
+    p.who[at] = peer
+    if mark & 3 == 0 {
+        p.marks[at] = 5
+        p.downs[slot].requested += 1
+        p.sort_state(slot)
+    } else {
+        p.marks[at] = mark + 4
+    }
+    let state = p.spots[b.piece].state
+    if !how.reverse && state >= PARTIAL_REVERSE { p.turn(b.piece, state - PARTIAL_REVERSE) }
+    true
+}
+
+/// Switches a started piece between the normal and the reverse state of one list.
+priv fn Pieces.turn(mut p: Pieces, piece: u32, state: u8) {
+    let r = p.rank_of(piece)
+    p.spots[piece].state = state
+    p.shift(piece, r)
+}
+
+/// A block arrived. Answers false when it was here before, and then names `peer` as its sender.
+pub fn Pieces.write(mut p: Pieces, b: Block, peer: u32) -> bool {
+    if p.spots[b.piece].place == HERE { return false }
+    let slot: u32 = if p.slot(b.piece) is .Some(s) { s } else { p.start(b.piece, PARTIAL) }
+    let at = p.base(slot) + b.block.to_u64()
+    let was = p.marks[at] & 3
+    p.who[at] = peer
+    if was >= 2 { return false }
+    if was == 1 { p.downs[slot].requested -= 1 }
+    p.marks[at] = 2
+    p.downs[slot].writing += 1
+    p.sort_state(slot)
+    true
+}
+
+/// A block is on disk. Once all of a piece that passed its check are, so is the piece.
+pub fn Pieces.finish(mut p: Pieces, b: Block, peer: u32) {
+    if p.spots[b.piece].place == HERE { return }
+    let slot: u32 = if p.slot(b.piece) is .Some(s) { s } else { p.start(b.piece, PARTIAL) }
+    let at = p.base(slot) + b.block.to_u64()
+    let was = p.marks[at] & 3
+    if was == 3 { return }
+    if was != 2 || peer != NONE { p.who[at] = peer }
+    if was == 2 { p.downs[slot].writing -= 1 }
+    if was == 1 { p.downs[slot].requested -= 1 }
+    p.marks[at] = 3
+    p.downs[slot].finished += 1
+    p.sort_state(slot)
+    let d = p.downs[slot]
+    if d.finished == p.blocks_in(b.piece) && d.passed && !d.hashing { p.flushed(b.piece) }
+}
+
+/// A peer will not send a block after all.
+pub fn Pieces.abort(mut p: Pieces, b: Block, peer: u32) {
+    let .Some(slot) = p.slot(b.piece) else { return }
+    let at = p.base(slot) + b.block.to_u64()
+    let mark = p.marks[at]
+    if mark & 3 != 1 { return }
+    if p.who[at] == peer { p.who[at] = NONE }
+    if mark >= 9 {
+        p.marks[at] = mark - 4
+        return
+    }
+    p.who[at] = NONE
+    p.marks[at] = 0
+    p.downs[slot].requested -= 1
+    p.settle_or_reopen(slot)
+}
+
+priv fn Pieces.settle_or_reopen(mut p: Pieces, slot: u32) {
+    let d = p.downs[slot]
+    if d.requested == 0 && d.finished == 0 && d.writing == 0 && !d.hashing { p.reopen(slot) } else { p.sort_state(slot) }
+}
+
+/// A block that was being written is dropped, and nobody is asked for it.
+pub fn Pieces.cancel(mut p: Pieces, b: Block, peer: u32) {
+    let .Some(slot) = p.slot(b.piece) else { return }
+    let at = p.base(slot) + b.block.to_u64()
+    if p.marks[at] & 3 == 3 { return }
+    p.who[at] = peer
+    if p.marks[at] & 3 != 2 { return }
+    p.downs[slot].writing -= 1
+    p.marks[at] = 0
+    p.settle_or_reopen(slot)
+}
+
+/// A block could not be written. The piece stays locked until `restore`.
+pub fn Pieces.write_failed(mut p: Pieces, b: Block) {
+    let .Some(slot) = p.slot(b.piece) else { return }
+    let at = p.base(slot) + b.block.to_u64()
+    let was = p.marks[at] & 3
+    if was == 3 { return }
+    if was == 2 { p.downs[slot].writing -= 1 }
+    if was == 1 { p.downs[slot].requested -= 1 }
+    p.who[at] = NONE
+    p.marks[at] = 0
+    p.unpass(slot)
+    p.downs[slot].locked = true
+    p.sort_state(slot)
+}
+
+priv fn Pieces.unpass(mut p: Pieces, slot: u32) {
+    if !p.downs[slot].passed { return }
+    p.downs[slot].passed = false
+    p.count_lost(p.downs[slot].piece)
+}
+
+/// Keeps a started piece from being asked for until `restore`.
+pub fn Pieces.lock(mut p: Pieces, piece: u32) {
+    let .Some(slot) = p.slot(piece) else { return }
+    p.unpass(slot)
+    p.downs[slot].locked = true
+}
+
+/// Makes blocks of a piece that failed its check open again: those in `blocks`, or all when it is empty.
+pub fn Pieces.restore(mut p: Pieces, piece: u32, blocks: [u32]) {
+    let .Some(slot) = p.slot(piece) else { return }
+    p.downs[slot].locked = false
+    if blocks.len() == 0 {
+        p.unpass(slot)
+        return p.reopen(slot)
+    }
+    let base = p.base(slot)
+    for block in blocks {
+        if block >= p.blocks_in(piece) { continue }
+        let at = base + block.to_u64()
+        let was = p.marks[at] & 3
+        if was < 2 { continue }
+        if was == 2 { p.downs[slot].writing -= 1 } else { p.downs[slot].finished -= 1 }
+        p.who[at] = NONE
+        p.marks[at] = 0
+    }
+    p.settle_or_reopen(slot)
+}
+
+pub fn Pieces.hash_started(mut p: Pieces, piece: u32) { if p.slot(piece) is .Some(s) { p.downs[s].hashing = true } }
+pub fn Pieces.hash_done(mut p: Pieces, piece: u32) { if p.slot(piece) is .Some(s) { p.downs[s].hashing = false } }
+pub fn Pieces.is_hashing(p: Pieces, piece: u32) -> bool { if p.slot(piece) is .Some(s) { p.downs[s].hashing } else { false } }
+
+/// Forgets who sent or was asked for each block, because the peer is gone.
+pub fn Pieces.forget_peer(mut p: Pieces, peer: u32) { for w in mut p.who { if w == peer { w = NONE } } }
+pub fn Pieces.forget_peers(mut p: Pieces) { for w in mut p.who { w = NONE } }
+
+// ---- whole pieces ----
+
+priv fn Pieces.count_have(mut p: Pieces, piece: u32) {
+    let pad = p.pad_in(piece).to_u64()
+    p.here += 1
+    p.have_pad += pad
+    if p.spots[piece].priority == 0 {
+        p.skipped -= 1
+        p.have_skipped += 1
+        p.skipped_pad -= pad
+        p.have_skipped_pad += pad
+    }
+}
+
+priv fn Pieces.count_lost(mut p: Pieces, piece: u32) {
+    let pad = p.pad_in(piece).to_u64()
+    p.here -= 1
+    p.have_pad -= pad
+    if p.spots[piece].priority == 0 {
+        p.skipped += 1
+        p.have_skipped -= 1
+        p.skipped_pad += pad
+        p.have_skipped_pad -= pad
+    }
+}
+
+/// Moves `first` and `end` inwards past pieces that are not wanted, and swaps them when none is.
+priv fn Pieces.move_ends(mut p: Pieces) {
+    let n = p.len()
+    if p.first < p.end {
+        let next = next_both(p.wanted, p.wanted, p.first, p.end)
+        if next != NONE {
+            p.first = next
+            p.end = last_both(p.wanted, p.wanted, next, p.end) + 1
+            return
+        }
+    }
+    p.first = n
+    p.end = 0
+}
+
+/// A started piece passed its hash check.
+pub fn Pieces.pass(mut p: Pieces, piece: u32) {
+    let .Some(slot) = p.slot(piece) else { return }
+    let d = p.downs[slot]
+    if d.locked || d.passed { return }
+    p.downs[slot].passed = true
+    p.count_have(piece)
+    if d.finished == p.blocks_in(piece) { p.flushed(piece) }
+}
+
+/// A piece is here, checked and written.
+pub fn Pieces.flushed(mut p: Pieces, piece: u32) {
+    let s = p.spots[piece]
+    if s.place == HERE { return }
+    let r = p.rank_of(piece)
+    let passed = false
+    if p.slot(piece) is .Some(slot) {
+        let d = p.downs[slot]
+        if d.locked { return }
+        passed = d.passed
+        p.stop(slot)
+    }
+    if !passed { p.count_have(piece) }
+    let place = p.spots[piece].place
+    p.spots[piece].place = HERE
+    clear_bit(mut p.wanted, piece)
+    if piece == p.first || piece + 1 == p.end { p.move_ends() }
+    if r != HERE && !p.dirty { p.remove(r, place) }
+}
+
+/// A piece turned out not to be here.
+pub fn Pieces.lost(mut p: Pieces, piece: u32) {
+    let had = p.has(piece)
+    if p.slot(piece) is .Some(slot) {
+        let r = p.rank_of(piece)
+        p.stop(slot)
+        if r != HERE && !p.dirty { p.remove(r, p.spots[piece].place) }
+    } else if p.spots[piece].place != HERE { return }
+    if had { p.count_lost(piece) }
+    p.spots[piece].place = 0
+    if p.spots[piece].priority > 0 {
+        set_bit(mut p.wanted, piece)
+        p.widen(piece)
+    }
+    if !p.dirty { p.add(piece) }
+}
+
+/// Moves `first` and `end` outwards so that a piece is between them.
+priv fn Pieces.widen(mut p: Pieces, piece: u32) {
+    if p.first >= p.end {
+        p.first = piece
+        p.end = piece + 1
+        return
+    }
+    if piece < p.first { p.first = piece }
+    if piece >= p.end { p.end = piece + 1 }
+}
+
+/// Every piece is here.
+pub fn Pieces.have_all(mut p: Pieces) {
+    p.order.clear()
+    p.ends.clear()
+    p.downs.clear()
+    p.free.clear()
+    p.who.clear()
+    p.marks.clear()
+    for i in 0u64..4 { p.lists[i].clear() }
+    p.dirty = false
+    p.have_skipped += p.skipped
+    p.skipped = 0
+    p.have_skipped_pad += p.skipped_pad
+    p.skipped_pad = 0
+    p.have_pad = p.pad
+    p.here = p.len()
+    p.first = p.len()
+    p.end = 0
+    for s in mut p.slots { s = NO_SLOT }
+    for w in mut p.wanted { w = 0 }
+    for s in mut p.spots {
+        s.place = HERE
+        s.state = OPEN
+    }
+}
+
+/// Whether a piece passed its check, even if some of it is still being written.
+pub fn Pieces.has(p: Pieces, piece: u32) -> bool {
+    if p.spots[piece].place == HERE { return true }
+    if p.slot(piece) is .Some(s) { p.downs[s].passed } else { false }
+}
+
+/// Whether a piece passed its check and is on disk.
+pub fn Pieces.is_flushed(p: Pieces, piece: u32) -> bool { p.spots[piece].place == HERE }
+
+/// Whether every block of a piece arrived.
+pub fn Pieces.is_complete(p: Pieces, piece: u32) -> bool {
+    let g = p.progress(piece)
+    g.finished + g.writing >= p.blocks_in(piece)
+}
+
+/// Changes how much a piece matters. Answers whether it became wanted or stopped being so.
+pub fn Pieces.set_priority(mut p: Pieces, piece: u32, priority: btorrent.Priority) -> bool {
+    let s = p.spots[piece]
+    let level = std.num.min(priority.level, btorrent.Priority.TOP.level)
+    if level == s.priority { return false }
+    let r = p.rank_of(piece)
+    let had = p.has(piece)
+    let pad = p.pad_in(piece).to_u64()
+    let turned = false
+    if level == 0 {
+        if had {
+            p.have_skipped += 1
+            p.have_skipped_pad += pad
+        } else {
+            p.skipped += 1
+            p.skipped_pad += pad
+        }
+        clear_bit(mut p.wanted, piece)
+        if s.place != HERE && (piece == p.first || piece + 1 == p.end) { p.move_ends() }
+        turned = true
+    } else if s.priority == 0 {
+        if had {
+            p.have_skipped -= 1
+            p.have_skipped_pad -= pad
+        } else {
+            p.skipped -= 1
+            p.skipped_pad -= pad
+        }
+        if s.place != HERE {
+            set_bit(mut p.wanted, piece)
+            p.widen(piece)
+        }
+        turned = true
+    }
+    p.spots[piece].priority = level
+    p.shift(piece, r)
+    if p.slot(piece) is .Some(slot) { p.sort_state(slot) }
+    turned
+}
+
+pub fn Pieces.priority(p: Pieces, piece: u32) -> btorrent.Priority { btorrent.Priority { level: p.spots[piece].priority } }
+
+/// Limits `How.sequential` to pieces `first` to `last`. The rest follow, rarest first.
+pub fn Pieces.set_range(mut p: Pieces, first: u32, last: u32) {
+    p.first = first
+    p.end = last + 1
+    p.move_ends()
+}
+
+/// The first piece still wanted, or the number of pieces when none is.
+pub fn Pieces.first_wanted(p: Pieces) -> u32 { p.first }
+/// One past the last piece still wanted, or 0 when none is.
+pub fn Pieces.end_wanted(p: Pieces) -> u32 { p.end }
+
+/// Says how many bytes at the end of a piece are padding. They are never asked for.
+pub fn Pieces.set_pad(mut p: Pieces, piece: u32, bytes: u32) {
+    let size = bytes.to_u64()
+    p.pad += size
+    p.pads.insert(piece, bytes)
+    let skip = p.spots[piece].priority == 0
+    if p.has(piece) {
+        p.have_pad += size
+        if skip { p.have_skipped_pad += size }
+    } else if skip { p.skipped_pad += size }
+    if p.size_of(piece) == bytes { p.flushed(piece) }
+}
+
+pub fn Pieces.pad_in(p: Pieces, piece: u32) -> u32 {
+    if p.pads.len() == 0 { return 0 }
+    p.pads.get_cloned(piece) ?? 0
+}
+
+/// Pieces that are not skipped.
+pub fn Pieces.want(p: Pieces) -> Count {
+    Count { pieces: p.len() - p.skipped - p.have_skipped, pad: p.pad - p.skipped_pad - p.have_skipped_pad, last: p.spots[p.len() - 1].priority > 0 }
+}
+
+/// Pieces that are not skipped and passed their check.
+pub fn Pieces.have_want(p: Pieces) -> Count {
+    Count { pieces: p.here - p.have_skipped, pad: p.have_pad - p.have_skipped_pad, last: p.has(p.len() - 1) && p.spots[p.len() - 1].priority > 0 }
+}
+
+/// Pieces that passed their check.
+pub fn Pieces.have(p: Pieces) -> Count { Count { pieces: p.here, pad: p.have_pad, last: p.has(p.len() - 1) } }
+pub fn Pieces.all(p: Pieces) -> Count { Count { pieces: p.len(), pad: p.pad, last: true } }
+
+/// Whether every piece that is not skipped passed its check.
+pub fn Pieces.is_finished(p: Pieces) -> bool { p.len() - p.skipped <= p.here }
+pub fn Pieces.is_seeding(p: Pieces) -> bool { p.here == p.len() }
+/// Pieces wanted and not here.
+pub fn Pieces.left(p: Pieces) -> u32 { p.len() + p.have_skipped - p.here - p.skipped }
+
+// ---- choosing ----
+
+priv fn Pieces.extent_size(p: Pieces) -> u32 { EXTENT / p.per_piece }
+
+/// Remembers the stretch around a piece that was just started, so that others pick near it.
+priv fn Pieces.note_extent(mut p: Pieces, piece: u32) {
+    if p.per_piece >= EXTENT { return }
+    let size = p.extent_size()
+    let extent = piece / size
+    if p.extents.contains(extent) { return }
+    let end = std.num.min((extent + 1) * size, p.len())
+    let all_here = true
+    for i in extent * size..end {
+        if i == piece { continue }
+        if p.spots[i].place != HERE { all_here = false }
+        if p.spots[i].priority != p.spots[piece].priority { return }
+    }
+    if !all_here && p.extents.len() < 5 { p.extents.push(extent) }
+}
+
+@inline
+priv fn Pieces.is_free(p: Pieces, piece: u32, have: [u64]) -> bool { has_bit(have, piece) && has_bit(p.wanted, piece) }
+
+/// The run of untouched pieces around `piece` that holds `run` blocks, as far as there is one.
+priv fn Pieces.expand(p: Pieces, piece: u32, run: u32, have: [u64], align: bool) -> (u32, u32) {
+    if run == 0 { return (piece, piece + 1) }
+    let whole = (run + p.per_piece - 1) / p.per_piece
+    let low = if align { piece - piece % whole } else { piece - std.num.min(piece, whole - 1) }
+    let first = piece
+    while first > low && p.is_free(first - 1, have) && p.spots[first - 1].state == OPEN { first -= 1 }
+    let high = std.num.min((if align { low } else { first }) + whole, p.len())
+    let end = piece + 1
+    while end < high && p.is_free(end, have) && p.spots[end].state == OPEN { end += 1 }
+    (first, end)
+}
+
+/// Adds blocks of an untouched piece, and of its neighbours when `run` asks for more than one.
+priv fn Pieces.take_open(p: Pieces, piece: u32, have: [u64], mut w: Work, left: i64, run: u32, how: How) -> i64 {
+    if run == 0 {
+        let n = std.num.min(p.payload_blocks(piece).to_i64(), left)
+        for i in 0..n { w.out.push(Block { piece, block: i.to_u32() }) }
+        return left - n
+    }
+    let (first, end) = p.expand(piece, run, have, how.align)
+    let need = left
+    let more = run.to_i64()
+    for k in first..end {
+        if w.seen.contains(k) {
+            more -= 1
+            if more <= 0 && need <= 0 { break }
+            continue
+        }
+        w.seen.push(k)
+        for i in 0..p.payload_blocks(k) {
+            w.out.push(Block { piece: k, block: i })
+            need -= 1
+            more -= 1
+            if more <= 0 && need <= 0 { break }
+        }
+        if more <= 0 && need <= 0 { break }
+    }
+    std.num.max(need, 0)
+}
+
+/// Adds the open blocks of a started piece, or keeps them for last when the peer wants a longer run.
+priv fn Pieces.take_partial(p: Pieces, slot: u32, mut w: Work, left: i64, run: u32, peer: u32, how: How) -> i64 {
+    let d = p.downs[slot]
+    if d.locked { return left }
+    let blocks = p.blocks_in(d.piece)
+    let base = p.base(slot)
+    let alone = true
+    let alone_now = true
+    let longest: u32 = 0
+    let longest_at: u32 = 0
+    if run > 0 || how.parole {
+        let open: u32 = 0
+        for i in 0..blocks {
+            let at = base + i.to_u64()
+            let state = p.marks[at] & 3
+            if state == 0 {
+                open += 1
+                if open > longest {
+                    longest = open
+                    longest_at = i + 1 - open
+                }
+                continue
+            }
+            open = 0
+            if p.who[at] != peer {
+                alone = false
+                if state == 1 && p.who[at] != NONE { alone_now = false }
+            }
+        }
+        if how.parole && !alone { return left }
+    }
+    if run > longest && !alone_now && !how.parole {
+        if w.backup.len().to_i64() >= left { return left }
+        for j in 0..blocks {
+            let i = (j + longest_at) % blocks
+            if p.marks[base + i.to_u64()] & 3 == 0 { w.backup.push(Block { piece: d.piece, block: i }) }
+        }
+        return left
+    }
+    let need = left
+    let more = run
+    let from = if run == 0 { 0u32 } else { longest_at }
+    for j in 0..blocks {
+        let i = if j + from < blocks { j + from } else { j + from - blocks }
+        if p.marks[base + i.to_u64()] & 3 != 0 { continue }
+        w.out.push(Block { piece: d.piece, block: i })
+        need -= 1
+        if more > 0 {
+            more -= 1
+            continue
+        }
+        if need <= 0 { return 0 }
+    }
+    std.num.max(need, 0)
+}
+
+/// Adds blocks of one piece that the peer has, and answers how many are still needed.
+priv fn Pieces.take(p: Pieces, piece: u32, have: [u64], mut w: Work, left: i64, run: u32, peer: u32, how: How) -> i64 {
+    let state = list_of(p.spots[piece].state)
+    if state != OPEN && state != PARTIAL { return left }
+    if w.seen.len() > 0 && w.seen.contains(piece) { return left }
+    if state == OPEN { return p.take_open(piece, have, mut w, left, run, how) }
+    if how.partials { return left }
+    p.take_partial(p.slots[piece].to_u32(), mut w, left, run, peer, how)
+}
+
+priv fn move_backup(mut w: Work, left: i64) -> i64 {
+    let n = std.num.min(w.backup.len().to_i64(), std.num.max(left, 0))
+    for i in 0..n.to_u64() { w.out.push(w.backup[i]) }
+    w.backup.drop_front(n.to_u64())
+    left - n
+}
+
+/// Chooses at least `count` blocks that a peer has, best first, and adds them to `out`.
+///
+/// `have` holds the pieces to choose from as 64-bit words, piece 0 in the top bit. A `run` above 0
+/// asks for that many blocks in a row, in whole pieces, and can give more than `count`. When nothing
+/// is left that nobody was asked for, the last block is one that another peer was asked for, chosen
+/// at random. `peers` is how many peers the torrent has, which limits how many pieces are started.
+pub fn Pieces.pick(mut p: Pieces, have: [u64], mut out: Vec<Block>, count: u32, run: u32, peer: u32, how: How, suggested: [u32], peers: u32, mut loops: Loops) -> Why {
+    let why = Why {}
+    if have.len() != p.wanted.len() || count == 0 { return why }
+    if next_both(have, p.wanted, 0, p.len()) == NONE { return why }
+    let w = Work { out: std.mem.take(mut out), backup: std.mem.take(mut p.work.backup), seen: std.mem.take(mut p.work.seen) }
+    w.backup.clear()
+    w.seen.clear()
+    p.choose(have, mut w, count.to_i64(), run, peer, how, suggested, peers, mut loops, mut why)
+    let Work { out: chosen, backup, seen } = move w
+    out = move chosen
+    p.work.backup = move backup
+    p.work.seen = move seen
+    why
+}
+
+priv fn Pieces.choose(mut p: Pieces, have: [u64], mut w: Work, count: i64, run_wanted: u32, peer: u32, how_wanted: How, suggested: [u32], peers: u32, mut loops: Loops, mut why: Why) {
+    let how = how_wanted
+    let run = run_wanted
+    let left = count
+    let partials = p.lists[0].len()
+    if partials > peers.to_u64() * 3 / 2 || partials * p.per_piece.to_u64() > 2048 {
+        how.partials = true
+        run = 0
+        add_why(mut why, Why.PARTIAL_RATIO)
+    }
+    if run > 0 { add_why(mut why, Why.PREFER_CONTIGUOUS) }
+    if how.partials {
+        left = p.choose_partials(have, mut w, left, run, peer, how, mut loops, mut why)
+        if left <= 0 { return }
+        left = move_backup(mut w, left)
+        if left <= 0 { return }
+    }
+    for piece in suggested {
+        loops.suggest += 1
+        if piece >= p.len() || !p.is_free(piece, have) { continue }
+        add_why(mut why, Why.SUGGESTED_PIECES)
+        left = p.take(piece, have, mut w, left, run, peer, how)
+        w.seen.push(piece)
+        if left <= 0 { return }
+    }
+    if how.sequential {
+        left = p.choose_in_order(have, mut w, left, run, peer, how, mut loops, mut why)
+        if left <= 0 { return }
+    }
+    left = if how.rarest || how.sequential {
+        if how.reverse { p.choose_common(have, mut w, left, run, peer, how, mut loops, mut why) }
+        else { p.choose_rare(have, mut w, left, run, peer, how, mut loops, mut why) }
+    } else { p.choose_random(have, mut w, left, run, peer, how, mut loops, mut why) }
+    if left <= 0 { return }
+    add_why(mut why, Why.BACKUP1)
+    left = move_backup(mut w, left)
+    if left <= 0 || how.parole { return }
+    p.choose_busy(have, mut w, peer, mut loops, mut why)
+}
+
+/// Started pieces: the rarest first and among those the most complete, or the first ones.
+priv fn Pieces.choose_partials(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut loops: Loops, mut why: Why) -> i64 {
+    let keys = std.mem.take(mut p.keys)
+    keys.clear()
+    loops.partial += p.lists[0].len()
+    for slot in p.lists[0] {
+        let d = p.downs[slot]
+        if !p.is_free(d.piece, have) { continue }
+        let key = if how.rarest {
+            let busy = d.finished.to_u64() + d.writing.to_u64() + d.requested.to_u64()
+            p.spots[d.piece].peers.to_u64() << 32 | (65535 - busy) << 16
+        } else { d.piece.to_u64() << 16 }
+        keys.push(key | slot.to_u64())
+    }
+    if how.rarest { add_why(mut why, Why.RAREST_FIRST_PARTIALS) }
+    let left = count
+    for i in 0..keys.len() {
+        if i < 4 {
+            let best = i
+            for j in i + 1..keys.len() { if keys[j] < keys[best] { best = j } }
+            keys.swap(i, best)
+        } else if i == 4 {
+            let rest = keys.slice_mut(4, keys.len())
+            rest.sort_unstable()
+        }
+        add_why(mut why, Why.PRIORITIZE_PARTIALS)
+        left = p.take_partial((keys[i] & 65535).to_u32(), mut w, left, run, peer, how)
+        if left <= 0 || w.backup.len().to_i64() >= left { break }
+    }
+    p.keys = move keys
+    left
+}
+
+/// Pieces of the highest priority at the front of the order, then the rest from first to last.
+priv fn Pieces.choose_in_order(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut loops: Loops, mut why: Why) -> i64 {
+    p.rebuild()
+    let left = count
+    let top: u32 = 0
+    while top < p.order.len() && p.spots[p.order[top]].priority == 7 {
+        let piece = p.order[top]
+        top += 1
+        if !p.is_free(piece, have) { continue }
+        add_why(mut why, Why.PRIO_SEQUENTIAL_PIECES)
+        left = p.take(piece, have, mut w, left, run, peer, how)
+        if left <= 0 { return left }
+    }
+    let at = if how.reverse { p.end } else { p.first }
+    loop {
+        let piece = if how.reverse { last_both(have, p.wanted, p.first, at) } else { next_both(have, p.wanted, at, p.end) }
+        if piece == NONE { return left }
+        loops.sequential += 1
+        at = if how.reverse { piece } else { piece + 1 }
+        if p.spots[piece].priority == 7 && p.spots[piece].place < top && p.rank_of(piece) != HERE { continue }
+        add_why(mut why, if how.reverse { Why.REVERSE_SEQUENTIAL } else { Why.SEQUENTIAL_PIECES })
+        left = p.take(piece, have, mut w, left, run, peer, how)
+        if left <= 0 { return left }
+    }
+}
+
+/// Whether `choose_in_order` already looked at a piece.
+@inline
+priv fn Pieces.in_range(p: Pieces, piece: u32, how: How) -> bool { how.sequential && piece >= p.first && piece < p.end }
+
+/// The most common pieces first.
+priv fn Pieces.choose_common(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut loops: Loops, mut why: Why) -> i64 {
+    p.rebuild()
+    let left = count
+    let i = p.order.len()
+    while i > 0 {
+        i -= 1
+        loops.reverse_rare += 1
+        let piece = p.order[i]
+        if !p.is_free(piece, have) || p.in_range(piece, how) { continue }
+        add_why(mut why, Why.REVERSE_RAREST_FIRST)
+        left = p.take(piece, have, mut w, left, run, peer, how)
+        if left <= 0 { return left }
+    }
+    left
+}
+
+/// Pieces near those started lately.
+priv fn Pieces.choose_near(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut why: Why) -> i64 {
+    let left = count
+    let size = p.extent_size()
+    let i: u64 = 0
+    while i < p.extents.len() {
+        let all_here = true
+        let first = p.extents[i] * size
+        for piece in first..std.num.min(first + size, p.len()) {
+            if p.spots[piece].place != HERE { all_here = false }
+            if left <= 0 || !p.is_free(piece, have) || p.in_range(piece, how) { continue }
+            add_why(mut why, Why.EXTENT_AFFINITY)
+            left = p.take(piece, have, mut w, left, run, peer, how)
+        }
+        if all_here { let _ = p.extents.try_remove(i) } else { i += 1 }
+        if left <= 0 { break }
+    }
+    left
+}
+
+/// How many pieces of the order to look at before asking which of them the peer has at all.
+priv const PROBE: u64 = 256
+
+/// The rarest pieces first.
+priv fn Pieces.choose_rare(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut loops: Loops, mut why: Why) -> i64 {
+    let left = count
+    if how.extents {
+        left = p.choose_near(have, mut w, left, run, peer, how, mut why)
+        if left <= 0 { return left }
+    }
+    p.rebuild()
+    let n = p.order.len()
+    let i: u64 = 0
+    while i < n {
+        if i == PROBE && count_both(have, p.wanted) * 16 < n {
+            return p.choose_rare_few(have, mut w, left, run, peer, how, mut loops, mut why)
+        }
+        loops.rare += 1
+        let piece = p.order[i]
+        i += 1
+        if !has_bit(have, piece) || p.in_range(piece, how) { continue }
+        add_why(mut why, Why.RAREST_FIRST)
+        left = p.take(piece, have, mut w, left, run, peer, how)
+        if left <= 0 { return left }
+    }
+    left
+}
+
+/// `choose_rare` past the first `PROBE` pieces, for a peer that has few of the wanted ones.
+priv fn Pieces.choose_rare_few(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut loops: Loops, mut why: Why) -> i64 {
+    let keys = std.mem.take(mut p.keys)
+    keys.clear()
+    let at: u32 = 0
+    loop {
+        let piece = next_both(have, p.wanted, at, p.len())
+        if piece == NONE { break }
+        loops.rare += 1
+        at = piece + 1
+        if p.spots[piece].place >= PROBE && p.rank_of(piece) != HERE && !p.in_range(piece, how) {
+            keys.push(p.spots[piece].place.to_u64() << 32 | piece.to_u64())
+        }
+    }
+    keys.sort_unstable()
+    let left = count
+    for key in keys {
+        add_why(mut why, Why.RAREST_FIRST)
+        left = p.take((key & 4294967295).to_u32(), have, mut w, left, run, peer, how)
+        if left <= 0 { break }
+    }
+    p.keys = move keys
+    left
+}
+
+/// Pieces from a random one on.
+priv fn Pieces.choose_random(mut p: Pieces, have: [u64], mut w: Work, count: i64, run: u32, peer: u32, how: How, mut loops: Loops, mut why: Why) -> i64 {
+    let left = count
+    let start = p.random.below(p.len().to_u64()).to_u32()
+    for half in 0u32..2 {
+        let at = if half == 0 { start } else { 0 }
+        let end = if half == 0 { p.len() } else { start }
+        loop {
+            loops.rand_start += 1
+            let piece = next_both(have, p.wanted, at, end)
+            if piece == NONE { break }
+            at = piece + 1
+            loops.rand += 1
+            add_why(mut why, Why.RANDOM_PIECES)
+            left = p.take(piece, have, mut w, left, run, peer, how)
+            if left <= 0 { return left }
+        }
+    }
+    left
+}
+
+/// One random block that another peer was asked for, from a random piece with none left to ask for.
+priv fn Pieces.choose_busy(mut p: Pieces, have: [u64], mut w: Work, peer: u32, mut loops: Loops, mut why: Why) {
+    let keys = std.mem.take(mut p.keys)
+    keys.clear()
+    for slot in p.lists[1] {
+        if keys.len() == 200 { break }
+        if has_bit(have, p.downs[slot].piece) && !p.downs[slot].locked { keys.push(slot.to_u64()) }
+    }
+    while keys.len() > 0 {
+        loops.busy += 1
+        let k = p.random.below(keys.len())
+        let slot = keys[k].to_u32()
+        let base = p.base(slot)
+        let seen: u64 = 0
+        let chosen = NONE
+        for i in 0..p.blocks_in(p.downs[slot].piece) {
+            let at = base + i.to_u64()
+            if p.marks[at] & 3 != 1 || p.who[at] == peer { continue }
+            seen += 1
+            if p.random.below(seen) == 0 { chosen = i }
+        }
+        if chosen != NONE {
+            add_why(mut why, Why.END_GAME)
+            w.out.push(Block { piece: p.downs[slot].piece, block: chosen })
+            break
+        }
+        let _ = try keys.swap_remove(k)
+    }
+    p.keys = move keys
+}
+
+/// Checks that every count and list agrees with the pieces and blocks. For tests.
+pub fn Pieces.check(p: Pieces) {
+    let here: u32 = 0
+    let skipped: u32 = 0
+    let have_skipped: u32 = 0
+    let ranked: u32 = 0
+    for i in 0..p.len() {
+        let s = p.spots[i]
+        let had = p.has(i)
+        if had { here += 1 }
+        if s.priority == 0 { if had { have_skipped += 1 } else { skipped += 1 } }
+        assert has_bit(p.wanted, i) == (s.priority > 0 && s.place != HERE)
+        assert (s.state == OPEN) == (p.slots[i] == NO_SLOT)
+        if s.place == HERE { assert s.state == OPEN }
+        let r = p.rank_of(i)
+        if r == HERE { continue }
+        ranked += 1
+        if !p.dirty {
+            assert p.order[s.place] == i
+            assert s.place < p.ends[r]
+            assert r == 0 || s.place >= p.ends[r - 1]
+        }
+    }
+    assert here == p.here && skipped == p.skipped && have_skipped == p.have_skipped
+    assert p.dirty || ranked == p.order.len()
+    for list in 0u8..4 {
+        for at in 0..p.lists[list].len() {
+            let slot = p.lists[list][at]
+            let d = p.downs[slot]
+            assert d.at == at && p.slots[d.piece] == slot
+            assert list_of(p.spots[d.piece].state) == list
+            let counts: [u32; 4] = [0, 0, 0, 0]
+            for i in 0..p.blocks_in(d.piece) {
+                let mark = p.marks[p.base(slot) + i.to_u64()]
+                counts[mark & 3] += 1
+                assert (mark & 3 == 1) == (mark >> 2 > 0)
+            }
+            assert counts[1] == d.requested && counts[2] == d.writing && counts[3] == d.finished
+            if list == PARTIAL && !d.locked { assert counts[0] > 0 }
+            if list == FULL { assert counts[0] == 0 && counts[1] > 0 }
+            if list == DONE { assert counts[0] == 0 && counts[1] == 0 }
+        }
+    }
+    if p.first < p.end {
+        assert has_bit(p.wanted, p.first) && has_bit(p.wanted, p.end - 1)
+    } else { assert p.first == p.len() && p.end == 0 }
+}
