@@ -1,0 +1,169 @@
+/// Local service discovery (BEP 14): tells our network by multicast which torrents we have, and
+/// hears the same from others.
+///
+/// One `Lsd` goes with each address we listen on. Its socket is bound to `LSD_PORT`, shared with
+/// other programs, and has joined `Lsd.group` on that address's interface with `LSD_HOPS`.
+namespace btorrent.nat
+
+pub const LSD_PORT: u16 = 6771
+pub const LSD_HOPS: u8 = 32
+pub const LSD_GROUP_V4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([239, 192, 152, 143])
+pub const LSD_GROUP_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0xff15_0000_0000_0000, lo: 0xefc0_988f }
+
+priv const MAX_LSD_PACKET: u64 = 1500
+/// How often each announcement goes out.
+priv const LSD_TRIES: u32 = 3
+
+pub enum LsdStep {
+    Send { to: std.sys.SocketAddr, bytes: std.bytes.Bytes }
+    /// Someone on our network has this torrent and takes connections there.
+    Peer { address: std.sys.SocketAddr, info_hash: btorrent.Sha1Hash }
+    Log(str)
+}
+
+@derive(Copy)
+priv struct Repeat { info_hash: btorrent.Sha1Hash, port: u16, tries: u32, at: u64 }
+
+pub struct Lsd {
+    priv local: Scoped
+    priv netmask: std.sys.IpAddr
+    /// Marks our own packets, which come back to us.
+    priv cookie: u32
+    pub log: bool
+    priv again: Option<Repeat> = .None
+    priv off: bool = false
+}
+
+/// `random` makes the cookie.
+pub fn Lsd.new(local: Scoped, netmask: std.sys.IpAddr, random: u64, log: bool) -> Lsd {
+    Lsd { local, netmask, cookie: (random & 0x7fff_ffff).to_u32(), log }
+}
+
+pub fn Lsd.group(l: Lsd) -> std.sys.SocketAddr {
+    match l.local.ip { .V4(_) => .v4(LSD_GROUP_V4, LSD_PORT), .V6(_) => .V6 { ip: LSD_GROUP_V6, port: LSD_PORT, scope_id: l.local.scope } }
+}
+
+priv fn Lsd.note(l: Lsd, line: str, mut out: Vec<LsdStep>) { if l.log { out.push(.Log(line.clone())) } }
+
+/// Says that we have a torrent and listen on `port`. It goes out three times, two and four seconds
+/// apart, unless another torrent's turn comes in between.
+pub fn Lsd.announce(mut l: Lsd, info_hash: btorrent.Sha1Hash, port: u16, now: u64, mut out: Vec<LsdStep>) {
+    l.say(Repeat { info_hash, port, tries: 0, at: now }, now, mut out)
+}
+
+priv fn Lsd.say(mut l: Lsd, r: Repeat, now: u64, mut out: Vec<LsdStep>) {
+    if l.off { return }
+    let host = if l.local.ip is .V4(_) { LSD_GROUP_V4.text() } else { "[${LSD_GROUP_V6.text()}]" }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("BT-SEARCH * HTTP/1.1\r\nHost: $host:$LSD_PORT\r\nPort: ${r.port}\r\nInfohash: ${r.info_hash.hex()}\r\ncookie: ${l.cookie_text()}\r\n\r\n\r\n")
+    l.note("==> LSD: ih: ${r.info_hash.hex()} port: ${r.port} [iface: ${l.local.ip.text()}]", mut out)
+    out.push(.Send { to: l.group(), bytes: move bytes })
+    let tries = r.tries + 1
+    l.again = if tries < LSD_TRIES { .Some(Repeat { info_hash: r.info_hash, port: r.port, tries, at: now + 2 * SECOND * tries.to_u64() }) } else { .None }
+}
+
+priv fn Lsd.cookie_text(l: Lsd) -> str {
+    let raw: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut raw, 0, l.cookie)
+    let text = std.enc.hex_str(raw)
+    let zeros: u64 = 0
+    while zeros < 7 && byte(text, zeros) == '0' { zeros += 1 }
+    text[zeros..8].clone()
+}
+
+/// A packet could not be sent, for another reason than a full buffer. Nothing more is sent.
+pub fn Lsd.send_failed(mut l: Lsd, fault: btorrent.Fault, mut out: Vec<LsdStep>) {
+    l.off = true
+    l.again = .None
+    l.note("*** LSD: failed to send message: (${fault.code}) ${fault.message}", mut out)
+}
+
+pub fn Lsd.next_deadline(l: Lsd) -> Option<u64> { if l.again is .Some(r) { .Some(r.at) } else { .None } }
+
+pub fn Lsd.tick(mut l: Lsd, now: u64, mut out: Vec<LsdStep>) {
+    if l.again is .Some(r) && now >= r.at { l.say(r, now, mut out) }
+}
+
+/// A packet that came in on the socket.
+pub fn Lsd.received(l: Lsd, from: std.sys.SocketAddr, packet: [u8], mut out: Vec<LsdStep>) {
+    let sender = Scoped.of(from)
+    if !same_network(sender, l.local, l.netmask) { return l.note("<== LSD: receive from out of network: ${sender.ip.text()}", mut out) }
+    let p = btorrent.http.Parser.new()
+    let at: u64 = 0
+    let whole = try { let _ = p.next(packet[0..std.num.min(packet.len(), MAX_LSD_PACKET)], mut at)?; p.has_head() } catch { _ => false }
+    if !whole { return l.note("<== LSD: incomplete HTTP message", mut out) }
+    if p.head.method != "bt-search" { return l.note("<== LSD: invalid HTTP method: ${p.head.method}", mut out) }
+    let text = p.head.get("port") ?? ""
+    if text.len() == 0 { return l.note("<== LSD: invalid BT-SEARCH, missing port", mut out) }
+    let port = leading_number(text, 10)
+    if port == 0 || port >= 65535 { return l.note("<== LSD: invalid BT-SEARCH port value: $text", mut out) }
+    if p.head.get("cookie") is .Some(c) && leading_number(c, 16) == l.cookie.to_u64() {
+        return l.note("<== LSD: ignoring packet (cookie matched our own): ${l.cookie_text()}", mut out)
+    }
+    for h in p.head.headers {
+        if h.name != "infohash" { continue }
+        let raw: [u8; 20] = [0; 20]
+        let good = h.value.len() == 40 && (try std.enc.hex_decode(h.value, mut raw)).is_ok()
+        if !good { l.note("<== LSD: invalid BT-SEARCH, invalid infohash: ${h.value}", mut out); continue }
+        let info_hash = btorrent.Sha1Hash { bytes: raw }
+        if info_hash == btorrent.Sha1Hash.zero() { continue }
+        l.note("<== LSD: ${sender.ip.text()}:$port ih: ${h.value}", mut out)
+        out.push(.Peer { address: sender.with_port(port.to_u16()), info_hash })
+    }
+}
+
+/// The number `text` starts with, 0 for none. A large one stays large.
+priv fn leading_number(text: [u8], base: u64) -> u64 {
+    let n: u64 = 0
+    for c in text {
+        let digit: u64 = match std.enc.hex_nibble(c) { .Some(d) => d.to_u64(), .None => 16 }
+        if digit >= base { break }
+        n = std.num.min(n * base + digit, 1u64 << 40)
+    }
+    n
+}
+
+/// Whose turn it is to be announced. Every torrent gets one turn in each interval; new ones go
+/// first, without waiting when there is only one.
+pub struct LsdTurns {
+    priv first: std.VecDeque<u32>
+    priv next: u64 = 0
+    priv at: u64 = 0
+    /// How many torrents there were when `at` was set.
+    priv count: u64 = 0
+}
+
+pub fn LsdTurns.new() -> LsdTurns { LsdTurns { first: std.VecDeque.new() } }
+
+/// A torrent was added or resumed.
+pub fn LsdTurns.put_first(mut t: LsdTurns, torrent: u32, now: u64) {
+    t.first.push_back(torrent)
+    if t.first.len() == 1 { t.at = now }
+}
+
+pub fn LsdTurns.next_deadline(t: LsdTurns) -> u64 { t.at }
+
+/// The torrent to announce now, if it is time. `torrents` are the numbers of all torrents in a fixed
+/// order, and `interval` is `local_service_announce_interval` in seconds.
+pub fn LsdTurns.take(mut t: LsdTurns, torrents: [u32], interval: u32, now: u64) -> Option<u32> {
+    let count = torrents.len()
+    // With few torrents a new one changes the pace at once.
+    if t.count != count && t.count < 40 {
+        let due = now + t.pause(count, interval)
+        t.at = if t.first.len() > 0 { std.num.min(t.at, due) } else { due }
+        t.count = count
+    }
+    if now < t.at { return .None }
+    t.count = count
+    t.at = now + t.pause(count, interval)
+    while t.first.pop_front() is .Some(x) { if torrents.any({ y => y == x }) { return .Some(x) } }
+    if count == 0 { return .None }
+    if t.next >= count { t.next = 0 }
+    t.next += 1
+    .Some(torrents[t.next - 1])
+}
+
+priv fn LsdTurns.pause(t: LsdTurns, count: u64, interval: u32) -> u64 {
+    let pause = std.num.max(interval.to_u64() * 1000 / std.num.max(count, 1), 1)
+    (if t.first.len() > 0 { std.num.min(pause, 4000) } else { pause }) * SECOND / 1000
+}
