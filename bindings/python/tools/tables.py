@@ -83,5 +83,7 @@ show("ALERTS", alerts(now), "Every alert class with the one it extends and what 
 show("OLD_ENUMS", extra(enums(now), enums(old)), "Names that only a libtorrent built for programs of version 1.1 has.")
 show("OLD_FLAGS", extra(flags(now), flags(old)), "The same for numbers.")
 show("SETTINGS", now["settings"]["value"], "Every setting with the kind of its value (text, int or bool) and what libtorrent sets it to at first.")
+said = {c: [rest, {int(n): m for n, m in known.items()}] for c, (rest, known) in now["messages"]["value"].items()}
+show("MESSAGES", said, "What each error category says about a number it does not know, and about those it knows.")
 show("PRESETS", now["presets"]["value"], "The settings of libtorrent's two presets.")
-print("\n# Everything the module has.\nNAMES = %r" % [k for k in now if k not in ("settings", "presets")])
+print("\n# Everything the module has.\nNAMES = %r" % [k for k in now if k not in ("settings", "presets", "messages")])

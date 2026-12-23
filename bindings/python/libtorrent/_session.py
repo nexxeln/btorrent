@@ -19,7 +19,6 @@ from ._values import depr
 from ._values import ENUMS
 from ._values import error_from
 from ._values import error_code
-from ._values import file_storage
 from ._values import i32
 from ._values import i64
 from ._values import index
@@ -39,7 +38,6 @@ from ._values import string
 from ._values import torrent_info
 from ._values import truth
 from ._values import u8
-from ._values import u16
 from ._values import u32
 
 _flags = _values.flags
@@ -63,6 +61,11 @@ _WARNINGS = (0, 1, 3, 2, 4, 5, 6, 0, 9, 10)
 
 def _state(i):
     return named("torrent_status.states", _STATES[i])
+
+
+def _until(at):
+    """Nanoseconds until a time on the session's clock, and 0 for one that is over or not set."""
+    return max(at - time.monotonic_ns(), 0) if at else 0
 
 
 def _seconds(n):
@@ -143,8 +146,9 @@ _TOLD = sum(
 )
 
 
-def _limit(n):
-    return n if n else -1
+def _limit(core, i, way, n):
+    """No limit is -1 until a program sets one, and 0 when it then takes it away."""
+    return n if n or (i, way) in core.limited else -1
 
 
 def _status(core, s):
@@ -156,9 +160,9 @@ def _status(core, s):
     names._names = dict(s.renamed_files)
     st = torrent_status()
     st._v = {
-        "handle": handle, "torrent_file": handle.torrent_file if s.has_metadata else None, "state": _state(s.state),
+        "handle": handle, "torrent_file": handle.torrent_file if s.has_metadata else lambda: torrent_info(info_hash_from(s.info_hash)), "state": _state(s.state),
         "is_seeding": s.state == 5, "is_finished": s.state >= 4, "has_metadata": s.has_metadata, "progress": ppm / 1000000,
-        "progress_ppm": ppm, "next_announce": datetime.timedelta(microseconds=s.next_announce // 1000),
+        "progress_ppm": ppm, "next_announce": datetime.timedelta(microseconds=_until(s.next_announce) // 1000),
         "current_tracker": s.current_tracker.decode(), "total_download": s.total_download, "total_upload": s.total_upload,
         "total_payload_download": s.total_payload_download, "total_payload_upload": s.total_payload_upload,
         "total_failed_bytes": s.total_failed_bytes, "total_redundant_bytes": s.total_redundant_bytes,
@@ -173,7 +177,7 @@ def _status(core, s):
         "block_size": _BLOCK if s.has_metadata else 0, "num_uploads": s.uploads, "num_connections": s.connections,
         "uploads_limit": -1 if s.uploads_limit is None else s.uploads_limit,
         "connections_limit": -1 if s.connections_limit is None else s.connections_limit,
-        "upload_limit": _limit(s.upload_limit), "download_limit": _limit(s.download_limit),
+        "upload_limit": _limit(core, s.torrent, "up", s.upload_limit), "download_limit": _limit(core, s.torrent, "down", s.download_limit),
         "storage_mode": named("storage_mode_t", s.storage), "up_bandwidth_queue": s.upload_queue,
         "down_bandwidth_queue": s.download_queue, "all_time_upload": s.all_time_upload,
         "all_time_download": s.all_time_download, "seed_rank": s.seed_rank, "has_incoming": s.has_incoming,
@@ -263,8 +267,9 @@ _read_peers = reader("Vec<PeerInfo>")
 _read_trackers = reader("Vec<TrackerStatus>")
 
 
-def _soon(ns):
-    return int(time.time() + ns / 1e9) if ns else None
+def _soon(at):
+    """When something is due on the session's clock, in seconds since 1970."""
+    return int(time.time() + (at - time.monotonic_ns()) / 1e9) if at else None
 
 
 def _announce(a):
@@ -380,7 +385,8 @@ class torrent_handle:
     def status(self, flags=0xFFFFFFFF):
         x = _flags(flags)
         st = _status(self._core, self._status())
-        _trim(st, x)
+        if st.has_metadata:
+            _trim(st, x & ~1 if st.is_seeding else x)
         return st
 
     def post_status(self, flags=0xFFFFFFFF):
@@ -401,7 +407,12 @@ class torrent_handle:
 
     def file_progress(self, flags=0):
         whole = _flags(flags) & 1
-        s = self._status()
+        try:
+            s = self._status()
+        except RuntimeError:
+            return []
+        if not s.has_metadata:
+            return []
         if not whole:
             return [f.verified for f in s.files]
         files = self._layout()
@@ -430,8 +441,7 @@ class torrent_handle:
 
     def replace_trackers(self, trackers, /):
         entries = [_entry_of(t) for t in trackers]
-        self._ask("info_hash")
-        _unbuilt("replace a torrent's trackers with %d others" % len(entries))
+        self._ask("replace_trackers", [t._wire() for t in entries])
 
     def add_tracker(self, tracker, /):
         if not isinstance(tracker, dict):
@@ -453,25 +463,20 @@ class torrent_handle:
     @depr
     def add_http_seed(self, url, /):
         string(url)
-        self._ask("info_hash")
 
     @depr
     def remove_http_seed(self, url, /):
         string(url)
-        self._ask("info_hash")
 
     @depr
     def http_seeds(self):
-        self._ask("info_hash")
         return []
 
     def torrent_file(self):
         try:
             b = self._ask("metainfo")
-        except RuntimeError as e:
-            if getattr(e, "kind", None) == 2:
-                return None
-            raise
+        except RuntimeError:
+            return None
         ti = object.__new__(torrent_info)
         ti._read(b, [1 << 62, 0xFFFFFFFF, 1000, 0xFFFFFFFF])
         return ti
@@ -542,6 +547,8 @@ class torrent_handle:
         self._ask("clear_piece_deadlines")
 
     def piece_availability(self):
+        if self._status().state == 5:
+            return []
         try:
             return self._ask("piece_availability")
         except RuntimeError as e:
@@ -556,6 +563,8 @@ class torrent_handle:
         piece = index(piece)
         if priority is None:
             all_ = self.get_piece_priorities()
+            if not all_ or self._status().state == 5:
+                return 4
             return all_[piece] if 0 <= piece < len(all_) else 0
         priority = _priority(priority)
         if piece >= 0:
@@ -585,13 +594,16 @@ class torrent_handle:
         file = index(file)
         if priority is None:
             all_ = self.get_file_priorities()
+            if not all_ and file >= 0:
+                return 4
             return all_[file] if 0 <= file < len(all_) else 0
         priority = _priority(priority)
         if file >= 0:
             self._ask("set_file_priority", file, priority)
 
     def file_status(self):
-        self._ask("info_hash")
+        if not self.is_valid():
+            return []
         _unbuilt("list a torrent's open files")
 
     def save_resume_data(self, flags=0):
@@ -609,6 +621,10 @@ class torrent_handle:
     def force_reannounce(self, seconds=0, tracker_idx=None, flags=0, *, url=None):
         i32(seconds), _flags(flags)
         which = url if url is not None else tracker_idx
+        self._ask_tracker("reannounce", which)
+
+    def _ask_tracker(self, what, which):
+        """Asks something of one tracker, by place or address, or of all of them. An unknown address does nothing."""
         if which is None:
             at = -1
         elif isinstance(which, (str, bytes)):
@@ -619,14 +635,13 @@ class torrent_handle:
             at = urls.index(which)
         else:
             at = max(i32(which), -1)
-        self._ask("reannounce", at)
+        self._ask(what, at)
 
     def force_dht_announce(self):
         self._ask("announce_to_dht")
 
-    def scrape_tracker(self, index=-1, *, url=None):
-        self._ask("info_hash")
-        _unbuilt("scrape a tracker")
+    def scrape_tracker(self, index=None, *, url=None):
+        self._ask_tracker("scrape", url if url is not None else index)
 
     def flush_cache(self):
         self._ask("flush_cache")
@@ -637,15 +652,17 @@ class torrent_handle:
 
     def set_upload_limit(self, limit, /):
         self._set_limits(None, i32(limit))
+        self._core.limited.add((self._id, "up"))
 
     def upload_limit(self):
-        return _limit(self._status().upload_limit)
+        return _limit(self._core, self._id, "up", self._status().upload_limit)
 
     def set_download_limit(self, limit, /):
         self._set_limits(i32(limit), None)
+        self._core.limited.add((self._id, "down"))
 
     def download_limit(self):
-        return _limit(self._status().download_limit)
+        return _limit(self._core, self._id, "down", self._status().download_limit)
 
     def connect_peer(self, endpoint, source=0, flags=0xD):
         e = _values.endpoint(endpoint)
@@ -735,7 +752,7 @@ def _priority(x):
 
 # What each status flag adds to a status.
 _ASKED = (
-    (1, {"distributed_copies": 0.0, "distributed_full_copies": 0, "distributed_fraction": 0}), (4, {"last_seen_complete": 0}),
+    (1, {"distributed_copies": -1.0, "distributed_full_copies": -1, "distributed_fraction": -1}), (4, {"last_seen_complete": 0}),
     (8, {"pieces": list}), (16, {"verified_pieces": list}), (256, {"renamed_files": lambda: renamed_files()}),
 )
 
@@ -783,7 +800,7 @@ for _n, _x in _DHT_SETTINGS.items():
 
 
 class session_params:
-    def __init__(self, settings=None, _unused=None, /):
+    def __init__(self, settings=None, /):
         if settings is None:
             settings = {}
         elif not isinstance(settings, dict):
@@ -821,14 +838,14 @@ def _endpoint_bytes(e):
     return _pack(e[0]) + e[1].to_bytes(2, "big")
 
 
-def _state_entry(p, asked):
+def _state_entry(p, asked, dht={}):
     e = {}
     if asked & _SAVE_SETTINGS:
-        e[b"settings"] = {k.encode(): int(v) if isinstance(v, bool) else v for k, v in p._settings.items()}
+        e[b"settings"] = {k.encode(): int(v) if isinstance(v, bool) else v for k, v in sorted(p._settings.items())}
     if asked & _SAVE_DHT_SETTINGS:
         d = dict(_DHT_SETTINGS, max_peers=500)
         for k, v in d.items():
-            d[k] = int(p._settings.get("dht_" + k, v))
+            d[k] = int(dht.get("dht_" + k, v))
         e[b"dht"] = {k.encode(): d[k] for k in sorted(d)}
     if asked & _SAVE_DHT:
         s = p._dht
@@ -862,7 +879,7 @@ def _lists(d, key):
 def _params_of(e, asked):
     p = session_params()
     if not isinstance(e, dict):
-        raise _values._system_error("expected value (list, dict, int or string) in bencoded string", "bdecode", 4)
+        return p
     saved = e.get(b"settings")
     if not isinstance(saved, dict) or not asked & _SAVE_SETTINGS:
         saved = None
@@ -959,7 +976,7 @@ class _Core:
         self.apart = {k: v for k, v in settings.items() if k not in _ours()}
         self.given = dict(settings)
         self.filter = ip_filter()
-        self.torrents = {}
+        self.limited = set()
         self.stop = threading.Event()
         self.listener = None
         self.notify = None
@@ -1064,7 +1081,10 @@ class session:
         return h
 
     def _add(self, p):
-        return self._handle(self._ask("add", _values.params_to_wire(p))[0])
+        w = _values.params_to_wire(p)
+        if p._ti is not None and p._ti._wire is not None:
+            w[_values._ADD.index("name")] = b""
+        return self._handle(self._ask("add", w)[0])
 
     def _params(self, given, wrong):
         if isinstance(given, dict):
@@ -1162,7 +1182,7 @@ class session:
 
     def save_state(self, flags=0xFFFFFFFF):
         x = u32(flags)
-        e = _state_entry(self.session_state(x), x & (_SAVE_SETTINGS | _SAVE_DHT_SETTINGS | _SAVE_DHT))
+        e = _state_entry(self.session_state(x), x & (_SAVE_SETTINGS | _SAVE_DHT_SETTINGS | _SAVE_DHT), self._core.given)
         if not self._dht._nids:
             e.pop(b"dht state", None)
         return e
@@ -1337,13 +1357,15 @@ session.udp = named("portmap_protocol", 2)
 
 def make_magnet_uri(x, /):
     if isinstance(x, torrent_handle):
+        if not x.is_valid():
+            return ""
         s = x._status()
         p = add_torrent_params()
         p._info_hashes = info_hash_from(s.info_hash)
         ti = x.torrent_file() if s.has_metadata else None
         if ti is not None:
-            p._ti = ti
-            p._name = s.name
+            p = _values.params_of_info(ti)
+        p._name = s.name
         return _values.magnet_of(p)
     if isinstance(x, torrent_info):
         return _values.magnet_of(_values.params_of_info(x))
@@ -1541,7 +1563,7 @@ _READ = {
     "torrent_error_alert": {"error": _fault()}, "torrent_finished_alert": {}, "torrent_log_alert": {"log_message": _said("message")},
     "torrent_need_cert_alert": {}, "torrent_paused_alert": {}, "torrent_resumed_alert": {},
     "tracker_announce_alert": {"event": lambda a: named("event_t", a._f.event)},
-    "tracker_error_alert": {"error": _fault(), "error_message": _words, "failure_reason": _said("reason"), "times_in_row": _plain("times")},
+    "tracker_error_alert": {"error": _fault(), "error_message": _said("reason"), "failure_reason": _said("reason"), "times_in_row": _plain("times")},
     "tracker_list_alert": {"trackers": _plain("trackers")}, "tracker_reply_alert": {"num_peers": _plain("peers")},
     "tracker_warning_alert": {}, "udp_error_alert": {"endpoint": _plain("address"), "error": _fault()},
     "url_seed_alert": {"error": _fault(), "error_message": _said("message"), "server_url": _said("url")},
@@ -1560,7 +1582,14 @@ def _picked(reason):
 def _alert_params(a):
     if a._kept is None:
         if a._what == "save_resume_data":
-            a._kept = _values.params_from(_native.call("read_resume", [1 << 62, 0xFFFFFFFF, 1000, 0xFFFFFFFF], a._f.data), True)
+            p = _values.params_from(_native.call("read_resume", [1 << 62, 0xFFFFFFFF, 1000, 0xFFFFFFFF], a._f.data), True)
+            p._flags &= _TOLD
+            for name in ("_max_uploads", "_max_connections", "_num_complete", "_num_incomplete", "_num_downloaded"):
+                if p.__dict__[name] == -1:
+                    p.__dict__[name] = 0xFFFFFF
+            if all(x == 4 for x in p._file_priorities):
+                p._file_priorities = []
+            a._kept = p
         else:
             p = add_torrent_params()
             p._info_hashes = info_hash_from(a._f.info_hash)

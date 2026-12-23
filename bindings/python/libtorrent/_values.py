@@ -1,5 +1,6 @@
 """The parts of libtorrent's module that need no session."""
 
+import inspect
 import os
 import time
 import warnings
@@ -26,8 +27,10 @@ def deprecated(message, level=3):
 def depr(f):
     """A method that warns when it is called, as libtorrent's deprecated ones do."""
     message = f.__name__ + "() is deprecated"
+    shape = inspect.signature(f)
 
     def wrapped(*a, **k):
+        shape.bind(*a, **k)
         warnings.warn(message, DeprecationWarning, stacklevel=2)
         return f(*a, **k)
 
@@ -68,8 +71,12 @@ def _whole(low, high):
         if not isinstance(x, int):
             refuse(x, "int")
         x = int(x)
+        if not -_I64 <= x < _I64:
+            raise OverflowError("Python int too large to convert to C long")
         if x > high:
             raise OverflowError("bad numeric conversion: positive overflow")
+        if x < 0 == low:
+            raise OverflowError("can't convert negative value to unsigned int")
         if x < low:
             raise OverflowError("bad numeric conversion: negative overflow")
         return x
@@ -103,7 +110,7 @@ def flags(x):
     if x < 0:
         raise OverflowError("can't convert negative value to unsigned int")
     if x >= 1 << 64:
-        raise OverflowError("int too big to convert")
+        raise OverflowError("Python int too large to convert to C unsigned long")
     return x & (_I64 - 1)
 
 
@@ -229,7 +236,8 @@ def named(kind, value):
     """The member of an enum with this number."""
     cls = ENUMS[kind]
     value = int(value)
-    return cls.values.get(value) or cls(value)
+    x = cls.values.get(value)
+    return cls(value) if x is None else x
 
 
 def member(kind):
@@ -316,16 +324,16 @@ peer_id = sha1_hash
 
 
 class info_hash_t:
-    def __init__(self, sha1_hash=None, sha256_hash=None):
-        a, b = sha1_hash, sha256_hash
-        if b is None and isinstance(a, _sha256):
-            a, b = None, a
-        if a is not None and not isinstance(a, _sha1):
-            refuse(a, "sha1_hash")
-        if b is not None and not isinstance(b, _sha256):
-            refuse(b, "sha256_hash")
-        self._v1 = _sha1(a._b) if a else _sha1()
-        self._v2 = _sha256(b._b) if b else _sha256()
+    def __init__(self, *hashes):
+        kinds = tuple(type(h) for h in hashes)
+        if kinds not in ((), (_sha1,), (_sha256,), (_sha1, _sha256)):
+            refuse(hashes, "a sha1_hash, a sha256_hash or both")
+        self._v1, self._v2 = _sha1(), _sha256()
+        for h in hashes:
+            if type(h) is _sha1:
+                self._v1 = _sha1(h._b)
+            else:
+                self._v2 = _sha256(h._b)
 
     v1 = property(lambda self: self._v1)
     v2 = property(lambda self: self._v2)
@@ -394,11 +402,12 @@ class error_category:
 
     def message(self, value, /):
         value = i32(value)
-        if value == 0 and self._name in ("system", "generic"):
-            return "Success"
+        if self._name in ("system", "generic"):
+            return os.strerror(value)
         if self._name == "asio.misc":
             return {1: "Already open", 2: "End of file", 3: "Element not found", 4: "The descriptor does not fit into the select call's fd_set"}.get(value, "asio.misc error")
-        return call("message", self._name, value).decode("utf-8", "replace")
+        rest, known = _tables.MESSAGES.get(self._name, ("", {}))
+        return known[value] if value in known else rest.replace("%d", str(value))
 
     def __eq__(self, other):
         return self._name == other._name if isinstance(other, error_category) else NotImplemented
@@ -495,8 +504,10 @@ class error_code:
         return (self._value, self._category._name)
 
     def __setstate__(self, state):
+        if not isinstance(state, tuple):
+            refuse(state, "tuple")
         if len(state) != 2:
-            raise ValueError("expected 2-item tuple in call to __setstate__; got %s" % (state,))
+            raise ValueError("expected 2-item tuple in call to __setstate__; got %s" % state)
         self.assign(state[0], category(_PICKLED.get(state[1], state[1])))
 
     def __reduce__(self):
@@ -557,7 +568,16 @@ def bdecode(data, /):
 
 def parse(b):
     call("check", b)
-    return decode(b)
+    return _in_order(decode(b))
+
+
+def _in_order(x):
+    """A decoded value as libtorrent hands it over: keys in order, and 0 for a number too big for it."""
+    if isinstance(x, dict):
+        return {k: _in_order(x[k]) for k in sorted(x)}
+    if isinstance(x, list):
+        return [_in_order(y) for y in x]
+    return 0 if isinstance(x, int) and not -_I64 < x < _I64 else x
 
 
 def preformatted(b):
@@ -633,8 +653,6 @@ class file_storage:
         f.folder = rest if f.rooted else folder
 
     def _add(self, path, size, flag, mtime, link, root=_NO_ROOT):
-        if not path:
-            raise _system_error("invalid torrent filename", "libtorrent", 0)
         if size < 0:
             raise RuntimeError("invalid file size")
         if b"/" not in path:
@@ -695,7 +713,6 @@ class file_storage:
         f = self._at(i)
         return _join(self._name, f.link).decode() if f.link else ""
 
-    @depr
     def hash(self, i, /):
         self._at(i)
         return sha1_hash()
@@ -896,6 +913,9 @@ def file_entry_at(fs, i):
     return e
 
 
+index_ = index
+
+
 class renamed_files:
     """New names for files of a torrent, apart from the list of files itself."""
 
@@ -916,18 +936,18 @@ class renamed_files:
         return fs._path(self._file(fs, index), string(save_path)).decode()
 
     def file_name(self, fs, index):
-        return self._file(fs, index).leaf.decode()
+        return _split(self._file(fs, index).leaf)[1].decode()
 
     def file_absolute_path(self, fs, index):
         return self._file(fs, index).absolute
 
     def rename_file(self, fs, index, new_filename):
-        instance(file_storage)(fs)._at(index)
-        self._names[number(index)] = string(new_filename)
+        instance(file_storage)(fs)
+        self._names[index_(index)] = string(new_filename)
 
     def import_filenames(self, fs, filenames):
         instance(file_storage)(fs)
-        self._names = {k: v for k, v in mapped(index, string)(filenames).items() if 0 <= k < len(fs._files)}
+        self._names.update((k, v) for k, v in mapped(index, string)(filenames).items() if 0 <= k < len(fs._files))
 
     def export_filenames(self, fs, /):
         instance(file_storage)(fs)
@@ -1128,7 +1148,7 @@ class torrent_info:
         return self._files
 
     def add_tracker(self, url, tier=0, source=None):
-        t = announce_entry(string(url) if isinstance(url, str) else refuse(url, "str"))
+        t = announce_entry(string(url))
         t._tier = i32(tier) & 0xFF
         t._source = int(ENUMS["tracker_source"].source_client if source is None else member("tracker_source")(source))
         if any(x._url == t._url for x in self._trackers):
@@ -1515,12 +1535,22 @@ def params_from_dict(d, level=4):
     return p
 
 
+def _load(data, limits):
+    p = params_from(call("read_torrent", limits, data))
+    p._info_hash = sha1_hash()
+    return p
+
+
 def load_torrent_buffer(data, limits=None, /):
-    return params_from(call("read_torrent", _NO_LIMITS if limits is None else limits_from(limits), raw(data)))
+    return _load(raw(data), _NO_LIMITS if limits is None else limits_from(limits))
 
 
 def load_torrent_file(path, limits=None, /):
-    return load_torrent_buffer(read_file(string(path)), *(() if limits is None else (limits,)))
+    data = read_file(string(path))
+    limits = _NO_LIMITS if limits is None else limits_from(limits)
+    if len(data) > limits[0]:
+        raise _system_error("metadata too large", "libtorrent", 100)
+    return _load(data, limits)
 
 
 def load_torrent_parsed(node, limits=None, /):
@@ -1532,14 +1562,14 @@ def read_resume_data(data, limits=None, /):
 
 
 def write_resume_data_buf(params, /):
-    return call("write_resume", params_to_wire(instance(add_torrent_params)(params)))
+    # libtorrent's version, for programs that look at it. btorrent writes what that version writes.
+    b = call("write_resume", params_to_wire(instance(add_torrent_params)(params)))
+    return _native.joined({**_native.spans(b), b"libtorrent-version": b"7:2.1.2.0"})
 
 
 def _with_preformatted_info(b):
-    out = decode(b)
-    if b"info" in out:
-        out[b"info"] = preformatted(_native.encode(out[b"info"]))
-    return out
+    out = _native.spans(b)
+    return {k: preformatted(out[k]) if k == b"info" else decode(out[k]) for k in out}
 
 
 def write_resume_data(params, /):
@@ -1549,7 +1579,10 @@ def write_resume_data(params, /):
 def write_torrent_file_buf(atp, flags=0):
     x = _flags(flags)
     p = instance(add_torrent_params)(atp)
-    return call("to_torrent", x & 1, 0 if x & 2 else 1, 1 if x & 4 else 0, params_to_wire(p))
+    b = call("to_torrent", x & 1, 0 if x & 2 else 1, 1 if x & 4 else 0, params_to_wire(p))
+    if p._http_seeds and not x & 2:
+        b = _native.joined({**_native.spans(b), b"httpseeds": _native.encode(p._http_seeds)})
+    return b
 
 
 def write_torrent_file(atp, flags=0):
@@ -1561,8 +1594,9 @@ def parse_magnet_uri(uri, /):
 
 
 def parse_magnet_uri_dict(uri, /):
+    uri = string(uri)
     deprecated("parse_magnet_uri_dict() is deprecated")
-    p = params_from(call("read_magnet", string(uri)))
+    p = params_from(call("read_magnet", uri))
     h = p._info_hashes
     return {
         "trackers": p.trackers, "dht_nodes": p.dht_nodes, "info_hashes": h._v2._b if h.has_v2() else h._v1._b,
@@ -1571,11 +1605,18 @@ def parse_magnet_uri_dict(uri, /):
 
 
 def magnet_of(p):
-    return call("to_magnet", params_to_wire(p)).decode()
+    w = params_to_wire(p)
+    if p._ti is not None:
+        w[_ADD.index("metainfo")] = []
+    return call("to_magnet", w).decode()
 
 
 def params_of_info(ti):
     p = add_torrent_params()
+    p._name = ti._files._name
+    p._trackers = [t._url for t in ti._trackers]
+    p._tracker_tiers = [t._tier for t in ti._trackers]
+    p._url_seeds = [u for u, _, _ in ti._seeds]
     p._ti = ti
     p._info_hashes = ti._hashes
     return p
@@ -1619,11 +1660,9 @@ class create_torrent:
             files = [create_file_entry(files._path(f), f.size, f.flags, f.mtime, f.link) for f in files._files]
         else:
             files = listed(instance(create_file_entry))(files)
-        absolute = bool(files) and all(f._v[0].startswith(b"/") for f in files)
+        given = [f._v[0] for f in files]
         files = [create_file_entry(b"/".join(x for x in f._v[0].split(b"/") if x), *f._v[1:]) for f in files]
         x = _flags(flags)
-        if x & _NO_ATTRIBUTES:
-            files = [create_file_entry(f._v[0], f._v[1], f._v[2] & (PAD | SYMLINK), f._v[3], f._v[4]) for f in files]
         kind = 2 if x & _V2_ONLY else 1 if x & _V1_ONLY else 0
         padding = 2 if x & _NO_TAIL else 1 if x & _CANONICAL else 0
         size = i32(piece_size)
@@ -1631,7 +1670,11 @@ class create_torrent:
         layout, number = call("make", [f._wire() for f in files], options)
         self._maker = number
         self._start(layout_from(_native.reader("FileLayout")(layout)))
-        self._absolute = absolute
+        # An absolute path names the file to read, and its first folder names the torrent.
+        self._absolute = bool(given) and all(p.startswith(b"/") for p in given)
+        if self._absolute and len(given) == len(self._fs._files):
+            for f, path in zip(self._fs._files, given):
+                f.absolute, f.folder, f.leaf, f.rooted = True, b"", path, False
 
     def _start(self, fs):
         self._fs = fs
@@ -1681,7 +1724,7 @@ class create_torrent:
             if self._seeds:
                 rest[b"url-list"] = self._seeds[0] if len(self._seeds) == 1 else self._seeds
             top.update(rest)
-            return top, self._info
+            return {k: top[k] for k in sorted(top)}, self._info
         trackers = [[u, max(0, min(t, 255)), b"", 0] for u, t in self._trackers]
         b = call(
             "make_write", self._maker, trackers, self._seeds, [x for n in self._nodes for x in n], self._comment, self._creator,
@@ -1705,7 +1748,6 @@ class create_torrent:
     def generate_buf(self):
         return _entry(self.generate(), 3)
 
-    @depr
     def files(self):
         return self._fs
 
@@ -1799,9 +1841,6 @@ def _listed(path, predicate, x):
             s = os.lstat(full) if x & _LINKS else os.stat(full)
         except OSError:
             return
-        leaf = full.rpartition(b"/")[2]
-        if leaf.startswith(b".") and full != top:
-            pass
         if predicate is not None and not predicate(full.decode()):
             return
         import stat
@@ -1811,9 +1850,7 @@ def _listed(path, predicate, x):
                 one(full + b"/" + n, name + b"/" + n)
             return
         flag, link = 0, b""
-        if leaf.startswith(b"."):
-            flag |= HIDDEN
-        if s.st_mode & 0o100:
+        if s.st_mode & 0o100 and not x & _NO_ATTRIBUTES:
             flag |= EXECUTABLE
         if stat.S_ISLNK(s.st_mode):
             flag |= SYMLINK
@@ -1825,8 +1862,6 @@ def _listed(path, predicate, x):
 
 
 def list_files(path, predicate=None, flags=0):
-    if predicate is not None and not callable(predicate):
-        flags, predicate = predicate, None
     return _listed(path, predicate, _flags(flags))
 
 
@@ -1865,6 +1900,10 @@ def generate_fingerprint(name, major, minor, revision, tag, /):
 # Address filters
 
 
+def _unscoped(x):
+    return address(x).partition("%")[0]
+
+
 class ip_filter:
     def __init__(self):
         self._rules = []
@@ -1876,7 +1915,7 @@ class ip_filter:
     def add_rule(self, first, last, flags, /):
         import ipaddress
 
-        a, b = ipaddress.ip_address(address(first)), ipaddress.ip_address(address(last))
+        a, b = ipaddress.ip_address(_unscoped(first)), ipaddress.ip_address(_unscoped(last))
         if a.version != b.version:
             raise RuntimeError("bad address cast")
         if a <= b:
@@ -1893,7 +1932,7 @@ class ip_filter:
         return self._ranges
 
     def access(self, who, /):
-        n = call("filter_access", self._wire(), address(who))
+        n = call("filter_access", self._wire(), _unscoped(who))
         return n - (1 << 32) if n >= 1 << 31 else n
 
     def export_filter(self):
@@ -1920,6 +1959,8 @@ def settings_from(d):
         kind = _KINDS.get(k)
         if kind is None:
             raise KeyError("unknown name in settings_pack: " + k)
+        if k not in d:
+            raise KeyError(k)
         try:
             v = _TAKERS[kind[0]](v)
         except ArgumentError as e:
@@ -1931,9 +1972,7 @@ def settings_from(d):
 
 
 def show_settings(d):
-    order = {"s": 0, "i": 1, "b": 2}
-    names = sorted(d, key=lambda k: order[_KINDS[k][0]])
-    return {k: (d[k].decode() if isinstance(d[k], bytes) else d[k]) for k in names}
+    return {k: (d[k].decode() if isinstance(d[k], bytes) else d[k]) for k in _KINDS if k in d}
 
 
 def default_settings():
@@ -1995,13 +2034,14 @@ def session_stats_metrics():
 
 
 def find_metric_idx(name, /):
-    name = string(name).decode()
+    name = view(name).decode()
     return next((at for n, _, at in metrics() if n == name), -1)
 
 
 def operation_name(op, /):
     member("operation_t")(op)
-    return named("operation_t", op).name or "unknown operation"
+    # The module has no names for these three.
+    return {42: "enum_route", 43: "file_seek", 44: "timer"}.get(op) or named("operation_t", op).name or "unknown"
 
 
 for _x in list(globals().values()):

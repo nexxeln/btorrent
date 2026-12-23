@@ -67,7 +67,7 @@ def decode(b):
     stack = [top]
     i = 0
     n = len(b)
-    while i < n:
+    while i < n and not (len(stack) == 1 and top):
         c = b[i]
         if c == 0x69:
             j = b.index(b"e", i)
@@ -90,6 +90,42 @@ def decode(b):
     return top[0] if top else None
 
 
+def _end(b, i):
+    """Where the value that starts at `i` ends."""
+    depth = 0
+    while True:
+        c = b[i]
+        if c == 0x69:
+            i = b.index(b"e", i) + 1
+        elif c == 0x6C or c == 0x64:
+            depth += 1
+            i += 1
+        elif c == 0x65:
+            depth -= 1
+            i += 1
+        else:
+            j = b.index(b":", i)
+            i = j + 1 + int(b[i:j])
+        if depth == 0:
+            return i
+
+
+def spans(b):
+    """The entries of a bencoded dictionary with the values left as they are, byte for byte."""
+    out = {}
+    i = 1
+    while b[i] != 0x65:
+        at = _end(b, i)
+        end = _end(b, at)
+        out[decode(b[i:at])] = b[at:end]
+        i = end
+    return out
+
+
+def joined(entries):
+    return b"d" + b"".join(b"%d:%b%b" % (len(k), k, entries[k]) for k in sorted(entries)) + b"e"
+
+
 def _reply(reply, size):
     if not reply.value:
         return None
@@ -106,9 +142,11 @@ def error_of(answer):
         text = "%s [%s:%d]" % (words.decode("utf-8", "replace"), category.decode(), code)
         e = RuntimeError(text)
         e.fault = (category.decode(), code)
-        return e
-    e = RuntimeError(message)
-    e.fault = None
+    else:
+        e = RuntimeError(message)
+        e.fault = None
+    # What btorrent calls the failure: 1 no such torrent, 2 no metadata, 3 bad input, 4 the system, 5 no route.
+    e.kind = answer[0]
     return e
 
 

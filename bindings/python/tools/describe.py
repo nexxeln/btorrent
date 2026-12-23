@@ -60,8 +60,19 @@ def settings():
     return {k: [type(v).__name__[0], known.get(k)] for k, v in lt.session(quiet).get_settings().items()}
 
 
+def messages():
+    """What each error category says about each number, and about numbers it does not know."""
+    out = {}
+    for c in (lt.libtorrent_category(), lt.http_category(), lt.upnp_category(), lt.socks_category(), lt.bdecode_category(), lt.i2p_category()):
+        known = {n: c.message(n) for n in range(1000)}
+        rest = c.message(1000).replace("1000", "%d")
+        out[c.name()] = [rest, {n: m for n, m in known.items() if m != rest.replace("%d", str(n))}]
+    return out
+
+
 if __name__ == "__main__":
     found = describe(lt)
     found["settings"] = {"kind": "settings", "value": settings()}
     found["presets"] = {"kind": "presets", "value": {f.__name__: f() for f in (lt.min_memory_usage, lt.high_performance_seed)}}
+    found["messages"] = {"kind": "messages", "value": messages()}
     json.dump(found, sys.stdout, indent=1)
