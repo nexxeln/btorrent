@@ -1,0 +1,301 @@
+/// Holds `Peer` against what libtorrent 2.1.2 itself answered. `wire/testdata/peer.txt` records a real
+/// session talking to scripted peers: `>` is what the peer sent, `<` what came back, `x` the error the
+/// connection ended with, and `w` the error and seconds of a silent wait. `78*5` is five bytes of 0x78.
+namespace btorrent.wire
+
+priv const TENTH: u64 = 100_000_000
+
+priv fn recording(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded("wire/testdata/$name", 1_000_000)?.to_str()?
+}
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    for part in text.split(" ") {
+        let halves = part.split("*")
+        let b = std.enc.hex_decode_vec(halves[0])?
+        let times = if halves.len() > 1 { halves[1].parse_u64() ?? 0 } else { 1 }
+        for _ in 0..times { out.push_bytes(b) }
+    }
+    out
+}
+
+/// Bytes of the torrent's one file.
+priv fn file_bytes(from: u64, count: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in from..from + count { v.push((i * 7 % 251).to_u8()) }
+    v
+}
+
+/// The hash of a piece of two blocks.
+priv fn piece_hash(piece: u64) -> btorrent.Sha256Hash {
+    let a = btorrent.Sha256Hash { bytes: std.crypto.sha256(file_bytes(piece * 32768, 16384)) }
+    let b = btorrent.Sha256Hash { bytes: std.crypto.sha256(file_bytes(piece * 32768 + 16384, 16384)) }
+    btorrent.codec.merkle.parent(a, b)
+}
+
+/// One scenario under way.
+priv struct Replay {
+    name: str
+    t: Swarm
+    p: Peer
+    desk: Desk
+    out: std.bytes.Bytes
+    now: u64
+    /// When the peer last said something.
+    said: u64
+    began: bool
+    /// The error the connection ended with.
+    ended: Option<i32>
+    info: Vec<u8>
+    fetcher: Metadata
+    exchange: Pex
+    asked: Vec<HashRequest>
+    crowded: bool
+}
+
+priv fn Replay.new(head: str, ours: btorrent.PeerId, info: [u8]) -> Replay fails { btorrent.Fault } {
+    let words = head.split(" ")
+    let s = btorrent.Settings {}
+    s.user_agent = "recorder"
+    let crowded = false
+    for w in words[4..] {
+        let i = w.find("=") ?? 0
+        let n = w[i + 1..].parse_i64() ?? 0
+        match w[..i] {
+            "allowed_fast_set_size" => s.allowed_fast_set_size = n,
+            "handshake_timeout" => s.handshake_timeout = n,
+            "peer_timeout" => s.peer_timeout = n,
+            "inactivity_timeout" => s.inactivity_timeout = n,
+            "connections_limit" => crowded = true,
+            _ => {},
+        }
+    }
+    let mode = words[2]
+    let v1 = btorrent.InfoHash.V1(btorrent.Sha1Hash { bytes: std.crypto.sha1(info) })
+    let hash = if words[3] == "v1" { v1 } else {
+        btorrent.InfoHash.Hybrid { v1: btorrent.Sha1Hash { bytes: std.crypto.sha1(info) }, v2: btorrent.Sha256Hash { bytes: std.crypto.sha256(info) } }
+    }
+    let seeds = mode == "seed" || mode == "super"
+    let hello = Hello {
+        client: "recorder", metadata_size: if mode == "magnet" { 0 } else { info.len().to_u32() }, upload_only: mode == "seed"
+    }
+    let t = Swarm.new(hash, ours, PeerSettings.from(s), hello)
+    if mode != "magnet" {
+        let m = btorrent.Metainfo.from_info(info, hash, btorrent.TorrentLimits {})?
+        let n = m.layout.pieces().to_u64()
+        t.set_layout(m.layout, if seeds { btorrent.Bitfield.full(n) } else { btorrent.Bitfield.new(n) })
+    }
+    t.upload_only = seeds
+    t.super_seeding = mode == "super"
+    let now = 1000 * SECOND
+    Replay {
+        name: words[1].clone(), p: Peer.new(false, t.settings, now), t, desk: Desk.new(), out: std.bytes.Bytes.new(), now, said: now
+        began: false, ended: .None, info: if mode == "magnet" { [] } else { info.to_vec() }, fetcher: Metadata.new(hash, 4_000_000)
+        exchange: Pex.new(), asked: [], crowded
+    }
+}
+
+priv const THEM: str = "127.0.0.1:50000"
+
+/// Hands bytes to the connection and does what a session does with the events.
+priv fn Replay.hear(mut r: Replay, input: [u8]) fails { btorrent.Fault } {
+    let at: u64 = 0
+    let from = std.sys.SocketAddr.parse(THEM) ?? std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 1)
+    while !r.began {
+        match r.p.shake(input, mut at, r.now) {
+            .More => return,
+            .Foreign => fail btorrent.Fault.of(.InvalidInfoHash),
+            .Named(h) => {
+                if !r.t.hash.matches(h) { fail btorrent.Fault.of(.InvalidInfoHash) }
+                if r.p.features.v2() && r.t.ready && r.t.hash.v2().is_none() { fail btorrent.Fault.of(.InvalidInfoHash) }
+                r.p.greet(r.t, h, r.now, mut r.out)
+            },
+            .Done => {
+                r.p.begin(r.t, .Some(from.ip()), r.now, mut r.out, mut r.desk)?
+                r.began = true
+            },
+        }
+    }
+    while r.p.next(r.t, input, mut at, r.now, mut r.out, mut r.desk)? is .Some(e) {
+        match e {
+            .Hello => if !r.t.ready {
+                r.fetcher.joined(who(1), r.p.extensions.metadata_size)
+                let asks: Vec<MetadataAsk> = []
+                r.fetcher.ask(r.now, mut asks)
+                for a in asks { let _ = r.p.extend(.Metadata, a.payload, r.now, mut r.out, mut r.desk) }
+            },
+            .Extended(.Holepunch) => if Holepunch.read(r.p.body(input)) is .Some(.Rendezvous(to)) {
+                if introduce(from, to, .None) is .Refuse(error) {
+                    let b = std.bytes.Bytes.new()
+                    Holepunch.Failed { to, error }.write(mut b)
+                    let _ = r.p.extend(.Holepunch, b, r.now, mut r.out, mut r.desk)
+                }
+            },
+            .Extended(.Pex) => {
+                let got: Vec<PexPeer> = []
+                r.exchange.read(r.p.body(input), from.ip(), 50, r.now, mut got)?
+            },
+            .Extended(.Metadata) => if !r.t.ready { let _ = r.fetcher.received(who(1), r.p.body(input), r.now, 0)? } else { let _ = MetadataMessage.read(r.p.body(input))? },
+            .HashRequest(q) => r.asked.push(q),
+            _ => {},
+        }
+    }
+    assert at == input.len()
+    r.p.serve_metadata(r.info, 0, r.now, mut r.out, mut r.desk)
+}
+
+/// Does what the session decided next, as the message libtorrent sent shows it.
+priv fn Replay.decide(mut r: Replay, message: [u8]) -> bool fails { btorrent.Fault } {
+    if message.len() == 4 {
+        for _ in 0..70 {
+            r.now += SECOND
+            r.p.tick(r.t, Load {}, r.now, mut r.out, mut r.desk)?
+            if !r.out.is_empty() { break }
+        }
+        return true
+    }
+    match message[4] {
+        0 => r.p.choke(r.t, true, r.now, mut r.out, mut r.desk),
+        1 => r.p.choke(r.t, false, r.now, mut r.out, mut r.desk),
+        7 => {
+            let .Some(q) = r.p.upload(r.t, 0, mut r.out, mut r.desk) else { return false }
+            write_piece(mut r.out, q)
+            r.out.push_bytes(file_bytes(q.piece.to_u64() * 32768 + q.start.to_u64(), q.length.to_u64()))
+            r.p.sent(q.length.to_u64(), r.now)
+        },
+        20 => {
+            let there = [PexPeer { address: v4(127, 0, 0, 1, 1111), flags: PexFlags.HOLEPUNCH }]
+            let round = PexRound.new()
+            round.tick(there, r.now)
+            let ours = Pex.new()
+            let .Some(body) = ours.due(round, there, 2, r.now) else { return false }
+            let _ = r.p.extend(.Pex, body, r.now, mut r.out, mut r.desk)
+        },
+        22 => {
+            if r.asked.is_empty() { return false }
+            let q = r.asked[0]
+            r.asked.clear()
+            write_hashes(mut r.out, q, [piece_hash(0), piece_hash(1)])
+        },
+        23 => {
+            if r.asked.is_empty() { return false }
+            write_hash_reject(mut r.out, r.asked[0])
+            r.asked.clear()
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Whether our side says these bytes, no more and no less.
+priv fn Replay.answers(mut r: Replay, want: [u8]) -> bool fails { btorrent.Fault } {
+    let at: u64 = 0
+    while at < want.len() {
+        let size = if want[at] == 19 { HANDSHAKE } else { 4 + std.bytes.load_u32_be(want, at).to_u64() }
+        if r.out.len() < size {
+            if want[at] == 19 || !r.decide(want[at..at + size])? { return false }
+        }
+        if r.out.len() < size || !r.out.view_of()[..size].eq(want[at..at + size]) { return false }
+        let rest = r.out.view_of()[size..].to_vec()
+        r.out.clear()
+        r.out.push_bytes(rest)
+        at += size
+    }
+    r.out.is_empty()
+}
+
+/// Plays a scenario and says where our side first differs. Empty when it never does.
+priv fn play(scenario: str, infos: [Vec<u8>]) -> str fails { std.Malformed, btorrent.Fault } {
+    let lines = scenario.split("\n")
+    let info = if lines[0].contains(" v1") { infos[1] } else { infos[0] }
+    let ours = btorrent.PeerId { bytes: [0; 20] }
+    for l in lines {
+        if l.starts_with("< 13426974") {
+            let b = unhex(l[2..])?
+            for i in 0u64..20 { ours.bytes[i] = b[48 + i] }
+        }
+    }
+    let r = Replay.new(lines[0], ours, info)?
+    let i: u64 = 1
+    while i < lines.len() {
+        let l = lines[i]
+        i += 1
+        if l == "" { continue }
+        let words = l.split(" ")
+        if words[0] == ">" {
+            if r.ended.is_some() { continue }
+            r.now += 4 * TENTH
+            r.said = r.now
+            r.ended = try { r.hear(unhex(l[2..]) ?? [])?; Option<i32>.None } catch { btorrent.Fault { code, .. } => .Some(code) }
+            let answered = i < lines.len() && lines[i].starts_with("<")
+            let want: Vec<u8> = if answered { unhex(lines[i][2..])? } else { [] }
+            if answered { i += 1 }
+            if r.ended.is_some() && want.is_empty() { r.out.clear() }
+            let same = try { r.answers(want)? } catch { btorrent.Fault { .. } => false }
+            if !same { return "line ${i - 1}: ${std.enc.hex_str(r.out)}" }
+            let ends = i < lines.len() && lines[i].starts_with("x")
+            if r.ended.is_some() != ends { return "line ${i}: ended ${r.ended}" }
+        } else if words[0] == "x" {
+            if words[2] != "${r.ended ?? 0}" { return "line $i: ended ${r.ended}" }
+        } else if words[0] == "w" {
+            let limit = r.now + 20 * SECOND
+            while r.ended.is_none() && r.now < limit {
+                r.now += TENTH
+                r.ended = try { r.p.tick(r.t, Load { crowded: r.crowded }, r.now, mut r.out, mut r.desk)?; Option<i32>.None } catch { btorrent.Fault { code, .. } => .Some(code) }
+            }
+            if words[2] != "${r.ended ?? 0}" { return "line $i: ended ${r.ended}" }
+            let took = (r.now - r.said) / TENTH
+            let dot = words[3].find(".") ?? 0
+            let real = (words[3][..dot].parse_u64() ?? 0) * 10 + (words[3][dot + 1..].parse_u64() ?? 0) + 4
+            if took > real + 13 || real > took + 13 { return "line $i: after $took tenths, not $real" }
+        }
+    }
+    ""
+}
+
+test "a connection answers byte for byte as libtorrent does" {
+    provide { std.sys.SystemFs } {
+        let parts = recording("peer.txt")?.split("\n\n")
+        let infos: Vec<Vec<u8>> = []
+        for p in parts[..2] {
+            let words = p.split(" ")
+            infos.push(unhex(words[2])?)
+        }
+        // Two answers differ on purpose.
+        let differ: Vec<str> = []
+        let n: u64 = 0
+        for p in parts[2..] {
+            if !p.starts_with("scenario") { continue }
+            n += 1
+            let where = play(p, infos)?
+            if where != "" { differ.push("${p.split(" ")[1]} $where") }
+        }
+        assert n == 87
+        assert differ == [
+            // libtorrent unchokes a peer for asking and serves it. The session unchokes later here.
+            "request-before-interest line 4: 0000000d10000000020000000500000010"
+            // libtorrent waits for the rest of a block message that is already whole, forever.
+            "broken-piece line 4: ended Option.Some { value: 44 }"
+        ]
+    }
+}
+
+test "errors and close reasons are libtorrent's" {
+    provide { std.sys.SystemFs } {
+        let n: u64 = 0
+        for line in recording("errors.txt")?.split("\n") {
+            let words = line.split("\t")
+            if words.len() != 3 || words[2] == "Unknown error" { continue }
+            let .Some(c) = btorrent.Code.from_number(words[0].parse_i64()?.to_i32()) else {
+                assert words[0] == ""
+                return
+            }
+            n += 1
+            assert c.message() == words[2]
+            assert "${CloseReason.for_code(c).number()}" == words[1]
+            assert CloseReason.of(CloseReason.for_code(c).number()) == CloseReason.for_code(c)
+        }
+        assert n == 169
+    }
+}
