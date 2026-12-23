@@ -1,0 +1,111 @@
+/// Whole sessions against each other over loopback.
+namespace btorrent
+
+priv fn quiet() -> Config { Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0" }, lanes: 2 } }
+
+priv fn body(size: u64, salt: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let x: u32 = 2654435769 ^ salt.to_u32()
+    for _ in 0..size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push((x & 255).to_u8())
+    }
+    out
+}
+
+/// A torrent of three files, one of them no longer than a piece, written to `dir`.
+priv fn sample_torrent(dir: str, format: TorrentFormat) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let sizes: Vec<u64> = [3_000_001, 20_000, 1_500_000]
+    let files: Vec<FileEntry> = []
+    std.sys.Fs.make_dir_all(std.path.join(dir, "t"))?
+    for i in 0..sizes.len() {
+        files.push(FileEntry { path: "t/$i", size: sizes[i], offset: 0 })
+        std.sys.Fs.write(std.path.join(dir, "t/$i"), body(sizes[i], i.to_u8()))?
+    }
+    let made = NewTorrent.new(files, CreateOptions { format, piece_length: 65536 })?
+    let whole: Vec<Vec<u8>> = []
+    for f in made.layout.files { whole.push(if f.pad { [] } else { std.sys.Fs.read(std.path.join(dir, f.path))? }) }
+    for piece in 0..made.layout.pieces() {
+        let data: Vec<u8> = []
+        let size = made.layout.piece_size(piece).to_u64()
+        for s in made.layout.slices(piece.to_u64() * 65536, size) {
+            if made.layout.files[s.file].pad { for _ in 0..s.size { data.push(0) } } else { data.push_bytes(whole[s.file].view_of()[s.offset..s.offset + s.size]) }
+        }
+        let h = made.hash_piece(piece, data)
+        made.set_piece(piece, h)?
+    }
+    let p = AddTorrent.from_torrent(made.write()?, dir)?
+    p.have_pieces = .Some(Bitfield.full(made.layout.pieces().to_u64()))
+    p
+}
+
+/// Runs both sessions until `leech` has the whole torrent and its torrent file, for 20 seconds at most.
+/// A hybrid torrent can finish before its last v2 hashes are here.
+priv fn finish(mut seed: Session, mut leech: Session, t: TorrentId) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let said: Vec<Alert> = []
+    let end = std.sys.Clock.now() + 20_000_000_000
+    let done = false
+    let finished = false
+    while !done && std.sys.Clock.now() < end {
+        let _ = seed.wait_alerts(1_000_000)?
+        for a in leech.wait_alerts(1_000_000)? {
+            if a is .TorrentFinished { .. } { finished = true }
+            said.push(a.clone())
+        }
+        done = finished && (try leech.metainfo(t)).is_ok()
+    }
+    said
+}
+
+/// Downloads the sample from one session to another, with only a magnet link to start from, and
+/// answers what is wrong with what arrived.
+priv fn by_magnet(format: TorrentFormat) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let got: (Vec<Alert>, Vec<u8>) = ([], [])
+    let (seed, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let _ = seed.add(p.clone())?
+        while seed.listen_port() == 0 { let _ = seed.wait_alerts(1_000_000)? }
+        got = fetch_from(mut seed, p, to.path())?
+    }
+    let wrong: Vec<str> = []
+    if !got.0.any({ a => a is .TorrentFinished { .. } }) { wrong.push("not finished") }
+    if !got.0.any({ a => a is .MetadataReceived { .. } }) { wrong.push("no metadata") }
+    if got.0.any({ a => a is .HashFailed { .. } }) { wrong.push("a hash failed") }
+    let back = AddTorrent.from_torrent(got.1, to.path())?
+    if back.info_hash != p.info_hash { wrong.push("another torrent") }
+    let layers: Vec<Vec<Vec<Sha256Hash>>> = []
+    for x in [back, p.clone()] { if x.metainfo is .Some(m) { layers.push(m.piece_layers.clone()) } }
+    if layers.len() != 2 || layers[0] != layers[1] { wrong.push("other piece hashes") }
+    for i in 0u64..3 { if std.sys.Fs.read(to.join("t/$i"))? != std.sys.Fs.read(from.join("t/$i"))? { wrong.push("file $i differs") } }
+    wrong
+}
+
+/// Fetches a torrent by its magnet link, and answers what was said and the torrent file.
+priv fn fetch_from(mut seed: Session, p: AddTorrent, to: str) -> (Vec<Alert>, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Fault, Error } {
+    let (leech, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer leech.stop()
+        let t = leech.add(AddTorrent.from_magnet(p.to_magnet(), to)?)?.torrent
+        leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+        let said = finish(mut seed, mut leech, t)?
+        (move said, leech.metainfo(t)?)
+    }
+}
+
+test "a v1 magnet downloads from another session" { provide { std.sys.Host, std.tasks.PoolTasks } { assert by_magnet(.V1)?.is_empty() } }
+test "a v2 magnet downloads from another session, piece hashes and all" { provide { std.sys.Host, std.tasks.PoolTasks } { assert by_magnet(.V2)?.is_empty() } }
+test "a hybrid magnet downloads from another session" { provide { std.sys.Host, std.tasks.PoolTasks } { assert by_magnet(.Hybrid)?.is_empty() } }
