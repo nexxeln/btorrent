@@ -28,6 +28,8 @@ struct Letter { lookup: u32, value: Vec<u8>, by: Signer }
 enum Signer {
     /// The seed of the key pair. The session numbers the version and signs it.
     Seed([u8; 32])
+    /// The same with the key that a seed stands for.
+    Key(btorrent.dht.SecretKey)
     Signed { sequence: i64, signature: [u8; 64] }
 }
 
@@ -43,6 +45,12 @@ enum DhtCall {
     Request { address: std.sys.SocketAddr, message: Vec<u8>, number: u64 }
 }
 
+/// A query from another node that the program answers itself, with `Session.answer_dht_query`.
+pub struct DhtQuery { priv socket: u32, pub address: std.sys.SocketAddr, pub message: Vec<u8> }
+
+/// Queries that may wait for the program. More are dropped.
+priv const MOST_QUERIES: u64 = 1000
+
 struct DhtDesk {
     /// The settings want a DHT and there is a way to the network.
     on: bool
@@ -52,6 +60,9 @@ struct DhtDesk {
     spare: btorrent.dht.Output
     /// What the node starts from: the last run, until it has started.
     state: btorrent.dht.State
+    /// Queries the program answers, and those that wait for it.
+    hooks: Vec<str>
+    queries: Vec<DhtQuery>
     /// Counts the nodes there were, which gives each other random numbers.
     made: u32
     /// The listeners the node uses, and the address it was told others see them at.
@@ -73,7 +84,7 @@ struct DhtDesk {
 
 fn DhtDesk.new(secret: [u8], move state: btorrent.dht.State, settings: Settings) -> DhtDesk {
     DhtDesk {
-        on: false, node: new_node(secret, 0, btorrent.dht.State.empty(), settings), out: btorrent.dht.Output.new(), spare: btorrent.dht.Output.new(), state: move state, made: 0,
+        on: false, node: new_node(secret, 0, btorrent.dht.State.empty(), settings), out: btorrent.dht.Output.new(), spare: btorrent.dht.Output.new(), state: move state, hooks: [], queries: [], made: 0,
         sockets: [], routers: [], names: [], waiting: [], calls: [], finders: [], letters: [], queue: std.VecDeque.new(), turn: 0, next: 0, counted: 0,
     }
 }
@@ -99,6 +110,7 @@ priv fn Session.begin_dht(mut s: Session) {
     s.dht.on = true
     s.dht.made += 1
     s.dht.node = new_node(s.secret, s.dht.made, s.dht.state.clone(), s.config.settings)
+    s.dht.node.set_hooks(s.dht.hooks.clone())
     s.dht.node.set_filter(s.trackers.filter.clone())
     s.seek_routers()
     for i in 0..s.dht.names.len() { s.ask_node_name(i) }
@@ -120,6 +132,7 @@ priv fn Session.end_dht(mut s: Session) needs { std.sys.Clock } {
     s.dht.calls.clear()
     s.dht.finders.clear()
     s.dht.letters.clear()
+    s.dht.queries.clear()
     s.dht.queue.clear()
     s.dht.next = 0
     s.dht.counted = 0
@@ -436,8 +449,7 @@ priv fn Session.heed_dht(mut s: Session, move e: btorrent.dht.Event, now: u64) {
             s.dht.finders.retain(|x| x.0 != lookup)
             s.alerts.answer(.DhtDirectResponse { address, request: number, response })
         },
-        // Nobody asks for these yet.
-        .Query { .. } => {},
+        .Query { socket, address, message } => if s.dht.queries.len() < MOST_QUERIES { s.dht.queries.push(DhtQuery { socket, address, message }) },
         .ExternalAddress { socket, address, source } => {
             let .Some(k) = s.listeners.find_index({ l => l.id == socket }) else { return }
             s.seen_as(s.listeners[k].address.ip(), address, btorrent.nat.VOTE_DHT, source, now)
@@ -471,12 +483,11 @@ priv fn Session.write_letter(mut s: Session, lookup: u32, socket: u32, found: bt
     let .Some(k) = s.dht.letters.find_index({ x => x.lookup == lookup }) else { return }
     let .Some(old) = found.signed else { return }
     let value = s.dht.letters[k].value.clone()
+    let next = old.sequence.saturating_add(1)
     let (sequence, signature) = match s.dht.letters[k].by {
         .Signed { sequence, signature } => (sequence, signature),
-        .Seed(seed) => {
-            let next = old.sequence.saturating_add(1)
-            (next, btorrent.dht.sign_item(seed, value, old.salt, next))
-        },
+        .Seed(seed) => (next, btorrent.dht.sign_item(seed, value, old.salt, next)),
+        .Key(key) => (next, key.sign(btorrent.dht.signed_bytes(value, old.salt, next))),
     }
     let _ = s.dht.node.write_item(lookup, socket, value, sequence, signature, now, mut s.dht.out)
 }
@@ -546,6 +557,14 @@ pub fn Session.dht_put_signed_item(mut s: Session, seed: [u8; 32], salt: [u8], v
     key
 }
 
+/// Like `dht_put_signed_item` with a key as libtorrent keeps it, from which nobody gets the seed back.
+pub fn Session.dht_put_item_signed_with(mut s: Session, secret: btorrent.dht.SecretKey, salt: [u8], value: [u8]) -> [u8; 32] fails { Error } {
+    check_value(value, salt)?
+    let key = secret.public()
+    s.ask_dht(.PutSigned { key, salt: salt.to_vec(), value: value.to_vec(), by: .Key(btorrent.dht.SecretKey { bytes: secret.bytes }) })?
+    key
+}
+
 /// Stores a value that was signed elsewhere, over `dht.signed_bytes`. Nodes that have a higher `sequence` refuse it,
 /// so fetch the newest one first.
 pub fn Session.dht_put_presigned_item(mut s: Session, item: btorrent.dht.Item) fails { Error } {
@@ -581,6 +600,23 @@ pub fn Session.post_dht_stats(mut s: Session) {
     for x in all { s.alerts.answer(.DhtStats { lookups: x.lookups.clone(), buckets: x.buckets.clone(), node: x.id, local: x.local }) }
     if all.is_empty() { s.alerts.answer(.DhtStats { lookups: [], buckets: [], node: Sha1Hash.zero(), local: std.sys.SocketAddr.unspecified(0) }) }
 }
+
+/// Leaves queries of this name from other nodes to the program, built-in ones as well. False when there are
+/// 64 such names. `Session.wait_alerts` returns when a query is there.
+pub fn Session.add_dht_query(mut s: Session, name: str) -> bool {
+    if s.dht.hooks.contains(name) { return true }
+    if name.is_empty() || s.dht.hooks.len() >= 64 { return false }
+    s.dht.hooks.push(name.clone())
+    s.dht.node.set_hooks(s.dht.hooks.clone())
+    true
+}
+
+/// The queries that came since the last call.
+pub fn Session.take_dht_queries(mut s: Session) -> Vec<DhtQuery> { std.mem.take(mut s.dht.queries) }
+
+/// Answers a query. `answer` is a bencoded dictionary with `r`, a dictionary, or `e`, a list of a number and
+/// words. What every answer carries is filled in. False when it is none, or the DHT went off since.
+pub fn Session.answer_dht_query(mut s: Session, q: DhtQuery, answer: [u8]) -> bool { s.dht.on && s.dht.node.respond(q.socket, q.address, q.message, answer, mut s.dht.out) }
 
 /// What to save of the DHT.
 fn Session.dht_state(s: Session) -> btorrent.dht.State { if s.dht.node.is_running() { s.dht.node.state() } else { s.dht.state.clone() } }
