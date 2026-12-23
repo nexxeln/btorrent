@@ -1,0 +1,282 @@
+/// Certificates and private keys as an application hands them over: PEM text, the key possibly
+/// encrypted with a passphrase.
+namespace btorrent.tls
+
+/// The certificate this side shows the peers of an SSL torrent, and the key that goes with it.
+pub struct Identity {
+    priv cert: Vec<u8>
+    /// PEM, no longer encrypted.
+    priv key: Vec<u8>
+}
+
+/// A key that is only read has no more rounds than this, so that a broken file cannot take hours.
+priv const MAX_ROUNDS: u64 = 10000000
+
+/// Reads the first certificate of `certificate` and the first private key of `private_key`, as
+/// OpenSSL does. `passphrase` is used when the key is encrypted.
+pub fn Identity.from_pem(certificate: [u8], private_key: [u8], passphrase: str) -> Identity fails { btorrent.Fault } {
+    let cert: Vec<u8> = pem_find(certificate, "CERTIFICATE") ?? fail pem_fault(108, "no start line")
+    let parsed: tls.Cert = try { tls.Cert.parse(cert)? } catch { tls.CertRejected { .. } => fail pem_fault(13, "ASN1 lib") }
+    let key: Vec<u8> = key_pem(private_key, passphrase)?
+    let read: tls.ServerKey = key_read(key)?
+    let fits: bool = read.matches(parsed.key, cert)
+    read.wipe()
+    if !fits { fail btorrent.Fault { category: "ssl", code: 92274804, message: "key values mismatch (x509 certificate routines)" } }
+    Identity { cert, key }
+}
+
+/// An identity from a certificate in DER and a P-256 key, for a certificate made here.
+pub fn Identity.from_p256(certificate: [u8], scalar: [u8; 32]) -> Identity fails { btorrent.Fault } {
+    let key: Vec<u8> = try { tls.p256_pkcs8_pem(scalar)? } catch { _ => fail pem_fault(104, "bad private key") }
+    Identity { cert: certificate.to_vec(), key }
+}
+
+/// The certificate in DER.
+pub fn Identity.certificate(id: Identity) -> [u8] from { id } { id.cert.view_of() }
+
+pub fn Identity.zeroize(mut id: Identity) {
+    let key: [u8] = id.key.view_of_mut()
+    std.mem.volatile_zero(mut key)
+}
+
+/// The key, for as long as one signature takes. The caller wipes it.
+pub fn Identity.key(id: Identity) -> tls.ServerKey fails { btorrent.Fault } { key_read(id.key)? }
+
+priv fn key_read(pem: Vec<u8>) -> tls.ServerKey fails { btorrent.Fault } {
+    try { tls.ServerKey.from_pem(pem)? } catch { _ => fail pem_fault(104, "unsupported or damaged private key") }
+}
+
+priv fn pem_fault(reason: i32, text: str) -> btorrent.Fault {
+    btorrent.Fault { category: "ssl", code: 75497472 + reason, message: "$text (PEM routines)" }
+}
+
+priv fn bad_decrypt() -> btorrent.Fault {
+    btorrent.Fault { category: "ssl", code: 50331748, message: "bad decrypt (digital envelope routines)" }
+}
+
+/// Where the text of the first block called `label` lies, headers and all.
+priv fn pem_text(pem: [u8], label: str) -> Option<std.bytes.Span> {
+    let begin: [u8] = "-----BEGIN $label-----"
+    let end: [u8] = "-----END $label-----"
+    let from: u64 = std.bytes.find(pem, 0, pem.len, begin)
+    if from == pem.len { return .None }
+    let start: u64 = from + begin.len
+    let stop: u64 = std.bytes.find(pem, start, pem.len, end)
+    if stop == pem.len || pem.len > 0xffffffff { return .None }
+    .Some(std.bytes.Span { off: start.to_u32(), len: (stop - start).to_u32() })
+}
+
+/// The bytes of base64 `text`, whose line breaks do not count.
+priv fn pem_bytes(text: [u8]) -> Option<Vec<u8>> {
+    let packed = std.bytes.Bytes.with_capacity(text.len)
+    for c in text { if c > ' ' { packed.push_byte(c) } }
+    let out: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(packed, .Standard)?) } catch { std.Malformed { .. } => .None }
+    packed.zeroize()
+    out
+}
+
+/// The contents of the first block called `label`.
+pub fn pem_find(pem: [u8], label: str) -> Option<Vec<u8>> {
+    let .Some(span) = pem_text(pem, label) else { return .None }
+    let from: u64 = span.off.to_u64()
+    pem_bytes(pem[from..from + span.len.to_u64()])
+}
+
+/// `der` as a PEM block called `label`.
+pub fn pem_write(der: [u8], label: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN $label-----\n")
+    let text: [u8] = std.enc.base64_str(der, .Standard)
+    let at: u64 = 0
+    while at < text.len {
+        let to: u64 = std.num.min<u64>(text.len, at + 64)
+        out.push_bytes(text[at..to])
+        out.push_byte('\n')
+        at = to
+    }
+    out.push_str("-----END $label-----\n")
+    out.into_vec()
+}
+
+/// The private key in `pem`, decrypted.
+priv fn key_pem(pem: [u8], passphrase: str) -> Vec<u8> fails { btorrent.Fault } {
+    if pem_find(pem, "ENCRYPTED PRIVATE KEY") is .Some(sealed) {
+        let der: Vec<u8> = pbes2_open(sealed, passphrase) ?? fail bad_decrypt()
+        return pem_write(der, "PRIVATE KEY")
+    }
+    for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+        let .Some(span) = pem_text(pem, label) else { continue }
+        let from: u64 = span.off.to_u64()
+        let text: [u8] = pem[from..from + span.len.to_u64()]
+        if std.bytes.find(text, 0, text.len, "DEK-Info:") == text.len {
+            let der: Vec<u8> = pem_bytes(text) ?? fail pem_fault(100, "bad base64 decode")
+            return pem_write(der, label)
+        }
+        let der: Vec<u8> = legacy_open(text, passphrase) ?? fail bad_decrypt()
+        return pem_write(der, label)
+    }
+    fail pem_fault(108, "no start line")
+}
+
+/// Opens the older kind of encrypted block, whose key is an MD5 of the passphrase (RFC 1421
+/// headers, OpenSSL's EVP_BytesToKey).
+priv fn legacy_open(text: [u8], passphrase: str) -> Option<Vec<u8>> {
+    let at: u64 = std.bytes.find(text, 0, text.len, "DEK-Info:") + 9
+    let stop: u64 = std.bytes.find_byte(text, at, text.len, '\n')
+    let info: str = try { std.bytes.to_str(text[at..stop])?.trim() } catch { std.Malformed { .. } => return .None }
+    let parts: Vec<str> = info.split(",")
+    if parts.len() != 2 { return .None }
+    let iv: Vec<u8> = try { std.enc.hex_decode_vec(parts[1])? } catch { std.Malformed { .. } => return .None }
+    let klen: u64 = match parts[0] {
+        "DES-EDE3-CBC" => 24
+        "AES-128-CBC" => 16
+        "AES-192-CBC" => 24
+        "AES-256-CBC" => 32
+        _ => return .None
+    }
+    let des: bool = parts[0] == "DES-EDE3-CBC"
+    if iv.len() != (if des { 8 } else { 16 }) { return .None }
+    let data: Vec<u8> = pem_bytes(text[stop..text.len])?
+    let key = std.bytes.Bytes.new()
+    while key.len() < klen {
+        let part = std.bytes.Bytes.new()
+        if key.len() > 0 { part.push_bytes(key.view_range(key.len() - 16, key.len())) }
+        part.push_str(passphrase)
+        part.push_bytes(iv.view_of()[0..8])
+        key.push_bytes(std.crypto.md5(part))
+        part.zeroize()
+    }
+    key.truncate_zeroize(klen)
+    cbc_open(des, key, iv, data)
+}
+
+priv fn cbc_open(des: bool, key: [u8], iv: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let block: u64 = if des { 8 } else { 16 }
+    if data.len == 0 || data.len % block != 0 || iv.len != block { return .None }
+    let out: Vec<u8> = if des { des3_cbc_open(key, iv, data) } else { aes_cbc_open(key, iv, data) }
+    let pad: u64 = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > block { return .None }
+    for i in out.len() - pad..out.len() { if out[i].to_u64() != pad { return .None } }
+    out.truncate(out.len() - pad)
+    .Some(out)
+}
+
+priv const OID_PBES2: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d]
+priv const OID_PBKDF2: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c]
+priv const OID_HMAC: [u8; 7] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02]
+priv const OID_DES3: [u8; 8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07]
+priv const OID_AES: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01]
+
+priv fn span_of(src: [u8], s: std.bytes.Span) -> [u8] { src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// Opens a PKCS#8 EncryptedPrivateKeyInfo under PBES2 (RFC 8018 §6.2).
+priv fn pbes2_open(der: [u8], passphrase: str) -> Option<Vec<u8>> {
+    if der.len > 0xffffffff { return .None }
+    try { pbes2_read(der, passphrase)? } catch { tls.BadDer { .. } => .None }
+}
+
+priv fn pbes2_read(der: [u8], passphrase: str) -> Option<Vec<u8>> fails { tls.BadDer } {
+    let top = tls.DerReader.new(der)
+    let whole = top.enter(top.expect(der, 0x30)?)?
+    let scheme = whole.enter(whole.expect(der, 0x30)?)?
+    let data: [u8] = span_of(der, whole.expect(der, 0x04)?.body)
+    if !std.bytes.eq(span_of(der, scheme.expect(der, 0x06)?.body), OID_PBES2) { return .None }
+    let both = scheme.enter(scheme.expect(der, 0x30)?)?
+    let derive = both.enter(both.expect(der, 0x30)?)?
+    let cipher = both.enter(both.expect(der, 0x30)?)?
+    if !std.bytes.eq(span_of(der, derive.expect(der, 0x06)?.body), OID_PBKDF2) { return .None }
+    let params = derive.enter(derive.expect(der, 0x30)?)?
+    let salt: [u8] = span_of(der, params.expect(der, 0x04)?.body)
+    let rounds: u64 = tls.der_u64(der, params.expect(der, 0x02)?)?
+    if rounds == 0 || rounds > MAX_ROUNDS { return .None }
+    if params.peek(der) == .Some(0x02) { let _ = params.expect(der, 0x02)? }
+    // HMAC-SHA1 unless the parameters say otherwise.
+    let hash: u8 = 7
+    if !params.done() {
+        let prf = params.enter(params.expect(der, 0x30)?)?
+        let oid: [u8] = span_of(der, prf.expect(der, 0x06)?.body)
+        if oid.len != 8 || !std.bytes.eq(oid[0..7], OID_HMAC) { return .None }
+        hash = oid[7]
+    }
+    let oid: [u8] = span_of(der, cipher.expect(der, 0x06)?.body)
+    let iv: [u8] = span_of(der, cipher.expect(der, 0x04)?.body)
+    let des: bool = std.bytes.eq(oid, OID_DES3)
+    if !des && (oid.len != 9 || !std.bytes.eq(oid[0..8], OID_AES)) { return .None }
+    let klen: u64 = if des { 24 } else {
+        match oid[8] {
+            0x02 => 16
+            0x16 => 24
+            0x2a => 32
+            _ => return .None
+        }
+    }
+    let key: Vec<u8> = pbkdf2(hash, passphrase, salt, rounds, klen)?
+    cbc_open(des, key, iv, data)
+}
+
+/// HMAC under the hash `hash` names as the last byte of its object identifier.
+priv fn hmac_into(hash: u8, key: [u8], data: [u8], mut out: [u8; 64]) -> Option<u64> {
+    match hash {
+        7 => { std.crypto.hmac_sha1_into(key, data, mut out[0..20]); .Some(20) }
+        9 => { std.crypto.hmac_sha256_into(key, data, mut out[0..32]); .Some(32) }
+        10 => { std.crypto.hmac_sha384_into(key, data, mut out[0..48]); .Some(48) }
+        11 => { std.crypto.hmac_sha512_into(key, data, mut out); .Some(64) }
+        _ => .None
+    }
+}
+
+priv fn pbkdf2(hash: u8, passphrase: [u8], salt: [u8], rounds: u64, len: u64) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(len + 64)
+    let number: u32 = 0
+    while out.len() < len {
+        number += 1
+        let first = std.bytes.Bytes.new()
+        first.push_bytes(salt)
+        first.push_u32_be(number)
+        let u: [u8; 64] = [0; 64]
+        let n: u64 = hmac_into(hash, passphrase, first, mut u)?
+        let sum: [u8; 64] = u
+        for _ in 1..rounds {
+            let next: [u8; 64] = [0; 64]
+            let _ = hmac_into(hash, passphrase, u[0..n], mut next)
+            u = next
+            for i in 0..n { sum[i] = sum[i] ^ u[i] }
+        }
+        out.push_bytes(sum[0..n])
+    }
+    out.truncate_zeroize(len)
+    .Some(out.into_vec())
+}
+
+test "PBKDF2 gives the keys of RFC 6070 and RFC 7914" {
+    assert std.enc.hex_str(pbkdf2(7, "password", "salt", 2, 20) ?? []) == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+    assert std.enc.hex_str(pbkdf2(9, "passwd", "salt", 1, 32) ?? []) == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+}
+
+priv fn test_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("tls/testdata/$name")? }
+
+/// libtorrent's own test identity.
+priv fn test_identity() -> Identity needs { std.sys.Fs } fails { std.sys.IoError, btorrent.Fault } {
+    Identity.from_pem(test_file("peer_certificate.pem")?, test_file("peer_private_key.pem")?, "test")?
+}
+
+test "libtorrent's encrypted test key opens with its passphrase and no other" {
+    provide { std.sys.Host } {
+        let _ = test_identity()?
+        let refused: Option<btorrent.Fault> = try {
+            let _ = Identity.from_pem(test_file("peer_certificate.pem")?, test_file("peer_private_key.pem")?, "wrong")?
+            Option<btorrent.Fault>.None
+        } catch { btorrent.Fault { category, code, message } => .Some(btorrent.Fault { category, code, message }) , std.sys.IoError { .. } => .None }
+        assert refused == .Some(bad_decrypt())
+    }
+}
+
+test "a key that belongs to another certificate is refused" {
+    provide { std.sys.Host } {
+        let refused: bool = try {
+            let _ = Identity.from_pem(test_file("peer_certificate.pem")?, test_file("invalid_peer_private_key.pem")?, "test")?
+            false
+        } catch { btorrent.Fault { code, .. } => code == 92274804, std.sys.IoError { .. } => false }
+        assert refused
+    }
+}
