@@ -1,5 +1,6 @@
 """Peers: btorrent and libtorrent download from each other, and end connections and turn peers away alike."""
 
+import concurrent.futures
 import contextlib
 import hashlib
 import itertools
@@ -113,7 +114,7 @@ for (name, (act, other)), (kind, settings) in itertools.product(ENDINGS.items(),
         lambda act=act, s=dict(settings, **slow), o=other: tell.differ(endings(THEIRS, act, s, o), endings(OURS, act, s, o)))
 
 
-@check("the IP filter keeps peers from connecting and from being connected to", waits="the filter at accept")
+@check("the IP filter keeps peers from connecting and from being connected to")
 def filtered():
     def one(library):
         with folder(BIG) as source, folder() as target, Node(library, **at(SEED), **TCP) as a, Node(THEIRS, **at(LEECH), **TCP) as b:
@@ -145,9 +146,9 @@ def filtered():
 CROWD = ["5.6.7.2", "23.45.67.89", "5.6.7.4", "5.6.200.1", "5.6.7.6", "5.99.1.1", "198.41.0.4", "5.6.201.7"]
 
 
-def crowd(library, act, count=6, tracker=None, most=None, **settings):
+def crowd(library, act, count=6, tracker=None, most=None, later=None, **settings):
     """A seed with these settings, and peers with an address each that come one after another. Gives what `act`
-    makes of them, and how each connection that ended did."""
+    makes of them, and how each connection that ended did. `later` is done to the seed once all are there."""
     with folder(BIG) as source, Node(library, **at(SEED), **TCP, **settings) as a:
         a.do(hands.add, BIG.bytes, source, trackers=[tracker] if tracker else [])
         assert a.do(hands.seeding)
@@ -159,6 +160,8 @@ def crowd(library, act, count=6, tracker=None, most=None, **settings):
         for i in range(count):
             fakes.append(Fake(BIG, CROWD[i], (SEED, port)))
             fakes[-1].listen(0.2)
+        if later:
+            later(a)
         lines = act(fakes)
         ended = [x for x in a.do(hands.rest, 0.5) if x["what"] in SETTLED + ("performance",)]
         return lines + sorted(peerless(ended))
@@ -168,8 +171,71 @@ def staying(fakes):
     return ["%s stays: %s" % (f.address, f.listen(0.5)) for f in fakes]
 
 
-check("no more connections than the session may have", waits="connections_limit at accept")(lambda: tell.differ(*[
+check("no more connections than the session may have")(lambda: tell.differ(*[
     crowd(x, staying, connections_limit=3, connections_slack=0) for x in (THEIRS, OURS)]))
+
+
+CROWDS = {
+    "connections_slack lets some more in": dict(connections_limit=3, connections_slack=2),
+    "a lower connections_limit closes connections": dict(later=lambda a: a.do(hands.call, "apply_settings", {"connections_limit": 2})),
+    "a lower limit for a torrent closes connections": dict(later=lambda a: a.do(hands.call, "set_max_connections", 2, of=0)),
+    "enable_incoming_tcp off keeps everybody out": dict(later=lambda a: a.do(hands.call, "apply_settings", {"enable_incoming_tcp": False}), count=2),
+}
+for name, how in CROWDS.items():
+    check(name)(lambda how=how: tell.differ(*[crowd(x, staying, **how) for x in (THEIRS, OURS)]))
+
+
+def turnover(library, called, **settings):
+    """Eight peers of a seed that knows five more, a while after its first round of `peer_turnover`. One of the five
+    is there if `called`, and waits to be connected to."""
+    with folder(BIG) as source, Node(library, **at(SEED), **TCP, connections_slack=0, peer_turnover=30, peer_turnover_interval=90, **settings) as a:
+        waiting, start = Fake(BIG, SERVER, None), time.monotonic()
+        a.do(hands.add, BIG.bytes, source)
+        assert a.do(hands.seeding)
+        port, fakes = a.do(hands.port), []
+        for i in range(8):
+            fakes.append(Fake(BIG, CROWD[i], (SEED, port)))
+            fakes[-1].listen(0.2)
+        for i in range(5):
+            a.do(hands.connect, (SERVER, waiting.port + i + (not called)))
+        if called:
+            waiting.accept(110)
+        # libtorrent makes its first round 90 seconds after the start, whatever the interval is.
+        time.sleep(max(0, start + 95 - time.monotonic()))
+        gone = [x["error"] for x in a.do(hands.rest, 1) if x["what"] == "peer_disconnected" and x["endpoint"][0] != SERVER]
+        return ["%d stay" % sum(f.listen(0.2) for f in fakes), "%r" % gone]
+
+
+ROUNDS = {
+    "peer_turnover lets a peer not tried yet have the place of the worst": dict(called=True, connections_limit=8),
+    "peer_turnover_cutoff says how full a session is when peers have to go": dict(called=False, connections_limit=10, peer_turnover_cutoff=80),
+    "below peer_turnover_cutoff everybody stays": dict(called=False, connections_limit=10, peer_turnover_cutoff=90),
+}
+for name, how in ROUNDS.items():
+
+    @check(name)
+    def compared(how=how):
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            return tell.differ(*pool.map(lambda x: turnover(x, **how), (THEIRS, OURS)))
+
+
+@check("a peer that connects to a full session takes a place from the torrent with more of them")
+def swapped():
+    small = tell.Torrent([("one", 100000)])
+
+    def one(library):
+        with folder(BIG) as source, folder(small) as other, Node(library, **at(SEED), **TCP, connections_limit=3, connections_slack=2) as a:
+            for torrent, path in ((BIG, source), (small, other)):
+                a.do(hands.seeding, of=a.do(hands.add, torrent.bytes, path))
+            port, fakes = a.do(hands.port), []
+            for i, torrent in enumerate((BIG, BIG, BIG, small, small, small)):
+                fakes.append(Fake(torrent, "5.6.7.%d" % (2 + i), (SEED, port)))
+                fakes[-1].listen(0.3)
+            lines = [line.replace(" stays", " (%d) stays" % (i // 3)) for i, line in enumerate(staying(fakes))]
+            # Which of the three leaves goes by a rank that depends on our address, and neither knows it.
+            return ["%d of torrent %d stay" % (sum("(%d) stays: True" % n in x for x in lines), n) for n in (0, 1)]
+
+    return tell.differ(one(THEIRS), one(OURS))
 
 
 @check("BEP 40: a full torrent keeps the peers that rank highest")
