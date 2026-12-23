@@ -51,6 +51,8 @@ pub struct Lane {
     busy: Vec<u64>
     reported: u64
     ticked: u64
+    /// TCP attempts that start if uTP takes too long.
+    races: Vec<Race>
     /// Connections that wait for a job to leave their torrent's files, and when to look again.
     stalled: Vec<u64>
     retry: u64
@@ -69,7 +71,7 @@ fn Lane.new(index: u32, lanes: u32, start: u64) -> Lane {
     let settings = btorrent.Settings {}
     Lane {
         index, lanes, rules: btorrent.wire.PeerSettings.from(settings), settings, configured: false, conns: [], free: [], slots: Map.new(), listeners: [], ports: [], datagrams: std.bytes.Bytes.new(), stream: std.bytes.Bytes.new(), incoming: 0, busy: []
-        reported: start, ticked: start, stalled: [], retry: 0, pause: SOON, idle: true
+        reported: start, ticked: start, races: [], stalled: [], retry: 0, pause: SOON, idle: true
         shields: btorrent.http.Shields.new([0; 32], tls.TrustStore.new()), plain: std.bytes.Bytes.new(), unix: 0
         b: Bench { now: start, desk: btorrent.wire.Desk.new(), scratch: std.bytes.Bytes.new(), events: [], owed: [] }
     }
@@ -108,6 +110,7 @@ pub fn run(mut poller: std.sys.Poller, index: u32, lanes: u32, commands: std.syn
         }
         l.tick(mut held, mut poller)
         l.again(held, homes, mut poller)
+        l.run_races(mut poller)
         l.run_ports(held, homes, mut poller)
         l.report()
         l.deliver(events, session)
@@ -125,7 +128,11 @@ pub fn run(mut poller: std.sys.Poller, index: u32, lanes: u32, commands: std.syn
                 continue
             }
             let slot = e.token.raw & 0xffff_ffff
-            if slot >= l.conns.len() || l.conns[slot].turn.to_u64() != e.token.raw >> 32 || !l.conns[slot].live { continue }
+            if slot >= l.conns.len() || l.conns[slot].turn.to_u64() != (e.token.raw & ~RIVAL) >> 32 || !l.conns[slot].live { continue }
+            if e.token.raw & RIVAL != 0 {
+                l.rival_ready(slot, held, mut poller)
+                continue
+            }
             if l.conns[slot].phase == .Connecting {
                 if !l.connected(slot, held, mut poller) { continue }
             }
@@ -159,6 +166,7 @@ priv fn Lane.patience(l: Lane) -> Option<u64> {
     let due: Option<u64> = .None
     if !l.busy.is_empty() { due = .Some(l.b.now + REPORT) } else if !l.idle { due = .Some(l.ticked + TICK) }
     if (!l.stalled.is_empty() || !l.b.owed.is_empty()) && l.retry < (due ?? std.u64.MAX) { due = .Some(l.retry) }
+    if l.next_race() is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) }
     for p in l.ports {
         // While the socket is full, only the poller knows when to go on.
         if p.fd >= 0 && !p.blocked && p.u.next_deadline() is .Some(at) && at < (due ?? std.u64.MAX) { due = .Some(at) }
@@ -295,7 +303,7 @@ pub fn Lane.place(mut l: Lane, peer: Peer, address: std.sys.SocketAddr, transpor
     let slot = l.conns.len()
     if l.free.try_pop() is .Some(old) {
         slot = old
-        let turn = (l.conns[slot].turn + 1) & 0x3fff_ffff
+        let turn = (l.conns[slot].turn + 1) & 0x0fff_ffff
         l.conns[slot] = Conn.new(peer, turn, address, transport, outgoing, l.rules, l.b.now)
     } else {
         l.conns.push(Conn.new(peer, 0, address, transport, outgoing, l.rules, l.b.now))
@@ -348,9 +356,9 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
             }
             l.b.events.push(.Detached { torrent })
         },
-        .Connect { peer, torrent, address, transport, encrypt } => {
+        .Connect { peer, torrent, address, transport, encrypt, fallback } => {
             l.hold(torrent, mut held, homes)
-            l.connect(peer, torrent, address, transport, encrypt, mut poller)
+            l.connect(peer, torrent, address, transport, encrypt, fallback, mut poller)
         },
         .ConnectSeed { peer, torrent, dial, source } => {
             l.hold(torrent, mut held, homes)
@@ -554,6 +562,7 @@ pub fn Lane.close(mut l: Lane, slot: u64, fault: btorrent.Fault, operation: btor
     l.b.desk.returned.clear()
     l.b.desk.late.clear()
     l.tell_moved(slot)
+    l.drop_rival(slot, mut poller)
     if l.conns[slot].utp is .Some((p, id)) {
         l.ports[p].slots[id.slot.to_u64()] = NOBODY
         l.ports[p].u.close(id, btorrent.wire.close_reason(fault), l.b.now, mut l.ports[p].out)

@@ -1,0 +1,115 @@
+/// Reaching a peer that may or may not speak uTP. uTP starts, and TCP joins it when uTP fails or takes
+/// too long. The first to connect says hello, and the other is closed before it said anything.
+namespace btorrent.lane
+
+/// A connection whose TCP attempt starts at `at`, if uTP is still not there.
+@derive(Copy)
+priv struct Race { slot: u64, turn: u32, at: u64 }
+
+/// Marks the poll tokens of TCP sockets that race.
+priv const RIVAL: u64 = 1u64 << 60
+
+/// Has TCP join after `wait` nanoseconds.
+pub fn Lane.enter(mut l: Lane, slot: u64, wait: u64) {
+    l.conns[slot].may_fall_back = true
+    // Without a time, TCP waits for uTP to fail.
+    if wait < std.u64.MAX - l.b.now { l.races.push(Race { slot, turn: l.conns[slot].turn, at: l.b.now + wait }) }
+}
+
+/// Whether the connection still waits for uTP.
+priv fn Lane.races_on(l: Lane, slot: u64) -> bool { l.conns[slot].live && l.conns[slot].phase == .Connecting && l.conns[slot].utp is .Some(_) }
+
+/// When the next TCP attempt starts.
+pub fn Lane.next_race(l: Lane) -> Option<u64> {
+    let first: Option<u64> = .None
+    for r in l.races { if r.at < (first ?? std.u64.MAX) { first = .Some(r.at) } }
+    first
+}
+
+/// Starts the TCP attempts that are due.
+pub fn Lane.run_races(mut l: Lane, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if l.races.is_empty() { return }
+    let waiting: Vec<Race> = []
+    for r in std.mem.take(mut l.races) {
+        if l.conns[r.slot].turn != r.turn || !l.races_on(r.slot) { continue }
+        if r.at > l.b.now { waiting.push(r) } else { l.start_rival(r.slot, mut poller) }
+    }
+    l.races = move waiting
+}
+
+/// Opens the TCP socket next to uTP. When that fails, uTP goes on alone.
+priv fn Lane.start_rival(mut l: Lane, slot: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if l.conns[slot].rival >= 0 || !l.may_go_direct() { return }
+    try {
+        let fd = match move std.sys.Net.connect_start(l.conns[slot].address)? { .Connected(a) => move a, .InProgress(b) => move b }
+        let raw = std.os.into_raw(move fd)
+        l.conns[slot].rival = raw
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: RIVAL | token(l, slot).raw }, std.sys.Interest.of(.Writable))?
+    } catch { _ => l.drop_rival(slot, mut poller) }
+}
+
+/// Whether a socket may lead straight to a peer.
+priv fn Lane.may_go_direct(l: Lane) -> bool { l.offline() is .None && !btorrent.carrier.proxied(l.settings, .Peers) }
+
+/// Closes the TCP socket that races, if there is one.
+pub fn Lane.drop_rival(mut l: Lane, slot: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let fd = l.conns[slot].rival
+    if fd < 0 { return }
+    l.conns[slot].rival = -1
+    let _ = try { std.sys.Poll.deregister(mut poller, fd)? } catch { _ => () }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+/// The TCP socket that races has news: it connected, and wins, or it failed.
+pub fn Lane.rival_ready(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if l.conns[slot].rival < 0 { return }
+    let own = std.os.from_raw(l.conns[slot].rival)
+    let open = (try std.sys.Net.connect_finish(own)).is_ok()
+    let _ = std.os.into_raw(move own)
+    if !open {
+        l.drop_rival(slot, mut poller)
+        return
+    }
+    l.leave_utp(slot)
+    if l.promote(slot, false, held, mut poller) && l.connected(slot, held, mut poller) { l.push(slot, held, mut poller) }
+}
+
+/// Gives up on uTP for a connection that may use TCP too. False when it may not.
+pub fn Lane.fall_back(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !l.conns[slot].may_fall_back || !l.races_on(slot) { return false }
+    if l.conns[slot].rival < 0 {
+        l.start_rival(slot, mut poller)
+        if l.conns[slot].rival < 0 { return false }
+        // uTP used up time that TCP should have.
+        l.conns[slot].opened = l.b.now
+        l.conns[slot].p = btorrent.wire.Peer.new(true, l.rules, l.b.now)
+    }
+    l.leave_utp(slot)
+    let _ = l.promote(slot, true, held, mut poller)
+    true
+}
+
+/// Closes a slot's uTP connection and keeps the slot.
+priv fn Lane.leave_utp(mut l: Lane, slot: u64) {
+    let .Some((p, id)) = l.conns[slot].utp else { return }
+    l.conns[slot].utp = .None
+    l.ports[p].slots[id.slot.to_u64()] = NOBODY
+    l.ports[p].u.close(id, 0, l.b.now, mut l.ports[p].out)
+}
+
+/// Makes the TCP socket the connection's only one. False when the poller would not have it.
+priv fn Lane.promote(mut l: Lane, slot: u64, failed: bool, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let fd = l.conns[slot].rival
+    l.conns[slot].rival = -1
+    l.conns[slot].fd = fd
+    l.conns[slot].transport = .Tcp
+    l.conns[slot].fell_back = .Some(failed)
+    let all = l.conns[slot].watches()
+    l.conns[slot].interest = all
+    let went = try { std.sys.Poll.modify(mut poller, fd, token(l, slot), all)? }
+    if went is .Err(e) {
+        l.close(slot, btorrent.Fault.system(e), .Connect, held, mut poller)
+        return false
+    }
+    true
+}
