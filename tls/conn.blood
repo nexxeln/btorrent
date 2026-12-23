@@ -1,4 +1,5 @@
-/// Data over an established TLS 1.3 connection (RFC 8446 §5).
+/// Data over an established connection (RFC 8446 §5). One to a web server that has no TLS 1.3 is
+/// carried by `btorrent.tls.v12`.
 namespace btorrent.tls
 
 /// Protects data both ways. It exists only once a handshake has checked the peer.
@@ -18,6 +19,9 @@ pub struct Conn {
     /// Whether the peer wants to see a new key from this side. It is sent ahead of the next data, so
     /// that a peer that only asks cannot fill `tx`.
     priv owes: bool
+    /// Whether the version is 1.2, whose keys are in `old`. The keys above are blank then.
+    priv older: bool
+    priv old: btorrent.tls.v12.Session
 }
 
 priv fn conn_new(suite: tls.CipherSuite, mine: [u8; 48], theirs: [u8; 48]) -> Conn {
@@ -25,7 +29,11 @@ priv fn conn_new(suite: tls.CipherSuite, mine: [u8; 48], theirs: [u8; 48]) -> Co
     let write = blank_half()
     install(mut read, suite, theirs)
     install(mut write, suite, mine)
-    Conn { suite, read, write, read_secret: theirs, write_secret: mine, alive: true, peer_closed: false, inbox: std.bytes.Bytes.new(), idle: 0, asked: false, owes: false }
+    Conn { suite, read, write, read_secret: theirs, write_secret: mine, alive: true, peer_closed: false, inbox: std.bytes.Bytes.new(), idle: 0, asked: false, owes: false, older: false, old: btorrent.tls.v12.Session.blank() }
+}
+
+priv fn conn_old(move old: btorrent.tls.v12.Session) -> Conn {
+    Conn { suite: .Aes128GcmSha256, read: blank_half(), write: blank_half(), read_secret: [0; 48], write_secret: [0; 48], alive: true, peer_closed: false, inbox: std.bytes.Bytes.new(), idle: 0, asked: false, owes: false, older: true, old }
 }
 
 /// What one `open` found.
@@ -40,11 +48,17 @@ pub enum Opened {
 }
 
 /// The most `seal` appends for `n` bytes of data.
-pub fn sealed_len(n: u64) -> u64 { tls.sealed_len(n) + 27 }
+pub fn sealed_len(n: u64) -> u64 { std.num.max<u64>(tls.sealed_len(n) + 27, btorrent.tls.v12.sealed_len(n)) }
 
 /// Appends `plain` to `tx`, protected. Fails once the connection has failed or closed.
 pub fn Conn.seal(mut c: Conn, plain: [u8], mut tx: std.bytes.Bytes) fails { Broken } {
     if !c.alive { fail Broken.rule(.SeqOverflow) }
+    if c.older {
+        return try { c.old.seal(plain, mut tx)? } catch { error => {
+            c.fail_now()
+            fail Broken { reason: reason_of(error) }
+        } }
+    }
     if c.owes || c.write.is_spent() { conn_new_key(mut c, false, mut tx) }
     tx.reserve(sealed_len(plain.len))
     let at: u64 = 0
@@ -68,12 +82,28 @@ priv fn conn_new_key(mut c: Conn, ask: bool, mut tx: std.bytes.Bytes) {
 pub fn Conn.open_at(mut c: Conn, rx: [u8], from: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> (Opened, u64) fails { Broken } {
     if c.peer_closed { return (.Closed, 0) }
     if !c.alive { fail Broken.rule(.SeqOverflow) }
+    if c.older { return open_old(mut c, rx, from, mut plain, mut tx)? }
     try { conn_open(mut c, rx[from..rx.len], mut plain, mut tx)? } catch {
         broken => {
             if broken.reason.alert() is .Some(code) { c.write.seal(.Alert, [2, code], mut tx) }
             c.fail_now()
             fail broken
         }
+    }
+}
+
+priv fn open_old(mut c: Conn, rx: [u8], from: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> (Opened, u64) fails { Broken } {
+    let (what, len): (tls.Opened, u64) = try { c.old.open_at(rx, from, mut plain, mut tx)? } catch { error => {
+        c.fail_now()
+        fail Broken { reason: reason_of(error) }
+    } }
+    match what {
+        tls.Opened.NeedMore => (.More, len)
+        tls.Opened.PeerClosed => {
+            c.peer_closed = true
+            (.Closed, len)
+        }
+        _ => (.Took, len)
     }
 }
 
@@ -163,6 +193,7 @@ pub fn Conn.is_closed(c: Conn) -> bool { c.peer_closed }
 pub fn Conn.fail_now(mut c: Conn) {
     c.read.retire()
     c.write.retire()
+    c.old.mark_failed()
     std.mem.volatile_zero(mut c.read_secret)
     std.mem.volatile_zero(mut c.write_secret)
     c.alive = false
@@ -170,13 +201,14 @@ pub fn Conn.fail_now(mut c: Conn) {
 
 /// Appends a goodbye to `tx`, so that the peer can tell an end from a cut.
 pub fn Conn.close(mut c: Conn, mut tx: std.bytes.Bytes) {
-    if c.alive { c.write.seal(.Alert, [1, 0], mut tx) }
+    if c.older { c.old.close_notify_in_place(mut tx) } else if c.alive { c.write.seal(.Alert, [1, 0], mut tx) }
     c.fail_now()
 }
 
 pub fn Conn.end(move c: Conn) {
     c.fail_now()
-    let Conn { read, write, .. } = c
+    let Conn { read, write, old, .. } = c
+    old.abort()
     read.wipe()
     write.wipe()
 }

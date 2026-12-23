@@ -1,0 +1,104 @@
+/// A client of a web server, against connections recorded with OpenSSL that only took TLS 1.2.
+namespace btorrent.tls
+
+priv fn recorded_roots() -> tls.TrustStore {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(std.enc.hex_decode_vec(btorrent.tls.v12.RECORDED_ROOT) ?? []) ?? ()
+    roots
+}
+
+/// Steps through `arrived` in pieces of `chunk` bytes, judging the certificates on the way.
+priv fn web_feed(move hs: Handshake, roots: tls.TrustStore, arrived: [u8], chunk: u64, mut tx: std.bytes.Bytes) -> Progress fails { Broken } {
+    let rx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let now: Progress = Progress.More { hs }
+    while at < arrived.len {
+        let end: u64 = std.num.min<u64>(arrived.len, at + chunk)
+        rx.push_bytes(arrived[at..end])
+        at = end
+        now = match now {
+            .More { hs } => hs.step(mut rx, mut tx)?
+            other => return other
+        }
+        now = match now {
+            .Check { hs } => {
+                hs.check(roots)
+                hs.step(mut rx, mut tx)?
+            }
+            other => other
+        }
+    }
+    now
+}
+
+priv fn recorded_plain() -> Vec<btorrent.tls.v12.Recording> { [r.clone() for r in btorrent.tls.v12.recordings() if r.alpn.is_empty()] }
+
+test "a server that takes only TLS 1.2 is talked to on the same connection, byte for byte as OpenSSL took it" {
+    let roots = recorded_roots()
+    for r in recorded_plain() {
+        for chunk in [100_000u64, 1u64, 333u64] {
+            let server: Vec<u8> = std.enc.hex_decode_vec(r.server)?
+            let none = std.bytes.Bytes.new()
+            let tx = std.bytes.Bytes.new()
+            let hs = test_more(Handshake.web("example.test", [r.seed; 32], 1_800_000_000)?.step(mut none, mut tx)?)?
+            let hello: str = std.enc.hex_str(tx.view_of())
+            tx.clear()
+            let conn = test_done(web_feed(move hs, roots, server, chunk, mut tx)?)?
+            let client: str = std.enc.hex_str(tx.view_of())
+            tx.clear()
+            let talked: Result<(Opened, str), Broken> = try {
+                conn.seal("ping\n", mut tx)?
+                conn.seal("CLOSE\n", mut tx)?
+                let rx = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(r.heard) ?? [])
+                let plain = std.bytes.Bytes.new()
+                let last = std.bytes.Bytes.new()
+                let what: Opened = conn.open(mut rx, mut plain, mut last)?
+                (what, plain.into_str_lossy())
+            }
+            let closed: bool = conn.is_closed()
+            conn.end()
+            assert hello == r.hello && client == r.client
+            assert std.enc.hex_str(tx.view_of()) == r.said
+            assert talked == .Ok((.Closed, "gnip\n")) && closed
+        }
+    }
+}
+
+/// Why a client that trusts `roots` and wants `host` refuses the server of `r`, whose answer has `mark`
+/// put over the end of its random value.
+priv fn web_refusal(r: btorrent.tls.v12.Recording, host: str, roots: tls.TrustStore, mark: [u8]) -> Option<Reason> fails { btorrent.Fault, Broken, std.Malformed } {
+    let server: Vec<u8> = std.enc.hex_decode_vec(r.server)?
+    let none = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let hs = test_more(Handshake.web(host, [r.seed; 32], 1_800_000_000)?.step(mut none, mut tx)?)?
+    // A record header, a message header, the version, then the random value.
+    for i in 0..mark.len { server[43 - mark.len + i] = mark[i] }
+    let went: Result<Progress, Broken> = try { web_feed(move hs, roots, server, 100_000, mut tx)? }
+    match went {
+        .Ok(p) => { test_done(move p)?.end(); .None }
+        .Err(Broken { reason }) => .Some(reason)
+    }
+}
+
+test "TLS 1.2 does not get past a wrong name, an unknown root or a downgrade" {
+    let r = recorded_plain()[0].clone()
+    assert web_refusal(r, "example.test", recorded_roots(), "")? is .None
+    assert web_refusal(r, "other.test", recorded_roots(), "")? is .Some(.Cert { fault: .NameMismatch, .. })
+    assert web_refusal(r, "example.test", tls.TrustStore.new(), "")? is .Some(.Cert { fault: .UnknownIssuer, .. })
+    // A server that has TLS 1.3 says so when it is asked for less (RFC 8446 §4.1.3).
+    for last in [0u8, 1u8] {
+        let mark: Vec<u8> = b"DOWNGRD".to_vec()
+        mark.push(last)
+        assert web_refusal(r, "example.test", recorded_roots(), mark)? == .Some(.Rule { rule: .VersionDowngrade })
+    }
+}
+
+test "a name no hello can carry is refused" {
+    for host in ["", "a b", "a..b", "a\r\nb"] {
+        let made: Result<Handshake, btorrent.Fault> = try { Handshake.web(host, [1; 32], 0)? }
+        match made {
+            .Ok(hs) => { hs.abort(); assert false }
+            .Err(fault) => assert fault == btorrent.Fault.of(.InvalidHostname)
+        }
+    }
+}
