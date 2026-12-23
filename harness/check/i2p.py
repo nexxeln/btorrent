@@ -79,7 +79,10 @@ class Bridge:
             elif line.startswith("NAMING LOOKUP"):
                 name = words["NAME"]
                 there = self.names.get(me) if name == "ME" else PLACE if name == "tracker.i2p" else self.find(name)
-                if there:
+                # So does i2pd: names are for sessions.
+                if not me:
+                    c.sendall(("NAMING REPLY RESULT=INVALID_KEY NAME=%s\n" % name).encode())
+                elif there:
                     c.sendall(("NAMING REPLY RESULT=OK NAME=%s VALUE=%s\n" % (name, there)).encode())
                 else:
                     c.sendall(("NAMING REPLY RESULT=KEY_NOT_FOUND NAME=%s\n" % name).encode())
@@ -269,6 +272,21 @@ def without_bridge(library):
 def says_so():
     theirs = without_bridge(THEIRS)
     return tell.differ(theirs, without_bridge(OURS)) or ([] if theirs else ["libtorrent said nothing"])
+
+
+def nobody(library):
+    """What a session says about a tracker whose name nobody has."""
+    bridge = Bridge()
+    with Node(library, **bridge.settings) as n, peers.folder() as target:
+        time.sleep(1)
+        n.do(on_i2p, target, trackers=["http://nobody.i2p/announce"], tracker_tiers=[0])
+        return [tell.words(a, "torrent_name", "handle") for a in n.do(hands.heard, ("tracker_error",))][:1]
+
+
+@check("I2P: both say in the same words that nobody has a tracker's name")
+def unknown_name():
+    theirs = nobody(THEIRS)
+    return tell.differ(theirs, nobody(OURS)) or ([] if theirs else ["libtorrent said nothing"])
 
 
 def comes_back(library, seconds):

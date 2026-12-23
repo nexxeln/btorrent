@@ -3,7 +3,8 @@
 # libtorrent's Python module first, in LIBTORRENT or .blood/libtorrent-2.1.2, unless it is there already.
 #   libtorrent.sh [TEXT]...   only the checks with one of these in their name
 #   libtorrent.sh --build     builds the module and checks nothing
-# Needs cmake, ninja-build, g++, libssl-dev, libboost-dev, libboost-python-dev and python3-dev. Everything
+# Needs cmake, ninja-build, g++, libssl-dev, libboost-dev, libboost-python-dev and python3-dev. The checks with
+# real I2P routers also need libboost-json, libboost-url, libboost-program-options and libminiupnpc17. Everything
 # runs on a network of its own that leads nowhere.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -44,6 +45,17 @@ if ! ls "$module"/libtorrent.*.so >/dev/null 2>&1; then
   cmake --build "$there/build" | tail -1
 fi
 [ "${1:-}" != --build ] || exit 0
+# The router i2pd. It is only unpacked, because its package would start one that joins the public network.
+if [ -z "${I2PD:-}" ]; then
+  I2PD=$PWD/.blood/i2pd-3.0.0/usr/bin/i2pd
+  if [ ! -e "$I2PD" ]; then
+    deb=$(mktemp)
+    curl -fsSL -o "$deb" https://github.com/PurpleI2P/i2pd/releases/download/3.0.0/i2pd_3.0.0-1noble1_amd64.deb
+    echo "b6e19c57c08c8ad4bb99b9e7e75066c789b58c66253302c8ad85d407d1c30fe9  $deb" | sha256sum -c --quiet
+    dpkg -x "$deb" .blood/i2pd-3.0.0 && rm "$deb"
+  fi
+fi
+if "$I2PD" --version >/dev/null 2>&1; then export I2PD; else echo "i2pd does not run here, so the checks with real I2P routers are left out"; unset I2PD; fi
 export LIBTORRENT_MODULE=$module BTORRENT_MODULE=$PWD/bindings/python
 [ -n "${BTORRENT_LIBRARY:-}" ] || python3 bindings/python/build.py >/dev/null
 unshare -rnm bash harness/check/libtorrent.sh --inside "$@"
