@@ -1,0 +1,86 @@
+/// Peer exchange (BEP 11) as the session does it: once a minute, each peer of a torrent hears who joined
+/// and who left.
+namespace btorrent
+
+/// Whether the torrent's peers may hear of each other at all. Those of a private torrent come from its
+/// trackers alone, and those of an I2P torrent have no addresses.
+fn Session.may_exchange(s: Session, i: u64) -> bool {
+    if s.torrents[i].metainfo is .Some(m) && m.private { return false }
+    !s.config.settings.bars(s.torrents[i].flags)
+}
+
+/// What to tell others about a connected peer. None when nobody could connect to it: it came to us and
+/// did not say where it listens, or its address is a browser's.
+priv fn passed_on(l: btorrent.session.Link) -> Option<btorrent.wire.PexPeer> {
+    if l.id is .None || l.transport == .Rtc || l.transport == .I2p { return .None }
+    let address = l.address
+    if !l.outgoing {
+        let .Some(port) = l.theirs.port else { return .None }
+        if port == 0 { return .None }
+        address = address.with_port(port)
+    }
+    let flags = btorrent.wire.PexFlags.NONE
+    if l.encrypted { flags = flags.with(btorrent.wire.PexFlags.ENCRYPTION) }
+    if l.pieces.len() > 0 && l.pieces.is_full() { flags = flags.with(btorrent.wire.PexFlags.SEED) }
+    if l.transport == .Utp || l.transport == .UtpSsl { flags = flags.with(btorrent.wire.PexFlags.UTP) }
+    if l.theirs.number(.Holepunch) is .Some(_) { flags = flags.with(btorrent.wire.PexFlags.HOLEPUNCH) }
+    .Some(btorrent.wire.PexPeer { address, flags })
+}
+
+/// The peers of a torrent that has someone to tell.
+priv struct Crowd { torrent: u64, peers: Vec<btorrent.wire.PexPeer>, connected: u64 }
+
+/// Tells every peer whose minute is up.
+fn Session.exchange(mut s: Session, now: u64) {
+    if s.offline { return }
+    let due: Vec<(u64, u64)> = []
+    for k in 0..s.links.list.len() {
+        if !s.links.list[k].pex.is_due(now) || s.links.list[k].theirs.number(.Pex) is .None { continue }
+        let .Some(i) = s.torrent_of(k) else { continue }
+        if s.may_exchange(i) && !s.torrents[i].flags.disable_pex { due.push((i, k)) }
+    }
+    if due.is_empty() { return }
+    let place: Map<TorrentId, u64> = Map.new()
+    let crowds: Vec<Crowd> = []
+    for d in due {
+        let id = s.torrents[d.0].id
+        if place.contains(id) { continue }
+        let _ = place.put(id, crowds.len())
+        crowds.push(Crowd { torrent: d.0, peers: [], connected: 0 })
+    }
+    for l in s.links.list {
+        let .Some(id) = l.torrent else { continue }
+        let .Some(c) = place.lookup(id) else { continue }
+        crowds[c].connected += 1
+        if passed_on(l) is .Some(p) { crowds[c].peers.push(p) }
+    }
+    for c in crowds { s.torrents[c.torrent].round.tick(c.peers, now) }
+    for d in due {
+        let .Some(c) = place.lookup(s.torrents[d.0].id) else { continue }
+        let peer = s.links.list[d.1].peer
+        let body = s.links.list[d.1].pex.due(s.torrents[d.0].round, crowds[c].peers, crowds[c].connected, now)
+        if move body is .Some(payload) { s.links.send(peer, .Extend { peer, extension: .Pex, payload: move payload }) }
+    }
+}
+
+/// A peer named others.
+fn Session.heard_pex(mut s: Session, k: u64, i: u64, body: Vec<u8>, now: u64) {
+    if !s.may_exchange(i) || s.torrents[i].flags.disable_pex { return }
+    let peer = s.links.list[k].peer
+    let most = std.num.max(s.config.settings.max_pex_peers, 0).to_u64()
+    let named: Vec<btorrent.wire.PexPeer> = []
+    let from = s.links.list[k].address.ip()
+    if (try s.links.list[k].pex.read(body, from, most, now, mut named)) is .Err(fault) {
+        s.links.end(peer, fault)
+        return
+    }
+    s.counters.add(.NumIncomingPex, 1)
+    for p in named {
+        let hints = btorrent.policy.Hints {
+            encryption: p.flags.has(btorrent.wire.PexFlags.ENCRYPTION), seed: p.flags.has(btorrent.wire.PexFlags.SEED)
+            utp: p.flags.has(btorrent.wire.PexFlags.UTP), holepunch: p.flags.has(btorrent.wire.PexFlags.HOLEPUNCH)
+        }
+        s.meet(i, p.address, PeerSource { pex: true }, hints)
+    }
+    if !named.is_empty() { s.dialer.boost(s.torrents[i].id) }
+}
