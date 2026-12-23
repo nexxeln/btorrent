@@ -10,6 +10,7 @@ Every question names what it asks about, so the answers say which names behave t
 
 import datetime
 import difflib
+import errno
 import gzip
 import hashlib
 import json
@@ -86,7 +87,7 @@ def failure(e):
     if isinstance(e, TypeError):
         return {"raises": "TypeError"}
     # Python names a property in this message only when the class was written in Python.
-    text = re.sub(r"property '\w+' of", "property of", str(e))
+    text = re.sub(r"property '[^']*' of", "property of", str(e))
     for k, v in HIDE.items():
         text = text.replace(k, v)
     return {"raises": kind, "says": text}
@@ -1203,13 +1204,41 @@ def without_kept(line):
     return json.loads(text.replace(ours, theirs, 1)), ours in text
 
 
+def own(x):
+    """An answer with this system's number and words for the errors in it."""
+    if isinstance(x, dict):
+        return {k: own(v) for k, v in x.items()}
+    if not isinstance(x, list):
+        return x
+    if len(x) == 4 and x[0] == "error_code" and x[2] in ("generic", "system"):
+        number = {111: errno.ECONNREFUSED, 125: errno.ECANCELED}.get(x[1], x[1])
+        return ["error_code", number, x[2], os.strerror(number)]
+    return [own(y) for y in x]
+
+
+def in_own_words(lines):
+    """The recorded answers, with this system's words for its errors in place of Linux's."""
+    kind = ""
+    for line in lines:
+        if line[0].endswith("_category"):
+            kind = line[0]
+        if line[0] == "error_category.message" and kind in ("generic_category", "system_category") and isinstance(line[2], str):
+            line[2] = os.strerror(int(line[1]))
+        elif line[0] == "error_code.message" and line[2] == "Success":
+            line[2] = os.strerror(0)
+        else:
+            line[2:] = own(line[2:])
+    return lines
+
+
 def main():
     warnings.simplefilter("ignore")
     what = sys.argv[1] if len(sys.argv) == 2 else ""
     if what not in ("record", "check", "names"):
         print(__doc__)
         return 2
-    folder = tempfile.mkdtemp()
+    # A Mac's own folder for this has a name so long that it would be cut short in a question.
+    folder = tempfile.mkdtemp(dir="/private/tmp" if sys.platform == "darwin" else None)
     HIDE[folder] = "FOLDER"
     try:
         for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder), lambda: swarm(folder), lambda: crooked(folder), lambda: conflict(folder)):
@@ -1224,6 +1253,8 @@ def main():
         return 0
     with gzip.open(answers, "rt") as f:
         theirs = [json.loads(line) for line in f]
+    if sys.platform != "linux":
+        theirs = in_own_words(theirs)
     with open(os.path.join(DATA, "differ.txt")) as f:
         known = {line.split()[0] for line in f if line.strip() and not line.startswith("#")}
     ours, kept = [], set()

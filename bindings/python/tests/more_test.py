@@ -6,6 +6,7 @@ have what fails there. `docs/better.md` lists the bugs.
 
 import ctypes
 import datetime
+import errno
 import http.server
 import os
 import re
@@ -95,7 +96,7 @@ class AlertsTest(MoreTest):
             closed.bind(("127.0.0.1", 0))
             nobody = closed.getsockname()
         # An error waits on the session's socket once it sent something to a port where nobody listens.
-        for name in os.listdir("/proc/self/fd"):
+        for name in os.listdir("/dev/fd"):
             try:
                 x = socket.socket(fileno=os.dup(int(name)))
             except OSError:
@@ -106,7 +107,7 @@ class AlertsTest(MoreTest):
                     x.send(b"x")
         a = self.wait_for(s, lt.udp_error_alert)
         self.assertEqual(a.endpoint, ("127.0.0.1", port))
-        self.assertEqual(a.error.value(), 111)
+        self.assertEqual(a.error.value(), errno.ECONNREFUSED)
         self.assertEqual(a.error.category(), lt.system_category())
 
     def test_torrent_log(self):

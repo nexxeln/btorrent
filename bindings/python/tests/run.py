@@ -25,6 +25,27 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PASSING = os.path.join(HERE, "passing.txt")
 LIMIT = 120
 
+# What passing.txt has and macOS can't run, and why. It is left out there, and run.py says so.
+_NAME = "macOS' disk takes no file name that isn't UTF-8"
+_LINUX = "it builds a network of its own with Linux's unshare"
+_THEIRS = "libtorrent's own test skips itself on macOS"
+NOT_ON_MACOS = {
+    "tests.alert_test.Socks5AlertTest.test_socks5_alert": _THEIRS,
+    "tests.client_test.TestClient.test_download_from_web_seed": _THEIRS,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_non_unicode_bytes": _NAME,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_surrogate_bytes": _NAME,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_surrogate_str": _NAME,
+    "tests.more_test.PathTest.test_download": _NAME,
+    "tests.more_test.PathTest.test_torrent": _NAME,
+    "tests.torrent_handle_test.MoveStorageTest.test_non_unicode_bytes": _NAME,
+    "tests.torrent_handle_test.MoveStorageTest.test_non_unicode_str": _NAME,
+    "tests.torrent_handle_test.MoveStorageTest.test_surrogate_bytes": _NAME,
+    "tests.torrent_handle_test.MoveStorageTest.test_surrogate_str": _NAME,
+    "tests.torrent_info_test.ConstructorTest.test_filename_non_unicode_str": _NAME,
+    "tests.more_test.RouterTest.test_lsd_error": _LINUX,
+    "tests.more_test.RouterTest.test_mappings": _LINUX,
+}
+
 
 class Told(unittest.TestResult):
     """Prints what happened to each test, as soon as it is known."""
@@ -179,6 +200,10 @@ def main(args):
         os.environ["BTORRENT_WATCH"] = "1"
     with open(PASSING) as f:
         wanted = {line.strip() for line in f if line.strip() and not line.startswith("#")}
+    if sys.platform == "darwin":
+        for t in sorted(wanted.intersection(NOT_ON_MACOS)):
+            print("skipped here: %s: %s" % (t, NOT_ON_MACOS[t]))
+        wanted.difference_update(NOT_ON_MACOS)
     names = tuple("tests." + a for a in args if not a.startswith("--"))
     if names:
         wanted = {t for t in wanted if t.startswith(names)}
