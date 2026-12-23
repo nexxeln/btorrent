@@ -250,6 +250,10 @@ def _peer(p):
         f |= _P["rc4_encrypted"] if p.rc4 else _P["plaintext_encrypted"]
     if p.i2p_destination or p.transport == 4:
         f |= _P["i2p_socket"]
+    if p.transport in (3, 9):
+        f |= 1 << 17  # utp_socket and ssl_socket, which libtorrent's module sets and does not name
+    if p.transport in (6, 7, 8, 9):
+        f |= 1 << 18
     source = sum(_P[n] for n in ("tracker", "dht", "pex", "lsd", "resume_data") if getattr(p.source, n)) | (32 if p.source.incoming else 0)
     have = sum(p.pieces)
     ppm = have * 1000000 // len(p.pieces) if p.pieces else 0
@@ -498,8 +502,7 @@ class torrent_handle:
         self._ask("set_metadata", string(metadata))
 
     def pause(self, flags=0):
-        _flags(flags)
-        self._ask("pause")
+        self._ask("pause_gracefully" if _flags(flags) & 1 else "pause")
 
     def resume(self):
         self._ask("resume")
@@ -734,14 +737,10 @@ class torrent_handle:
             self._ask("rename_file", file, name)
 
     def set_ssl_certificate(self, cert, private_key, dh_params, passphrase=""):
-        string(cert), string(private_key), string(dh_params), string(passphrase)
-        self._ask("info_hash")
-        _unbuilt("set a torrent's certificate")
+        self._ask("set_ssl_certificate", *map(string, (cert, private_key, dh_params, passphrase)))
 
     def set_ssl_certificate_buffer(self, cert, private_key, dh_params):
-        string(cert), string(private_key), string(dh_params)
-        self._ask("info_hash")
-        _unbuilt("set a torrent's certificate")
+        self._ask("set_ssl_certificate_buffer", *map(string, (cert, private_key, dh_params)))
 
     def flags(self):
         return _values.flags_from(self._status().flags) & _TOLD
@@ -996,6 +995,8 @@ class _Core:
         self.closed = False
         self.apart = {k: v for k, v in settings.items() if k not in _ours()}
         self.given = dict(settings)
+        # What each torrent was added with, until its add_torrent_alert is taken.
+        self.added = {}
         self.filter = ip_filter()
         self.limited = set()
         self.stop = threading.Event()
@@ -1079,13 +1080,13 @@ class session:
             params = session_params(settings or {})
         else:
             refuse(settings, "session_params")
-        self._paused = bool(_flags(flags) & 4)
+        paused = _flags(flags) & 4
         self._core = _Core(params._settings, _native.encode(_state_entry(params, _SAVE_DHT | _SAVE_EXTENSIONS | _SAVE_FILTER)))
         self._core.filter = params._filter._copy()
         self._extensions = params._extensions
         self._dht = params._dht
-        if self._paused:
-            _unbuilt("start a session paused")
+        if paused:
+            self.pause()
 
     def __del__(self):
         core = getattr(self, "_core", None)
@@ -1105,7 +1106,9 @@ class session:
         w = _values.params_to_wire(p)
         if p._ti is not None and p._ti._wire is not None:
             w[_values._ADD.index("name")] = b""
-        return self._handle(self._ask("add", w)[0])
+        i = self._ask("add", w)[0]
+        self._core.added[i] = p._copy()
+        return self._handle(i)
 
     def _params(self, given, wrong):
         if isinstance(given, dict):
@@ -1136,6 +1139,7 @@ class session:
         if h._core is not self._core:
             raise _bad_handle()
         self._ask("remove", h._id, 2 if x & 1 else 1 if x & 2 else 0)
+        self._core.added.pop(h._id, None)
 
     def find_torrent(self, digest, /):
         if isinstance(digest, sha256_hash):
@@ -1244,16 +1248,16 @@ class session:
         return self._ask("listen_port")
 
     def ssl_listen_port(self):
-        return 0
+        return self._ask("ssl_listen_port")
 
     def pause(self):
-        _unbuilt("pause the session")
+        self._ask("pause_session")
 
     def resume(self):
-        _unbuilt("resume the session")
+        self._ask("resume_session")
 
     def is_paused(self):
-        return self._paused
+        return bool(self._ask("is_paused"))
 
     def add_extension(self, name, /):
         pass
@@ -1490,6 +1494,14 @@ def _counters(a):
     return {name: a._f.values[at] for name, _, at in _values.metrics() if at < len(a._f.values)}
 
 
+def _availability(a):
+    """libtorrent keeps no counts for a torrent that has everything."""
+    try:
+        return [] if a.handle._status().state == 5 else a._f.counts
+    except RuntimeError:
+        return a._f.counts
+
+
 _NO_TRACKER = {"local_endpoint": ("0.0.0.0", 0), "url": b"", "v2": False}
 
 
@@ -1542,7 +1554,7 @@ _READ = {
     "external_ip_alert": {"external_address": _plain("address")},
     "fastresume_rejected_alert": {"error": _fault(), "file_path": _said("path"), "op": _op},
     "file_completed_alert": {"index": _plain("file")}, "file_error_alert": {"error": _fault(), "filename": _said("path")},
-    "file_prio_alert": {}, "file_progress_alert": {"files": _plain("files")},
+    "file_prio_alert": {}, "file_progress_alert": {"files": _plain("bytes")},
     "file_rename_failed_alert": {"error": _fault(), "index": _plain("file")},
     "file_renamed_alert": {"index": _plain("file"), "new_name": _said("new"), "old_name": _said("old")},
     "hash_failed_alert": {"piece_index": _plain("piece")}, "i2p_alert": {"error": _fault()},
@@ -1564,7 +1576,7 @@ _READ = {
     "peer_log_alert": {"log_message": _said("message")}, "peer_snubbed_alert": {}, "peer_unsnubbed_alert": {},
     "performance_alert": {"warning_code": lambda a: named("performance_warning_t", _WARNINGS[a._f.warning])},
     "picker_log_alert": {"blocks": lambda a: [(x.piece, x.start // _BLOCK) for x in a._f.blocks], "picker_flags": lambda a: _picked(a._f.reason)},
-    "piece_availability_alert": {"piece_availability": _plain("availability")}, "piece_finished_alert": {"piece_index": _plain("piece")},
+    "piece_availability_alert": {"piece_availability": _availability}, "piece_finished_alert": {"piece_index": _plain("piece")},
     "piece_info_alert": {"piece_info": lambda a: _queue(a._f.pieces)},
     "portmap_alert": {
         "external_port": _plain("external_port"), "map_protocol": lambda a: named("portmap_protocol", 2 if a._f.udp else 1),
@@ -1589,7 +1601,7 @@ _READ = {
     "torrent_need_cert_alert": {}, "torrent_paused_alert": {}, "torrent_resumed_alert": {},
     "tracker_announce_alert": {"event": lambda a: named("event_t", a._f.event)},
     "tracker_error_alert": {"error": _fault(), "error_message": _said("reason"), "failure_reason": _said("reason"), "times_in_row": _plain("times")},
-    "tracker_list_alert": {"trackers": _plain("trackers")}, "tracker_reply_alert": {"num_peers": _plain("peers")},
+    "tracker_list_alert": {"trackers": lambda a: [_tracker(t) for t in a._f.trackers]}, "tracker_reply_alert": {"num_peers": _plain("peers")},
     "tracker_warning_alert": {}, "udp_error_alert": {"endpoint": _plain("address"), "error": _fault()},
     "url_seed_alert": {"error": _fault(), "error_message": _said("message"), "server_url": _said("url")},
 }
@@ -1686,6 +1698,10 @@ def _alert(core, wire):
     a._core, a._at, a._name, a._message = core, wire[1], wire[2], wire[3]
     a._what, a._category, a._kept = what, _wire.CATEGORIES.get(wire[0], 0), None
     a._f = _native.Struct(names, [f(x) for f, x in zip(ofs, wire[4:])])
+    if what == "add_torrent":
+        a._kept = core.added.pop(a._f.torrent, None)
+        if a._kept is not None:
+            a._kept._info_hashes = info_hash_from(a._f.info_hash)
     return a
 
 

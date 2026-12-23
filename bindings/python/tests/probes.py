@@ -178,6 +178,7 @@ def names():
                 elif m in ("names", "values") and isinstance(v, dict):
                     note(n + "." + m, lambda: v)
                 elif isinstance(v, type):
+                    note(n + "." + m, lambda: v)
                     for k in sorted(k for k in dir(v) if not k.startswith("_")):
                         if isinstance(getattr(v, k), int):
                             note(n + "." + m + "." + k, lambda: int(getattr(v, k)))
@@ -536,6 +537,7 @@ def params():
         call("write_resume_data_buf", a)
         note("read_resume_data", lambda: lt.read_resume_data(lt.write_resume_data_buf(a)))
         call("write_torrent_file", a)
+        call("write_torrent_file_buf", a)
         for f in (0, 1, 2, 4, 7):
             call("write_torrent_file", a, f)
         call("make_magnet_uri", a)
@@ -625,13 +627,14 @@ def making(folder):
     for path in ("/abs/dir/f", "a//b", "a/", "x/y/z"):
         note("create_torrent.files", lambda: [lt.create_torrent([lt.create_file_entry(path, 5)], 16384).files().file_path(0)])
     t = lt.create_torrent([lt.create_file_entry("d/a", 20000), lt.create_file_entry("d/b", 5)], 16384, 64)
-    t.set_creation_date(9)
+    ask(t, "set_creation_date", "x")
+    ask(t, "set_creation_date", 9)
     for m, a in (
         ("add_url_seed", ("http://u/",)), ("add_url_seed", (b"http://u/",)), ("add_http_seed", ("http://h/",)), ("add_node", ("n", 5)), ("add_node", (5, 5)), ("add_tracker", ("http://1/", 1)),
         ("add_tracker", ("http://0/",)), ("add_tracker", (b"http://b/", 3)), ("add_tracker", (5,)), ("set_comment", ("words",)), ("set_comment", (5,)), ("set_creator", ("me",)),
         ("set_priv", (True,)), ("priv", ()), ("set_root_cert", ("cert",)), ("add_collection", ("col",)), ("add_similar_torrent", (lt.sha1_hash(b"s" * 20),)), ("add_similar_torrent", (5,)),
         ("num_pieces", ()), ("piece_length", ()), ("piece_size", (0,)), ("piece_size", (1,)), ("set_hash", (0, b"a" * 20)), ("set_hash", (1, b"b" * 25)), ("set_hash", (1, b"short")),
-        ("set_hash", (9, b"a" * 20)), ("set_hash", (-1, b"a" * 20)), ("set_hash", (0, "a" * 20)), ("set_file_hash", (0, b"f" * 20)), ("set_file_hash", (9, b"f" * 20)), ("set_file_hash", (0, b"f")), ("generate", ()),
+        ("set_hash", (9, b"a" * 20)), ("set_hash", (-1, b"a" * 20)), ("set_hash", (0, "a" * 20)), ("set_file_hash", (0, b"f" * 20)), ("set_file_hash", (9, b"f" * 20)), ("set_file_hash", (0, b"f")), ("generate", ()), ("generate_buf", ()),
     ):
         ask(t, m, *a)
     note("create_torrent.generate", lambda: lt.create_torrent([lt.create_file_entry("a", 5)], 16384).generate())
@@ -895,6 +898,122 @@ def sessions(folder):
         ask(s, m, *a)
 
 
+# Two sessions that send each other a file
+
+
+def rough(x):
+    """What stays the same about a value that depends on timing or on ports."""
+    if isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], str):
+        return [x[0], type(x[1]).__name__]
+    return type(x).__name__
+
+
+# What an alert tells that is the same on every run. The rest is compared by its type.
+SURE = {
+    "piece_finished_alert": "handle", "torrent_finished_alert": "handle", "read_piece_alert": "piece size buffer error", "file_completed_alert": "index",
+    "file_progress_alert": "files", "piece_availability_alert": "piece_availability", "torrent_deleted_alert": "info_hash info_hashes",
+    "torrent_removed_alert": "info_hash info_hashes", "url_seed_alert": "error", "tracker_error_alert": "error times_in_row version",
+    "tracker_announce_alert": "event version", "add_torrent_alert": "error", "torrent_delete_failed_alert": "error info_hash info_hashes",
+}
+CALLS = {"url_seed_alert": "server_url error_message", "tracker_error_alert": "tracker_url", "tracker_announce_alert": "tracker_url"}
+EXPECTED = (
+    "add_torrent_alert block_downloading_alert block_finished_alert block_uploaded_alert file_completed_alert file_progress_alert peer_connect_alert peer_info_alert"
+    " piece_availability_alert piece_finished_alert piece_info_alert read_piece_alert state_changed_alert torrent_deleted_alert torrent_finished_alert torrent_removed_alert"
+    " tracker_announce_alert tracker_error_alert tracker_list_alert url_seed_alert incoming_connection_alert"
+).split()
+
+
+def ask_alert(a):
+    cls = type(a)
+    name = cls.__name__
+    if name == "piece_finished_alert":
+        note("alert.__str__", lambda: str(a) == a.message())
+        note("alert.timestamp", lambda: rough(a.timestamp()))
+    for n in sorted(k for k in dir(cls) if not k.startswith("_") and k not in ("message", "timestamp")):
+        x = getattr(cls, n)
+        whose = next(c for c in cls.__mro__ if n in vars(c)).__name__ + "." + n
+        if type(x).__name__ == "property":
+            note(whose, lambda: getattr(a, n) if n in SURE.get(name, "").split() else rough(getattr(a, n)), name)
+        elif n in CALLS.get(name, "").split() or n in ("what", "category"):
+            note(whose, lambda: getattr(a, n)(), name)
+
+
+def swarm(folder):
+    data = b"".join(hash_of(i) for i in range(30000))
+    info = {b"name": b"sent.bin", b"piece length": 32768, b"length": len(data), b"pieces": b"".join(hashlib.sha1(data[i : i + 32768]).digest() for i in range(0, len(data), 32768))}
+    places = [os.path.join(folder, "from"), os.path.join(folder, "to")]
+    for p in places:
+        os.makedirs(p)
+    with open(os.path.join(places[0], "sent.bin"), "wb") as f:
+        f.write(data)
+    mask = lt.alert_category.all & ~(lt.alert_category.session_log | lt.alert_category.torrent_log | lt.alert_category.peer_log | lt.alert_category.picker_log | lt.alert_category.dht_log)
+    both = [lt.session(dict(QUIET, alert_mask=mask, close_redundant_connections=False, enable_outgoing_utp=False, enable_incoming_utp=False, allow_multiple_connections_per_ip=True)) for _ in places]
+    told = []
+    both[1].set_alert_notify(lambda: told.append(1))
+    seen = [{}, {}]
+
+    def look():
+        for s, had in zip(both, seen):
+            # libtorrent's alerts last until the next pop_alerts, so each is asked at once.
+            for a in s.pop_alerts():
+                if type(a).__name__ in EXPECTED and type(a).__name__ not in had:
+                    start = len(OUT)
+                    ask_alert(a)
+                    had[type(a).__name__] = OUT[start:]
+                    del OUT[start:]
+
+    def hear(which, *names):
+        until(lambda: look() or all(n in seen[which] for n in names), 10)
+
+    handles = []
+    for s, where in zip(both, places):
+        a = lt.load_torrent_buffer(lt.bencode({b"info": info}))
+        a.save_path, a.flags = where, lt.torrent_flags.apply_ip_filter
+        handles.append(s.add_torrent(a))
+    seed, taker = handles
+    until(lambda: seed.status().is_seeding)
+    until(lambda: str(taker.status().state) == "downloading")
+    # A web seed with an address nobody can use.
+    taker.add_url_seed("test://test")
+    hear(1, "url_seed_alert")
+    taker.connect_peer(("127.0.0.1", both[0].listen_port()))
+    until(lambda: taker.status().is_seeding, 20)
+    note("session.set_alert_notify", lambda: len(told) > 0)
+    until(lambda: look() or (taker.get_peer_info() and seed.get_peer_info()), 5)
+    # Long enough for both sides to say what they have to and for the rates to settle.
+    time.sleep(2.5)
+    sure = "source connection_type num_hashfails failcount downloading_piece_index downloading_block_index downloading_progress downloading_total download_queue_length upload_queue_length num_pieces progress progress_ppm pieces".split()
+    for h in handles:
+        note("torrent_handle.get_peer_info", lambda: len(h.get_peer_info()))
+        for x in h.get_peer_info()[:1]:
+            for n in properties(lt.peer_info):
+                note("peer_info." + n, lambda: getattr(x, n) if n in sure else rough(getattr(x, n)), "seed" if h is seed else "taker")
+            lasting = lt.peer_info.outgoing_connection | lt.peer_info.handshake | lt.peer_info.connecting | lt.peer_info.supports_extensions | lt.peer_info.seed | lt.peer_info.snubbed | lt.peer_info.on_parole
+            note("peer_info.flags", lambda: x.flags & (lasting | 1 << 16 | 1 << 17 | 1 << 18), "seed" if h is seed else "taker")
+    for m in ("post_peer_info", "post_trackers", "post_piece_availability", "post_download_queue", "post_file_progress"):
+        ask(taker, m)
+    ask(taker, "read_piece", 1)
+    hear(1, "peer_info_alert", "tracker_list_alert", "piece_availability_alert", "piece_info_alert", "file_progress_alert", "read_piece_alert")
+    # A tracker where nobody listens.
+    taker.add_tracker({"url": "http://127.0.0.1:1/announce"})
+    taker.force_reannounce()
+    hear(1, "tracker_announce_alert", "tracker_error_alert")
+    again = lt.load_torrent_buffer(lt.bencode({b"info": info}))
+    again.save_path, again.flags = places[1], lt.torrent_flags.duplicate_is_error
+    seen[1].pop("add_torrent_alert", None)
+    both[1].async_add_torrent(again)
+    hear(1, "add_torrent_alert")
+    hidden = both[1].get_torrents()[0]
+    both[1].remove_torrent(taker, lt.session.delete_files)
+    hear(1, "torrent_deleted_alert", "torrent_removed_alert")
+    ask(both[1], "reopen_network_sockets")
+    look()
+    for name in EXPECTED:
+        note(name, lambda: name in seen[0] or name in seen[1])
+        OUT.extend(seen[1].get(name) or seen[0].get(name) or [])
+    del hidden
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) == 2 else ""
     if what not in ("record", "check", "names"):
@@ -903,7 +1022,7 @@ def main():
     folder = tempfile.mkdtemp()
     HIDE[folder] = "FOLDER"
     try:
-        for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder)):
+        for part in (names, hashes, errors, coding, files, lambda: torrents(folder), params, lambda: making(folder), small, lambda: sessions(folder), lambda: swarm(folder)):
             part()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
