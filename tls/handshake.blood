@@ -1,12 +1,12 @@
-/// The TLS 1.3 handshake (RFC 8446 §4) between the peers of an SSL torrent. Both show a
-/// certificate, and neither gets any data before the other's has been checked.
+/// The TLS 1.3 handshake (RFC 8446 §4), with a web server or between the peers of an SSL torrent.
+/// Peers both show a certificate. Nobody gets any data before the other side has been checked.
 ///
 /// Like every module here it does no IO: `step` takes the bytes that arrived and appends the bytes
 /// to send.
 namespace btorrent.tls
 
 @derive(Copy, Eq)
-priv enum Wait { Start, ServerHello, EncryptedExtensions, CertificateRequest, ServerCertificate, ServerVerify, ServerFinished, ClientHello, Choice, ClientCertificate, ClientVerify, ClientFinished, Over }
+priv enum Wait { Start, ServerHello, EncryptedExtensions, CertificateRequest, ServerCertificate, Trust, ServerVerify, ServerFinished, ClientHello, Choice, ClientCertificate, ClientVerify, ClientFinished, Over }
 
 priv const CLIENT_HELLO: u8 = 1
 priv const SERVER_HELLO: u8 = 2
@@ -33,6 +33,11 @@ priv const RETRY: [u8; 32] = [
 pub struct Handshake {
     priv guard: tls.WipeGuard
     priv client: bool
+    /// The web server this side means to reach. `None` between peers.
+    priv web: Option<tls.ServerName>
+    /// The web server's Certificate message, until `check` has judged it.
+    priv chain: Vec<u8>
+    priv verdict: Option<Reason>
     /// The torrent. A server learns which from the client.
     priv club: Option<Club>
     /// What this side shows.
@@ -75,13 +80,15 @@ pub enum Progress {
     /// The other side asks for the torrent whose hash is `name` in hex. Answer with `admit`, or
     /// with `refuse` when there is no such SSL torrent.
     Asked { hs: Handshake, name: str }
+    /// The web server showed its certificates. Judge them with `check`, and step again right after.
+    Check { hs: Handshake }
     /// Both sides proved themselves. Send what was appended to `tx`.
     Done { conn: Conn }
 }
 
 priv fn handshake_new(client: bool, wait: Wait, sni: str, seed: [u8; 32], now: i64) -> Handshake {
     Handshake {
-        guard: tls.WipeGuard.new(), client, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
+        guard: tls.WipeGuard.new(), client, web: .None, chain: [], verdict: .None, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
         suite: .Aes128GcmSha256, group: .X25519, retried: false, cookie: []
         messages: std.bytes.Bytes.new(), secrets: no_secrets(), schedule: tls.KeySchedule.early(.Sha256)
         read: blank_half(), write: blank_half(), protected: false, sealing: false
@@ -97,6 +104,43 @@ pub fn Handshake.connect(club: Club, move own: Option<Identity>, sni: str, seed:
     hs.session = draw(seed, "session").to_vec()
     hs.admit(club, move own)
     hs
+}
+
+/// Starts a connection to a web server, by name or address. `seed` must be 32 fresh random bytes and
+/// `now` is in Unix seconds.
+pub fn Handshake.web(host: str, seed: [u8; 32], now: i64) -> Handshake fails { btorrent.Fault } {
+    let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName {} => fail btorrent.Fault.of(.InvalidHostname) }
+    // An address is never sent (RFC 6066 §3).
+    let sni: str = match name {
+        tls.ServerName.Dns { name: dns } => dns.clone()
+        _ => ""
+    }
+    let hs = handshake_new(true, .Start, sni, seed, now)
+    hs.session = draw(seed, "session").to_vec()
+    hs.web = .Some(name)
+    hs
+}
+
+/// Answers `Progress.Check`: the server's certificates have to lead to one of `roots`, be valid now and
+/// name the host. Step again right after, which fails if they do not.
+pub fn Handshake.check(mut hs: Handshake, roots: tls.TrustStore) {
+    hs.verdict = .None
+    let judged: Result<Member, Reason> = try { judge(hs, roots)? }
+    match judged {
+        .Ok(member) => { hs.peer = .Some(member) }
+        .Err(reason) => { hs.verdict = .Some(reason) }
+    }
+}
+
+priv fn judge(hs: Handshake, roots: tls.TrustStore) -> Member fails { Reason } {
+    let .Some(name) = hs.web else { fail Reason.NoPeerCertificate }
+    let certs: Vec<Cut> = try { read_certificates(hs.chain, Cut { at: 4, end: hs.chain.len() }, true)? } catch { Broken { reason } => fail reason }
+    if certs.is_empty() { fail Reason.NoPeerCertificate }
+    let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: c.at.to_u32(), len: c.len().to_u32() } for c in certs]
+    let found: tls.Verified = try {
+        tls.verify_server_chain(roots, hs.chain, spans, name, std.time.Timestamp { ns: hs.now * 1000000000 })?
+    } catch { tls.CertRejected { fault, depth } => fail Reason.Cert { fault, depth } }
+    Member { der: certs[0].bytes(hs.chain).to_vec(), key: found.leaf.key }
 }
 
 /// Starts the other end of a connection a peer made.
@@ -137,6 +181,7 @@ pub fn Handshake.step(move hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.b
             let name: str = hs.sni.clone()
             Progress.Asked { hs, name }
         }
+        .Ok(.Check) => Progress.Check { hs }
         .Ok(.Done) => Progress.Done { conn: handshake_conn(move hs) }
         .Err(broken) => {
             answer(mut hs, broken.reason, mut tx)
@@ -147,7 +192,7 @@ pub fn Handshake.step(move hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.b
 }
 
 @derive(Copy)
-priv enum Went { More, Asked, Done }
+priv enum Went { More, Asked, Check, Done }
 
 priv fn answer(mut hs: Handshake, why: Reason, mut tx: std.bytes.Bytes) {
     let .Some(code) = why.alert() else { return }
@@ -175,6 +220,12 @@ priv fn drive(mut hs: Handshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Byte
     if hs.wait == .Choice {
         if hs.club is .None { return .Asked }
         host_flight(mut hs, mut tx)?
+    }
+    if hs.wait == .Trust {
+        if hs.verdict is .Some(reason) { fail Broken { reason } }
+        if hs.peer is .None { return .Check }
+        hs.chain = []
+        hs.wait = .ServerVerify
     }
     loop {
         // One message may answer another that is already here.
@@ -268,14 +319,10 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
                 hs.wait = .ServerCertificate
             } else {
                 // A peer that asks for no certificate lets anybody in, but this side still judges it.
-                take_certificate(mut hs, kind, msg, body)?
-                hs.wait = .ServerVerify
+                return take_server_certificate(mut hs, kind, msg, body)?
             }
         }
-        .ServerCertificate => {
-            take_certificate(mut hs, kind, msg, body)?
-            hs.wait = .ServerVerify
-        }
+        .ServerCertificate => return take_server_certificate(mut hs, kind, msg, body)?
         .ServerVerify => {
             take_verify(mut hs, kind, msg, body, .Server)?
             hs.wait = .ServerFinished
@@ -309,7 +356,7 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
             hs.wait = .Over
             return .Some(.Done)
         }
-        .Start | .Choice | .Over => fail unexpected()
+        .Start | .Choice | .Trust | .Over => fail unexpected()
     }
     .None
 }
@@ -342,14 +389,16 @@ priv fn push_client_hello(mut hs: Handshake, mut tx: std.bytes.Bytes) {
     out.push_byte(1)
     out.push_byte(0)
     let exts: u64 = open_len(mut out, 2)
-    let name: u64 = open_ext(mut out, EXT_SERVER_NAME)
-    let names: u64 = open_len(mut out, 2)
-    out.push_byte(0)
-    let host: u64 = open_len(mut out, 2)
-    out.push_str(hs.sni)
-    close_len(mut out, host, 2)
-    close_len(mut out, names, 2)
-    close_len(mut out, name, 2)
+    if !hs.sni.is_empty() {
+        let name: u64 = open_ext(mut out, EXT_SERVER_NAME)
+        let names: u64 = open_len(mut out, 2)
+        out.push_byte(0)
+        let host: u64 = open_len(mut out, 2)
+        out.push_str(hs.sni)
+        close_len(mut out, host, 2)
+        close_len(mut out, names, 2)
+        close_len(mut out, name, 2)
+    }
     push_codes(mut out, EXT_GROUPS, 2, [g.code() for g in GROUPS])
     push_codes(mut out, EXT_SCHEMES, 2, offered_schemes())
     push_codes(mut out, EXT_VERSIONS, 1, [TLS13])
@@ -507,9 +556,24 @@ priv fn read_codes(src: [u8], ext: Cut, width: u64) -> Vec<u16> fails { Broken }
     out
 }
 
+/// Takes the certificates of the server. A web server's wait for `check`.
+priv fn take_server_certificate(mut hs: Handshake, kind: u8, msg: Vec<u8>, body: Cut) -> Option<Went> fails { Broken } {
+    if hs.web is .None {
+        take_certificate(mut hs, kind, msg, body)?
+        hs.wait = .ServerVerify
+        return .None
+    }
+    if kind != CERTIFICATE { fail unexpected() }
+    let _ = read_certificates(msg, body, true)?
+    hs.messages.push_bytes(msg)
+    hs.chain = msg.clone()
+    hs.wait = .Trust
+    .Some(.Check)
+}
+
 priv fn take_certificate(mut hs: Handshake, kind: u8, msg: Vec<u8>, body: Cut) fails { Broken } {
     if kind != CERTIFICATE { fail unexpected() }
-    let certs: Vec<Vec<u8>> = read_certificates(msg, body, true)?
+    let certs: Vec<Vec<u8>> = [c.bytes(msg).to_vec() for c in read_certificates(msg, body, true)?]
     let .Some(club) = hs.club else { fail Broken { reason: .UnknownName } }
     let end: End = if hs.client { .Server } else { .Client }
     hs.peer = .Some(club_admit(club, certs, end, hs.now)?)
@@ -786,6 +850,7 @@ priv fn test_more(move p: Progress) -> Handshake fails { Broken } {
     match p {
         Progress.More { hs } => hs
         Progress.Asked { hs, .. } => { hs.abort(); fail unexpected() }
+        Progress.Check { hs } => { hs.abort(); fail unexpected() }
         Progress.Done { conn } => { conn.end(); fail unexpected() }
     }
 }
@@ -797,6 +862,7 @@ priv fn test_asked(move p: Progress) -> Handshake fails { Broken } {
             hs
         }
         Progress.More { hs } => { hs.abort(); fail unexpected() }
+        Progress.Check { hs } => { hs.abort(); fail unexpected() }
         Progress.Done { conn } => { conn.end(); fail unexpected() }
     }
 }
@@ -805,6 +871,7 @@ priv fn test_done(move p: Progress) -> Conn fails { Broken } {
     match p {
         Progress.Done { conn } => conn
         Progress.More { hs } => { hs.abort(); fail unexpected() }
+        Progress.Check { hs } => { hs.abort(); fail unexpected() }
         Progress.Asked { hs, .. } => { hs.abort(); fail unexpected() }
     }
 }
@@ -904,4 +971,40 @@ test "a client asked to try again may send a change_cipher_spec before its secon
         hs.abort()
         assert (went is .Ok(_)) == retried
     }
+}
+
+priv fn test_check(move p: Progress) -> Handshake fails { Broken } {
+    match p {
+        Progress.Check { hs } => hs
+        Progress.More { hs } => { hs.abort(); fail unexpected() }
+        Progress.Asked { hs, .. } => { hs.abort(); fail unexpected() }
+        Progress.Done { conn } => { conn.end(); fail unexpected() }
+    }
+}
+
+/// Connects to `host` at a server with a certificate for `name`, trusting `roots`.
+priv fn test_web(host: str, name: str, trusted: bool) -> Option<Reason> fails { btorrent.Fault, Broken } {
+    let (club, leaf): (Club, Vec<u8>) = made_leaf(name)?
+    let roots = tls.TrustStore.new()
+    if trusted { try { roots.insert_der(club.root)? } catch { tls.CertRejected { fault, depth } => return .Some(.Cert { fault, depth }) } }
+    let to_b = std.bytes.Bytes.new()
+    let to_a = std.bytes.Bytes.new()
+    let a = test_more(Handshake.web(host, [1; 32], TEST_NOW)?.step(mut to_a, mut to_b)?)?
+    let b = Handshake.accept([2; 32], TEST_NOW)
+    let own: Identity = try { Identity.from_p256(leaf, [9; 32])? } catch { fault => { a.abort(); b.abort(); fail fault } }
+    b.admit(club, .Some(own))
+    try { test_more(b.step(mut to_b, mut to_a)?)?.abort() } catch { broken => { a.abort(); fail broken } }
+    let a = test_check(a.step(mut to_a, mut to_b)?)?
+    a.check(roots)
+    try {
+        test_done(a.step(mut to_a, mut to_b)?)?.end()
+        Option<Reason>.None
+    } catch { Broken { reason } => .Some(reason) }
+}
+
+test "a web server has to prove its name to a trusted root" {
+    assert test_web("tracker.example", "tracker.example", true)? == .None
+    assert test_web("other.example", "tracker.example", true)? is .Some(.Cert { fault: .NameMismatch, .. })
+    assert test_web("tracker.example", "tracker.example", false)? is .Some(.Cert { fault: .UnknownIssuer, .. })
+    assert test_web("10.0.0.1", "tracker.example", true)? is .Some(.Cert { fault: .NameMismatch, .. })
 }
