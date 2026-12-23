@@ -13,13 +13,19 @@ btorrent is made for Linux on x86-64. This is what has been shown on the others:
 
 **The tests on a Mac:** `session/check/macos.sh` runs them. On 23 December 2026, 2,498 of 2,499 passed on macOS 26.6.2 in one run of six minutes, 5 of them by saying what macOS can't do. The one that failed, "over a wide way uTP sends every packet once", looks at real time: it failed in each of the last three whole runs and passed all 8 times by itself. Which of its counts is off is not known. What can't work there says so in the script's last lines, with the reason: names that are not UTF-8, which the disk refuses, tests that build their own network on Linux, system calls that macOS lacks, and two tests of libtorrent that leave macOS out themselves. Nothing runs on real macOS or Windows by itself, so only a new run by hand would notice when that breaks.
 
-**The tests on Windows** ran by hand on the same day on Windows Server 2025: 2,383 of 2,528 passed, before the last three fixes. Of the other 145, 39 are tests of the tools, many of them because of paths such as `C:\films`, and 21 are tests of `device/`, mostly of system calls that btorrent has only for Linux and macOS. The rest are not sorted yet, and some are probably faults of btorrent.
+**The tests on Windows:** on 23 December 2026, 2,568 of 2,571 passed on Windows Server 2025, as an administrator, in one run. The three that failed:
+
+- "lanes have one task at rest, one each under load, and one again after" ends with four tasks. Why they stay isn't known.
+- "num_blocks_hashed counts every block that was hashed ..." finds 65 blocks of a hybrid torrent where 42 are expected. 23 of them were read back from the disk and hashed again.
+- "a UDP port that somebody takes at the last moment makes way for another" passed 10 of 10 times by itself. It was probably chance, since other tests take ports at the same time.
+
+18 of those that passed say that they, or a part of them, can't run on Windows, each with its reason. Six need a Unix shell for the C library and the Python module. The Python module's own tests were run by hand instead, and 537 of 537 passed, with 24 left out. The C library has no such run on real Windows, only the C program that `session/check/platform.sh` runs in Wine. Others test what Windows doesn't have, such as a filter that picks a socket for a uTP packet, a port shared between lanes, a limit on unsent bytes, and a mark for files that can be run.
 
 Compiling alone is not enough for Windows. Blood accepts a call to a C function that Windows does not have, and only linking finds it.
 
 ## What is different outside Linux
 
-- **On Windows an interface is named as libtorrent names it,** `{GUID}`. `Device.interfaces` gives that name with the one people see, `friendly_name`. A session tied to an interface sets `IP_UNICAST_IF` or `IPV6_UNICAST_IF` and also binds each socket to an address there. `session/check/vpn_windows.ps1` is the check that nothing leaves by another one, and it passed four times on Windows Server 2025 on 23 December 2026. Wine can't show it, because Linux sends from an address through any interface.
+- **On Windows an interface is named as libtorrent names it,** `{GUID}`. `Device.interfaces` gives that name with the one people see, `friendly_name`. A session tied to an interface sets `IP_UNICAST_IF` or `IPV6_UNICAST_IF` and also binds each socket to an address there. `session/check/vpn_windows.ps1` is the check that nothing leaves by another one, and it passed on Windows Server 2025 on 23 December 2026. Wine can't show it, because Linux sends from an address through any interface.
 - **On Windows the session looks for new addresses and routes** every five seconds, because nothing tells it of them.
 - **On Windows several connections can leave from the one port in `outgoing_port`,** as on Linux and macOS. For that the port is shared, so another program can use it too. Ports the session listens on stay its own.
 - **Joined sends and receives** are Linux only.
@@ -35,5 +41,5 @@ Compiling alone is not enough for Windows. Blood accepts a call to a C function 
 - **`send_not_sent_low_watermark` does nothing on Windows,** which has no such limit. libtorrent sets none there either.
 - **A refused connection is known after two seconds on Windows.** It tries again by itself before it says so.
 - **`no_atime_storage` works on Linux only,** as in libtorrent.
-- **Links that a torrent contains are made on Windows where Windows allows it:** for administrators, and for everyone while the developer mode is on. Elsewhere they are left out, as libtorrent always does there.
+- **Links that a torrent contains are made on Windows where Windows allows it:** for administrators, and for everyone while the developer mode is on. Elsewhere they are left out, as libtorrent always does there. Both ways were tried on Windows Server 2025, as an administrator and as a normal user, but not the developer mode.
 - **macOS may keep a program out of the local network.** On one Mac, sending to a multicast group failed with "No route to host" for a normal user and worked as root. It looks like the system's permission for the local network, which an app has to ask its user for. Without it, local discovery and UPnP find nobody.
