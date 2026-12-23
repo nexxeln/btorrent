@@ -218,12 +218,45 @@ class enum(int):
 enum.__module__ = "Boost.Python"
 
 
+def warning(name, read):
+    """What `read` gives, with a warning that `name` is outdated."""
+
+    def get(x):
+        deprecated(name + " is deprecated")
+        return read(x)
+
+    return get
+
+
+class _outdated:
+    """A member of a class that warns whoever reads it."""
+
+    def __init__(self, name, value):
+        self.name, self.value = name, value
+
+    def __get__(self, x, cls):
+        deprecated(self.name + " is deprecated")
+        return self.value
+
+
+# Names libtorrent calls outdated in its headers, and whose warnings it left out.
+_OUTDATED = {
+    "alert.category_t": ("stats_notification",), "socket_type_t": ("udp",), "session_flags_t": ("add_default_plugins",),
+    "save_state_flags_t": ("save_dht_settings",),
+    "stats_channel": ("upload_payload", "upload_protocol", "upload_ip_protocol", "download_payload", "download_protocol", "download_ip_protocol"),
+}
+
+
+def outdated(kind, name, value):
+    return _outdated(kind + "." + name, value) if name in _OUTDATED.get(kind, ()) else value
+
+
 def _enum(name, members):
     cls = type(name, (enum,), {"__module__": "libtorrent", "names": {}, "values": {}})
     for member, value in members:
         x = cls(value)
         x.name = member
-        setattr(cls, member, x)
+        setattr(cls, member, outdated(name, member, x))
         cls.names[member] = x
         cls.values[value] = x
     return cls
@@ -1067,6 +1100,15 @@ _read_metainfo = _native.reader("Metainfo")
 _meta_names = [n for n, _ in _native._wire.STRUCTS["Metainfo"]]
 
 
+class _seed(dict):
+    """A web seed that was set without a login. It stays as it was set, and has an empty login for who asks."""
+
+    def __missing__(self, key):
+        if key == "auth":
+            return ""
+        raise KeyError(key)
+
+
 class torrent_info:
     def __init__(self, info, limits=None, /):
         if isinstance(info, torrent_info):
@@ -1165,13 +1207,13 @@ class torrent_info:
 
     def web_seeds(self):
         deprecated("web_seeds() is deprecated")
-        return [{"url": u.decode(), "auth": a.decode()} for u, a, _ in self._seeds]
+        return [_seed(url=u.decode()) if a is None else {"url": u.decode(), "auth": a.decode()} for u, a, _ in self._seeds]
 
     def set_web_seeds(self, seeds, /):
         deprecated("set_web_seeds is deprecated")
         if not isinstance(seeds, list):
             refuse(seeds, "list")
-        self._seeds = [(string(s["url"]), string(s["auth"]), []) for s in seeds]
+        self._seeds = [(string(s["url"]), string(s["auth"]) if "auth" in s else None, []) for s in seeds]
 
     def name(self):
         return self._files.name()
@@ -1395,11 +1437,21 @@ class add_torrent_params:
 def _field(name, how):
     slot = "_" + name
     check, show, _ = how
+    old = name in ("http_seeds", "info_hash", "merkle_tree")
+
+    def get(self):
+        if old:
+            deprecated(name + " is deprecated")
+        return show(self.__dict__[slot])
 
     def put(self, x):
+        if old:
+            deprecated(name + " is deprecated")
+        elif name in ("name", "trackerid") and isinstance(x, bytes):
+            deprecated(name + " as bytes is deprecated")
         self.__dict__[slot] = check(x)
 
-    return property(lambda self: show(self.__dict__[slot]), put)
+    return property(get, put)
 
 
 def _set_ti(self, x):
@@ -1530,7 +1582,7 @@ def params_from_dict(d, level=4):
         elif k in _DICT_KEYS:
             if k == "http_seeds":
                 deprecated("the http_seeds member is deprecated", level)
-            setattr(p, k, v)
+            p.__dict__["_" + k] = _PARAMS[k][0](v)
         else:
             raise KeyError("unknown name in torrent params: " + k)
     return p

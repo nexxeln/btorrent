@@ -13,9 +13,11 @@ from . import _values
 from . import _wire
 from ._native import reader
 from ._values import add_torrent_params
+from ._values import address
 from ._values import announce_entry
 from ._values import deprecated
 from ._values import depr
+from ._values import endpoint
 from ._values import ENUMS
 from ._values import error_from
 from ._values import error_code
@@ -121,6 +123,7 @@ _STATUS = {
     "flags": 0, "renamed_files": lambda: renamed_files(),
 }
 _readable(torrent_status, _STATUS)
+torrent_status.info_hash = property(_values.warning("info_hash", torrent_status.info_hash.fget))
 torrent_status.states = ENUMS["torrent_status.states"]
 for _n, _x in torrent_status.states.names.items():
     setattr(torrent_status, _n, _x)
@@ -768,13 +771,33 @@ _DHT_SETTINGS = {
 }
 
 
+def _as_bytes(*given):
+    """The arguments as bytes. Text will do, as it does for libtorrent, but is outdated."""
+    if any(isinstance(x, str) for x in given):
+        deprecated("keys, salts and data have to be bytes, and str is deprecated", 4)
+    return [x.encode() if isinstance(x, str) else raw(x) for x in given]
+
+
 class dht_state:
     def __init__(self):
         self._nids, self._nodes, self._nodes6 = [], [], []
 
-    nids = property(lambda self: list(self._nids))
-    nodes = property(lambda self: list(self._nodes))
-    nodes6 = property(lambda self: list(self._nodes6))
+    def __eq__(self, other):
+        if not isinstance(other, dht_state):
+            return NotImplemented
+        return (self._nids, self._nodes, self._nodes6) == (other._nids, other._nodes, other._nodes6)
+
+    __hash__ = None
+
+    def _set_nids(self, x):
+        if not isinstance(x, list):
+            refuse(x, "list")
+        self._nids = [(address(ip), sha1_hash(instance(sha1_hash)(h)._b)) for ip, h in x]
+
+    nids = property(lambda self: list(self._nids), _set_nids)
+    nodes = property(lambda self: list(self._nodes), lambda self, x: setattr(self, "_nodes", listed(endpoint)(x)))
+    nodes6 = property(lambda self: list(self._nodes6), lambda self, x: setattr(self, "_nodes6", listed(endpoint)(x)))
+    del _set_nids
 
 
 class dht_settings:
@@ -803,12 +826,37 @@ class session_params:
         self._filter = ip_filter()
         self._extensions = {}
 
+    def __eq__(self, other):
+        if not isinstance(other, session_params):
+            return NotImplemented
+        return (self._settings, self._dht, self._filter.export_filter(), self._extensions) == (
+            other._settings, other._dht, other._filter.export_filter(), other._extensions)
+
+    __hash__ = None
+
+    def _show(self):
+        # The caller may change what it gets, and that counts.
+        if self._shown is None:
+            self._shown = _values.show_settings(self._kept)
+        return self._shown
+
+    def _take(self):
+        if self._shown is not None:
+            self._kept = _values.settings_from(self._shown)
+        return self._kept
+
+    def _keep(self, x):
+        self._kept, self._shown = x, None
+
     def _set_settings(self, x):
         if not isinstance(x, dict):
             refuse(x, "dict")
-        self._settings = _values.settings_from(x)
+        self._keep(_values.settings_from(x))
 
-    settings = property(lambda self: _values.show_settings(self._settings), _set_settings)
+    _shown = None
+    _settings = property(_take, _keep)
+    settings = property(_show, _set_settings)
+    del _show, _take
     dht_state = property(lambda self: self._dht, lambda self, x: setattr(self, "_dht", instance(dht_state)(x)))
     ip_filter = property(lambda self: self._filter, lambda self, x: setattr(self, "_filter", instance(ip_filter)(x)))
     disk_io_constructor = property(lambda self: "default_disk_io_constructor", lambda self, x: string(x) and None)
@@ -1184,6 +1232,7 @@ class session:
 
     def save_state(self, flags=0xFFFFFFFF):
         x = u32(flags)
+        deprecated("save_state() is deprecated")
         e = _state_entry(self.session_state(x), x & (_SAVE_SETTINGS | _SAVE_DHT_SETTINGS | _SAVE_DHT), self._core.given)
         if not self._dht._nids:
             e.pop(b"dht state", None)
@@ -1191,6 +1240,7 @@ class session:
 
     def load_state(self, entry, flags=0xFFFFFFFF):
         x = u32(flags)
+        deprecated("load_state() is deprecated")
         p = _params_of(_values.parse(_values._entry(entry, 3)), x)
         self.apply_settings(p._settings)
 
@@ -1201,6 +1251,7 @@ class session:
     def wait_for_alert(self, ms, /):
         return _native.wait_alerts(self._core.handle, max(i32(ms), 0) * 1000000) == 1
 
+    @depr
     def set_alert_notify(self, callback, /):
         self._core.listen(callback)
 
@@ -1258,6 +1309,7 @@ class session:
         self._ask("add_dht_node", string(node[0]), i32(node[1]) & 0xFFFF)
 
     def get_dht_settings(self):
+        deprecated("get_dht_settings() is deprecated")
         d = object.__new__(dht_settings)
         now = self.get_settings()
         for k, v in _DHT_SETTINGS.items():
@@ -1266,12 +1318,14 @@ class session:
 
     def set_dht_settings(self, settings, /):
         instance(dht_settings)(settings)
+        deprecated("set_dht_settings() is deprecated")
         self.apply_settings({"dht_" + k: getattr(settings, k) for k in _DHT_SETTINGS})
 
     def dht_get_immutable_item(self, target, /):
         self._ask("dht_get_item", instance(sha1_hash)(target).to_bytes())
 
     def dht_get_mutable_item(self, key, salt, /):
+        key, salt = _as_bytes(key, salt)
         if len(raw(key)) != 32:
             raise ValueError("key has wrong size, should be 32")
         self._ask("dht_get_signed_item", raw(key), raw(salt))
@@ -1280,6 +1334,7 @@ class session:
         return sha1_hash(self._ask("dht_put_item", _values._entry(data, 3)))
 
     def dht_put_mutable_item(self, private_key, public_key, data, salt, /):
+        private_key, public_key, data, salt = _as_bytes(private_key, public_key, data, salt)
         if len(raw(private_key)) != 64:
             raise ValueError("private key has wrong length, should be 64")
         if len(raw(public_key)) != 32:
@@ -1399,7 +1454,7 @@ class _category_t:
 _category_t.__name__ = _category_t.__qualname__ = "category_t"
 _category_t.__module__ = "libtorrent"
 for _n, _x in _tables.FLAGS["alert.category_t"].items():
-    setattr(_category_t, _n, _x)
+    setattr(_category_t, _n, _values.outdated("alert.category_t", _n, _x))
 alert.category_t = _category_t
 
 
@@ -1627,6 +1682,8 @@ def _alert_class(name):
         if m in _CALLED:
             read.__name__ = m
             body[m] = read
+        elif (name, m) == ("torrent_removed_alert", "info_hash"):
+            body[m] = property(_values.warning(m, read))
         else:
             body[m] = property(read)
     ALERTS[name] = type(name, (parent,), body)

@@ -1,0 +1,340 @@
+"""Tests of our own, for alerts that libtorrent's tests leave out, and for its bugs that we fix.
+
+Those in `AlertsTest`, `RouterTest` and `DhtTest` pass on libtorrent's module too. `FixedTest` has what
+fails there. `docs/better.md` lists the bugs. `PathTest` has what btorrent cannot do.
+"""
+
+import ctypes
+import datetime
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import warnings
+
+import libtorrent as lt
+
+from . import lib
+
+
+class MoreTest(unittest.TestCase):
+    def start(self, **settings):
+        s = lt.session({**lib.get_isolated_settings(), "alert_mask": 0x7FFFFFFF, **settings})
+        self.addCleanup(s.pause)
+        return s
+
+    def wait_for(self, session, kind, wanted=lambda a: True, timeout=15):
+        for _ in lib.loop_until_timeout(timeout, msg=kind.__name__):
+            session.wait_for_alert(100)
+            for a in session.pop_alerts():
+                if isinstance(a, kind) and wanted(a):
+                    return a
+
+
+    def add(self, session, name=b"a"):
+        """A magnet link with nobody to load it from."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        p = lt.add_torrent_params()
+        p.info_hashes = lt.info_hash_t(lt.sha1_hash(name * 20))
+        p.save_path = folder.name
+        p.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
+        return session.add_torrent(p)
+
+
+class AlertsTest(MoreTest):
+    def test_udp_error(self):
+        s = self.start()
+        port = s.listen_port()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as closed:
+            closed.bind(("127.0.0.1", 0))
+            nobody = closed.getsockname()
+        # An error waits on the session's socket once it sent something to a port where nobody listens.
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                x = socket.socket(fileno=os.dup(int(name)))
+            except OSError:
+                continue
+            with x:
+                if x.type == socket.SOCK_DGRAM and x.family == socket.AF_INET and x.getsockname()[1] == port:
+                    x.connect(nobody)
+                    x.send(b"x")
+        a = self.wait_for(s, lt.udp_error_alert)
+        self.assertEqual(a.endpoint, ("127.0.0.1", port))
+        self.assertEqual(a.error.value(), 111)
+        self.assertEqual(a.error.category(), lt.system_category())
+
+    def test_torrent_log(self):
+        s = self.start()
+        h = self.add(s)
+        a = self.wait_for(s, lt.torrent_log_alert)
+        self.assertEqual(a.handle, h)
+        self.assertIn(a.log_message(), a.message())
+        self.assertNotEqual(a.log_message(), "")
+
+
+# Speaks NAT-PMP at 10.0.0.1, gives port + 1000 to TCP and nothing to UDP. Says "ready" once it listens.
+ROUTER = r"""
+import socket, struct, subprocess, sys, time
+while subprocess.run(["ip", "addr", "add", "10.0.0.1/24", "dev", "far0"], stderr=subprocess.DEVNULL).returncode:
+    time.sleep(0.02)
+subprocess.run(["ip", "link", "set", "far0", "up"], check=True)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.0.0.1", 5351))
+print("ready", flush=True)
+while True:
+    ask, who = s.recvfrom(1100)
+    if ask[0] != 0:
+        s.sendto(struct.pack(">BBHI", 0, 128 | ask[1], 1, 1), who)
+    elif ask[1] == 0:
+        s.sendto(struct.pack(">BBHI4s", 0, 128, 0, 1, bytes([5, 6, 7, 8])), who)
+    else:
+        inside, _, life = struct.unpack(">HHI", ask[4:12])
+        refused = ask[1] == 1
+        s.sendto(struct.pack(">BBHIHHI", 0, 128 | ask[1], 2 if refused else 0, 1, inside, 0 if refused else inside + 1000, life), who)
+"""
+
+
+class RouterTest(MoreTest):
+    """In a network of its own, with a router."""
+
+    @classmethod
+    def setUpClass(cls):
+        who = "0 %d 1" % os.getuid(), "0 %d 1" % os.getgid()
+        if ctypes.CDLL(None, use_errno=True).unshare(0x10000000 | 0x40000000):
+            raise unittest.SkipTest("this system gives us no network of our own")
+        for name, text in (("setgroups", "deny"), ("uid_map", who[0]), ("gid_map", who[1])):
+            with open("/proc/self/" + name, "w") as f:
+                f.write(text)
+        cls.router = subprocess.Popen(["unshare", "-n", sys.executable, "-c", ROUTER], stdout=subprocess.PIPE)
+        inside = os.readlink("/proc/self/ns/net")
+        while os.readlink("/proc/%d/ns/net" % cls.router.pid) == inside:
+            time.sleep(0.01)
+        for line in (
+            "link set lo up", "link add lan0 type veth peer name far0 netns %d" % cls.router.pid,
+            "addr add 10.0.0.7/24 dev lan0", "link set lan0 up", "route add default via 10.0.0.1",
+        ):
+            subprocess.run(["ip"] + line.split(), check=True)
+        assert cls.router.stdout.readline() == b"ready\n"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.router.kill()
+        cls.router.wait()
+        cls.router.stdout.close()
+
+    def test_lsd_error(self):
+        # Local service discovery needs port 6771, and shares it only with programs that share it too.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+            taken.bind(("0.0.0.0", 6771))
+            a = self.wait_for(self.start(listen_interfaces="10.0.0.7:0", enable_lsd=True), lt.lsd_error_alert)
+            self.assertEqual(a.error.value(), 98)
+            self.assertEqual(a.error.category(), lt.system_category())
+
+    def test_mappings(self):
+        s = self.start(listen_interfaces="10.0.0.7:6881", enable_natpmp=True)
+        seen = {}
+        for _ in lib.loop_until_timeout(20, msg="mappings"):
+            s.wait_for_alert(100)
+            for a in s.pop_alerts():
+                if isinstance(a, lt.portmap_alert) and "good" not in seen:
+                    seen["good"] = (a.external_port, a.map_protocol, a.map_transport, type(a.mapping))
+                if isinstance(a, lt.portmap_error_alert) and "bad" not in seen:
+                    seen["bad"] = (a.error.value(), a.error.category().name(), a.map_transport, type(a.mapping))
+                if isinstance(a, lt.portmap_log_alert) and "log" not in seen:
+                    seen["log"] = a.map_transport
+            if len(seen) == 3:
+                break
+        self.assertEqual(seen["good"], (7881, lt.portmap_protocol.tcp, lt.portmap_transport.natpmp, int))
+        self.assertEqual(seen["bad"][2:], (lt.portmap_transport.natpmp, int))
+        self.assertEqual(seen["bad"][:2], (2, "pcp error"))
+        self.assertEqual(seen["log"], lt.portmap_transport.natpmp)
+
+
+class DhtTest(MoreTest):
+    def test_spy(self):
+        """Who asks for a torrent that only our DHT node could have named gets its address banned."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as node:
+            node.bind(("127.0.0.1", 0))
+            node.settimeout(20)
+            s = self.start(enable_dht=True, dht_bootstrap_nodes="127.0.0.1:%d" % node.getsockname()[1])
+            # A session listens to no peer unless a torrent runs.
+            h = self.add(s)
+            for _ in lib.loop_until_timeout(10, msg="the torrent runs"):
+                if not h.status().flags & lt.torrent_flags.paused:
+                    break
+            while True:
+                ask, _ = node.recvfrom(2000)
+                at = re.search(b"(?:9:info_hash|6:target)20:", ask)
+                wanted = at and ask[at.end() : at.end() + 20]
+                if wanted and wanted != b"a" * 20:
+                    break
+        with socket.create_connection(("127.0.0.1", s.listen_port())) as spy:
+            spy.sendall(b"\x13BitTorrent protocol" + bytes(8) + wanted + b"-XX0000-abcdefghijkl")
+            a = self.wait_for(s, lt.ip_ban_alert)
+        self.assertEqual(a.banned_address, "127.0.0.1")
+
+    def test_reply(self):
+        """One session announces a torrent, and another asks the DHT for it."""
+        first = self.start(enable_dht=True, dht_restrict_routing_ips=False, dht_restrict_search_ips=False)
+        self.add(first)
+        node = "127.0.0.1:%d" % first.listen_port()
+        second = self.start(enable_dht=True, dht_restrict_routing_ips=False, dht_restrict_search_ips=False, dht_bootstrap_nodes=node)
+        self.wait_for(second, lt.dht_bootstrap_alert)
+        h = self.add(second)
+        h.force_dht_announce()
+        third = self.start(enable_dht=True, dht_restrict_routing_ips=False, dht_restrict_search_ips=False, dht_bootstrap_nodes=node)
+        self.wait_for(third, lt.dht_bootstrap_alert)
+        h = self.add(third)
+        for _ in lib.loop_until_timeout(20, msg="dht_reply_alert"):
+            h.force_dht_announce()
+            third.wait_for_alert(300)
+            found = [a.num_peers for a in third.pop_alerts() if isinstance(a, lt.dht_reply_alert)]
+            if found:
+                break
+        self.assertGreater(found[0], 0)
+
+
+class FixedTest(MoreTest):
+    def made(self, *files, flags=0):
+        """A torrent with these files, whose bytes are all the same, and the folder they are in."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, size in files:
+            path = os.path.join(folder.name, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(b"x" * size)
+        maker = lt.create_torrent([lt.create_file_entry(name, size) for name, size in files], 16384, flags)
+        lt.set_piece_hashes(maker, folder.name)
+        return maker, folder.name
+
+    def params(self, maker, folder):
+        p = lt.load_torrent_buffer(lt.bencode(maker.generate()))
+        p.save_path = folder
+        return p
+
+    def seeding(self, session, maker, folder):
+        h = session.add_torrent(self.params(maker, folder))
+        for _ in lib.loop_until_timeout(10, msg="the torrent seeds"):
+            if h.status().is_seeding:
+                return h
+
+    def test_file_entry_flags(self):
+        self.assertEqual(lt.create_file_entry("a", 1, lt.file_flags_t.flag_hidden).flags, lt.file_flags_t.flag_hidden)
+
+    def test_buffers(self):
+        """The bytes of a torrent file are those that the dictionaries give."""
+        maker, folder = self.made(("a", 40000))
+        maker.set_creation_date(1)
+        self.assertEqual(maker.generate_buf(), lt.bencode(maker.generate()))
+        p = self.params(maker, folder)
+        self.assertEqual(lt.write_torrent_file_buf(p, 0), lt.bencode(lt.write_torrent_file(p, 0)))
+
+    def test_open_files(self):
+        maker, folder = self.made(("a", 40000))
+        h = self.seeding(self.start(), maker, folder)
+        h.read_piece(0)
+        for _ in lib.loop_until_timeout(10, msg="an open file"):
+            files = h.file_status()
+            if files:
+                break
+        self.assertEqual(files[0].open_mode, lt.file_open_mode.read_only)
+        age = datetime.datetime.now() - files[0].last_use
+        self.assertLess(abs(age), datetime.timedelta(seconds=30))
+
+    def test_posted_lists(self):
+        """What the alerts of the post functions carry is what the functions without an alert give."""
+        maker, folder = self.made(("t/a", 20000), ("t/b", 40000), flags=lt.create_torrent.v1_only)
+        seed = self.start()
+        theirs = self.seeding(seed, maker, folder)
+        theirs.add_tracker({"url": "http://127.0.0.1:1/a", "tier": 3})
+        s = self.start()
+        with tempfile.TemporaryDirectory() as empty:
+            h = s.add_torrent(self.params(maker, empty))
+            h.set_download_limit(20000)
+            h.connect_peer(("127.0.0.1", seed.listen_port()))
+            for _ in lib.loop_until_timeout(15, msg="a piece on its way"):
+                h.post_download_queue()
+                found = self.wait_for(s, lt.piece_info_alert).piece_info
+                if found:
+                    break
+            self.assertEqual(set(found[0]), {"piece_index", "blocks_in_piece", "blocks"})
+            self.assertEqual(found[0]["blocks_in_piece"], len(found[0]["blocks"]))
+            h.post_peer_info()
+            peers = self.wait_for(s, lt.peer_info_alert).peer_info
+            self.assertEqual([p.ip for p in peers], [("127.0.0.1", seed.listen_port())])
+            h.pause()
+            s.remove_torrent(h)
+        theirs.post_file_progress(0)
+        self.assertEqual(self.wait_for(seed, lt.file_progress_alert).files, [20000, 40000])
+        theirs.post_trackers()
+        trackers = self.wait_for(seed, lt.tracker_list_alert).trackers
+        self.assertEqual([(t["url"], t["tier"]) for t in trackers], [("http://127.0.0.1:1/a", 3)])
+
+    def test_dht_state(self):
+        """What a program puts into the state of the DHT is saved with it, and comes back."""
+        h = lt.sha1_hash(b"a" * 20)
+        p = lt.session_params()
+        state = p.dht_state
+        state.nids = [("1.2.3.4", h)]
+        state.nodes = [("1.2.3.4", 5)]
+        state.nodes6 = [("2001::1", 6)]
+        p.dht_state = state
+        back = lt.read_session_params(lt.write_session_params_buf(p)).dht_state
+        self.assertEqual((back.nids, back.nodes, back.nodes6), ([("1.2.3.4", h)], [("1.2.3.4", 5)], [("2001::1", 6)]))
+        self.assertEqual(back, state)
+        self.assertNotEqual(back, lt.dht_state())
+
+    def test_session_params_settings(self):
+        p = lt.session_params()
+        p.settings["user_agent"] = "me"
+        self.assertEqual(p.settings["user_agent"], "me")
+
+    def test_magnet_not_text(self):
+        uri = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=%ff"
+        self.assertEqual(lt.parse_magnet_uri(uri).name, "_")
+        self.assertEqual(lt.parse_magnet_uri_dict(uri)["name"], "_")
+
+    def test_web_seed_without_login(self):
+        maker, _ = self.made(("a", 40000))
+        info = lt.torrent_info(lt.bencode(maker.generate()))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            info.set_web_seeds([{"url": "http://example.com/"}])
+            self.assertEqual(info.web_seeds()[0]["url"], "http://example.com/")
+            self.assertEqual(info.web_seeds()[0]["auth"], "")
+
+    def test_padding_priority(self):
+        """The priority of a padding file is the same whichever way it is set or asked for."""
+        maker, folder = self.made(("t/a", 20000), ("t/b", 40000), flags=lt.create_torrent.canonical_files)
+        h = self.start().add_torrent(self.params(maker, folder))
+        self.assertEqual(h.torrent_file().num_files(), 4)
+        for change in (lambda: h.prioritize_files([4, 4, 4]), lambda: h.file_priority(1, 4), lambda: h.file_priority(0, 1)):
+            change()
+            time.sleep(0.2)
+            self.assertEqual([h.get_file_priorities()[i] for i in (1, 3)], [0, 0])
+            self.assertEqual([h.file_priority(i) for i in (1, 3)], [0, 0])
+
+
+class PathTest(MoreTest):
+    """libtorrent uses a path that is not UTF-8, and only its Python module cannot read it back. btorrent
+    cannot use one, because Blood's text is UTF-8. It says so, and never uses another path instead."""
+
+    def test_path_not_text(self):
+        s = self.start()
+        with tempfile.TemporaryDirectory() as folder:
+            bad = os.fsencode(folder) + b"/\xff"
+            p = lt.add_torrent_params()
+            p.info_hashes = lt.info_hash_t(lt.sha1_hash(b"b" * 20))
+            p.save_path = bad
+            for refused in (lambda: s.add_torrent(p), lambda: self.add(s).move_storage(bad)):
+                with self.assertRaises(RuntimeError) as e:
+                    refused()
+                self.assertIn("multibyte", str(e.exception))
+            self.assertEqual(os.listdir(folder), [])

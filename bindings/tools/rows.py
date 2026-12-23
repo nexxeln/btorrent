@@ -5,7 +5,8 @@
 
 A test of libtorrent's is verified when it is in passing.txt. A name is verified when the module answers
 every question of tests/probes.py about it as libtorrent's does, or when a passing test uses it and
-differ.txt does not list it. A name that
+differ.txt does not list it. A name that differ.txt lists as a bug of libtorrent's is verified when the
+test named there passes. A name that
 libtorrent 2.1.2's module does not have is verified when replaced.txt names its successor and that is
 verified. A name that exists here without such a proof is built.
 
@@ -26,6 +27,7 @@ TESTS = os.path.join(ROOT, "bindings", "python", "tests")
 RAN = "bindings/c/python_tests.blood: libtorrent's own Python tests pass on the module"
 ANSWERED = "bindings/c/python_tests.blood: the Python module answers as libtorrent's does"
 PRINTED = "bindings/c/c_tests.blood: a C program prints the same as on libtorrent"
+FIXED = "; %s shows it, and docs/better.md has libtorrent's bug"
 WHAT = "Python name"
 
 
@@ -57,7 +59,7 @@ def main():
     after = successors()
     wrong = []
     with open(os.path.join(TESTS, "testdata", "differ.txt")) as f:
-        differs = {line.split()[0] for line in f if line.strip() and not line.startswith("#")}
+        differs = {line.split()[0]: line.split()[1] for line in f if line.strip() and not line.startswith("#")}
 
     def exists(name):
         x = lt
@@ -70,13 +72,18 @@ def main():
     def proof(name):
         if not exists(name):
             return None
-        return ANSWERED if name in same else RAN if name in used and name not in differs else ""
+        if name in differs:
+            return RAN if "tests." + differs[name] in passing else ""
+        return ANSWERED if name in same else RAN if name in used else ""
+
+    def shown(name):
+        return FIXED % differs[name] if name in differs else ""
 
     def judge(name):
         """The row's state, proof and description."""
         if exists(name):
             p = proof(name)
-            return ("verified", p, WHAT) if p else ("built", "-", WHAT)
+            return ("verified", p, WHAT + shown(name)) if p else ("built", "-", WHAT)
         for old, new in after:
             m = old.match(name)
             if m:
@@ -87,7 +94,7 @@ def main():
                     wrong.append("%s: replaced.txt names %s, which does not exist" % (name, now))
                 p = proof(now)
                 what = "%s libtorrent 2.1.2's module does not have; it is now %s" % (WHAT, now)
-                return ("verified", p, what) if p else ("built", "-", what)
+                return ("verified", p, what + shown(now)) if p else ("built", "-", what)
         wrong.append("%s is not in the module and not in replaced.txt" % name)
         return "missing", "-", WHAT
 

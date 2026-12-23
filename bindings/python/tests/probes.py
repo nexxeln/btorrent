@@ -92,6 +92,19 @@ def failure(e):
     return {"raises": kind, "says": text}
 
 
+# What our module warns of and libtorrent's leaves out, though it calls the name outdated. libtorrent's own
+# tests want these warnings.
+FORGOTTEN = {
+    x + " is deprecated"
+    for x in (
+        "alert.category_t.stats_notification", "http_seeds", "info_hash", "merkle_tree", "name as bytes", "trackerid as bytes", "stats_alert",
+        "save_state()", "load_state()", "get_dht_settings()", "set_dht_settings()", "set_alert_notify()", "socket_type_t.udp",
+        "session_flags_t.add_default_plugins", "save_state_flags_t.save_dht_settings",
+        *("stats_channel.%s_%s" % (way, what) for way in ("upload", "download") for what in ("payload", "protocol", "ip_protocol")),
+    )
+}
+
+
 def first_difference(a, b, at=""):
     """Where two answers part, and what each has there."""
     if type(a) is type(b) and isinstance(a, list):
@@ -1191,6 +1204,7 @@ def without_kept(line):
 
 
 def main():
+    warnings.simplefilter("ignore")
     what = sys.argv[1] if len(sys.argv) == 2 else ""
     if what not in ("record", "check", "names"):
         print(__doc__)
@@ -1231,7 +1245,8 @@ def main():
                     print("ASKED DIFFERENTLY %s(%s)" % (x[0], x[1]))
             continue
         for x, w in zip(theirs[a:z], ours[b:y]):
-            if x == w:
+            said = [m for m in (w[3] if len(w) > 3 else []) if m in (x[3] if len(x) > 3 else []) or m not in FORGOTTEN]
+            if x == w[:3] + ([said] if said else []):
                 same += 1
                 continue
             wrong.add(x[0])
@@ -1246,7 +1261,7 @@ def main():
             if name not in wrong:
                 print("%s %d" % (name, asked[name]))
         return 0
-    for name in sorted(known - wrong):
+    for name in sorted((known & {x[0] for x in theirs}) - wrong):
         print("SAME NOW %s, so take it out of differ.txt" % name)
     print("%d of %d answers are the same" % (same, len(theirs)))
     return 1 if wrong - known or kept != set(KEPT) else 0
