@@ -244,6 +244,16 @@ class DhtTest(MoreTest):
 
 
 class FixedTest(MoreTest):
+    def test_no_error(self):
+        """No error has the same words whatever failed before, and on Windows they are those of Windows."""
+        with self.assertRaises(OSError):
+            os.stat("/no/such/file")
+        said = "The operation completed successfully" if os.name == "nt" else "Success"
+        self.assertEqual((lt.error_code().message(), lt.system_category().message(0)), (said, said))
+        if os.name == "nt":
+            self.assertEqual(lt.system_category().message(-1), "Unknown error (-1)")
+            self.assertFalse(lt.system_category().message(5).endswith((".", "\n")))
+
     def test_file_entry_flags(self):
         self.assertEqual(lt.create_file_entry("a", 1, lt.file_flags_t.flag_hidden).flags, lt.file_flags_t.flag_hidden)
 
@@ -416,7 +426,6 @@ class FixedTest(MoreTest):
             self.assertEqual([h.file_priority(i) for i in (1, 3)], [0, 0])
 
 
-@unittest.skipIf(os.name == "nt", "Windows has no limit on the size of a process's files")
 class FullDiskTest(MoreTest):
     """No file of this process may grow past 64 KiB for a while, which a download takes for a full disk."""
 

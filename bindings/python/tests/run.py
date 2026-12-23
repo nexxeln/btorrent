@@ -19,6 +19,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,6 +50,7 @@ NOT_ON_MACOS = {
 
 _BYTES = "Windows' names are UTF-16 and have no such bytes"
 _HALF = "Blood's files take no name with half of a UTF-16 pair"
+_NO_LIMIT = "Windows has no limit on the size of a process's files"
 NOT_ON_WINDOWS = {
     "tests.alert_test.FileErrorAlertTest.test_file_error_alert": _THEIRS,
     "tests.alert_test.FileErrorAlertTest.test_deprecated": "it is the same as test_file_error_alert, which skips itself there",
@@ -59,6 +62,8 @@ NOT_ON_WINDOWS = {
     "tests.create_torrent_test.SetPieceHashesTest.test_path_surrogate_str": _HALF,
     "tests.more_test.AlertsTest.test_udp_error": "it finds the session's socket through /dev/fd",
     "tests.more_test.FixedTest.test_full_pipe": "Windows can't wait for a pipe as for a socket",
+    "tests.more_test.FullDiskTest.test_goes_on_by_itself": _NO_LIMIT,
+    "tests.more_test.FullDiskTest.test_goes_on_when_told": _NO_LIMIT,
     "tests.more_test.PathTest.test_download": _BYTES,
     "tests.more_test.PathTest.test_torrent": _BYTES,
     "tests.more_test.RouterTest.test_lsd_error": _LINUX,
@@ -166,6 +171,24 @@ def in_order():
     lib.get_isolated_settings = lambda: dict(given(), **order)
 
 
+def wait_for_folders():
+    """Has a test's folder tried again when it can't be removed. Windows removes none with an open file, and a session
+    closes those of a removed torrent a moment later. After ten seconds it fails as before."""
+    plain = tempfile.TemporaryDirectory.cleanup
+
+    def cleanup(self):
+        end = time.monotonic() + 10
+        while True:
+            try:
+                return plain(self)
+            except OSError:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
+
+    tempfile.TemporaryDirectory.cleanup = cleanup
+
+
 def run_here(name):
     """Runs one class in this process."""
     unittest.skip = lambda reason: lambda test: test
@@ -173,6 +196,8 @@ def run_here(name):
 
     warnings.simplefilter("ignore")
     told = Told()
+    if sys.platform == "win32":
+        wait_for_folders()
     if name.endswith(".IncomingConnectionAlertTest"):
         in_order()
     suite = unittest.defaultTestLoader.loadTestsFromName(name)

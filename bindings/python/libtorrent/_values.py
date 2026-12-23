@@ -474,6 +474,17 @@ def info_hash_from(wire):
 _CATEGORY_NAMES = {}
 
 
+def _windows_message(value):
+    """What Windows says of one of its numbers, without the full stop, as libtorrent gives it."""
+    import ctypes
+
+    # Asked for 0, FormatError tells of the last error that anything had.
+    if value == 0:
+        return "The operation completed successfully"
+    said = ctypes.FormatError(value)
+    return "Unknown error (%d)" % value if said == "<no description>" else said.rstrip("\r\n").removesuffix(".")
+
+
 class error_category:
     def __init__(self, *_):
         raise RuntimeError("This class cannot be instantiated from Python")
@@ -484,9 +495,7 @@ class error_category:
     def message(self, value, /):
         value = i32(value)
         if self._name == "system" and sys.platform == "win32":
-            import ctypes
-
-            return ctypes.FormatError(value)
+            return _windows_message(value)
         if self._name in ("system", "generic"):
             return os.strerror(value)
         if self._name == "asio.misc":
