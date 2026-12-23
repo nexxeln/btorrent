@@ -117,3 +117,94 @@ test "a magnet link gets its v2 hashes even when the data is here first" {
         }
     }
 }
+
+/// How a seed that a finished torrent dials lets it down.
+@derive(Copy, Eq)
+priv enum Useless { Refuses, Leaves, OldProtocol }
+
+/// Offers a torrent that has everything but its v2 hashes three seeds that are of no use, for 14 seconds, and
+/// counts how often it calls each.
+priv fn calls_for_nothing() -> Vec<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-calls")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    let (v1, v2) = (m.info_hash.v1() ?? Sha1Hash.zero(), m.info_hash.best())
+    m.piece_layers = []
+    p.metainfo = .Some(move m)
+    let kinds = [Useless.Refuses, .Leaves, .OldProtocol]
+    let doors = [std.os.into_raw(door()?), std.os.into_raw(door()?), std.os.into_raw(door()?)]
+    let counts: Vec<u32> = [0, 0, 0]
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    settings.max_failcount = 3
+    settings.out_enc_policy = .Disabled
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        for raw in doors {
+            let fd = std.os.from_raw(raw)
+            p.peers.push(std.sys.SocketAddr.localhost((try std.sys.Net.local_port(fd)).ok() ?? 0))
+            let _ = std.os.into_raw(move fd)
+        }
+        let t = s.add(p)?.torrent
+        let open: Vec<(u64, i32)> = []
+        let inputs: Vec<std.bytes.Bytes> = []
+        let end = std.sys.Clock.now() + 14_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(10_000_000)?
+            for d in 0u64..3 {
+                let door = std.os.from_raw(doors[d])
+                let raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
+                let _ = std.os.into_raw(move door)
+                if raw < 0 { continue }
+                counts[d] += 1
+                open.push((d, raw))
+                inputs.push(std.bytes.Bytes.new())
+                let out = std.bytes.Bytes.new()
+                let old = kinds[d] == .OldProtocol
+                btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: if old { 0x100004 } else { 0x100014 } }, if old { v1 } else { v2 }, PeerId { bytes: [(d + 1).to_u8(); 20] })
+                btorrent.wire.write_have_all(mut out)
+                let fd = std.os.from_raw(raw)
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let _ = try std.sys.Net.send(fd, out)
+                let _ = std.os.into_raw(move fd)
+            }
+            for i in 0..open.len() {
+                if open[i].1 < 0 { continue }
+                let fd = std.os.from_raw(open[i].1)
+                let n = (try std.sys.Net.recv_upto(fd, mut inputs[i], 65536)).ok() ?? 1_000_000
+                let gone = n == 0
+                while inputs[i].len() >= 4 {
+                    let size = 4 + (if inputs[i].byte(0) == 19 { 64 } else { std.bytes.load_u32_be(inputs[i], 0).to_u64() })
+                    if inputs[i].len() < size { break }
+                    if size == 68 && kinds[open[i].0] == .Leaves { gone = true }
+                    if size == 53 && inputs[i].byte(4) == 21 && btorrent.wire.HashRequest.read(inputs[i].view_range(5, size)) is .Some(r) {
+                        let out = std.bytes.Bytes.new()
+                        btorrent.wire.write_hash_reject(mut out, r)
+                        let _ = try std.sys.Net.send(fd, out)
+                    }
+                    inputs[i].consume(size)
+                }
+                if gone {
+                    std.sys.Net.close_quiet(move fd)
+                    open[i].1 = -1
+                } else { let _ = std.os.into_raw(move fd) }
+            }
+        }
+        if s.status(t)?.state != .Seeding || (try s.metainfo(t)).is_ok() { counts.push(0) }
+        for x in open { if x.1 >= 0 { std.sys.Net.close_quiet(std.os.from_raw(x.1)) } }
+    }
+    for raw in doors { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    counts
+}
+
+test "a finished torrent without its v2 hashes calls seeds again, but not forever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let calls = calls_for_nothing()?
+        assert calls == [3, 3, 3]
+    }
+}
