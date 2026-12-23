@@ -89,6 +89,8 @@ The machine matters as much as the client. The goal is measured on Linux 6.18 wi
 
 | | btorrent | libtorrent | |
 |---|---|---|---|
+| Linux 6.18, one file (the goal), c22d2e0 | 3.20 GB/s | 1.45 GB/s | 2.20x |
+| Linux 6.18, one file from 1 seed, c22d2e0 | 2.76 GB/s | 1.33 GB/s | 2.08x |
 | Linux 6.18, one file (the goal), 6f6d3f4 | 2.89 GB/s | 1.44 GB/s | 2.00x |
 | Linux 6.18, 64 files, 6f6d3f4 | 9.24 GB/s | 1.43 GB/s | 6.48x |
 | Linux 6.18, one file from 1 seed, 6f6d3f4 | 2.96 GB/s | 1.38 GB/s | 2.14x |
@@ -113,12 +115,13 @@ harness bench-memory /dev/shm/lib /dev/shm 1000 10 5 \
 
 A session with 1,000 torrents of 256 MiB and 1,024 pieces each. Ten download, each from a seed of its own, and the others run without peers. The value is the ratio of private memory at its highest. The label has the ratio with mapped files. `small` after `tcp` gives libtorrent its own preset for little memory, which takes far longer.
 
-| 11 runs in turns on Linux 6.18 | btorrent | libtorrent | | with mapped files |
+| Runs in turns on Linux 6.18 | btorrent | libtorrent | | with mapped files |
 |---|---|---|---|---|
-| 6f6d3f4 | 47.1 MiB (47.0 to 47.3) | 123.6 MiB (78.6 to 184.1) | 0.38x | 0.40x |
-| 8fca742 | 68.5 MiB | 144.1 MiB | 0.48x | 0.49x |
+| c22d2e0, 22 runs | 50.1 MiB (44.6 to 53.2) | 110.0 MiB (70.3 to 159.1) | 0.46x | 0.47x |
+| 6f6d3f4, 11 runs | 47.1 MiB (47.0 to 47.3) | 123.6 MiB (78.6 to 184.1) | 0.38x | 0.40x |
+| 8fca742, 11 runs | 68.5 MiB | 144.1 MiB | 0.48x | 0.49x |
 
-libtorrent's highest value depends on how many blocks wait for its disk threads, so it varies by a factor of two from run to run.
+libtorrent's highest value depends on how many blocks wait for its disk threads, so it varies by a factor of two from run to run. btorrent's has had short peaks of 3 to 8 MiB more since 6f6d3f4. The cause is not known yet.
 
 Where btorrent's memory was on 23 December 2026, by `heaptrack`, which also counts memory that was reserved and never touched:
 
@@ -131,7 +134,7 @@ Where btorrent's memory was on 23 December 2026, by `heaptrack`, which also coun
 | Buffers for reading pieces back | 1.0 |
 | Records of open files | 1.0 |
 
-The hashes have to stay, since every piece is checked against them. Receive buffers of half the size save about 5 MiB, but were up to 8% slower.
+The hashes stay in memory, since every piece is checked against them. Receive buffers of half the size save about 5 MiB, but were up to 8% slower.
 
 ### Start: `btorrent-start-time`
 
@@ -146,7 +149,16 @@ The time from a magnet to the file's first 5 MiB, checked and written. The magne
 
 Both listen on every address, because a btorrent session does not stay on a single one yet. The clients run where only 10.77.0.1 leads out.
 
-Nobody can start in less than about 1 s there. The first data comes after six round trips: two to the tracker, then one each to connect, shake hands, ask for the metadata and ask for data. 5 MiB then takes 0.4 s on the line.
+Middle times of 11 runs each at c22d2e0, on Linux 6.18:
+
+| Network | btorrent | libtorrent | |
+|---|---|---|---|
+| `goal` | 1.42 s | 1.95 s | 0.73x |
+| `home`: 2 ms, 200 Mbit/s | 0.27 s | 0.32 s | 0.84x |
+| `near`: 30 ms, 100 Mbit/s | 0.71 s | 0.73 s | 0.98x |
+| `far`: 100 ms, 100 Mbit/s, no loss | 1.26 s | 1.41 s | 0.89x |
+
+Nobody can start in less than about 1 s on `goal`. The first data comes after six round trips: two to the tracker, then one each to connect, shake hands, ask for the metadata and ask for data. 5 MiB then takes 0.4 s on the line.
 
 The goal is measured on the network called `goal`, and that must not change: 100 ms there and back, 0.5% of packets lost each way, 100 Mbit/s down and 20 Mbit/s up, and 20 Mbit/s from each seed. The others are for comparison.
 
