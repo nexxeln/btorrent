@@ -1,0 +1,107 @@
+/// A seed that is never the slow side of a benchmark. It answers every request at once and copies
+/// nothing: test equipment, with none of the fairness or limits of a real peer.
+namespace btorrent.harness
+
+/// Bytes of the image to send, in order.
+@derive(Copy)
+priv struct Run { at: u64, end: u64 }
+
+/// Listens on address and serves up to tasks connections at a time until the program is stopped.
+pub fn seed(sample: Sample, image: str, address: std.sys.SocketAddr, tasks: u32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let file = std.sys.Fs.open(image, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Stdio.write_out("ready\n")?
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..tasks { all.push_linear(fork { serve_all(sample, listener, file) }) }
+        all.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+priv fn serve_all(sample: Sample, listener: std.os.Fd, file: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    loop {
+        let ended = try {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            serve(sample, fd, file)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+        if ended { return }
+    }
+}
+
+priv fn serve(sample: Sample, fd: std.os.Fd, file: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer try std.sys.Poll.close(mut poller)
+    let wants_write = false
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let input = std.bytes.Bytes.with_capacity(65536)
+    let hello = std.bytes.Bytes.new()
+    let reader = btorrent.wire.Reader.new(btorrent.wire.Rules { fast: true, pieces: .Some(sample.count()) })
+    let greeted = false
+    let runs: Vec<Run> = []
+    let first: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    loop {
+        let more = true
+        while more {
+            input.clear()
+            let n = try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { std.sys.IoError { kind, .. } if kind is .WouldBlock => { more = false; 1 }, _ => ? }
+            if n == 0 { return }
+            if !more { break }
+            let at: u64 = 0
+            if !greeted {
+                hello.push_bytes(input)
+                match btorrent.wire.Handshake.read(hello) {
+                    .Whole { hash, .. } if hash == sample.hash => {
+                        greeted = true
+                        at = input.len() - (hello.len() - btorrent.wire.HANDSHAKE)
+                        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 4 }, sample.hash, btorrent.PeerId.new("-HS0001-", [7; 20]))
+                        btorrent.wire.write_have_all(mut out)
+                        btorrent.wire.write_unchoke(mut out)
+                    },
+                    .Partial | .Named { .. } => continue,
+                    _ => return,
+                }
+            }
+            loop {
+                let m = try { reader.next(input, mut at)? } catch { btorrent.Fault { .. } => return }
+                let .Some(message) = m else { break }
+                if message is .Request(r) {
+                    let .Some((from, size)) = sample.frame(r) else { return }
+                    if runs.len() > first && runs[runs.len() - 1].end == from { runs[runs.len() - 1].end += size } else { runs.push(Run { at: from, end: from + size }) }
+                }
+            }
+        }
+        let blocked = false
+        while !blocked && sent < out.len() {
+            sent += try { std.sys.Net.send_from(fd, out, sent)? } catch { std.sys.IoError { kind, .. } if kind is .WouldBlock => { blocked = true; 0 }, _ => ? }
+        }
+        if !blocked && first < runs.len() {
+            let run = runs[first]
+            let .Some(native) = std.sys.Fs.native_fd(file) else { return }
+            let size = if run.end - run.at < 4_194_304 { run.end - run.at } else { 4_194_304 }
+            let n = try { std.sys.Net.try_sendfile_os(fd, native, run.at, size)? ?? 0 } catch { std.sys.IoError { kind, .. } if kind is .WouldBlock => { blocked = true; 0 }, _ => ? }
+            if n == 0 && !blocked { return }
+            runs[first].at += n
+            if run.at + n == run.end { first += 1 }
+            if first == runs.len() {
+                runs.clear()
+                first = 0
+            }
+        }
+        let idle = first == runs.len() && sent == out.len()
+        if !blocked && !idle { continue }
+        if blocked != wants_write {
+            wants_write = blocked
+            let interest = std.sys.Interest.of(.Readable)
+            std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, if blocked { interest.with(.Writable) } else { interest })?
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+    }
+}
