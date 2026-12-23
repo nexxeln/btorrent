@@ -1,0 +1,167 @@
+/// Finding out which pieces are on disk already.
+namespace btorrent.disk
+
+/// Bytes a worker reads at a time, small enough to stay in its processor's cache.
+priv const CHUNK: u64 = 262144
+
+/// Bytes a worker takes on before it asks for more, so that a disk sees long runs.
+priv const STRETCH: u64 = 4194304
+
+/// How far a check is. Another task may read it, or stop the check.
+pub struct Progress { priv done: Atomic<u64>, priv good: Atomic<u64>, priv stop: Atomic<bool> }
+
+pub fn Progress.new() -> Progress { Progress { done: Atomic.new(0), good: Atomic.new(0), stop: Atomic.new(false) } }
+/// Pieces looked at.
+pub fn Progress.done(p: Progress) -> u64 { p.done.load(.Relaxed) }
+/// Pieces that passed.
+pub fn Progress.good(p: Progress) -> u64 { p.good.load(.Relaxed) }
+/// Ends the check soon. Pieces it did not reach count as missing.
+pub fn Progress.stop(p: Progress) { p.stop.store(true, .Relaxed) }
+
+/// Hashes every piece on `workers` tasks and marks those that match as passed, and no others. A
+/// missing or short file is no failure. The first other one ends the check and is the answer, as is
+/// a piece whose v1 and v2 hashes disagree.
+///
+/// A piece whose v2 hash is not known yet counts as missing.
+pub fn check(s: Store, m: btorrent.Metainfo, workers: u64, p: Progress) -> Option<Failure> needs { std.sys.Fs, std.tasks.Tasks } {
+    let pieces = s.layout.pieces().to_u64()
+    for i in 0..pieces { s.forget(i.to_u32()) }
+    let next = Atomic.new(0u64)
+    let absent = bits(s.layout.files.len())
+    let run = std.num.max(1, STRETCH / s.layout.piece_length.to_u64())
+    let first: Mutex<Option<Failure>> = Mutex.new(.None)
+    std.tasks.parallel_for(std.num.max(workers, 1), |_| {
+        let w = Work.new()
+        while !p.stop.load(.Relaxed) {
+            let from = next.fetch_add(run, .Relaxed)
+            if from >= pieces { break }
+            for i in from..std.num.min(from + run, pieces) {
+                if p.stop.load(.Relaxed) { break }
+                let found = try check_piece(s, m, i.to_u32(), absent, mut w)
+                match found {
+                    .Ok(good) => {
+                        if good {
+                            s.passed(i.to_u32())
+                            count(p.good, 1)
+                        }
+                    }
+                    .Err(e) => {
+                        keep_first(first, e)
+                        p.stop()
+                    }
+                }
+                count(p.done, 1)
+            }
+        }
+    })
+    Mutex.into_inner(move first)
+}
+
+priv fn keep_first(m: Mutex<Option<Failure>>, e: Failure) { m.with { mut f => { if f.is_none() { f = .Some(e.clone()) } } } }
+
+/// What one worker keeps between pieces.
+priv struct Work { data: std.bytes.Bytes, nodes: Vec<btorrent.Sha256Hash> }
+
+priv fn Work.new() -> Work { Work { data: std.bytes.Bytes.with_capacity(CHUNK), nodes: [] } }
+
+priv fn check_piece(s: Store, m: btorrent.Metainfo, piece: u32, absent: Vec<Atomic<u64>>, mut w: Work) -> bool needs { std.sys.Fs } fails { Failure } {
+    let size = s.layout.piece_size(piece)
+    let at = piece.to_u64() * s.layout.piece_length.to_u64()
+    if lacks_file(s, at, size.to_u64(), absent) { return false }
+    let v1 = m.piece_hash(piece)
+    let v2 = v2_hash(s, m, piece)
+    if v1.is_none() && v2.is_none() { return false }
+    let (sha, blocks) = (std.crypto.Sha1.new(), if v2 is .Some(x) { x.size } else { 0 })
+    w.nodes.clear()
+    let done: u32 = 0
+    while done < size {
+        let n = std.num.min(size - done, CHUNK.to_u32())
+        w.data.clear()
+        let got = try s.read_back(piece, done, n, mut w.data)
+        if got is .Err(e) {
+            if !is_missing(e) { fail e.clone() }
+            if e.fault.code == std.os.ENOENT && e.file is .Some(f) { set_bit(absent, f) }
+            return false
+        }
+        let data: [u8] = w.data
+        if v1 is .Some(_) { sha.update(data) }
+        let b = done
+        while b < std.num.min(blocks, done + n) {
+            let end = std.num.min(std.num.min(b + btorrent.BLOCK, blocks), done + n)
+            w.nodes.push(btorrent.Sha256Hash { bytes: std.crypto.sha256(data[b - done..end - done]) })
+            b = end
+        }
+        done += n
+    }
+    let good1 = match v1 { .Some(h) => Option.Some(sha.finish() == h.bytes), .None => Option<bool>.None }
+    let good2 = match v2 { .Some(x) => Option.Some(merkle_root(mut w.nodes, x.leaves) == x.hash), .None => Option<bool>.None }
+    if good1 is .Some(a) && good2 is .Some(b) && a != b { fail refused(.TorrentInconsistentHashes, .CheckResume, .None) }
+    (good1 ?? true) && (good2 ?? true)
+}
+
+/// Whether the failure only says that the data is not there.
+priv fn is_missing(e: Failure) -> bool {
+    (e.fault.category == "system" && (e.fault.code == std.os.ENOENT || e.fault.code == std.os.ENOTDIR)) || e.fault == btorrent.Fault.of(.FileTooShort)
+}
+
+priv fn lacks_file(s: Store, at: u64, length: u64, absent: Vec<Atomic<u64>>) -> bool {
+    let done: u64 = 0
+    while done < length {
+        let part = part_of(s, at + done, length - done)
+        if bit(absent, part.file) { return true }
+        done += part.size
+    }
+    false
+}
+
+/// What a piece's v2 hash covers: `size` bytes, in a tree of `leaves` blocks.
+@derive(Copy)
+priv struct V2 { hash: btorrent.Sha256Hash, size: u32, leaves: u64 }
+
+priv fn v2_hash(s: Store, m: btorrent.Metainfo, piece: u32) -> Option<V2> {
+    let at = piece.to_u64() * s.layout.piece_length.to_u64()
+    let file = s.layout.file_at(at)?
+    let f = s.layout.files[file]
+    let root = f.root?
+    let left = f.size - (at - f.offset)
+    if f.size <= s.layout.piece_length {
+        let blocks = (f.size + btorrent.BLOCK.to_u64() - 1) / btorrent.BLOCK.to_u64()
+        return .Some(V2 { hash: root, size: f.size.to_u32(), leaves: power_of_two(blocks) })
+    }
+    let layer = m.piece_layers.get_view(file.to_u64())?
+    let hash = layer.get_cloned((at - f.offset) / s.layout.piece_length.to_u64())?
+    .Some(V2 { hash, size: std.num.min(left, s.layout.piece_length.to_u64()).to_u32(), leaves: (s.layout.piece_length / btorrent.BLOCK).to_u64() })
+}
+
+/// The smallest power of two that is at least `n`.
+priv fn power_of_two(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n { p *= 2 }
+    p
+}
+
+/// The root over `nodes` and enough zero hashes to make `leaves`, a power of two.
+priv fn merkle_root(mut nodes: Vec<btorrent.Sha256Hash>, leaves: u64) -> btorrent.Sha256Hash {
+    let pad = btorrent.Sha256Hash.zero()
+    let width = leaves
+    while width > 1 {
+        let n = (nodes.len() + 1) / 2
+        for i in 0..n {
+            let right = if i * 2 + 1 < nodes.len() { nodes[i * 2 + 1] } else { pad }
+            nodes[i] = parent_of(nodes[i * 2], right)
+        }
+        nodes.truncate(n)
+        pad = parent_of(pad, pad)
+        width /= 2
+    }
+    if nodes.is_empty() { pad } else { nodes[0] }
+}
+
+priv fn parent_of(a: btorrent.Sha256Hash, b: btorrent.Sha256Hash) -> btorrent.Sha256Hash {
+    let both: [u8; 64] = [0; 64]
+    for i in 0u64..32 {
+        both[i] = a.bytes[i]
+        both[32 + i] = b.bytes[i]
+    }
+    btorrent.Sha256Hash { bytes: std.crypto.sha256(both) }
+}
