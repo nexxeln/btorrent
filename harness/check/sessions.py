@@ -8,7 +8,7 @@ import time
 
 import hands
 import tell
-from fake import HAVE, INTERESTED, PIECE, REQUEST, Fake
+from fake import BITFIELD, HAVE, INTERESTED, PIECE, REQUEST, Fake
 from node import Node, OURS, THEIRS
 from peers import BIG, TCP, WAYS, at, folder
 from tell import LEECH, SEED, bencode, check
@@ -238,6 +238,44 @@ def shared(library, target):
 
 for target in (2, 3, 6):
     check("share mode with a target of %d takes a piece only when that pays" % target)(lambda t=target: tell.beside(shared, t))
+
+
+def repaid(library):
+    """How many pieces a session in share mode has after it gave a short last piece, its first, to five peers. The
+    target is to give two bytes for each it takes."""
+    torrent = tell.Torrent([("a", 30 * 65536 + 1000)], 65536)
+    count = len(torrent.pieces)
+    with folder() as path, Node(library, **at(SEED), **TCP, share_mode_target=2, close_redundant_connections=False) as a:
+        a.do(hands.add, torrent.bytes, path, (), ("share_mode",))
+        a.do(hands.heard, ("torrent_checked",))
+        port = a.do(hands.port)
+        # One peer has all but the last piece, so that is the rarest.
+        most = Fake(torrent, "5.6.200.1", (SEED, port))
+        most.message(BITFIELD, bytes(sum(128 >> b for b in range(8) if i + b < count - 1) for i in range(0, count, 8)))
+        most.listen(0.3)
+        seed = Fake(torrent, "5.6.7.8", (SEED, port))
+        seed.offer(torrent.data)
+        seed.listen(0.3, seed.answer)
+        others = [Fake(torrent, "5.6.7.%d" % i, (SEED, port)) for i in range(2, 7)]
+        for f in others:
+            f.message(INTERESTED)
+        held, asked, end = [], set(), time.monotonic() + 8
+        while time.monotonic() < end:
+            for f in others:
+                f.listen(0.01)
+                if (HAVE, struct.pack(">I", count - 1)) in f.messages and time.monotonic() > end - 6 + others.index(f) and f not in asked:
+                    asked.add(f)
+                    f.message(REQUEST, struct.pack(">III", count - 1, 0, 1000))
+            seed.listen(0.01, seed.answer)
+            held = [struct.unpack(">I", b)[0] for k, b in others[0].messages if k == HAVE]
+        assert held[0] == count - 1 and sum(k == PIECE for f in others for k, _ in f.messages) == 5, held
+        return len(held)
+
+
+@check("share mode goes on after a short last piece, where libtorrent waits for good")
+def after_short_piece():
+    ours, theirs = repaid(OURS), repaid(THEIRS)
+    return [] if ours > 1 and theirs == 1 else ["btorrent has %d pieces and libtorrent %d" % (ours, theirs)]
 
 
 def overheard(library, seeds):
