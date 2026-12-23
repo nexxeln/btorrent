@@ -46,7 +46,10 @@ while True:
     what = {2: "igmp", 6: "tcp", 17: "udp"}.get(proto)
     at = 34 if kind == 0x800 else 54
     if what in ("tcp", "udp") and data[at + 2:at + 4] == b"\0\x35": print(a[0], "dns", flush=True)
-    if what: print(a[0], what if to in far else "near-" + what, "v4" if kind == 0x800 else "v6", "dscp%d" % mark, own, flush=True)
+    # A late packet for a connection that is gone finds no socket, and the system itself refuses it, by any way it likes. A
+    # connection of ours would have shown its first packet as well.
+    if what == "tcp" and data[at + 13] & 4 and a[0] == "net0": print("system", a[0], "tcp reset from", own, flush=True); continue
+    if what: print(a[0], what if to in far else "near-" + what, "v4" if kind == 0x800 else "v6", "dscp%d" % mark, own, "flags%02x" % data[at + 13] if what == "tcp" else "", flush=True)
 P
 # A SOCKS 5 proxy that gives everyone a relay, takes what comes to it and reaches nobody.
 cat > "$work/socks.py" <<'P'
@@ -72,7 +75,7 @@ sudo ip netns exec $out python3 -I "$work/socks.py" &
 sudo ip netns exec $out python3 -I "$work/watch.py" > "$work/seen" &
 until [ -s "$work/seen" ]; do sleep 0.1; done
 count() { grep -c "^$1 $2" "$work/seen" || true; } # by the start of the line
-# step WHAT some|none|proxy: whether anything should reach vpn0, and with a proxy nobody else. Nothing may reach net0.
+# step WHAT some|none|proxy|near: whether anything should reach vpn0, with a proxy nobody else, and with near only neighbours may. Nothing may reach net0.
 step() {
   sleep 1
   local tcp udp near; tcp=$(count vpn0 tcp); udp=$(count vpn0 udp); near=$(count vpn0 near)
@@ -80,7 +83,9 @@ step() {
   tcp=$(($(count vpn0 tcp) - tcp)); udp=$(($(count vpn0 udp) - udp)); near=$(($(count vpn0 near) - near))
   local on_net; on_net=$(count net0 "")
   echo "  $1: $tcp TCP and $udp UDP packets on vpn0 and $near to routers and neighbours, $on_net on net0"
-  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near = 0 ]; }; } || { [ "$2" = proxy ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near != 0 ]; }; } || { [ "$2" = none ] && [ $((tcp + udp + near)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
+  # Whoever is behind vpn0 must not learn the addresses of net0.
+  if grep -qE "^vpn0 .* (10\.1\.0\.2|fd01::2) " "$work/seen"; then echo "FAILED: a packet on vpn0 came from an address of net0"; sort "$work/seen" | uniq -c; exit 1; fi
+  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near = 0 ]; }; } || { [ "$2" = proxy ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near != 0 ]; }; } || { [ "$2" = near ] && [ $((tcp + udp)) != 0 ]; } || { [ "$2" = none ] && [ $((tcp + udp + near)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
 }
 go() { sudo ip netns exec $in setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$work/check" "$@" 2> "$work/said" & }
 run() { # LISTEN EXITS FAR METRIC [PROXY]: the system prefers net0, whose metric is 100, when METRIC is higher
@@ -94,7 +99,9 @@ run() { # LISTEN EXITS FAR METRIC [PROXY]: the system prefers net0, whose metric
   i link set vpn0 down; step "vpn0 is down" none
   up vpn0 2 "$4"; step "vpn0 is up again" $some
   i route del default dev vpn0; i -6 route del default dev vpn0; sleep 1; i link del vpn0; step "vpn0 is gone" none
-  link vpn0 2; up vpn0 2 "$4"; step "a new vpn0 is there" $some
+  # The system would connect from the address of net0 then, and the answer would come there.
+  link vpn0 2; i link set vpn0 up; step "a new vpn0 has no address yet" near
+  up vpn0 2 "$4"; step "a new vpn0 is there" $some
   sudo pkill -f "$work/check" || true; wait $pid || true
   sort "$work/said" | uniq -c
 }
@@ -119,7 +126,7 @@ wait $! || true
 # The system tells routers a second time that it left a group.
 sleep 3
 { [ "$(count net0 tcp)" != 0 ] && [ "$(count net0 near)" != 0 ]; } || { echo "FAILED: the watcher sees nothing"; exit 1; }
-echo "ok: nothing told to use vpn0 went through net0"
+echo "ok: nothing told to use vpn0 went through net0, and the system itself refused $(count system net0) late packets there"
 
 # Behind a proxy it takes net0 as well, but only to the proxy. The peers and trackers are at 10.9.9.8 now, where every
 # packet would count as one to a neighbour, like those of port mapping and local discovery.
