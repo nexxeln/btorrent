@@ -1,0 +1,159 @@
+/// Pieces the program gives a torrent itself.
+namespace btorrent
+
+priv const LENGTH: u32 = 65536
+
+priv struct Given { add: AddTorrent, data: Vec<u8> }
+
+/// A torrent of one file of three pieces of four blocks, and a last piece of 20,000 bytes.
+priv fn given(format: TorrentFormat, folder: str) -> Given fails { Fault } {
+    let data: Vec<u8> = []
+    for i in 0u64..LENGTH.to_u64() * 3 + 20000 { data.push(((i * 31 + i / 251) & 255).to_u8()) }
+    let made = NewTorrent.new([FileEntry { path: "f", size: data.len(), offset: 0 }], CreateOptions { format, piece_length: LENGTH })?
+    for p in 0u32..made.layout.pieces() { made.set_piece(p, made.hash_piece(p, piece_of(data, p)))? }
+    Given { add: AddTorrent.from_torrent(made.write()?, folder)?, data }
+}
+
+priv fn piece_of(data: Vec<u8>, piece: u32) -> Vec<u8> {
+    let at = piece.to_u64() * LENGTH.to_u64()
+    data.view_of()[at..std.num.min(at + LENGTH.to_u64(), data.len())].to_vec()
+}
+
+/// Everything a session says until an alert of this name, for 10 seconds at most.
+priv fn said_until(mut s: Session, name: str) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let all: Vec<Alert> = []
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end && !all.any({ a => a.name() == name }) { for a in s.wait_alerts(50_000_000)? { all.push(a.alert.clone()) } }
+    all
+}
+
+priv fn by_itself() -> Config { Config { settings: Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false }, lanes: 1 } }
+
+test "a torrent is whole once the program gave it every piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .Hybrid] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-give")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let g = given(format, dir.path())?
+            let (s, lanes) = start(by_itself())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(g.add.clone())?.torrent
+                let _ = said_until(mut s, "torrent_checked")?
+                for p in 0u32..4 { s.add_piece(t, 3 - p, piece_of(g.data, 3 - p))? }
+                let said = said_until(mut s, "torrent_finished")?
+                assert said.filter({ a => a is .PieceFinished { .. } }).len() == 4
+                assert said.filter({ a => a is .BlockFinished { .. } }).len() == 14
+                assert s.status(t)?.state == .Seeding
+                assert std.sys.Fs.read(dir.join("f"))? == g.data
+            }
+        }
+    }
+}
+
+test "a wrong piece from the program is not taken, and the right one is afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .Hybrid] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-give")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let g = given(format, dir.path())?
+            let (s, lanes) = start(by_itself())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(g.add.clone())?.torrent
+                let _ = said_until(mut s, "torrent_checked")?
+                let wrong = piece_of(g.data, 1)
+                wrong[40000] = wrong[40000] ^ 1
+                s.add_piece(t, 1, wrong.clone())?
+                assert said_until(mut s, "hash_failed")?.any({ a => a is .HashFailed { piece, .. } && piece == 1 })
+                assert s.status(t)?.num_pieces == 0
+                s.add_piece(t, 1, piece_of(g.data, 1))?
+                assert said_until(mut s, "piece_finished")?.any({ a => a is .PieceFinished { piece, .. } && piece == 1 })
+                assert s.status(t)?.pieces.has(1)
+                // Nothing wrong gets over a piece that is done, whatever the program asks for.
+                s.add_piece(t, 1, wrong.clone(), true)?
+                assert said_until(mut s, "hash_failed")?.any({ a => a is .HashFailed { .. } })
+                s.add_piece(t, 1, wrong.clone())?
+                s.add_piece(t, 0, piece_of(g.data, 0), true)?
+                assert !said_until(mut s, "piece_finished")?.any({ a => a is .HashFailed { .. } })
+                assert s.status(t)?.num_pieces == 2
+                assert std.sys.Fs.read(dir.join("f"))?.view_of()[..LENGTH.to_u64() * 2] == g.data.view_of()[..LENGTH.to_u64() * 2]
+            }
+        }
+    }
+}
+
+test "a piece needs its torrent's metadata, a place and the right size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let g = given(.V1, "/tmp")?
+        let (s, lanes) = start(by_itself())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let bare = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [7; 20] })), save_path: "/tmp" })?.torrent
+            assert (try s.add_piece(bare, 0, [])) is .Err(e) && e.kind == .NoMetadata
+            let t = s.add(g.add.clone())?.torrent
+            assert (try s.add_piece(t, 4, piece_of(g.data, 0))) is .Err(_)
+            assert (try s.add_piece(t, 3, piece_of(g.data, 0))) is .Err(_)
+            assert (try s.add_piece(t, 0, [])) is .Err(_)
+        }
+    }
+}
+
+test "a piece given twice, with a deadline and nothing wanted, does no harm" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-give")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let g = given(.V1, dir.path())?
+        let (s, lanes) = start(by_itself())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(g.add.clone())?.torrent
+            let _ = said_until(mut s, "torrent_checked")?
+            s.add_piece(t, 0, piece_of(g.data, 0))?
+            s.set_piece_deadline(t, 0, 0, true)?
+            s.set_piece_priorities(t, [(0, Priority.SKIP), (1, Priority.SKIP), (2, Priority.SKIP), (3, Priority.SKIP)])?
+            s.add_piece(t, 0, piece_of(g.data, 0))?
+            assert said_until(mut s, "piece_finished")?.any({ a => a is .ReadPiece { piece, .. } && piece == 0 })
+            assert s.status(t)?.num_pieces == 1
+        }
+    }
+}
+
+test "a skipped file appears once it is wanted, though its torrent seeds already" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-give")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let g = given(.V1, dir.path())?
+        let (s, lanes) = start(by_itself())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(g.add.clone())?.torrent
+            let _ = said_until(mut s, "torrent_checked")?
+            s.set_file_priorities(t, [Priority.SKIP])?
+            for p in 0u32..4 { s.add_piece(t, p, piece_of(g.data, p))? }
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while s.status(t)?.num_pieces < 4 && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+            assert s.status(t)?.state == .Seeding
+            assert !std.sys.Fs.exists(dir.join("f")?)?
+            let _ = s.wait_alerts(0)?
+            s.set_file_priorities(t, [Priority.LOW])?
+            let _ = said_until(mut s, "file_prio")?
+            assert std.sys.Fs.read(dir.join("f"))? == g.data
+        }
+    }
+}
