@@ -24,6 +24,10 @@ priv struct Habit {
     /// How many of its first blocks it spoils, wherever they are.
     bad: u32 = 0
     leave: u32 = NEVER
+    /// The block of which it sends only the first 5,000 bytes before it hangs up.
+    cut: u32 = NEVER
+    /// Milliseconds after the last block until it sends that one again.
+    again: u64 = 0
     unchoke: u64 = 0
     offer: bool = false
 }
@@ -44,6 +48,10 @@ priv struct Scripted {
     offers_at: u64 = 0
     unchokes_at: u64 = 0
     ready_at: u64 = 0
+    /// When it hangs up, and when it sends its last block again.
+    leaves_at: u64 = 0
+    repeats_at: u64 = 0
+    last: Option<Request> = .None
     chokes: bool = false
 }
 
@@ -127,14 +135,28 @@ priv fn Scripted.speak(mut p: Scripted, now: u64) needs { std.sys.Net } {
         p.chokes = false
         btorrent.wire.write_unchoke(mut p.out)
     }
-    if p.asked.is_empty() || now < p.ready_at { return }
+    if p.leaves_at > 0 && now >= p.leaves_at {
+        p.hang_up()
+        return
+    }
+    if p.repeats_at > 0 && now >= p.repeats_at && p.last is .Some(r) {
+        p.repeats_at = 0
+        p.send_block(r, false)
+    }
+    if p.asked.is_empty() || now < p.ready_at || p.leaves_at > 0 { return }
     let n = p.answered
     p.answered += 1
     if n == p.habit.leave {
-        std.sys.Net.close_quiet(std.os.from_raw(p.fd))
-        std.sys.Net.close_quiet(std.os.from_raw(p.door))
-        p.fd = -2
-        p.door = -1
+        p.hang_up()
+        return
+    }
+    if n == p.habit.cut {
+        let whole = std.bytes.Bytes.new()
+        std.mem.swap(mut whole, mut p.out)
+        p.send_block(p.asked[0], false)
+        std.mem.swap(mut whole, mut p.out)
+        p.out.push_bytes(whole.view_range(0, 5013))
+        p.leaves_at = now + 200 * MS
         return
     }
     if n == p.habit.stall {
@@ -156,11 +178,24 @@ priv fn Scripted.speak(mut p: Scripted, now: u64) needs { std.sys.Net } {
         btorrent.wire.write_reject(mut p.out, r)
         return
     }
-    let from = r.piece.to_u64() * HABIT_SIZE.to_u64() + r.start.to_u64()
-    for _ in 0u32..if n == p.habit.twice { 2 } else { 1 } {
-        btorrent.wire.write_piece(mut p.out, r)
-        for i in 0..r.length.to_u64() { p.out.push_byte(habit_byte(from + i) ^ if (r.piece == p.habit.spoil || n < p.habit.bad) && i == 7 { 1 } else { 0 }) }
+    for _ in 0u32..if n == p.habit.twice { 2 } else { 1 } { p.send_block(r, r.piece == p.habit.spoil || n < p.habit.bad) }
+    if p.habit.again > 0 && p.answered == HABIT_PIECES * 4 {
+        p.last = .Some(r)
+        p.repeats_at = now + p.habit.again * MS
     }
+}
+
+priv fn Scripted.send_block(mut p: Scripted, r: Request, spoiled: bool) {
+    let from = r.piece.to_u64() * HABIT_SIZE.to_u64() + r.start.to_u64()
+    btorrent.wire.write_piece(mut p.out, r)
+    for i in 0..r.length.to_u64() { p.out.push_byte(habit_byte(from + i) ^ if spoiled && i == 7 { 1 } else { 0 }) }
+}
+
+priv fn Scripted.hang_up(mut p: Scripted) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(p.fd))
+    std.sys.Net.close_quiet(std.os.from_raw(p.door))
+    p.fd = -2
+    p.door = -1
 }
 
 priv fn meet_peers(habits: [Habit]) -> Vec<Scripted> needs { std.sys.Net } fails { std.sys.IoError } {
@@ -360,5 +395,465 @@ test "the status counts bytes that failed and bytes that came twice" {
         assert wasted([Habit {}])? == (0, 0)
         assert wasted([Habit { twice: 10 }])? == (0, 16384)
         assert wasted([Habit { spoil: 3 }, Habit { unchoke: 1000 }])? == (65536, 0)
+    }
+}
+
+// ---- counters at the end of small cases. beside libtorrent's ----
+
+/// What the cases compare. Counters that grow with time are left out.
+priv const WATCHED: [Metric; 21] = [
+    .HasIncomingConnections, .RecvRedundantBytes, .BoostConnectionAttempts, .ConnectionAttempts, .MissedConnectionAttempts, .NonFilterTorrents, .NumDownloadingTorrents, .NumErrorTorrents, .NumHavePieces, .NumOutstandingAccept, .NumPieceFailed
+    .NumPiecePassed, .NumStoppedTorrents, .NumTotalPiecesAdded, .NumUploadOnlyTorrents, .NumSeedingTorrents, .WastePieceClosing, .WastePieceSeed, .WastePieceTimedOut, .WastePieceUnknown, .WastePieceCancelled
+]
+
+/// The watched counters that are not 0, as `name value`.
+priv fn standing(s: Session) -> str {
+    let c = s.counters()
+    let all = Metric.all()
+    let out = ""
+    for m in WATCHED { if c.get(m) != 0 { out.push("${if out.is_empty() { "" } else { ", " }}${all[m.index()].name.split(".")[1]} ${c.get(m)}") } }
+    out
+}
+
+/// Whether the counters stand as libtorrent's did. Prints them when not.
+priv fn stands(what: str, got: str, want: str) -> bool needs { std.sys.Stdio } {
+    if got != want { std.sys.Stdio.eprintln("$what: $got\n and in libtorrent $want") }
+    got == want
+}
+
+/// Runs the session for a while, and shorter once `over` counts something.
+priv fn go_on(mut s: Session, mut peers: Vec<Scripted>, ms: u64, over: Option<Metric> = .None) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + ms * MS
+    let seen = false
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(MS)?
+        turn_peers(mut peers, std.sys.Clock.now())
+        if !seen && over is .Some(m) && s.counters().get(m) > 0 {
+            seen = true
+            end = std.num.min(end, std.sys.Clock.now() + 150 * MS)
+        }
+    }
+}
+
+/// Lays the first `n` bytes of the test's file.
+priv fn lay_bytes(path: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: Vec<u8> = []
+    for i in 0..n { b.push(habit_byte(i)) }
+    std.sys.Fs.write(path, b)?
+}
+
+priv fn plain_torrent(path: str) -> AddTorrent fails { Fault } {
+    let p = habit_torrent(path)?
+    p.flags = TorrentFlags { apply_ip_filter: false, paused: false, auto_managed: false, update_subscribe: false, need_save_resume: false }
+    p
+}
+
+priv fn quiet_settings() -> Settings { Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false, enable_outgoing_utp: false, allow_multiple_connections_per_ip: true, out_enc_policy: .Disabled, close_redundant_connections: false } }
+
+/// Downloads from the peers, waits `linger` more, and says what the counters say then. With `again` the
+/// files are checked once more first.
+priv fn downloaded(habits: [Habit], settings: Settings, linger: u64, again: bool = false) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let peers = meet_peers(habits)?
+    let (s, lanes) = start(Config { settings: settings.clone(), lanes: 1 })?
+    defer lanes.close()
+    let out = ""
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(plain_torrent(to.path())?)?.torrent
+        for p in peers { s.connect_peer(t, std.sys.SocketAddr.localhost(p.port))? }
+        go_on(mut s, mut peers, 20_000, .Some(.NumSeedingTorrents))?
+        go_on(mut s, mut peers, linger)?
+        if again {
+            s.recheck(t)?
+            go_on(mut s, mut peers, 1500)?
+        }
+        out = standing(s)
+    }
+    close_peers(peers)
+    out
+}
+
+/// What the counters say a second after a torrent was added whose file has its first `bytes`.
+priv fn begun(bytes: u64, have: u64, seed: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    lay_bytes("${to.path()}/data", bytes)?
+    let (s, lanes) = start(Config { settings: quiet_settings(), lanes: 1 })?
+    defer lanes.close()
+    let out = ""
+    let nobody: Vec<Scripted> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let p = plain_torrent(to.path())?
+        p.flags.seed_mode = seed
+        if have > 0 {
+            let b = Bitfield.new(HABIT_PIECES.to_u64())
+            for i in 0..have { b.insert(i) }
+            p.have_pieces = .Some(b)
+        }
+        let _ = s.add(move p)?
+        // A lane hands its counters over once a second.
+        go_on(mut s, mut nobody, 1300)?
+        out = standing(s)
+    }
+    out
+}
+
+priv const WHOLE: u64 = 1048576
+
+test "pieces are counted as in libtorrent when they come from peers, from resume data and from a check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = quiet_settings()
+        assert stands("download", downloaded([Habit {}], set, 1200)?, "connection_attempts 1, non_filter_torrents 1, num_have_pieces 16, num_outstanding_accept 1, num_piece_passed 16, num_total_pieces_added 16, num_seeding_torrents 1")
+        assert stands("recheck", downloaded([Habit {}], set, 1200, true)?, "connection_attempts 1, non_filter_torrents 1, num_have_pieces 32, num_outstanding_accept 1, num_piece_passed 16, num_total_pieces_added 16, num_seeding_torrents 1")
+        assert stands("spoil", downloaded([Habit { spoil: 3 }, Habit { unchoke: 1000 }], set, 1200)?, "connection_attempts 2, non_filter_torrents 1, num_have_pieces 16, num_outstanding_accept 1, num_piece_failed 1, num_piece_passed 16, num_total_pieces_added 16, num_seeding_torrents 1")
+        assert stands("resume", begun(WHOLE, 5, false)?, "non_filter_torrents 1, num_downloading_torrents 1, num_have_pieces 5, num_outstanding_accept 1, num_piece_passed 5, num_total_pieces_added 16")
+        assert stands("check", begun(WHOLE / 2, 0, false)?, "non_filter_torrents 1, num_downloading_torrents 1, num_have_pieces 8, num_outstanding_accept 1, num_total_pieces_added 16")
+        assert stands("seed mode", begun(WHOLE, 0, true)?, "non_filter_torrents 1, num_outstanding_accept 1, num_total_pieces_added 16, num_seeding_torrents 1")
+    }
+}
+
+test "blocks that came for nothing are counted under libtorrent's reasons" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = quiet_settings()
+        // Leaves in the middle of a block.
+        assert stands("cut", downloaded([Habit { has: 1, cut: 1 }, Habit { unchoke: 700 }], set, 1200)?, "recv_redundant_bytes 5000, connection_attempts 2, non_filter_torrents 1, num_have_pieces 16, num_outstanding_accept 1, num_piece_passed 16, num_total_pieces_added 16, num_seeding_torrents 1, waste_piece_closing 5000")
+        // Sends a block again when all is here.
+        assert stands("again", downloaded([Habit { again: 500 }], set, 900)?, "recv_redundant_bytes 16384, connection_attempts 1, non_filter_torrents 1, num_have_pieces 16, num_outstanding_accept 1, num_piece_passed 16, num_total_pieces_added 16, num_seeding_torrents 1, waste_piece_seed 16384")
+        // Is late, and another peer had to send some of its blocks.
+        set.piece_timeout = 1
+        set.request_timeout = 1
+        assert downloaded([Habit { has: 1, stall: 0, pause: 6000 }, Habit { unchoke: 2700, wait: 150 }], set, 0)?.contains("waste_piece_timed_out")
+    }
+}
+
+/// Two files, of which the first half of the data is one.
+priv fn two_halves(path: str) -> AddTorrent fails { Fault } {
+    let half = WHOLE / 2
+    let made = NewTorrent.new([FileEntry { path: "data/f0", size: half, offset: 0 }, FileEntry { path: "data/f1", size: half, offset: half }], CreateOptions { format: .V1, piece_length: HABIT_SIZE })?
+    for piece in 0..HABIT_PIECES {
+        let data: Vec<u8> = []
+        for i in 0..HABIT_SIZE.to_u64() { data.push(habit_byte(piece.to_u64() * HABIT_SIZE.to_u64() + i)) }
+        made.set_piece(piece, made.hash_piece(piece, data))?
+    }
+    let p = AddTorrent.from_torrent(made.write()?, path)?
+    p.flags = TorrentFlags { paused: false, auto_managed: false }
+    p
+}
+
+/// What the counters say of one torrent after another, each in another state.
+priv fn states() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    std.sys.Fs.make_dir_all("${to.path()}/half/data")?
+    lay_bytes("${to.path()}/half/data/f0", WHOLE / 2)?
+    lay_bytes("${to.path()}/file", 10)?
+    let peers = meet_peers([Habit {}])?
+    let (s, lanes) = start(Config { settings: quiet_settings(), lanes: 1 })?
+    defer lanes.close()
+    let out: Vec<str> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let half = two_halves("${to.path()}/half")?
+        half.file_priorities = [Priority.NORMAL, Priority.SKIP]
+        let a = s.add(move half)?.torrent
+        go_on(mut s, mut peers, 1300)?
+        out.push(standing(s))
+        s.remove(a, false)?
+        let still = plain_torrent("${to.path()}/paused")?
+        still.flags.paused = true
+        let b = s.add(move still)?.torrent
+        go_on(mut s, mut peers, 500)?
+        out.push(standing(s))
+        let flags = s.status(b)?.flags
+        flags.apply_ip_filter = true
+        s.set_flags(b, flags)?
+        go_on(mut s, mut peers, 200)?
+        out.push(standing(s))
+        s.remove(b, false)?
+        let c = s.add(plain_torrent("${to.path()}/file")?)?.torrent
+        s.connect_peer(c, std.sys.SocketAddr.localhost(peers[0].port))?
+        go_on(mut s, mut peers, 2000)?
+        out.push(standing(s))
+    }
+    close_peers(peers)
+    out
+}
+
+test "torrents are counted by their state as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let got = states()?
+        assert stands("half", got[0], "num_have_pieces 8, num_outstanding_accept 1, num_total_pieces_added 16, num_upload_only_torrents 1")
+        assert stands("paused", got[1], "non_filter_torrents 1, num_have_pieces 8, num_outstanding_accept 1, num_stopped_torrents 1, num_total_pieces_added 32")
+        assert stands("filter", got[2], "num_have_pieces 8, num_outstanding_accept 1, num_stopped_torrents 1, num_total_pieces_added 32")
+        // Its folder is a file.
+        assert stands("error", got[3], "non_filter_torrents 1, num_error_torrents 1, num_have_pieces 8, num_outstanding_accept 1, num_total_pieces_added 48")
+    }
+}
+
+/// A port nobody listens on now.
+priv fn spare_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// The counters after a peer connected, after a second port was opened beside, and after only that is left.
+priv fn doors() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let set = quiet_settings()
+    let (first, second) = (spare_port()?, spare_port()?)
+    set.listen_interfaces = "127.0.0.1:$first"
+    let (s, lanes) = start(Config { settings: set.clone(), lanes: 1 })?
+    defer lanes.close()
+    let out: Vec<str> = []
+    let nobody: Vec<Scripted> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let _ = s.add(plain_torrent(to.path())?)?
+        go_on(mut s, mut nobody, 300)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(first), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        go_on(mut s, mut nobody, 1300)?
+        out.push(standing(s))
+        set.listen_interfaces = "127.0.0.1:$first,127.0.0.1:$second"
+        s.apply(set.clone())?
+        go_on(mut s, mut nobody, 1300)?
+        out.push(standing(s))
+        set.listen_interfaces = "127.0.0.1:$second"
+        s.apply(set.clone())?
+        go_on(mut s, mut nobody, 1300)?
+        out.push(standing(s))
+    }
+    out
+}
+
+test "a port that a peer came in by counts as reachable once the ports change, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let got = doors()?
+        assert stands("one", got[0], "non_filter_torrents 1, num_downloading_torrents 1, num_outstanding_accept 1, num_total_pieces_added 16")
+        assert stands("two", got[1], "has_incoming_connections 1, non_filter_torrents 1, num_downloading_torrents 1, num_outstanding_accept 2, num_total_pieces_added 16")
+        assert stands("other", got[2], "non_filter_torrents 1, num_downloading_torrents 1, num_outstanding_accept 1, num_total_pieces_added 16")
+    }
+}
+
+/// Tells an announce of three peers at a port, once.
+priv fn name_three(web: std.os.Fd, port: u16) needs { std.sys.Net } {
+    let taken = try { std.os.into_raw(std.sys.Net.accept(web)?) } catch { _ => return }
+    let fd = std.os.from_raw(taken)
+    defer std.sys.Net.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut b, 8192)
+    b.clear()
+    b.push_bytes("HTTP/1.1 200 OK\r\n\r\nd8:intervali1800e5:peers18:")
+    for i in 2u8..5 { b.push_bytes([127, 0, 0, i, (port >> 8).to_u8(), (port & 255).to_u8()]) }
+    b.push_bytes("e")
+    let _ = try std.sys.Net.send(fd, b)
+}
+
+/// The counters 2.5 seconds after a torrent learned of peers that take connections and say nothing: of
+/// three from its tracker, or of two at ports where nobody listens. The last number is the peers looked at.
+priv fn dialled(tracker: bool) -> (str, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let web = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move web)
+    let mute = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move mute)
+    let port = std.sys.Net.local_port(mute)?
+    let (s, lanes) = start(Config { settings: quiet_settings(), lanes: 1 })?
+    defer lanes.close()
+    let out = ("", 0i64)
+    let nobody: Vec<Scripted> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let p = plain_torrent(to.path())?
+        if tracker {
+            p.trackers = [Tracker { url: "http://127.0.0.1:${std.sys.Net.local_port(web)?}/announce" }]
+            let answer = fork { name_three(web, port) }
+            defer answer.join_ok()
+            let _ = s.add(move p)?
+            go_on(mut s, mut nobody, 2500)?
+        } else {
+            let t = s.add(move p)?.torrent
+            go_on(mut s, mut nobody, 300)?
+            s.connect_peer(t, std.sys.SocketAddr.localhost(spare_port()?))?
+            s.connect_peer(t, std.sys.SocketAddr.localhost(spare_port()?))?
+            go_on(mut s, mut nobody, 2500)?
+        }
+        out = (standing(s), s.counters().get(.ConnectionAttemptLoops))
+    }
+    out
+}
+
+test "attempts to connect are counted as in libtorrent, apart from those of a first burst" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (named, looks) = dialled(true)?
+        assert stands("boost", named, "boost_connection_attempts 3, non_filter_torrents 1, num_downloading_torrents 1, num_outstanding_accept 1, num_total_pieces_added 16")
+        assert looks == 3
+        let (refused, _) = dialled(false)?
+        assert stands("refused", refused, "connection_attempts 2, non_filter_torrents 1, num_downloading_torrents 1, num_outstanding_accept 1, num_total_pieces_added 16")
+    }
+}
+
+priv fn say_raw(raw: i32, b: std.bytes.Bytes) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send(fd, b)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// The most that waited for a limit: peers and bytes, for a download at 200 kB/s and an upload at 100 kB/s.
+priv fn limited(up: bool) -> (i64, i64, i64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    if up { lay_bytes("${to.path()}/data", WHOLE)? }
+    let peers = meet_peers([Habit {}])?
+    let (s, lanes) = start(Config { settings: quiet_settings(), lanes: 1 })?
+    defer lanes.close()
+    let most = (0i64, 0i64, 0i64, 0i64)
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(plain_torrent(to.path())?)?.torrent
+        s.set_limits(t, if up { 0 } else { 200_000 }, if up { 100_000 } else { 0 })?
+        let ends = std.sys.Clock.now() + 4000 * MS
+        let fd: i32 = -1
+        defer { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+        if up {
+            go_on(mut s, mut peers, 1000)?
+            fd = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?)
+            let b = std.bytes.Bytes.new()
+            btorrent.wire.write_handshake(mut b, btorrent.wire.Features { bits: 0 }, s.torrents[0].hash.best(), PeerId { bytes: [120; 20] })
+            btorrent.wire.write_interested(mut b)
+            say_raw(fd, b)
+            go_on(mut s, mut peers, 1500)?
+            b.clear()
+            for i in 0u32..40 { btorrent.wire.write_request(mut b, Request { piece: i / 4, start: i % 4 * BLOCK, length: BLOCK }) }
+            say_raw(fd, b)
+        } else { s.connect_peer(t, std.sys.SocketAddr.localhost(peers[0].port))? }
+        while std.sys.Clock.now() < ends {
+            go_on(mut s, mut peers, 5)?
+            let c = s.counters()
+            most = (std.num.max(most.0, c.get(.LimiterDownQueue)), std.num.max(most.1, c.get(.LimiterDownBytes)), std.num.max(most.2, c.get(.LimiterUpQueue)), std.num.max(most.3, c.get(.LimiterUpBytes)))
+        }
+    }
+    close_peers(peers)
+    most
+}
+
+test "peers and bytes that wait for a limit are counted for each direction, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let d = limited(false)?
+        assert d.0 == 1 && d.1 > 0 && d.2 == 0 && d.3 == 0
+        let u = limited(true)?
+        assert u.0 == 0 && u.1 == 0 && u.2 == 1 && u.3 > 0
+    }
+}
+
+/// Gives the metadata to the one peer that asks for it, `wait` milliseconds late.
+priv fn give_metadata(door: std.os.Fd, info: [u8], wait: u64, name: u8) needs { std.sys.Net } {
+    let taken = try { std.os.into_raw(std.sys.Net.accept(door)?) } catch { _ => return }
+    let fd = std.os.from_raw(taken)
+    defer std.sys.Net.close_quiet(move fd)
+    let input = std.bytes.Bytes.new()
+    while input.len() < 68 { if (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) == 0 { return } }
+    let hash = Sha1Hash.read(input.view_range(28, 48)) ?? Sha1Hash { bytes: [0; 20] }
+    input.consume(68)
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 1048576 }, hash, PeerId { bytes: [name; 20] })
+    btorrent.wire.write_extended(mut out, 0, std.bytes.of_str("d1:md11:ut_metadatai2ee13:metadata_sizei${info.len()}ee"))
+    let _ = try std.sys.Net.send(fd, out)
+    let theirs: u8 = 0
+    let pause = std.sync.WaitFlag.new()
+    while true {
+        while input.len() >= 4 && input.len() >= 4 + std.bytes.load_u32_be(input, 0).to_u64() {
+            let n = std.bytes.load_u32_be(input, 0).to_u64()
+            if n > 2 && input.byte(4) == 20 {
+                let text = std.text.from_utf8_lossy(input.view_range(6, 4 + n))
+                if input.byte(5) == 0 {
+                    if (try text.find("11:ut_metadatai")) is .Ok(at) { theirs = text.byte(at + 15) - 48 }
+                } else if text.contains("8:msg_typei0e") {
+                    if wait > 0 { let _ = pause.wait_timeout(wait * MS) }
+                    out.clear()
+                    let body: Vec<u8> = std.bytes.of_str("d8:msg_typei1e5:piecei0e10:total_sizei${info.len()}ee").clone()
+                    body.push_bytes(info)
+                    btorrent.wire.write_extended(mut out, theirs, body)
+                    let _ = try std.sys.Net.send(fd, out)
+                }
+            }
+            input.consume(4 + n)
+        }
+        if (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) == 0 { return }
+    }
+}
+
+/// The counters after two peers gave the same metadata, one of them late, and the size of it.
+priv fn told_twice() -> (str, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let whole = habit_torrent(to.path())?
+    let info: Vec<u8> = if whole.metainfo is .Some(m) { m.info.clone() } else { [] }
+    let slow = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move slow)
+    let quick = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move quick)
+    let (s, lanes) = start(Config { settings: quiet_settings(), lanes: 1 })?
+    defer lanes.close()
+    let out = ""
+    let nobody: Vec<Scripted> = []
+    scope {
+        let work = fork { lanes.run() }
+        let late = fork { give_metadata(slow, info, 2000, 97) }
+        let soon = fork { give_metadata(quick, info, 0, 98) }
+        defer work.join_ok()
+        defer late.join_ok()
+        defer soon.join_ok()
+        defer s.stop()
+        let p = AddTorrent { info_hash: if whole.metainfo is .Some(m) { .Some(m.info_hash) } else { .None }, save_path: to.path() }
+        p.flags = TorrentFlags { apply_ip_filter: false, paused: false, auto_managed: false }
+        let t = s.add(move p)?.torrent
+        s.connect_peer(t, std.sys.SocketAddr.localhost(std.sys.Net.local_port(slow)?))?
+        go_on(mut s, mut nobody, 700)?
+        s.connect_peer(t, std.sys.SocketAddr.localhost(std.sys.Net.local_port(quick)?))?
+        go_on(mut s, mut nobody, 3500)?
+        out = standing(s)
+    }
+    (out, info.len())
+}
+
+test "metadata that comes a second time counts as wasted, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (got, n) = told_twice()?
+        assert stands("metadata", got, "recv_redundant_bytes $n, connection_attempts 2, non_filter_torrents 1, num_downloading_torrents 1, num_outstanding_accept 1, num_total_pieces_added 16, waste_piece_unknown $n")
+    }
+}
+
+test "the session ticks twice a second, as libtorrent does by default" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: quiet_settings(), lanes: 1 })?
+        defer lanes.close()
+        let nobody: Vec<Scripted> = []
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            go_on(mut s, mut nobody, 3000)?
+            let n = s.counters().get(.OnTickCounter)
+            assert n >= 4 && n <= 7
+        }
     }
 }

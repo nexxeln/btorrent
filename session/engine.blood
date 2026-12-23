@@ -343,7 +343,12 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
         .Warned { torrent, warning } => s.alerts.post(.Performance { torrent, warning }),
         .Unlistened { .. } => { s.closing = s.closing.saturating_sub(1) },
         .Detached { torrent } => s.let_go(torrent),
-        .CameIn { address, transport } => s.alerts.post(.IncomingConnection { address, transport }),
+        .CameIn { address, local, transport } => {
+            // A peer near us says nothing about whether others get through to us.
+            if !btorrent.http.is_local(address.ip()) { s.counters.set(.HasIncomingConnections, 1) }
+            if local is .Some(own) { for l in mut s.listeners { if l.address == own { l.heard = true } } }
+            s.alerts.post(.IncomingConnection { address, transport })
+        },
         .Incoming { peer, address, local, transport, hash } => {
             s.came_in(peer, address, local, transport, hash, now)
         },
@@ -482,17 +487,27 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
             s.counters.add(.RecvRedundantBytes, request.length.to_i64())
             // A block that was asked for and is here already came from a second peer. libtorrent counts one
             // that nobody asked for as cancelled.
+            let from = s.links.index(peer)
+            let of = s.peer_torrent(peer)
+            if of is .Some(i) && s.torrents[i].done.len() > 0 && s.torrents[i].done.is_full() {
+                s.counters.add(.WastePieceSeed, request.length.to_i64())
+                s.torrents[i].redundant_down += request.length.to_u64()
+                return
+            }
             let why: Metric = match asked { .Yes => .WastePieceEndGame, .TimedOut => .WastePieceTimedOut, .Cancelled => .WastePieceCancelled, .Never => .WastePieceCancelled }
             s.counters.add(why, request.length.to_i64())
-            let from = s.links.index(peer)
             if from is .Some(k) { s.links.list[k].cause = .IncomingRedundantPiecePicks }
-            let .Some(i) = s.peer_torrent(peer) else { return }
+            let .Some(i) = of else { return }
             s.torrents[i].redundant_down += request.length.to_u64()
             if asked != .Never { return }
             if from is .Some(k) {
                 let l = s.links.list[k]
                 s.alerts.post(.UnwantedBlock { torrent: s.torrents[i].id, peer: l.address, peer_id: l.id ?? PeerId { bytes: [0; 20] }, piece: request.piece, block: request.start / BLOCK })
             }
+        },
+        .Dropped { peer, bytes } => {
+            s.counters.add(.WastePieceClosing, bytes.to_i64())
+            s.note_redundant(peer, bytes.to_u64())
         },
         .Passed { torrent, piece, from } => {
             let .Some(i) = s.spot(torrent) else { return }
@@ -589,6 +604,12 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
         },
         _ => {},
     }
+}
+
+/// Counts bytes that came for nothing.
+fn Session.note_redundant(mut s: Session, peer: btorrent.lane.Peer, bytes: u64) {
+    s.counters.add(.RecvRedundantBytes, bytes.to_i64())
+    if s.peer_torrent(peer) is .Some(i) { s.torrents[i].redundant_down += bytes }
 }
 
 /// Says that a block is late, if its piece waits for nothing else. As long as it has other blocks to ask
@@ -759,6 +780,8 @@ fn Session.passed(mut s: Session, i: u64, piece: u32, now: u64) needs { std.sys.
     let torrent = s.torrents[i].id
     if s.torrents[i].done.has(piece.to_u64()) { return }
     s.torrents[i].done.insert(piece.to_u64())
+    s.counters.add(.NumPiecePassed, 1)
+    s.counters.add(.NumHavePieces, 1)
     s.torrents[i].unsaved.progress = true
     s.torrents[i].origin.last_download = std.sys.Clock.wall().ns / 1_000_000_000
     s.pickers[i].passed(piece, now)
@@ -793,6 +816,7 @@ fn Session.passed(mut s: Session, i: u64, piece: u32, now: u64) needs { std.sys.
 fn Session.failed(mut s: Session, i: u64, piece: u32, from: Vec<btorrent.lane.Peer>, now: u64) {
     let torrent = s.torrents[i].id
     s.alerts.post(.HashFailed { torrent, piece })
+    s.counters.add(.NumPieceFailed, 1)
     s.take_back(i, piece)
     if s.torrents[i].metainfo is .Some(m) {
         let size = m.layout.piece_size(piece)
@@ -857,6 +881,7 @@ priv fn Session.watch_check(mut s: Session, i: u64) needs { std.sys.Fs } {
 fn Session.tick(mut s: Session, now: u64) needs { std.sys.Clock, std.sys.Fs } {
     let passed = std.num.max(now - s.ticked, 1)
     s.ticked = now
+    s.counters.add(.OnTickCounter, 1)
     // Ticks come late by a little, and never early.
     let second = now - s.counted
     let due = second >= 1_000_000_000 - TICK / 4
