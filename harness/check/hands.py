@@ -43,6 +43,22 @@ def connect(h, address, of=0):
     h.torrents[of].connect_peer(address)
 
 
+def forbid_connecting(h):
+    """From now on the system refuses every connect of this process with EPERM, as some sandboxes do."""
+    import ctypes
+    import platform
+    import struct
+
+    connect, seccomp = {"x86_64": (42, 317), "aarch64": (203, 277)}[platform.machine()]
+    # Load the call's number, skip one unless it is connect, answer EPERM, allow.
+    steps = [(0x20, 0, 0, 0), (0x15, 0, 1, connect), (0x06, 0, 0, 0x00050001), (0x06, 0, 0, 0x7FFF0000)]
+    filters = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *s) for s in steps))
+    program = struct.pack("HxxxxxxQ", len(steps), ctypes.addressof(filters))
+    c = ctypes.CDLL(None, use_errno=True)
+    # PR_SET_NO_NEW_PRIVS, then SECCOMP_SET_MODE_FILTER for every thread.
+    assert c.prctl(38, 1, 0, 0, 0) == 0 and c.syscall(seccomp, 1, 1, program) == 0, ctypes.get_errno()
+
+
 def seeding(h, of=0, limit=20):
     """Waits until the torrent is complete."""
     return h.wait(lambda _: h.torrents[of].status().is_seeding, limit)

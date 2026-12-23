@@ -12,6 +12,7 @@ if [ "${1:-}" = --inside ]; then
   ip link set lo up
   for i in $(seq 9); do ip addr add 5.6.7.$i/32 dev lo; ip addr add 2a01::$i/128 dev lo nodad; done
   for a in 23.45.67.89 5.6.200.1 5.99.1.1 198.41.0.4 5.6.201.7; do ip addr add $a/32 dev lo; done
+  ip route add prohibit 7.9.9.9
   # A network with routers, which routers.py plays on a machine of their own.
   mount -t tmpfs none /run && ip netns add far && ip link add near type veth peer name near netns far
   ip addr add 7.7.7.1/24 dev near && ip link set near up && ip route add default via 7.7.7.200

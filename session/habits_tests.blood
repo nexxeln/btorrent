@@ -974,3 +974,130 @@ test "announces that wait for a free connection are counted as in libtorrent" {
     }
 }
 
+
+// ---- cases that were also run with libtorrent, for its counters ----
+
+/// Runs a session with one torrent, whose file is here when `whole`, until `over` or for `ms`. `act` is called with the
+/// seconds that passed and what the session said since. Answers what the session counted.
+priv fn counted_by(set: Settings, whole: bool, p: AddTorrent, ms: u64, over: |Counters| -> bool, act: |mut Session, [Alert]| -> ()) -> Counters needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-metrics")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    if whole { lay_bytes("${to.path()}/data", WHOLE)? }
+    let p = p.clone()
+    p.save_path = to.path().clone()
+    let (s, lanes) = start(Config { settings: set.clone(), lanes: 1 })?
+    defer lanes.close()
+    let out = Counters.new()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let _ = s.add(move p)?
+        let end = std.sys.Clock.now() + ms * MS
+        while std.sys.Clock.now() < end && !over(s.counters()) {
+            let said: Vec<Alert> = []
+            for a in s.wait_alerts(5 * MS)? { said.push(a.alert.clone()) }
+            act(mut s, said)
+        }
+        out = s.counters()
+    }
+    out
+}
+
+/// What a session counts that is to connect to one peer through `exit`, or from `port`, and why the connection ended.
+priv fn no_way_out(exit: str, port: u16) -> (Counters, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Error, Fault } {
+    let mute = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move mute)
+    let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(mute)?)
+    let set = quiet_settings()
+    set.outgoing_interfaces = exit.clone()
+    set.outgoing_port = port.to_i64()
+    set.num_outgoing_ports = 0
+    let (told, why) = (false, "")
+    let c = counted_by(set, false, plain_torrent("")?, 4000, { c => c.get(.DisconnectedPeers) > 0 }, |mut s, said| {
+        if !told { for t in s.torrents() { if (try s.status(t)) is .Ok(x) && x.state == .Downloading { told = (try s.connect_peer(t, to)).is_ok() } } }
+        for a in said { if a is .PeerDisconnected { operation, error, .. } { why = "$operation ${error.code}" } }
+    })?
+    (c, why)
+}
+
+test "a peer that no socket could be opened to counts as missed and not as tried, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let taken = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move taken)
+        // No such device, an address that is not ours, and a port that is in use.
+        for (exit, port, error) in [("nosuch0", 0u16, 19i32), ("203.0.113.5", 0, 99), ("", std.sys.Net.local_port(taken)?, 98)] {
+            let (c, why) = no_way_out(exit, port)?
+            assert why == "Operation.SockBind $error"
+            assert c.get(.MissedConnectionAttempts) >= 1 && c.get(.ConnectionAttempts) == 0 && c.get(.BoostConnectionAttempts) == 0
+            assert c.get(.ConnectTimeouts) == 0 && c.get(.ErrorOutgoingPeers) == 0 && c.get(.ErrorPeers) == 0
+        }
+    }
+}
+
+test "a web seed that is taken away while it is connected counts as aborted, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(mute)?}/data"
+        let p = plain_torrent("")?
+        p.web_seeds = [url.clone()]
+        let c = counted_by(quiet_settings(), false, p, 8000, { c => c.get(.DisconnectedPeers) > 0 }, |mut s, said| {
+            if said.any({ a => a is .PeerConnect { .. } }) { for t in s.torrents() { let _ = try s.remove_web_seed(t, url) } }
+        })?
+        assert c.get(.AbortedPeers) == 1 && c.get(.DisconnectedPeers) == 1 && c.get(.ErrorPeers) == 0
+    }
+}
+
+test "a whole torrent that waits for its turn counts as a queued seed, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = quiet_settings()
+        set.active_seeds = 0
+        set.active_downloads = 0
+        set.active_limit = 0
+        set.auto_manage_interval = 1
+        let p = plain_torrent("")?
+        p.flags.paused = true
+        p.flags.auto_managed = true
+        let c = counted_by(set, true, p, 8000, { c => c.get(.NumQueuedSeedingTorrents) > 0 }, |mut _s, _said| {})?
+        assert c.get(.NumQueuedSeedingTorrents) == 1 && c.get(.NumQueuedDownloadTorrents) == 0 && c.get(.NumSeedingTorrents) == 0
+        assert c.get(.NumUnchokeSlots) == 8
+    }
+}
+
+test "a request from a peer that is choked is refused and counted, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let set = quiet_settings()
+        set.unchoke_slots_limit = 0
+        set.allowed_fast_set_size = 0
+        let fd: i32 = -1
+        defer { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+        let c = counted_by(set, true, plain_torrent("")?, 8000, { c => c.get(.DisconnectedPeers) > 0 }, |mut s, _said| {
+            if fd < 0 && s.torrents.any({ t => t.state is .Seeding }) {
+                s.set_peer_class_filter(everyone())
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)) is .Ok(peer) {
+                    fd = std.os.into_raw(move peer)
+                    let b = std.bytes.Bytes.new()
+                    btorrent.wire.write_handshake(mut b, btorrent.wire.Features { bits: 4 }, s.torrents[0].hash.best(), PeerId { bytes: [120; 20] })
+                    btorrent.wire.write_have_none(mut b)
+                    btorrent.wire.write_interested(mut b)
+                    for i in 0u32..3 { btorrent.wire.write_request(mut b, Request { piece: i, start: 0, length: BLOCK }) }
+                    say_raw(fd, b)
+                }
+            }
+        })?
+        assert c.get(.ChokedPieceRequests) == 1 && c.get(.PieceRejects) == 1 && c.get(.ErrorPeers) == 1 && c.get(.DisconnectedPeers) == 1
+    }
+}
+
+test "a look for a peer that finds none is counted, and not repeated while none is due" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ports = [spare_port()?, spare_port()?]
+        let told = false
+        let c = counted_by(quiet_settings(), false, plain_torrent("")?, 3500, { _ => false }, |mut s, _said| {
+            if !told { for t in s.torrents() { for p in ports { told = (try s.connect_peer(t, std.sys.SocketAddr.localhost(p))).is_ok() } } }
+        })?
+        // libtorrent looked six times more in these three seconds.
+        assert c.get(.ConnectionAttempts) == 2 && c.get(.NoPeerConnectionAttempts) >= 1 && c.get(.NoPeerConnectionAttempts) <= 2
+    }
+}

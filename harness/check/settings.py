@@ -41,6 +41,22 @@ def counter(h, name):
     return [a["values"][name] for a in h.alerts[seen:] if a["what"] == "session_stats"][-1]
 
 
+def refused(library, address, forbid):
+    with folder() as target, Node(library, **TCP) as a:
+        if forbid:
+            a.do(hands.forbid_connecting)
+        a.do(hands.add, BIG.bytes, target, [(address, 7000)])
+        a.do(hands.heard, ("peer_disconnected",))
+        time.sleep(1.5)
+        names = ["peer." + x for x in ("perm_peers", "no_access_peers", "connection_attempts", "missed_connection_attempts", "connect_timeouts", "error_outgoing_peers", "error_peers", "disconnected_peers")]
+        return peerless(a.do(hands.heard, ("peer_disconnected",))) + ["%s %d" % (n, a.do(counter, n)) for n in names]
+
+
+# The route to 7.9.9.9 is prohibited, see libtorrent.sh.
+for what, address, forbid in (("a route", "7.9.9.9", False), ("a sandbox", LEECH, True)):
+    check("a connection that %s forbids counts under the system's reason" % what)(lambda a=address, f=forbid: tell.differ(refused(THEIRS, a, f), refused(OURS, a, f)))
+
+
 def ticks(library, ms):
     """How long the session's ticks are apart, to the next of the values that are tried."""
     with Node(library, tick_interval=ms) as a:
