@@ -39,6 +39,10 @@ def call(h, name, *arguments, of=None):
     return value(getattr(h.session if of is None else h.torrents[of], name)(*arguments))
 
 
+def unset(h, flag, of=0):
+    h.torrents[of].unset_flags(getattr(h.lt.torrent_flags, flag))
+
+
 def connect(h, address, of=0):
     h.torrents[of].connect_peer(address)
 

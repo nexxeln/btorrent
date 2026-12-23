@@ -238,6 +238,79 @@ def swapped():
     return tell.differ(one(THEIRS), one(OURS))
 
 
+@check("a filter that comes later closes the connections of the peers it blocks, whoever made them")
+def filtered_later():
+    def one(library):
+        with folder(BIG) as source, Node(library, **at(SEED), **TCP) as a:
+            a.do(hands.add, BIG.bytes, source)
+            assert a.do(hands.seeding)
+            fakes = [Fake(BIG, x, (SEED, a.do(hands.port))) for x in CROWD[:3]]
+            for x in ("5.6.7.3", "5.6.7.5"):
+                fakes.append(Fake(BIG, x, None))
+                a.do(hands.connect, (x, fakes[-1].port))
+                fakes[-1].accept()
+            before = staying(fakes)
+            a.do(hands.block, "5.6.7.3", "5.6.7.4")
+            return before + staying(fakes) + sorted(peerless(x for x in a.do(hands.rest, 0.5) if x["what"] in SETTLED))
+
+    return tell.differ(one(THEIRS), one(OURS))
+
+
+@check("a torrent that does not follow the IP filter takes and calls peers that it blocks")
+def unfiltered():
+    def one(library):
+        with folder(BIG) as source, Node(library, **at(SEED), **TCP) as a:
+            a.do(hands.block, "5.6.7.2", "5.6.7.3")
+            a.do(hands.add, BIG.bytes, source)
+            a.do(hands.unset, "apply_ip_filter")
+            assert a.do(hands.seeding)
+            fakes = [Fake(BIG, "5.6.7.2", (SEED, a.do(hands.port))), Fake(BIG, "5.6.7.3", None)]
+            a.do(hands.connect, ("5.6.7.3", fakes[1].port))
+            fakes[1].accept()
+            return staying(fakes) + sorted(peerless(x for x in a.do(hands.rest, 0.5) if x["what"] in SETTLED))
+
+    return tell.differ(one(THEIRS), one(OURS))
+
+
+@check("a session calls no more peers than it may have connections")
+def called():
+    def one(library):
+        with folder() as target, Node(library, **at(SEED), **TCP, connections_limit=3) as a:
+            doors = [Fake(BIG, x, None) for x in CROWD]
+            a.do(hands.add, BIG.bytes, target, [(d.address, d.port) for d in doors])
+            end, met = time.monotonic() + 4, []
+            while time.monotonic() < end:
+                for d in doors:
+                    if d not in met:
+                        with contextlib.suppress(TimeoutError):
+                            d.accept(0.02)
+                            met.append(d)
+                for d in met:
+                    d.listen(0.02)
+            return ["%d are called, %d stay" % (len(met), sum(d.open for d in met))]
+
+    return tell.differ(one(THEIRS), one(OURS))
+
+
+def unwanted(library, prepare, **settings):
+    """What a session says of a peer that comes in when nobody here can use it, and whether the peer was greeted."""
+    with folder(BIG) as source, Node(library, **at(SEED), **{**TCP, **settings}) as a:
+        prepare(a, source)
+        f = Fake(BIG, "5.6.7.2", (SEED, a.do(hands.port)))
+        stays = f.listen(1.5)
+        return ["stays: %s, greeted: %s" % (stays, f.greeted)] + peerless(
+            x for x in a.do(hands.rest, 0.5) if x["what"] in SETTLED + ("incoming_connection", "peer_connect"))
+
+
+for state, prepare, settings in (
+    ("without torrents", lambda a, source: None, {}),
+    ("whose only torrent is paused", lambda a, source: a.do(hands.add, BIG.bytes, source, (), ("paused",)), {}),
+    ("that is paused", lambda a, source: (a.do(hands.add, BIG.bytes, source), a.do(hands.call, "pause")), {}),
+    ("that takes no TCP", lambda a, source: a.do(hands.add, BIG.bytes, source), {"enable_incoming_tcp": False}),
+):
+    check("a session %s turns a peer away" % state)(lambda p=prepare, x=settings: tell.differ(unwanted(THEIRS, p, **x), unwanted(OURS, p, **x)))
+
+
 @check("BEP 40: a full torrent keeps the peers that rank highest")
 def priority():
     def one(library):
