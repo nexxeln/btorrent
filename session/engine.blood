@@ -49,8 +49,16 @@ fn Session.turn(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std
     for r in s.fabric.with({ f => f.finished() }) { s.heed_disk(r, now) }
     s.let_in(now)
     for batch in s.fabric.with({ f => f.reports() }) { for e in batch { s.heed(e, now) } }
+    if !s.opening.is_empty() { s.open_listeners() }
     if now - s.ticked >= TICK { s.tick(now) }
     s.run_trackers(now)
+    if s.rerouting && s.closing == 0 {
+        s.rerouting = false
+        s.offline = false
+        s.trackers.silence(false, s.torrents, now, mut s.poller)
+        s.switch_dht()
+        s.listen()
+    }
     s.run_dht(now)
     for i in 0..s.torrents.len() {
         if s.pickers[i].next_deadline() is .Some(at) && at <= now { s.rush(i, now) }
@@ -85,81 +93,6 @@ fn Session.bar_i2p(mut s: Session) needs { std.sys.Fs } {
         s.trackers.hush(s.torrents[i].id, s.ticked)
         s.fail_torrent(i, Fault.of(.NoI2pRouter), .None)
     }
-}
-
-fn Session.unlisten(mut s: Session) {
-    for l in std.mem.take(mut s.listeners) { for transport in ways_in(l.ssl) { s.links.all(.Unlisten { address: l.address, transport }) } }
-    s.trackers.set_outlets([], s.torrents, s.ticked)
-}
-
-/// Finds a free port for each address in `listen_interfaces` and has every lane listen there.
-fn Session.listen(mut s: Session) needs { std.sys.Net } {
-    let bad: Vec<str> = []
-    for x in btorrent.nat.parse_listen_interfaces(s.config.settings.listen_interfaces, mut bad) {
-        let .Ok(wanted) = (try std.sys.SocketAddr.parse_ip(x.device, x.port)) else {
-            bad.push(x.device.clone())
-            continue
-        }
-        match s.free_address(wanted) {
-            .Ok(address) => {
-                s.listened += 1
-                let ways = ways_in(x.tls)
-                s.listeners.push(Listener { id: s.listened, address, ssl: x.tls, vote: btorrent.nat.AddressVote.new(s.ticked) })
-                for transport in ways { s.links.all(.Listen { address, transport }) }
-            },
-            .Err(e) => s.alerts.post(.ListenFailed { interface: "$wanted", address: wanted, transport: ways_in(x.tls)[0], operation: .SockBind, error: Fault.system(e) }),
-        }
-    }
-    for name in bad {
-        let address = std.sys.SocketAddr.unspecified(0)
-        s.alerts.post(.ListenFailed { interface: name.clone(), address, transport: .Tcp, operation: .ParseAddress, error: Fault.system(std.sys.io_of(std.os.EINVAL, "")) })
-    }
-}
-
-/// The address with the first port that is free: the one asked for, the ones after it, or any.
-fn Session.free_address(s: Session, wanted: std.sys.SocketAddr) -> Result<std.sys.SocketAddr, std.sys.IoError> needs { std.sys.Net } {
-    let tries = if wanted.port() == 0 { 0 } else { std.num.max(s.config.settings.max_retry_port_bind, 0).to_u64() }
-    let address = wanted
-    loop {
-        match (try probe(address)) {
-            .Ok(port) => { return .Ok(wanted.with_port(port)) },
-            .Err(e) => {
-                if tries > 0 && address.port() < 65535 {
-                    tries -= 1
-                    address = address.with_port(address.port() + 1)
-                } else if address.port() != 0 && s.config.settings.listen_system_port_fallback {
-                    tries = 0
-                    address = address.with_port(0)
-                } else {
-                    return .Err(e)
-                }
-            },
-        }
-    }
-}
-
-priv fn probe(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
-    // The system picks a port that is free for TCP. Somebody may have it for UDP, so draw again.
-    if address.port() == 0 {
-        for _ in 1..DRAWS {
-            match (try take_port(address)) {
-                .Ok(port) => { return port },
-                .Err(e) => if e != std.sys.io_of(std.os.EADDRINUSE, "") { fail e },
-            }
-        }
-    }
-    take_port(address)?
-}
-
-priv const DRAWS: u32 = 64
-
-priv fn take_port(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
-    defer std.sys.Net.close_quiet(move fd)
-    let port = std.sys.Net.local_port(fd)?
-    let udp = std.sys.bind_udp(address.with_port(port))?
-    std.sys.Net.close_quiet(move udp)
-    port
 }
 
 /// Readies the torrent's files, or goes on at once when there is nothing to look at.
@@ -371,15 +304,17 @@ fn Session.let_go(mut s: Session, torrent: TorrentId) needs { std.sys.Fs } {
 fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sys.Clock, std.sys.Fs } {
     match e {
         .Listening { address, transport } => {
+            let port = s.listen_port()
             s.listening(address, transport)
             if s.logs() { s.log(" listening on: ${address.ip()} ${if transport == .Utp { "UDP" } else { "TCP" }} port: ${address.port()}") }
-            for i in 0..s.torrents.len() { if s.torrents[i].attached { s.shape(i) } }
+            // Every lane answers for every address, and each `shape` goes to every lane.
+            if s.listen_port() != port { for i in 0..s.torrents.len() { if s.torrents[i].attached { s.shape(i) } } }
         },
         .Datagrams { address, datagrams } => { for d in datagrams { if !s.dht_packet(address, d.peer, d.bytes, now) { let _ = s.trackers.packet(address, d.peer, d.bytes, now) } } },
         .ListenFailed { address, transport, operation, fault } => {
-            s.not_listening(address, transport)
-            s.alerts.post(.ListenFailed { interface: "$address", address, transport, operation, error: fault.clone() })
+            s.not_listening(address, transport, operation, fault)
         },
+        .Unlistened { .. } => { s.closing = s.closing.saturating_sub(1) },
         .Detached { torrent } => s.let_go(torrent),
         .CameIn { address, transport } => s.alerts.post(.IncomingConnection { address, transport }),
         .Incoming { peer, address, local, transport, hash } => {

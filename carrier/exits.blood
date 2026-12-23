@@ -1,0 +1,182 @@
+/// The ways out of this machine that the settings allow, and sockets that keep to them.
+namespace btorrent.carrier
+
+/// What `outgoing_interfaces`, `outgoing_port` and `num_outgoing_ports` ask of a connection we open.
+///
+/// While `outgoing_interfaces` names something, nothing takes another way: a connection that can't
+/// leave there fails.
+pub struct Exits {
+    /// Addresses of ours and names of interfaces, which connections take in turn. Empty means any way.
+    pub names: Vec<str> = []
+    /// The first of `ports` ports to connect from, 0 for any.
+    port: u16 = 0
+    ports: u32 = 1
+    turn: u32 = 0
+    /// How far to go for the next port, so that lanes don't pick the same.
+    step: u32 = 1
+    /// The DSCP field of every packet.
+    dscp: u8 = 0
+}
+
+/// The exits for lane `lane` of `lanes`.
+pub fn Exits.of(s: btorrent.Settings, lane: u32 = 0, lanes: u32 = 1) -> Exits {
+    let names: Vec<str> = []
+    for part in s.outgoing_interfaces.split(",") {
+        let name = part.trim()
+        if name.len > 0 { names.push(name.clone()) }
+    }
+    let port = if s.outgoing_port > 0 && s.outgoing_port < 65536 { s.outgoing_port } else { 0 }
+    // libtorrent counts the last port too.
+    let ports = std.num.min(std.num.max(s.num_outgoing_ports, 0), 65535 - port) + 1
+    Exits { names, port: port.to_u16(), ports: ports.to_u32(), turn: lane, step: std.num.max(lanes, 1), dscp: mark_of(s) }
+}
+
+/// `peer_dscp`, or 0 when it is none.
+pub fn mark_of(s: btorrent.Settings) -> u8 { if s.peer_dscp > 0 && s.peer_dscp < 64 { s.peer_dscp.to_u8() } else { 0 }
+}
+
+/// Whether any way will do.
+pub fn Exits.is_open(e: Exits) -> bool { e.names.is_empty() }
+
+/// Whether traffic may leave from an address of ours, which is on the interface `device`.
+pub fn Exits.allows(e: Exits, own: std.sys.IpAddr, device: str) -> bool {
+    if e.names.is_empty() { return true }
+    for name in e.names {
+        match (try std.sys.IpAddr.parse(name)) {
+            .Ok(ip) => if ip == own || is_any(ip) { return true },
+            .Err(_) => if name == device { return true },
+        }
+    }
+    false
+}
+
+/// The next exit that reaches an address of this family.
+fn Exits.turn_to(mut e: Exits, to: std.sys.IpAddr) -> Option<str> {
+    if e.names.is_empty() { return .Some("") }
+    for _ in 0..e.names.len() {
+        let name = e.names[e.turn.to_u64() % e.names.len()].clone()
+        e.turn = e.turn.wrapping_add(1)
+        // `0.0.0.0` stands for every address of both families here.
+        if (try std.sys.IpAddr.parse(name)) is .Ok(ip) {
+            if is_any(ip) { return .Some("") }
+            if ip.family() != to.family() { continue }
+        }
+        return .Some(name)
+    }
+    .None
+}
+
+/// Starts to connect to `to` through the next exit, without waiting. The socket turns writable once
+/// that is done, and `std.sys.Net.connect_finish` says how it went.
+pub fn Exits.connect(mut e: Exits, to: std.sys.SocketAddr) -> std.os.Fd from {} needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let port: u16 = if e.port == 0 { 0 } else { (e.port.to_u32() + e.turn % e.ports).to_u16() }
+    let turn = e.turn
+    let .Some(name) = e.turn_to(to.ip()) else { fail std.sys.io_of(std.os.EAFNOSUPPORT, "") }
+    e.turn = turn.wrapping_add(e.step)
+    let raw = std.os.into_raw(std.sys.Net.socket(to.ip().family(), .Stream)?)
+    match (try leave_by(raw, name, port, e.dscp, to)) {
+        .Ok(_) => std.os.from_raw(raw),
+        .Err(x) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail x
+        },
+    }
+}
+
+priv fn leave_by(raw: i32, name: str, port: u16, dscp: u8, to: std.sys.SocketAddr) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if port != 0 { let _ = try btorrent.device.Device.reuse_address(fd, true) }
+    if dscp != 0 { let _ = try btorrent.device.Device.traffic_class(fd, dscp) }
+    let own = if to.is_v4() { std.sys.SocketAddr.unspecified(port) } else { std.sys.SocketAddr.unspecified_v6(port) }
+    if name.len() > 0 {
+        match (try std.sys.IpAddr.parse(name)) {
+            .Ok(ip) => {
+                // Alone, an address doesn't choose the way: while its interface is down, the system would send
+                // from it through another one.
+                if home_of(ip) is .Some(device) { btorrent.device.Device.bind_to(fd, device)? }
+                own = std.sys.SocketAddr.from_ip(ip, port)
+            },
+            .Err(_) => btorrent.device.Device.bind_to(fd, name)?,
+        }
+    }
+    if port != 0 || !is_any(own.ip()) { std.sys.Net.bind(fd, own)? }
+    try { std.sys.Net.connect_fd(fd, to)? } catch { x => if !(x.kind is .WouldBlock) && x != std.sys.io_of(std.os.EINPROGRESS, "") { fail x } }
+}
+
+/// The interface that has this address.
+priv fn home_of(ip: std.sys.IpAddr) -> Option<str> needs { btorrent.device.Device } {
+    for i in btorrent.device.Device.interfaces() ?? [] { if i.address == ip { return .Some(i.name.clone()) } }
+    .None
+}
+
+priv fn keep(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+fn is_any(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(a) => a == std.sys.Ipv4Addr.UNSPECIFIED, .V6(a) => a == std.sys.Ipv6Addr.UNSPECIFIED }
+}
+
+/// Where a socket that waits for others stands.
+@derive(Eq, Show)
+pub struct Post {
+    /// The interface to bind to, empty for none.
+    pub device: str = ""
+    /// Without the binding the socket must not be used.
+    pub must_bind: bool = false
+    /// Only peers on our own network are behind it.
+    pub local: bool = false
+    /// The mask of our network there, if it is known.
+    pub netmask: Option<std.sys.IpAddr> = .None
+}
+
+pub fn Post.of(e: btorrent.nat.ListenEndpoint) -> Post { Post { device: e.device.clone(), must_bind: e.must_bind, local: e.local, netmask: .Some(e.netmask) } }
+
+/// Whether `to` is on the network of a socket bound to `own`.
+pub fn Post.is_near(p: Post, own: std.sys.SocketAddr, to: std.sys.SocketAddr) -> bool {
+    let .Some(mask) = p.netmask else { return false }
+    btorrent.nat.same_network(btorrent.nat.Scoped.of(own), btorrent.nat.Scoped.of(to), mask)
+}
+
+/// Ties a new socket to its interface.
+pub fn Post.hold(p: Post, fd: std.os.Fd) needs { btorrent.device.Device } fails { std.sys.IoError } {
+    if p.device.is_empty() { return }
+    if (try btorrent.device.Device.bind_to(fd, p.device)) is .Err(x) && p.must_bind { fail x }
+}
+
+/// Listens for TCP connections. `shared` lets other sockets of ours listen there too.
+pub fn Post.listen(p: Post, at: std.sys.SocketAddr, shared: bool, backlog: u32) -> std.os.Fd from {} needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    if p.device.is_empty() { return std.sys.Net.listen(at, std.sys.ListenOptions { reuse_port: shared, backlog: backlog.to_i32() })? }
+    let fd = p.bound(at, .Stream, shared)?
+    match (try btorrent.device.Device.listen(fd, backlog)) {
+        .Ok(_) => move fd,
+        .Err(x) => {
+            std.sys.Net.close_quiet(move fd)
+            fail x
+        },
+    }
+}
+
+/// A UDP socket at `at`.
+pub fn Post.udp(p: Post, at: std.sys.SocketAddr, shared: bool) -> std.os.Fd from {} needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } { p.bound(at, .Datagram, shared)? }
+
+priv fn Post.bound(p: Post, at: std.sys.SocketAddr, kind: std.sys.SockKind, shared: bool) -> std.os.Fd from {} needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(std.sys.Net.socket(at.ip().family(), kind)?)
+    match (try p.ready(raw, at, kind, shared)) {
+        .Ok(_) => std.os.from_raw(raw),
+        .Err(x) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail x
+        },
+    }
+}
+
+priv fn Post.ready(p: Post, raw: i32, at: std.sys.SocketAddr, kind: std.sys.SockKind, shared: bool) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    if kind is .Stream { let _ = try btorrent.device.Device.reuse_address(fd, true) }
+    if shared { btorrent.device.Device.reuse_port(fd, true)? }
+    if !at.is_v4() { let _ = try btorrent.device.Device.only_v6(fd, true) }
+    p.hold(fd)?
+    std.sys.Net.bind(fd, at)?
+}

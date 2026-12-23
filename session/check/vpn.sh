@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Shows that a session told to use one interface never sends anything through another one: not while the
+# interface is down, not after it is gone, and that it comes back by itself when the interface does.
+# Needs Linux, sudo and python3. Everything happens in two network namespaces it deletes again.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+blood build btorrent.vpn_check.main -o "$work/check" >/dev/null
+in=btv-in out=btv-out
+clean() { sudo pkill -f "$work/watch.py" || true; sudo pkill -f "$work/check" || true; sudo ip netns del $in 2>/dev/null || true; sudo ip netns del $out 2>/dev/null || true; rm -rf "$work"; }
+trap clean EXIT
+sudo ip netns add $in; sudo ip netns add $out
+i() { sudo ip -n $in "$@"; }
+o() { sudo ip -n $out "$@"; }
+link() {
+  sudo ip link add "$1" netns $in type veth peer name "$1" netns $out
+  o addr add "10.$2.0.1/24" dev "$1"; o link set "$1" up
+  o addr add "fd0$2::1/64" dev "$1" nodad
+}
+# The addresses go when an interface does, so they are set each time.
+up() {
+  i link set "$1" up
+  i addr replace "10.$2.0.2/24" dev "$1"; i addr replace "fd0$2::2/64" dev "$1" nodad
+  i route replace default via "10.$2.0.1" dev "$1" metric "$3"; i route replace default via "fd0$2::1" dev "$1" metric "$3"
+}
+o link set lo up; i link set lo up
+o addr add 10.9.9.9/32 dev lo; o addr add fd09::9/128 dev lo nodad
+link net0 1; up net0 1 100
+
+cat > "$work/watch.py" <<'P'
+import socket, struct
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+far = (socket.inet_aton("10.9.9.9"), socket.inet_pton(socket.AF_INET6, "fd09::9"))
+print("ready", flush=True)
+while True:
+    data, a = s.recvfrom(4096)
+    if a[2] == socket.PACKET_OUTGOING: continue
+    kind = struct.unpack("!H", data[12:14])[0]
+    if kind == 0x800: proto, to, mark, own = data[23], data[30:34], data[15] >> 2, socket.inet_ntoa(data[26:30])
+    elif kind == 0x86dd: proto, to, mark, own = data[20], data[38:54], (struct.unpack("!H", data[14:16])[0] >> 6) & 63, socket.inet_ntop(socket.AF_INET6, data[22:38])
+    else: continue
+    if to in far: print(a[0], {6: "tcp", 17: "udp"}.get(proto, proto), "v4" if kind == 0x800 else "v6", "dscp%d" % mark, own, flush=True)
+P
+sudo ip netns exec $out python3 -I "$work/watch.py" > "$work/seen" &
+until [ -s "$work/seen" ]; do sleep 0.1; done
+count() { grep -c "^$1 $2" "$work/seen" || true; }
+# step WHAT some|none: whether anything should reach vpn0. Nothing may reach net0.
+step() {
+  sleep 1
+  local tcp udp; tcp=$(count vpn0 tcp); udp=$(count vpn0 udp)
+  sleep 3
+  tcp=$(($(count vpn0 tcp) - tcp)); udp=$(($(count vpn0 udp) - udp))
+  local on_net; on_net=$(count net0 "")
+  echo "  $1: $tcp TCP and $udp UDP packets on vpn0, $on_net on net0"
+  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ]; }; } || { [ "$2" = none ] && [ $((tcp + udp)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
+}
+go() { sudo ip netns exec $in setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$work/check" "$@" 2> "$work/said" & }
+run() { # LISTEN EXITS FAR METRIC: the system prefers net0, whose metric is 100, when METRIC is higher
+  echo "listen_interfaces=$1 outgoing_interfaces=$2 to $3, metric $4"
+  i link del vpn0 2>/dev/null || true
+  link vpn0 2; up vpn0 2 "$4"
+  go "$1" "$2" "$3" 40
+  local pid=$!
+  step "vpn0 is up" some
+  i link set vpn0 down; step "vpn0 is down" none
+  up vpn0 2 "$4"; step "vpn0 is up again" some
+  i route del default dev vpn0; i -6 route del default dev vpn0; sleep 1; i link del vpn0; step "vpn0 is gone" none
+  link vpn0 2; up vpn0 2 "$4"; step "a new vpn0 is there" some
+  sudo pkill -f "$work/check" || true; wait $pid || true
+  sort "$work/said" | uniq -c
+}
+run 0.0.0.0:6881,[::]:6881 vpn0 10.9.9.9 50
+run 0.0.0.0:6881,[::]:6881 vpn0 10.9.9.9 200
+run vpn0:6881 vpn0 10.9.9.9 50
+run vpn0:6881 vpn0 '[fd09::9]' 200
+run 0.0.0.0:6881 10.2.0.2 10.9.9.9 200
+echo "how packets looked:"; sort "$work/seen" | uniq -c
+
+# Without the setting a session does take the other way, so the watcher would have seen it.
+i link del vpn0
+go 0.0.0.0:6881 "" 10.9.9.9 4
+sleep 4
+[ "$(count net0 "")" != 0 ] || { echo "FAILED: the watcher sees nothing"; exit 1; }
+echo "ok: nothing told to use vpn0 went through net0"

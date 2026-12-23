@@ -40,6 +40,11 @@ pub linear struct Session {
     priv listeners: Vec<Listener>
     /// Counts the listeners there were, which gives each a number of its own.
     priv listened: u32
+    /// What to listen on once `closing` answers of lanes have come.
+    priv opening: Vec<btorrent.nat.ListenEndpoint>
+    priv closing: u32
+    /// Hears of new and lost addresses, -1 without one.
+    priv watch: i32
     priv trackers: btorrent.session.Trackers
     priv dht: DhtDesk
     /// What extensions saved in an earlier session, to be saved again.
@@ -61,6 +66,8 @@ pub linear struct Session {
     priv offline: bool
     /// The whole session is paused, whatever its torrents are.
     priv paused: bool
+    /// It is only for a moment, until everything has left the ways that new settings forbid.
+    priv rerouting: bool
     /// The folder the program ran in when the session started. Relative save folders are below it.
     priv here: str
     /// The program's own extensions, and what peers said under their names.
@@ -97,8 +104,8 @@ pub struct Added { pub torrent: TorrentId, pub existed: bool }
 
 priv const I2P_ONLY: str = "the torrent is only for I2P, which sessions cannot use yet"
 
-/// Starts a session. Fails with `NoRoute` before it opens anything when the settings ask for a proxy,
-/// I2P or an interface it cannot use yet.
+/// Starts a session. Fails with `NoRoute` before it opens anything when the settings ask for a proxy
+/// or I2P, which it cannot use yet.
 ///
 /// The bytes move in tasks of their own, which `Lanes.run` holds, so give it one:
 ///
@@ -113,7 +120,7 @@ priv const I2P_ONLY: str = "the torrent is only for I2P, which sessions cannot u
 ///     loop { for alert in session.wait_alerts(1_000_000_000)? { print(alert.message()) } }
 /// }
 /// ```
-pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { Error } {
     if config.settings.missing_route() is .Some(why) { fail Error.no_route(why) }
     fit_for_dht(mut config.settings)
     let kept = SessionState.new()
@@ -148,13 +155,14 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
         paused, config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
         inbox: Inbox.new(),
-        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], listened: 0, trackers: move trackers, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
-        classes: btorrent.policy.PeerClasses.new(std.sys.Clock.now()), shared: 0, charged: 0, early: [], utp: false, offline: false, here, counted: std.sys.Clock.now(),
+        links: btorrent.session.Links.new(lanes), fabric: move fabric, disk: move disk, secret, listeners: [], listened: 0, opening: [], closing: 0, watch: -1, trackers: move trackers, seed_names: [], ticked: std.sys.Clock.now(), dialer: btorrent.policy.Dialer.new(std.sys.Clock.now()),
+        classes: btorrent.policy.PeerClasses.new(std.sys.Clock.now()), shared: 0, charged: 0, early: [], utp: false, offline: false, rerouting: false, here, counted: std.sys.Clock.now(),
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
     s.limit_session()
     s.trackers.filter = kept.filter.clone()
     s.switch_dht()
+    s.watch_addresses()
     s.listen()
     (move s, move shared)
 }
@@ -206,7 +214,7 @@ pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.
     })
     let Session {
         dht: _, extensions: _,
-        config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, listened: _, trackers, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, utp: _, offline: _, here: _, counted: _,
+        config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, listened: _, opening: _, closing: _, watch: _, trackers, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, utp: _, offline: _, rerouting: _, here: _, counted: _,
     } = move s
     trackers.close(mut poller)
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
@@ -556,16 +564,19 @@ pub fn Session.missing_pieces(s: Session, id: TorrentId) -> MissingCounts fails 
 
 pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 
-/// Changes the settings. Fails with `NoRoute` when they ask for a proxy, I2P or an interface the session
+/// Changes the settings. Fails with `NoRoute` when they ask for a proxy or I2P, which the session
 /// cannot use yet. It takes them all the same: it closes every connection and contacts nobody until
 /// it gets settings it can follow.
-pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Error } {
+pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } fails { Error } {
     let why = settings.missing_route()
+    // Whatever left by another way ends first. `turn` goes on once it has.
+    let rerouted = settings.outgoing_interfaces != s.config.settings.outgoing_interfaces
     let moved = settings.listen_interfaces != s.config.settings.listen_interfaces
     let others = settings.dht_bootstrap_nodes != s.config.settings.dht_bootstrap_nodes
     fit_for_dht(mut settings)
     let was = s.offline
-    s.offline = why is .Some(_)
+    s.rerouting = why is .None && (rerouted || s.rerouting)
+    s.offline = why is .Some(_) || s.rerouting
     s.alerts.configure(settings.alert_mask, settings.alert_queue_size)
     s.links.all(.Configure { settings: std.Box.new(settings.clone()) })
     if s.logs() { s.log("applying settings pack, reopen_listen_port=${if moved { "true" } else { "false" }}") }
@@ -574,7 +585,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     s.limit_session()
     s.trackers.silence(s.offline, s.torrents, s.ticked, mut s.poller)
     s.configure_dht(others)
-    if s.offline || moved { s.unlisten() }
+    if s.offline { s.unlisten() }
     if s.offline { for i in 0..s.torrents.len() { let _ = s.detach(i, false) } }
     if !s.offline && (moved || was) { s.listen() }
     s.bar_i2p()
