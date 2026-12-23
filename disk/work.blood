@@ -1,0 +1,146 @@
+/// The disk's slow jobs, in tasks of their own, so that neither the session nor a lane waits for them.
+namespace btorrent.disk
+
+/// Something to do with a torrent's files that takes time.
+pub enum Job {
+    /// Makes the files ready, and checks the pieces when `resume` does not vouch for them. Pieces that
+    /// pass can be read from then on. [[Store.progress]] tells how far the check is, and can stop it.
+    Load { resume: Resume, metainfo: btorrent.Metainfo, tasks: u64 }
+    /// Checks every piece, whatever is known about them.
+    Check { metainfo: btorrent.Metainfo, tasks: u64 }
+    Move { folder: str, mode: MoveMode }
+    Rename { file: u32, name: str }
+    Priorities { priorities: Vec<btorrent.Priority> }
+    /// Reads a piece that passed, for the user.
+    Read { piece: u32 }
+    /// Writes out where the part file's pieces are, before resume data is saved.
+    Flush
+    /// Closes the files, as a pause promises.
+    Release
+    Truncate
+    Delete { files: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JobKind { Load, Check, Move, Rename, Priorities, Read, Flush, Release, Truncate, Delete }
+
+pub fn Job.kind(j: Job) -> JobKind {
+    match j {
+        .Load { .. } => .Load, .Check { .. } => .Check, .Move { .. } => .Move, .Rename { .. } => .Rename, .Priorities { .. } => .Priorities,
+        .Read { .. } => .Read, .Flush => .Flush, .Release => .Release, .Truncate => .Truncate, .Delete { .. } => .Delete,
+    }
+}
+
+/// How a job ended.
+pub enum Done {
+    /// `pieces` are those that can be read. `checked` says whether they were hashed just now.
+    Loaded { pieces: btorrent.Bitfield, checked: bool, oversized: Vec<u32> }
+    /// `check` asks for a [[Job.Check]], since the files there may be others.
+    Moved { folder: str, old: str, check: bool }
+    Renamed { file: u32, name: str, old: str }
+    Piece { piece: u32, bytes: Vec<u8> }
+    /// The job did what it says, and there is nothing to add.
+    Finished
+    Failed { failure: Failure }
+}
+
+pub struct Report { pub torrent: btorrent.TorrentId, pub kind: JobKind, pub done: Done }
+
+priv struct Order { torrent: btorrent.TorrentId, job: Job }
+
+/// Where a job finds a torrent's store.
+pub trait Stores {
+    /// Lends the store of `torrent` to `f`, or does nothing when there is none.
+    fn with_store(s: Self, torrent: btorrent.TorrentId, f: |Store| -> ())
+}
+
+/// The waiting jobs. Those of one torrent run in the order they were sent. Those of different
+/// torrents run beside each other, as many as there are tasks.
+pub struct Jobs { priv lines: Vec<std.sync.Channel<Vec<Order>>> }
+
+pub fn Jobs.new(tasks: u32) -> Jobs {
+    let lines = Vec.new_linear<std.sync.Channel<Vec<Order>>>()
+    for _ in 0..std.num.max(tasks, 1) { lines.push_linear(std.sync.Channel.unbounded<Vec<Order>>()) }
+    Jobs { lines: move lines }
+}
+
+/// How many tasks have to call [[Jobs.serve]].
+pub fn Jobs.tasks(j: Jobs) -> u32 { j.lines.len_linear().to_u32() }
+
+pub fn Jobs.send(j: Jobs, torrent: btorrent.TorrentId, move job: Job) {
+    let all = j.lines.view_linear()
+    let _ = all[torrent.number.to_u64() % all.len()].send([Order { torrent, job: move job }])
+}
+
+/// Ends every [[Jobs.serve]] once the jobs already sent are done.
+pub fn Jobs.stop(j: Jobs) { for line in j.lines.view_linear() { line.close() } }
+
+/// Gives up the jobs. Those that never ran are dropped.
+pub fn Jobs.close(move j: Jobs) {
+    let Jobs { lines } = move j
+    lines.drain_with({ move line => line.release() })
+}
+
+/// Does the jobs of task `index` until [[Jobs.stop]]. Each ends in one report, after which `session`
+/// is woken.
+pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, index: u32, stores: S, reports: std.sync.Channel<Report>, session: std.sys.Waker) needs { std.sys.Fs, std.tasks.Tasks } {
+    let line = j.lines.view_linear()[index.to_u64()]
+    while (try line.recv()) is .Ok(orders) {
+        for o in orders {
+            stores.with_store(o.torrent) { s =>
+                let _ = reports.send(Report { torrent: o.torrent, kind: o.job.kind(), done: s.perform(o.job) })
+            }
+            session.wake()
+        }
+    }
+}
+
+/// Does one job here and now.
+pub fn Store.perform(s: Store, job: Job) -> Done needs { std.sys.Fs, std.tasks.Tasks } {
+    match (try work(s, job)) { .Ok(d) => d, .Err(e) => Done.Failed { failure: e.clone() } }
+}
+
+priv fn work(s: Store, job: Job) -> Done needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    match job {
+        .Load { resume, metainfo, tasks } => {
+            let ready = s.prepare(resume)?
+            if ready.check { check_all(s, metainfo, tasks)? }
+            Done.Loaded { pieces: s.pieces(), checked: ready.check, oversized: ready.oversized.clone() }
+        }
+        .Check { metainfo, tasks } => {
+            check_all(s, metainfo, tasks)?
+            Done.Loaded { pieces: s.pieces(), checked: true, oversized: [] }
+        }
+        .Move { folder, mode } => {
+            let old = s.folder()
+            let check = s.move_to(folder, mode)?
+            Done.Moved { folder: folder.clone(), old, check }
+        }
+        .Rename { file, name } => {
+            let old = if file < s.layout.files.len() { s.path_of(file) } else { "" }
+            s.rename(file, name)?
+            Done.Renamed { file, name: name.clone(), old }
+        }
+        .Priorities { priorities } => { s.set_priorities(priorities)?; Done.Finished }
+        .Read { piece } => {
+            let out = std.bytes.Bytes.new()
+            s.read(piece, 0, s.layout.piece_size(piece), mut out)?
+            Done.Piece { piece, bytes: out.view_of().to_vec() }
+        }
+        .Flush => { s.flush()?; Done.Finished }
+        .Release => { s.release()?; Done.Finished }
+        .Truncate => { s.truncate()?; Done.Finished }
+        .Delete { files } => { s.delete(files)?; Done.Finished }
+    }
+}
+
+priv fn check_all(s: Store, m: btorrent.Metainfo, tasks: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    if check(s, m, tasks) is .Some(e) { fail e.clone() }
+}
+
+/// The pieces that passed.
+pub fn Store.pieces(s: Store) -> btorrent.Bitfield {
+    let out = btorrent.Bitfield.new(s.layout.pieces().to_u64())
+    for i in 0..s.layout.pieces() { if s.has(i) { out.insert(i.to_u64()) } }
+    out
+}
