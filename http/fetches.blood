@@ -1,0 +1,615 @@
+/// Carries out the steps of `Client` on real sockets, for whoever runs a poll loop. No call waits.
+///
+/// There are two ways in. `start` takes a whole request and answers with the response. `carry` does
+/// single steps for a caller that has a `Client` of its own. Both share one cache of host names.
+namespace btorrent.http
+
+/// Poll tokens from here up to twice this belong to a `Fetches`.
+pub const FETCH_TOKENS: u64 = 1u64 << 61
+/// Bytes taken from a socket at a time.
+priv const FETCH_READ: u64 = 65536
+/// Reads from one socket before the others get their turn.
+priv const FETCH_ROUNDS: u32 = 8
+
+/// Names a fetch. Each part of the library picks its own `part`, so that their numbers never meet.
+@derive(Copy, Eq, Show)
+pub struct FetchId { pub part: u32, pub number: u64 }
+
+pub struct Fetch {
+    pub id: FetchId
+    pub request: Request
+    /// The address of ours to connect from.
+    pub from: Option<std.sys.IpAddr> = .None
+    /// The network interface to stay on. Needs `btorrent.device.System`.
+    pub interface: str = ""
+    /// Use only host names that are known already.
+    pub cached_only: bool = false
+}
+
+/// What a caller of `carry` has to tell its `Client`, by the method of the same name.
+pub enum Heard {
+    Resolved(Result<Vec<std.sys.IpAddr>, btorrent.Fault>)
+    Connected
+    Feed(std.bytes.Bytes)
+    Failed(btorrent.Fault)
+    Closed
+}
+
+/// What came of the last call.
+pub enum Fetched {
+    /// Give this host to `look_up_names`, and what it finds to `Fetches.found`.
+    LookUp(str)
+    /// A fetch from `start` is over. `from` is the address that answered, unless a proxy knows it.
+    Done { id: FetchId, response: Response, from: Option<std.sys.IpAddr> }
+    /// A fetch from `start` is over, because `screen` let none of the host's addresses through.
+    Refused { id: FetchId }
+    /// Something happened to a connection from `carry`.
+    Heard { id: FetchId, what: Heard }
+}
+
+/// Where the SAM bridge listens, and `carrier.Bridge.id`.
+pub struct I2pRouter { pub address: std.sys.SocketAddr, pub session: str }
+
+@derive(Copy, Eq)
+priv enum LinkPhase { Idle, Naming, NamingProxy, Connecting, Tunnelling, Securing, Open }
+
+/// One fetch and the connection it has, if any.
+priv struct Link {
+    id: FetchId
+    used: bool = true
+    /// Tells this connection's events from those of older ones in the same slot.
+    turn: u32
+    fd: i32 = -1
+    /// `None` for a connection of `carry`.
+    client: Option<Client> = .None
+    proxy: Proxy = Proxy {}
+    from: Option<std.sys.IpAddr> = .None
+    interface: str = ""
+    cached_only: bool = false
+    phase: LinkPhase = .Idle
+    /// The name it waits for.
+    name: str = ""
+    dial: Option<Dial> = .None
+    /// What stands between the connection and the server. One of the lists holds one item at most.
+    tunnel: Vec<btorrent.carrier.Tunnel> = []
+    sam: Vec<btorrent.carrier.Sam> = []
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Whether the poller also waits for room to send.
+    blocked: bool = false
+}
+
+/// TLS on the connection in slot `link`. One of the lists holds one item.
+priv struct Shield {
+    link: u64
+    handshake: Vec<btorrent.tls.Handshake>
+    conn: Vec<btorrent.tls.Conn>
+    /// Received, and not opened yet.
+    sealed: std.bytes.Bytes
+}
+
+/// Every fetch under way. End it with `close`, which wipes the keys of its connections.
+pub struct Fetches {
+    priv names: Names
+    priv links: Vec<Link> = []
+    priv free: Vec<u64> = []
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv shields: Vec<Shield>
+    priv roots: tls.TrustStore
+    priv secret: [u8; 32]
+    /// Counts what is drawn from `secret`.
+    priv drawn: u64 = 0
+    /// The way into I2P, while the bridge is up.
+    pub i2p: Option<I2pRouter> = .None
+}
+
+/// `secret` is 32 random bytes. `roots` are the certificates web servers are checked against, which
+/// `tls.TrustStore.system` reads. `keep` is the `resolver_cache_timeout` setting in nanoseconds.
+pub fn Fetches.new(secret: [u8; 32], move roots: tls.TrustStore, keep: u64) -> Fetches {
+    let drawn: u64 = 0
+    let bytes = draw_from(secret, mut drawn)
+    let half: [u8; 16] = [0; 16]
+    for i in 0u64..16 { half[i] = bytes[i] }
+    let key = std.crypto.SipKey.from_bytes(half)
+    Fetches { names: Names.new(key, keep), shields: Vec.new_linear<Shield>(), roots: move roots, secret, drawn }
+}
+
+/// 32 bytes nobody can guess, others on every call.
+priv fn Fetches.draw(mut f: Fetches) -> [u8; 32] { draw_from(f.secret, mut f.drawn) }
+priv fn draw_from(secret: [u8; 32], mut drawn: u64) -> [u8; 32] {
+    drawn += 1
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_bytes(secret)
+    b.push_u64_le(drawn)
+    std.crypto.sha256(b)
+}
+
+pub fn Fetches.set_keep(mut f: Fetches, keep: u64) { f.names.keep = keep }
+
+/// Whether an event of the poller is for `Fetches.ready`.
+pub fn is_fetch(token: std.sys.Token) -> bool { token.raw >= FETCH_TOKENS && token.raw < FETCH_TOKENS * 2 }
+
+/// When `tick` has to be called. A caller of `carry` watches the deadlines of its own clients.
+pub fn Fetches.next_deadline(f: Fetches) -> Option<u64> {
+    let first: Option<u64> = .None
+    for l in f.links {
+        if !l.used { continue }
+        if l.client is .Some(c) && c.next_deadline() is .Some(at) && at < (first ?? at + 1) { first = .Some(at) }
+    }
+    first
+}
+
+/// Begins a fetch. It ends in one `Done` or `Refused`, now or later, unless it is cancelled.
+/// `screen` leaves out the addresses a fetch may not connect to.
+pub fn Fetches.start(mut f: Fetches, move fetch: Fetch, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let Fetch { id, request, from, interface, cached_only } = move fetch
+    f.cancel(id, mut poller)
+    let i = f.place(id)
+    f.links[i].proxy = request.proxy.clone()
+    f.links[i].from = from
+    f.links[i].interface = move interface
+    f.links[i].cached_only = cached_only
+    let steps: Vec<Step> = []
+    f.links[i].client = .Some(Client.start(move request, now, mut steps))
+    f.run(i, move steps, screen, now, mut poller, mut out)
+}
+
+/// Does one step for a caller with its own `Client`. The connection goes straight to the server.
+/// Forget the caller's connection with `cancel` after its `Done`.
+pub fn Fetches.carry(mut f: Fetches, id: FetchId, move step: Step, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let i = f.find(id) ?? f.place(id)
+    let steps: Vec<Step> = [move step]
+    f.run(i, move steps, screen, now, mut poller, mut out)
+}
+
+/// Drops a fetch and its connection. Nothing more comes of it.
+pub fn Fetches.cancel(mut f: Fetches, id: FetchId, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if f.find(id) is .Some(i) { f.leave(i, mut poller) }
+}
+
+/// Drops everything.
+pub fn Fetches.close(move f: Fetches, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..f.links.len() { if f.links[i].used { f.leave(i, mut poller) } }
+    let Fetches { shields, .. } = move f
+    shields.drain_with({ move x => x.end() })
+}
+
+priv fn Shield.end(move x: Shield) {
+    let Shield { handshake, conn, .. } = move x
+    handshake.drain_with({ move h => h.abort() })
+    conn.drain_with({ move c => c.end() })
+}
+
+priv fn Fetches.shield(f: Fetches, i: u64) -> Option<u64> {
+    let all = f.shields.view_linear()
+    for k in 0..all.len() { if all[k].link == i { return .Some(k) } }
+    .None
+}
+
+/// What a `LookUp` found.
+pub fn Fetches.found(mut f: Fetches, host: str, result: Result<Vec<std.sys.IpAddr>, btorrent.Fault>, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    f.names.found(host, result, now)
+    for i in 0..f.links.len() {
+        if !f.links[i].used || f.links[i].name != host || !(f.links[i].phase is .Naming | .NamingProxy) { continue }
+        let heard: Vec<Heard> = []
+        f.named(i, result, mut poller, mut heard)
+        f.tell(i, move heard, screen, now, mut poller, mut out)
+    }
+}
+
+pub fn Fetches.tick(mut f: Fetches, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    for i in 0..f.links.len() {
+        if !f.links[i].used { continue }
+        let .Some(c) = f.links[i].client.take() else { continue }
+        let steps: Vec<Step> = []
+        c.tick(now, mut steps)
+        f.links[i].client = .Some(move c)
+        f.run(i, move steps, screen, now, mut poller, mut out)
+    }
+}
+
+/// Takes an event whose token `is_fetch`.
+pub fn Fetches.ready(mut f: Fetches, event: std.sys.PollEvent, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device, std.sys.Clock } {
+    let i = event.token.raw & 0xffff_ffff
+    if i >= f.links.len() || f.links[i].fd < 0 || f.token(i) != event.token { return }
+    let heard: Vec<Heard> = []
+    if f.links[i].phase is .Connecting { f.opened(i, mut poller, mut heard) }
+    else if event.readable || event.hangup || event.error { f.receive(i, mut poller, mut heard) }
+    f.push(i, mut poller, mut heard)
+    f.tell(i, move heard, screen, now, mut poller, mut out)
+}
+
+priv fn Fetches.find(f: Fetches, id: FetchId) -> Option<u64> {
+    for i in 0..f.links.len() { if f.links[i].used && f.links[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Fetches.place(mut f: Fetches, id: FetchId) -> u64 {
+    if f.free.try_pop() is .Some(i) {
+        let turn = (f.links[i].turn + 1) & 0x0fff_ffff
+        f.links[i] = Link { id, turn }
+        return i
+    }
+    f.links.push(Link { id, turn: 0 })
+    f.links.len() - 1
+}
+
+priv fn Fetches.leave(mut f: Fetches, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    f.hang_up(i, mut poller)
+    f.links[i].used = false
+    f.links[i].client = .None
+    f.free.push(i)
+}
+
+priv fn Fetches.token(f: Fetches, i: u64) -> std.sys.Token { std.sys.Token { raw: FETCH_TOKENS | (f.links[i].turn.to_u64() << 32) | i } }
+
+/// Closes the connection. Events of it that are still on their way find another `turn`.
+priv fn Fetches.hang_up(mut f: Fetches, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if f.links[i].fd >= 0 {
+        let _ = try { std.sys.Poll.deregister(mut poller, f.links[i].fd)? } catch { _ => () }
+        std.sys.Net.close_quiet(std.os.from_raw(f.links[i].fd))
+    }
+    if f.shield(i) is .Some(k) {
+        let taken = try { f.shields.swap_remove(k)? }
+        match move taken { .Ok(x) => x.end(), .Err(_) => {} }
+    }
+    f.links[i].fd = -1
+    f.links[i].turn = (f.links[i].turn + 1) & 0x0fff_ffff
+    f.links[i].phase = .Idle
+    f.links[i].tunnel.clear()
+    f.links[i].sam.clear()
+    f.links[i].out.clear()
+    f.links[i].sent = 0
+    f.links[i].blocked = false
+}
+
+/// Hands on what happened, to the fetch's own client or to the caller, and does what follows.
+priv fn Fetches.tell(mut f: Fetches, i: u64, move heard: Vec<Heard>, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let steps: Vec<Step> = []
+    let id = f.links[i].id
+    for h in move heard {
+        let .Some(c) = f.links[i].client.take() else {
+            out.push(.Heard { id, what: move h })
+            continue
+        }
+        match h {
+            .Resolved(result) => {
+                let random = std.bytes.load_u64_le(f.draw(), 0)
+                match result {
+                    .Ok(all) => {
+                        let left = screen(id, all.clone())
+                        if left.is_empty() && !all.is_empty() {
+                            f.leave(i, mut poller)
+                            out.push(.Refused { id })
+                            return
+                        }
+                        c.resolved(.Ok(left), random, now, mut steps)
+                    },
+                    .Err(e) => c.resolved(.Err(e.clone()), random, now, mut steps),
+                }
+            },
+            .Connected => c.connected(now, mut steps),
+            .Feed(bytes) => c.feed(bytes, now, mut steps),
+            .Failed(fault) => c.failed(fault, now, mut steps),
+            .Closed => c.closed(now, mut steps),
+        }
+        f.links[i].client = .Some(move c)
+    }
+    if !steps.is_empty() { f.run(i, move steps, screen, now, mut poller, mut out) }
+}
+
+/// Carries steps out. What they lead to at once is told before this returns.
+priv fn Fetches.run(mut f: Fetches, i: u64, move steps: Vec<Step>, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let id = f.links[i].id
+    let heard: Vec<Heard> = []
+    for s in move steps {
+        match s {
+            .Resolve(host) => f.look_up(i, host, .Naming, now, mut heard, mut poller, mut out),
+            .Connect(dial) => {
+                f.hang_up(i, mut poller)
+                if dial.address is .Some(ip) && screen(id, [ip]).is_empty() {
+                    if f.links[i].client is .Some(_) {
+                        f.leave(i, mut poller)
+                        out.push(.Refused { id })
+                        return
+                    }
+                    heard.push(.Failed(btorrent.Fault.of(.BannedByIpFilter)))
+                    continue
+                }
+                f.links[i].dial = .Some(dial.clone())
+                f.dial(i, dial, now, mut heard, mut poller, mut out)
+            },
+            .Send(bytes) => {
+                f.send(i, bytes, mut poller, mut heard)
+                f.push(i, mut poller, mut heard)
+            },
+            .Close => f.hang_up(i, mut poller),
+            .Done(response) => {
+                let from: Option<std.sys.IpAddr> = if f.links[i].dial is .Some(d) { d.address } else { .None }
+                f.leave(i, mut poller)
+                out.push(.Done { id, response: move response, from })
+                return
+            },
+        }
+    }
+    if !heard.is_empty() { f.tell(i, move heard, screen, now, mut poller, mut out) }
+}
+
+priv fn Fetches.look_up(mut f: Fetches, i: u64, host: str, phase: LinkPhase, now: u64, mut heard: Vec<Heard>, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    f.links[i].name = host.clone()
+    f.links[i].phase = phase
+    match f.names.find(host, f.links[i].cached_only, now) {
+        .Known(all) => f.named(i, .Ok(all.clone()), mut poller, mut heard),
+        .Failed(fault) => f.named(i, .Err(fault.clone()), mut poller, mut heard),
+        .Unknown => f.named(i, .Err(host_not_found()), mut poller, mut heard),
+        .Ask => out.push(.LookUp(host.clone())),
+        .Wait => {},
+    }
+}
+
+/// The name a link waited for is known, or does not exist.
+priv fn Fetches.named(mut f: Fetches, i: u64, result: Result<Vec<std.sys.IpAddr>, btorrent.Fault>, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let of_proxy = f.links[i].phase is .NamingProxy
+    f.links[i].phase = .Idle
+    f.links[i].name = ""
+    if !of_proxy {
+        heard.push(.Resolved(result.clone()))
+        return
+    }
+    match result {
+        .Ok(all) => {
+            if all.is_empty() { heard.push(.Failed(host_not_found())) }
+            else { f.open(i, std.sys.SocketAddr.from_ip(all[0], f.links[i].proxy.port), mut poller, mut heard) }
+        },
+        .Err(e) => heard.push(.Failed(e.clone())),
+    }
+}
+
+/// Connects to the server itself, or to what stands in between.
+priv fn Fetches.dial(mut f: Fetches, i: u64, dial: Dial, now: u64, mut heard: Vec<Heard>, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if btorrent.carrier.is_i2p(dial.host) {
+        let .Some(router) = f.i2p else {
+            heard.push(.Failed(btorrent.Fault.of(.NoI2pRouter)))
+            return
+        }
+        f.open(i, router.address, mut poller, mut heard)
+        return
+    }
+    if dial.tunnel {
+        let host = f.links[i].proxy.host.clone()
+        f.look_up(i, host, .NamingProxy, now, mut heard, mut poller, mut out)
+        return
+    }
+    if dial.address is .Some(ip) { f.open(i, std.sys.SocketAddr.from_ip(ip, dial.port), mut poller, mut heard) }
+    else { heard.push(.Failed(host_not_found())) }
+}
+
+priv fn Fetches.open(mut f: Fetches, i: u64, to: std.sys.SocketAddr, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    try {
+        let fd = std.sys.Net.socket(to.ip().family(), .Stream)?
+        f.links[i].fd = std.os.into_raw(move fd)
+        let own = std.os.from_raw(f.links[i].fd)
+        let started: Result<(), std.sys.IoError> = try { start_connect(own, f.links[i], to)? }
+        let _ = std.os.into_raw(move own)
+        if started is .Err(e) { fail e }
+        f.links[i].phase = .Connecting
+        f.links[i].blocked = true
+        std.sys.Poll.register(mut poller, f.links[i].fd, f.token(i), std.sys.Interest.of(.Writable))?
+    } catch {
+        e => {
+            f.hang_up(i, mut poller)
+            heard.push(.Failed(btorrent.Fault.system(e)))
+        },
+    }
+}
+
+priv fn is_any(ip: std.sys.IpAddr) -> bool { match ip { .V4(a) => a == std.sys.Ipv4Addr.UNSPECIFIED, .V6(a) => a == std.sys.Ipv6Addr.UNSPECIFIED } }
+
+/// Starts to connect without waiting.
+priv fn start_connect(fd: std.os.Fd, l: Link, to: std.sys.SocketAddr) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    if !l.interface.is_empty() { btorrent.device.Device.bind_to(fd, l.interface)? }
+    if l.from is .Some(ip) && !is_any(ip) && ip.family() == to.ip().family() { std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(ip, 0))? }
+    try { std.sys.Net.connect_fd(fd, to)? } catch { e => if !(e.kind is .WouldBlock) && e != std.sys.io_of(std.os.EINPROGRESS, "") { fail e } }
+}
+
+/// A connection that was being opened is open, or failed.
+priv fn Fetches.opened(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let own = std.os.from_raw(f.links[i].fd)
+    let done: Result<(), std.sys.IoError> = try { std.sys.Net.connect_finish(own)? }
+    let _ = std.os.into_raw(move own)
+    if done is .Err(e) { return f.broke(i, btorrent.Fault.system(e), mut poller, mut heard) }
+    let .Some(dial) = f.links[i].dial.clone() else { return }
+    f.links[i].phase = .Tunnelling
+    try {
+        if btorrent.carrier.is_i2p(dial.host) {
+            let session = if f.i2p is .Some(r) { r.session.clone() } else { "" }
+            f.links[i].sam.push(btorrent.carrier.Sam.connect(session, dial.host, mut f.links[i].out)?)
+        } else if dial.tunnel {
+            let proxy = f.links[i].proxy.clone()
+            if btorrent.carrier.Tunnel.start(proxy, btorrent.carrier.Target.of(dial), mut f.links[i].out)? is .Some(t) { f.links[i].tunnel.push(t) }
+        }
+    } catch { fault => return f.broke(i, fault, mut poller, mut heard) }
+    if f.links[i].sam.is_empty() && f.links[i].tunnel.is_empty() {
+        f.secure(i, mut poller, mut heard)
+    }
+}
+
+/// The connection reaches the server. Starts TLS on it, or says that it is open.
+priv fn Fetches.secure(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(dial) = f.links[i].dial.clone() else { return }
+    if !dial.tls {
+        f.links[i].phase = .Open
+        heard.push(.Connected)
+        return
+    }
+    f.links[i].phase = .Securing
+    let seed = f.draw()
+    let made = try { btorrent.tls.Handshake.web(dial.host, seed, std.sys.Clock.wall().ns / 1_000_000_000)? }
+    match move made {
+        .Err(e) => f.broke(i, e, mut poller, mut heard),
+        .Ok(hs) => {
+            let handshake = Vec.new_linear<btorrent.tls.Handshake>()
+            handshake.push_linear(move hs)
+            f.shields.push_linear(Shield { link: i, handshake: move handshake, conn: Vec.new_linear<btorrent.tls.Conn>(), sealed: std.bytes.Bytes.new() })
+            f.unseal(i, [], mut poller, mut heard)
+        },
+    }
+}
+
+/// Takes bytes that came in under TLS: finishes the handshake, then opens what is sealed.
+priv fn Fetches.unseal(mut f: Fetches, i: u64, bytes: [u8], mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(k) = f.shield(i) else { return }
+    f.shields[k].sealed.push_bytes(bytes)
+    while (try f.shields[k].handshake.pop_linear()) is .Ok(hs) {
+        let went = try { hs.step(mut f.shields[k].sealed, mut f.links[i].out)? }
+        match move went {
+            .Ok(.More { hs: next }) => { f.shields[k].handshake.push_linear(move next); return },
+            .Ok(.Check { hs: next }) => { next.check(f.roots); f.shields[k].handshake.push_linear(move next) },
+            .Ok(.Asked { hs: next, .. }) => { next.abort(); return f.broke(i, btorrent.Fault.of(.InvalidSslCert), mut poller, mut heard) },
+            .Ok(.Done { conn }) => {
+                f.shields[k].conn.push_linear(move conn)
+                f.links[i].phase = .Open
+                heard.push(.Connected)
+            },
+            .Err(e) => {
+                let none: Vec<Heard> = []
+                f.push(i, mut poller, mut none)
+                return f.broke(i, e.reason.fault(), mut poller, mut heard)
+            },
+        }
+    }
+    let plain = std.bytes.Bytes.new()
+    let opened = try { f.shields[k].conn[0].open(mut f.shields[k].sealed, mut plain, mut f.links[i].out)? }
+    if !plain.is_empty() { heard.push(.Feed(move plain)) }
+    if opened is .Err(e) { return f.broke(i, e.reason.fault(), mut poller, mut heard) }
+    // The server's goodbye ends the answer, whether or not it closes the connection as well.
+    if f.shields[k].conn[0].is_closed() {
+        f.hang_up(i, mut poller)
+        heard.push(.Closed)
+    }
+}
+
+/// Puts bytes in the queue, sealed when the connection has TLS.
+priv fn Fetches.send(mut f: Fetches, i: u64, bytes: [u8], mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(k) = f.shield(i) else {
+        if f.links[i].fd >= 0 { f.links[i].out.push_bytes(bytes) }
+        return
+    }
+    if f.shields[k].conn.len_linear() == 0 { return }
+    let sealed = try { f.shields[k].conn[0].seal(bytes, mut f.links[i].out)? }
+    if sealed is .Err(e) { f.broke(i, e.reason.fault(), mut poller, mut heard) }
+}
+
+/// What a closed connection means. Under TLS a server says goodbye first, and without that somebody
+/// may have cut the answer short.
+priv fn Fetches.ending(f: Fetches, i: u64) -> Heard {
+    let .Some(k) = f.shield(i) else { return .Closed }
+    let x = f.shields.view_linear()[k]
+    if x.conn.len_linear() == 1 && x.conn.view_linear()[0].is_closed() { return .Closed }
+    .Failed(btorrent.Fault { category: "asio.ssl.stream", code: 1, message: "stream truncated" })
+}
+
+priv fn Fetches.broke(mut f: Fetches, i: u64, move fault: btorrent.Fault, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
+    f.hang_up(i, mut poller)
+    heard.push(.Failed(move fault))
+}
+
+priv fn Fetches.receive(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..FETCH_ROUNDS {
+        f.input.clear()
+        let own = std.os.from_raw(f.links[i].fd)
+        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(own, mut f.input, FETCH_READ)? }
+        let _ = std.os.into_raw(move own)
+        let n = match got {
+            .Ok(n) => n,
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                return f.broke(i, btorrent.Fault.system(e), mut poller, mut heard)
+            },
+        }
+        if n == 0 {
+            heard.push(f.ending(i))
+            f.hang_up(i, mut poller)
+            return
+        }
+        let plain = std.bytes.Bytes.new()
+        if f.links[i].phase is .Tunnelling {
+            let progress = try {
+                if f.links[i].sam.is_empty() { f.links[i].tunnel[0].feed(f.input, mut f.links[i].out, mut plain)? }
+                else { f.links[i].sam[0].feed(f.input, mut f.links[i].out, mut plain)? }
+            } catch { fault => return f.broke(i, fault, mut poller, mut heard) }
+            if !(progress is .Done) { continue }
+            f.links[i].tunnel.clear()
+            f.links[i].sam.clear()
+            f.secure(i, mut poller, mut heard)
+        } else { plain.push_bytes(f.input) }
+        if f.shield(i).is_some() { f.unseal(i, plain, mut poller, mut heard) }
+        else if !plain.is_empty() && f.links[i].fd >= 0 { heard.push(.Feed(move plain)) }
+        if f.links[i].fd < 0 { return }
+        if n < FETCH_READ { return }
+    }
+}
+
+/// Sends what waits, and keeps the poller's interest right.
+priv fn Fetches.push(mut f: Fetches, i: u64, mut poller: std.sys.Poller, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
+    if f.links[i].fd < 0 || f.links[i].phase is .Connecting { return }
+    try {
+        while f.links[i].sent < f.links[i].out.len() {
+            let own = std.os.from_raw(f.links[i].fd)
+            let went: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(own, f.links[i].out, f.links[i].sent)? }
+            let _ = std.os.into_raw(move own)
+            match went {
+                .Ok(n) => { f.links[i].sent += n },
+                .Err(e) => {
+                    if e.kind is .WouldBlock { break }
+                    fail e
+                },
+            }
+        }
+        let waits = f.links[i].sent < f.links[i].out.len()
+        if !waits {
+            f.links[i].out.clear()
+            f.links[i].sent = 0
+        }
+        if waits != f.links[i].blocked {
+            let interest = std.sys.Interest.of(.Readable)
+            if waits { interest = interest.with(.Writable) }
+            std.sys.Poll.modify(mut poller, f.links[i].fd, f.token(i), interest)?
+            f.links[i].blocked = waits
+        }
+    } catch { e => f.broke(i, btorrent.Fault.system(e), mut poller, mut heard) }
+}
+
+/// What a host name resolved to.
+pub struct NameFound { pub host: str, pub result: Result<Vec<std.sys.IpAddr>, btorrent.Fault> }
+
+/// Looks names up until `asks` closes, and wakes the session after each. A lookup may wait for
+/// seconds, so run this in a few tasks of its own. They can share the two channels.
+pub fn look_up_names(asks: std.sync.Channel<str>, answers: std.sync.Channel<NameFound>, session: std.sys.Waker) needs { std.sys.Dns } {
+    loop {
+        let host = try { asks.recv()? } catch { _ => return }
+        let result = look_up_name(host)
+        let _ = answers.send(NameFound { host, result })
+        session.wake()
+    }
+}
+
+/// Asks the system for the addresses of a host, and waits for them.
+pub fn look_up_name(host: str) -> Result<Vec<std.sys.IpAddr>, btorrent.Fault> needs { std.sys.Dns } {
+    let texts = try { std.sys.Dns.resolve(host)? } catch { e => return .Err(name_fault(e)) }
+    let all: Vec<std.sys.IpAddr> = []
+    for t in texts { if (try std.sys.IpAddr.parse(t)).ok() is .Some(ip) { all.push(ip) } }
+    if all.is_empty() { .Err(host_not_found()) } else { .Ok(all) }
+}
+
+priv fn name_fault(e: std.sys.DnsError) -> btorrent.Fault {
+    let (code, message): (i32, str) = match e {
+        .TemporaryFailure { .. } => (2, "Host not found (non-authoritative), try again later"),
+        .ServerFailure { .. } => (3, "A non-recoverable error occurred during database lookup"),
+        .OutOfMemory { .. } => return btorrent.Fault.system(std.sys.io_of(std.os.ENOMEM, "")),
+        .Platform { code, .. } => return btorrent.Fault { category: "asio.addrinfo", code, message: "Name lookup failed" },
+        _ => return host_not_found(),
+    }
+    btorrent.Fault { category: "asio.netdb", code, message }
+}

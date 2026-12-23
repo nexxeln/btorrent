@@ -1,0 +1,315 @@
+/// `Fetches` against small servers on this machine, over real sockets. Everything runs in one task:
+/// the servers get a turn between two looks at the poller. Time is made up, so no test waits.
+namespace btorrent.http
+
+/// What a server does with a connection.
+@derive(Eq)
+priv enum Manners {
+    /// Sends this once a whole request came in, some bytes at a time.
+    Says { text: str, step: u64, closes: bool }
+    /// Closes as soon as it has the request.
+    HangsUp
+    Silent
+    /// A SOCKS 5 proxy that lets everyone in and then behaves like the server at the other end.
+    Socks { text: str }
+}
+
+priv struct Caller { fd: i32, input: Vec<u8> = [], out: std.bytes.Bytes = std.bytes.Bytes.new(), greeted: u32 = 0, answered: bool = false }
+priv struct Server { fd: i32, port: u16, manners: Manners, callers: Vec<Caller> = [], requests: Vec<str> = [] }
+
+priv fn server(manners: Manners) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.LOCALHOST), 0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    Server { fd: std.os.into_raw(move fd), port, manners: manners.clone() }
+}
+
+priv fn Server.url(s: Server, path: str) -> str { "http://127.0.0.1:${s.port}$path" }
+
+priv fn Server.turn(mut s: Server) needs { std.sys.Net } {
+    let own = std.os.from_raw(s.fd)
+    let raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(own)?) } catch { _ => -1 }
+    let _ = std.os.into_raw(move own)
+    if raw >= 0 { s.callers.push(Caller { fd: raw }) }
+    for i in 0..s.callers.len() {
+        if s.callers[i].fd < 0 { continue }
+        let fd = std.os.from_raw(s.callers[i].fd)
+        let got = std.bytes.Bytes.new()
+        while (try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }) > 0 {}
+        s.callers[i].input.push_bytes(got)
+        let bye = false
+        match s.manners {
+            .Silent => {},
+            .HangsUp => { bye = ends_head(s.callers[i].input) },
+            .Says { text, step, closes } => {
+                if !s.callers[i].answered && ends_head(s.callers[i].input) {
+                    s.callers[i].answered = true
+                    s.requests.push(std.text.from_utf8_lossy(s.callers[i].input))
+                    s.callers[i].out.push_bytes(text)
+                }
+                bye = s.callers[i].send(fd, step) && closes
+            },
+            .Socks { text } => {
+                if s.callers[i].greeted == 0 && s.callers[i].input.len() >= 3 {
+                    s.callers[i].greeted = 1
+                    s.callers[i].input.clear()
+                    s.callers[i].out.push_bytes([5, 0])
+                } else if s.callers[i].greeted == 1 && s.callers[i].input.len() >= 7 {
+                    s.callers[i].greeted = 2
+                    s.requests.push(std.text.from_utf8_lossy(s.callers[i].input[5..s.callers[i].input.len() - 2]))
+                    s.callers[i].input.clear()
+                    s.callers[i].out.push_bytes([5, 0, 0, 1, 1, 2, 3, 4, 0, 80])
+                } else if s.callers[i].greeted == 2 && ends_head(s.callers[i].input) {
+                    s.callers[i].greeted = 3
+                    s.callers[i].out.push_bytes(text)
+                }
+                let _ = s.callers[i].send(fd, 65536)
+            },
+        }
+        if bye { std.sys.Net.close_quiet(move fd); s.callers[i].fd = -1 } else { let _ = std.os.into_raw(move fd) }
+    }
+}
+
+/// Sends some of what waits. True once all of an answer is out.
+priv fn Caller.send(mut c: Caller, fd: std.os.Fd, step: u64) -> bool needs { std.sys.Net } {
+    if c.out.is_empty() { return false }
+    let some = std.bytes.Bytes.new()
+    some.push_bytes(c.out.view_range(0, std.num.min(step, c.out.len())))
+    let n = try { std.sys.Net.send_from(fd, some, 0)? } catch { _ => 0 }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(c.out.view_range(n, c.out.len()))
+    c.out = rest
+    c.out.is_empty()
+}
+
+priv fn ends_head(b: [u8]) -> bool { b.len() >= 4 && b[b.len() - 4..b.len()] == b"\r\n\r\n" }
+
+priv fn Server.close(s: Server) needs { std.sys.Net } {
+    for c in s.callers { if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
+    std.sys.Net.close_quiet(std.os.from_raw(s.fd))
+}
+
+priv const FETCH_A: FetchId = FetchId { part: 1, number: 7 }
+priv fn everyone(_: FetchId, all: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> { all.clone() }
+
+/// Turns the servers and the poller until something is over, or nothing happened for a while.
+priv fn turn(mut f: Fetches, mut poller: std.sys.Poller, mut servers: Vec<Server>, now: u64, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    let events: Vec<std.sys.PollEvent> = []
+    let quiet: u32 = 0
+    while out.is_empty() && quiet < 25 {
+        for i in 0..servers.len() { servers[i].turn() }
+        let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000))? } catch { _ => return }
+        quiet = if n == 0 { quiet + 1 } else { 0 }
+        for e in events { if is_fetch(e.token) { f.ready(e, everyone, now, mut poller, mut out) } }
+    }
+}
+
+/// Fetches one address and gives the answer, or `None` when none came.
+priv fn fetch_once(mut servers: Vec<Server>, move request: Request) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let f = Fetches.new([3; 32], tls.TrustStore.new(), 1200 * SECOND_NS)
+    let out: Vec<Fetched> = []
+    f.start(Fetch { id: FETCH_A, request: move request }, everyone, 0, mut poller, mut out)
+    turn(mut f, mut poller, mut servers, 0, mut out)
+    f.close(mut poller)
+    std.sys.Poll.close(mut poller)?
+    for x in move out { if x is .Done { response, .. } { return .Some(response) } }
+    .None
+}
+
+test "a fetch gets a whole answer from a slow server" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let servers: Vec<Server> = [server(.Says { text: "HTTP/1.1 200 OK\r\nContent-Length: 26\r\n\r\nabcdefghijklmnopqrstuvwxyz", step: 3, closes: false })?]
+        let url = servers[0].url("/announce?x=1")
+        let .Some(r) = fetch_once(mut servers, Request { url })? else { assert false; return }
+        assert r.failure() == .None && r.head.status == 200 && r.body == b"abcdefghijklmnopqrstuvwxyz"
+        assert servers[0].requests.len() == 1 && servers[0].requests[0].starts_with("GET /announce?x=1 HTTP/1.1\r\nHost: 127.0.0.1:")
+        servers[0].close()
+    }
+}
+
+test "a big answer comes whole, and a big request goes out whole" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let text = "HTTP/1.1 200 OK\r\nContent-Length: 700000\r\n\r\n"
+        text.push(std.text.from_utf8_lossy(Vec.filled(700_000, 120u8)))
+        let servers: Vec<Server> = [server(.Says { text, step: 100_000, closes: false })?]
+        let url = servers[0].url("/")
+        let body: Vec<u8> = Vec.filled(3_000_000, 121u8)
+        body.push_bytes("\r\n\r\n")
+        let .Some(r) = fetch_once(mut servers, Request { url, method: "POST", body })? else { assert false; return }
+        assert r.failure() == .None && r.body.len() == 700_000
+        assert servers[0].requests[0].len() > 3_000_000
+        servers[0].close()
+    }
+}
+
+test "a server that closes early makes the fetch fail" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let servers: Vec<Server> = [server(.HangsUp)?, server(.Says { text: "HTTP/1.1 200 OK\r\nContent-Length: 26\r\n\r\nabc", step: 100, closes: true })?]
+        let url_a = servers[0].url("/")
+        let .Some(a) = fetch_once(mut servers, Request { url: url_a })? else { assert false; return }
+        assert a.failure() is .Some(_) && a.head.status == 0
+        let url_b = servers[1].url("/")
+        let .Some(b) = fetch_once(mut servers, Request { url: url_b })? else { assert false; return }
+        assert b.failure() == .Some(end_of_file()) && b.head.status == 200 && b.body == b"abc"
+        for s in servers { s.close() }
+    }
+}
+
+test "a fetch follows a redirect to another server" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let last = server(.Says { text: "HTTP/1.1 200 OK\r\n\r\nhere", step: 100, closes: true })?
+        let to = last.url("/new")
+        let servers: Vec<Server> = [server(.Says { text: "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n", step: 100, closes: false })?, last]
+        let url_r = servers[0].url("/old")
+        let .Some(r) = fetch_once(mut servers, Request { url: url_r })? else { assert false; return }
+        assert r.failure() == .None && r.body == b"here" && r.url == to
+        for s in servers { s.close() }
+    }
+}
+
+test "a server nobody runs is a failure, not a wait" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let gone = server(.Silent)?
+        gone.close()
+        let servers: Vec<Server> = []
+        let url_r = gone.url("/")
+        let .Some(r) = fetch_once(mut servers, Request { url: url_r })? else { assert false; return }
+        assert r.failure() is .Some(e) && e.code == std.os.ECONNREFUSED
+    }
+}
+
+test "a silent server times out, and a cancelled fetch says nothing" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let poller = std.sys.Poll.open()?
+        let servers: Vec<Server> = [server(.Silent)?]
+        let f = Fetches.new([3; 32], tls.TrustStore.new(), 1200 * SECOND_NS)
+        let out: Vec<Fetched> = []
+        f.start(Fetch { id: FETCH_A, request: Request { url: servers[0].url("/") } }, everyone, 0, mut poller, mut out)
+        turn(mut f, mut poller, mut servers, 0, mut out)
+        assert out.is_empty() && f.next_deadline() == .Some(5 * SECOND_NS)
+        f.tick(everyone, 5 * SECOND_NS - 1, mut poller, mut out)
+        assert out.is_empty()
+        f.tick(everyone, 5 * SECOND_NS, mut poller, mut out)
+        assert out.len() == 1 && out[0] is .Done { response, .. } && response.fault == .Some(btorrent.Fault.of(.TimedOut))
+        out.clear()
+        f.start(Fetch { id: FETCH_A, request: Request { url: servers[0].url("/") } }, everyone, 0, mut poller, mut out)
+        f.cancel(FETCH_A, mut poller)
+        turn(mut f, mut poller, mut servers, 0, mut out)
+        f.tick(everyone, 90 * SECOND_NS, mut poller, mut out)
+        assert out.is_empty() && f.next_deadline() == .None
+        f.close(mut poller)
+        std.sys.Poll.close(mut poller)?
+        servers[0].close()
+    }
+}
+
+test "two fetches of one name share a lookup, and the next needs none" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let poller = std.sys.Poll.open()?
+        let servers: Vec<Server> = [server(.Says { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", step: 100, closes: false })?]
+        let url = "http://tracker.test:${servers[0].port}/announce"
+        let f = Fetches.new([3; 32], tls.TrustStore.new(), 1200 * SECOND_NS)
+        let out: Vec<Fetched> = []
+        for n in 0u64..2 { f.start(Fetch { id: FetchId { part: 1, number: n }, request: Request { url: url.clone() } }, everyone, 0, mut poller, mut out) }
+        assert out.len() == 1 && out[0] is .LookUp(host) && host == "tracker.test"
+        out.clear()
+        f.found("tracker.test", .Ok([ip("127.0.0.1")]), everyone, 0, mut poller, mut out)
+        let answers: u64 = 0
+        for _ in 0u32..2 {
+            turn(mut f, mut poller, mut servers, 0, mut out)
+            for x in out { if x is .Done { response, from, .. } { if response.failure() == .None && from == .Some(ip("127.0.0.1")) { answers += 1 } } }
+            out.clear()
+        }
+        assert answers == 2
+        f.start(Fetch { id: FETCH_A, request: Request { url: url.clone() }, cached_only: true }, everyone, 0, mut poller, mut out)
+        assert out.is_empty()
+        turn(mut f, mut poller, mut servers, 0, mut out)
+        assert out[0] is .Done { response, .. } && response.failure() == .None
+        out.clear()
+        f.start(Fetch { id: FETCH_A, request: Request { url: "http://other.test/" }, cached_only: true }, everyone, 0, mut poller, mut out)
+        assert out[0] is .Done { response, .. } && response.failure() == .Some(host_not_found())
+        f.close(mut poller)
+        std.sys.Poll.close(mut poller)?
+        servers[0].close()
+    }
+}
+
+test "no connection is made to an address that is screened out" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let poller = std.sys.Poll.open()?
+        let servers: Vec<Server> = [server(.Says { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", step: 100, closes: false })?]
+        let f = Fetches.new([3; 32], tls.TrustStore.new(), 1200 * SECOND_NS)
+        for url in [servers[0].url("/"), "http://a.test:${servers[0].port}/"] {
+            let out: Vec<Fetched> = []
+            f.start(Fetch { id: FETCH_A, request: Request { url: url.clone() } }, { _, _ => [] }, 0, mut poller, mut out)
+            if out[0] is .LookUp(_) {
+                out.clear()
+                f.found("a.test", .Ok([ip("127.0.0.1")]), { _, _ => [] }, 0, mut poller, mut out)
+            }
+            assert out.len() == 1 && out[0] is .Refused { id } && id == FETCH_A
+        }
+        for _ in 0u32..5 { servers[0].turn() }
+        assert servers[0].callers.is_empty()
+        f.close(mut poller)
+        std.sys.Poll.close(mut poller)?
+        servers[0].close()
+    }
+}
+
+test "through a SOCKS proxy the server's name is never looked up" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let servers: Vec<Server> = [server(.Socks { text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" })?]
+        let proxy = Proxy { kind: .Socks5, host: "127.0.0.1", port: servers[0].port }
+        let .Some(r) = fetch_once(mut servers, Request { url: "http://hidden.test/", proxy })? else { assert false; return }
+        assert r.failure() == .None && r.body == b"ok"
+        assert servers[0].requests == ["hidden.test"]
+        servers[0].close()
+    }
+}
+
+test "a caller with its own client gets every event of its connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, btorrent.device.Device.None } {
+        let poller = std.sys.Poll.open()?
+        let servers: Vec<Server> = [server(.Says { text: "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nrouter", step: 9, closes: false })?]
+        let f = Fetches.new([3; 32], tls.TrustStore.new(), 1200 * SECOND_NS)
+        let steps: Vec<Step> = []
+        let c = Client.start(Request { url: servers[0].url("/") }, 0, mut steps)
+        let answer: Option<Response> = .None
+        for _ in 0u32..50 {
+            let out: Vec<Fetched> = []
+            let taken = std.mem.take(mut steps)
+            for s in move taken {
+                match s {
+                    .Done(r) => { answer = .Some(r); f.cancel(FETCH_A, mut poller) },
+                    other => f.carry(FETCH_A, other, everyone, 0, mut poller, mut out),
+                }
+            }
+            if answer.is_some() { break }
+            turn(mut f, mut poller, mut servers, 0, mut out)
+            for x in move out {
+                let .Heard { what, .. } = x else { continue }
+                match what {
+                    .Resolved(all) => c.resolved(all, 0, 0, mut steps),
+                    .Connected => c.connected(0, mut steps),
+                    .Feed(b) => c.feed(b, 0, mut steps),
+                    .Failed(e) => c.failed(e, 0, mut steps),
+                    .Closed => c.closed(0, mut steps),
+                }
+            }
+        }
+        assert answer is .Some(r) && r.failure() == .None && r.body == b"router"
+        f.close(mut poller)
+        std.sys.Poll.close(mut poller)?
+        servers[0].close()
+    }
+}
+
+test "names are looked up in a task of their own" {
+    provide { std.sys.Dns.Memory, std.sys.Poll.Live } {
+        std.sys.DnsTable.set("a.test", ["10.0.0.1", "::1"])
+        assert look_up_name("a.test") == .Ok([ip("10.0.0.1"), ip("::1")])
+        assert look_up_name("b.test") == .Err(host_not_found())
+    }
+}
