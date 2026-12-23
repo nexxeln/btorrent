@@ -39,20 +39,23 @@ while True:
     if kind == 0x800: proto, to, mark, own = data[23], data[30:34], data[15] >> 2, socket.inet_ntoa(data[26:30])
     elif kind == 0x86dd: proto, to, mark, own = data[20], data[38:54], (struct.unpack("!H", data[14:16])[0] >> 6) & 63, socket.inet_ntop(socket.AF_INET6, data[22:38])
     else: continue
-    if to in far: print(a[0], {6: "tcp", 17: "udp"}.get(proto, proto), "v4" if kind == 0x800 else "v6", "dscp%d" % mark, own, flush=True)
+    # The rest is for routers and neighbours. The system itself sends neither TCP nor UDP here, and IGMP only
+    # for groups that a program joined.
+    what = {2: "igmp", 6: "tcp", 17: "udp"}.get(proto)
+    if what: print(a[0], what if to in far else "near-" + what, "v4" if kind == 0x800 else "v6", "dscp%d" % mark, own, flush=True)
 P
 sudo ip netns exec $out python3 -I "$work/watch.py" > "$work/seen" &
 until [ -s "$work/seen" ]; do sleep 0.1; done
-count() { grep -c "^$1 $2" "$work/seen" || true; }
+count() { grep -c "^$1 $2" "$work/seen" || true; } # by the start of the line
 # step WHAT some|none: whether anything should reach vpn0. Nothing may reach net0.
 step() {
   sleep 1
-  local tcp udp; tcp=$(count vpn0 tcp); udp=$(count vpn0 udp)
+  local tcp udp near; tcp=$(count vpn0 tcp); udp=$(count vpn0 udp); near=$(count vpn0 near)
   sleep 3
-  tcp=$(($(count vpn0 tcp) - tcp)); udp=$(($(count vpn0 udp) - udp))
+  tcp=$(($(count vpn0 tcp) - tcp)); udp=$(($(count vpn0 udp) - udp)); near=$(($(count vpn0 near) - near))
   local on_net; on_net=$(count net0 "")
-  echo "  $1: $tcp TCP and $udp UDP packets on vpn0, $on_net on net0"
-  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ]; }; } || { [ "$2" = none ] && [ $((tcp + udp)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
+  echo "  $1: $tcp TCP and $udp UDP packets on vpn0 and $near to routers and neighbours, $on_net on net0"
+  if [ "$on_net" != 0 ] || { [ "$2" = some ] && { [ $tcp = 0 ] || [ $udp = 0 ] || [ $near = 0 ]; }; } || { [ "$2" = none ] && [ $((tcp + udp + near)) != 0 ]; }; then echo FAILED; sort "$work/seen" | uniq -c; exit 1; fi
 }
 go() { sudo ip netns exec $in setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$work/check" "$@" 2> "$work/said" & }
 run() { # LISTEN EXITS FAR METRIC: the system prefers net0, whose metric is 100, when METRIC is higher
@@ -80,5 +83,5 @@ echo "how packets looked:"; sort "$work/seen" | uniq -c
 i link del vpn0
 go 0.0.0.0:6881 "" 10.9.9.9 4
 sleep 4
-[ "$(count net0 "")" != 0 ] || { echo "FAILED: the watcher sees nothing"; exit 1; }
+{ [ "$(count net0 tcp)" != 0 ] && [ "$(count net0 near)" != 0 ]; } || { echo "FAILED: the watcher sees nothing"; exit 1; }
 echo "ok: nothing told to use vpn0 went through net0"

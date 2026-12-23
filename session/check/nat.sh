@@ -56,7 +56,7 @@ import socket
 s = socket.create_connection(("5.6.7.8", 6881), 3)
 print("connected from the internet to", s.getpeername()[0])'
 
-map() { # WHAT NATPMP UPNP
+map() { # WHAT NATPMP UPNP NAME
   echo "== $1"
   router_up "$2" "$3"
   mkdir "$work/map"
@@ -71,12 +71,18 @@ map() { # WHAT NATPMP UPNP
   sleep 0.5
   local left; left=$(rules)
   echo "rules left: ${left:-none}"
-  if [[ "$heard" != connected* ]] || [ -n "$left" ]; then echo FAILED; cat "$work/log"; tail -30 "$work/router.log"; exit 1; fi
+  local told=yes line
+  for line in "external IP received: 5.6.7.8" "successfully mapped port using $4. local: 10.0.0.7 external port: TCP/6881" "successfully mapped port using $4. local: 10.0.0.7 external port: UDP/6881"; do
+    grep -qxF "$line" "$work/log" || { echo "not said: $line"; told=no; }
+  done
+  # Lines for the log are indented.
+  grep -q '^  ' "$work/log" || { echo "nothing was logged"; told=no; }
+  if [ $told = no ] || [[ "$heard" != connected* ]] || [ -n "$left" ]; then echo FAILED; cat "$work/log"; tail -30 "$work/router.log"; exit 1; fi
   rm -r "$work/map"
   sudo pkill -f "$work/upnp.conf"; sleep 0.5
 }
-map "PCP" yes no
-map "UPnP" no yes
+map "PCP" yes no NAT-PMP
+map "UPnP" no yes UPnP
 
 echo "== two sessions on one network"
 mkdir "$work/seed" "$work/leech"
