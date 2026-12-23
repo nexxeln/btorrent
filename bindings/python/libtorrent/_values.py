@@ -217,7 +217,7 @@ def address(x):
     try:
         a = ipaddress.ip_address(string(x).decode())
     except ValueError:
-        raise _system_error("Invalid argument", "system", 22) from None
+        raise _system_error("Invalid argument", "system", 10022 if WINDOWS else 22) from None
     return str(a)
 
 
@@ -483,6 +483,10 @@ class error_category:
 
     def message(self, value, /):
         value = i32(value)
+        if self._name == "system" and sys.platform == "win32":
+            import ctypes
+
+            return ctypes.FormatError(value)
         if self._name in ("system", "generic"):
             return os.strerror(value)
         if self._name == "asio.misc":

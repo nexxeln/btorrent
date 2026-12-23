@@ -267,6 +267,8 @@ def blood():
         out.append(f"fn number_{snake(e)}(e: btorrent.{e}) -> i64 {{ match e {{ {cases} }} }}\n")
     for s in reach(OUT):
         lines = "".join(put(k, f"v.{n}", 4) for n, k in STRUCTS[s])
+        if s == "Fault":
+            lines = lines.replace("v.code.to_i64()", "own_number(v).to_i64()")
         out.append(f"fn put_{snake(s)}(mut w: btorrent.codec.Writer, v: btorrent.{s}) {{\n    w.begin_list()\n{lines}    w.end()\n}}\n")
     arms = []
     for name, fs in ENUMS["Alert"]:
