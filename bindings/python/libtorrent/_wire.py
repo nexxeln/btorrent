@@ -40,7 +40,7 @@ CHOICES = {
     "AnnounceEvent": ["None", "Completed", "Started", "Stopped", "Paused"],
     "BlockReason": ["IpFilter", "PortFilter", "I2pMixed", "PrivilegedPorts", "UtpDisabled", "TcpDisabled", "InvalidLocalInterface", "SsrfMitigation"],
     "BlockState": ["Open", "Requested", "Writing", "Finished"],
-    "ErrorKind": ["UnknownTorrent", "NoMetadata", "InvalidInput", "NoRoute", "Native"],
+    "ErrorKind": ["UnknownTorrent", "NoMetadata", "InvalidInput", "Native"],
     "PeerKind": ["Peer", "WebSeed", "HttpSeed"],
     "PeerLogKind": ["IncomingMessage", "OutgoingMessage", "Incoming", "Outgoing", "Info"],
     "PerformanceWarning": ["OutstandingDiskBufferLimitReached", "OutstandingRequestLimitReached", "UploadLimitTooLow", "DownloadLimitTooLow", "SendBufferWatermarkTooLow", "TooManyOptimisticUnchokeSlots", "TooHighDiskQueueLimit", "AioLimitReached", "TooFewOutgoingPorts", "TooFewFileDescriptors"],
