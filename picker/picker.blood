@@ -38,6 +38,8 @@ pub struct Rules {
     pub max_suggest_pieces: u32 = 16
     /// The setting `deadline_race`.
     pub race: bool = true
+    /// A peer with nothing to do gets blocks that others have stopped sending or are slow to send.
+    pub relieves: bool = false
 }
 
 priv fn to_count(x: i64) -> u32 { std.num.clamp(x, 0, 1000000).to_u32() }
@@ -54,6 +56,7 @@ pub fn Rules.of(s: btorrent.Settings, sequential: bool) -> Rules {
         max_out_request_queue: to_count(s.max_out_request_queue),
         max_suggest_pieces: to_count(s.max_suggest_pieces),
         race: s.deadline_race,
+        relieves: s.quick_requests,
     }
 }
 
@@ -936,6 +939,68 @@ priv fn Picker.take_share(mut p: Picker, me: u32, want: u32, now: u64) -> u32 {
     got
 }
 
+/// A peer that owes blocks has stalled when none came for this long, or for twice as long as one should take.
+priv const STALLED: u64 = 2 * SECOND
+priv const SURELY_STALLED: u64 = 10 * SECOND
+/// How long a block of one that stalled is taken to need.
+priv const FOREVER: u64 = 3600 * SECOND
+/// The most blocks of others that a peer gets at once.
+priv const RELIEF: u32 = 16
+
+priv fn Picker.has_stalled(p: Picker, m: u32, now: u64) -> bool {
+    let rate = p.members[m].view.rate
+    let two = if rate == 0 { 0 } else { 2 * btorrent.BLOCK.to_u64() * SECOND / rate }
+    p.silence(m, now) > std.num.clamp(two, STALLED, SURELY_STALLED)
+}
+
+/// Gives a peer with nothing to do blocks that all who were asked for them have stopped sending, or need much
+/// longer for than it would, the latest first. Whichever copy comes first counts, and the others are cancelled.
+priv fn Picker.relieve(mut p: Picker, me: u32, want: u32, now: u64, mut out: Vec<btorrent.lane.Lease>) -> u32 {
+    let speed = p.speed(me, now)
+    let each = if speed == 0 { SECOND / 2 } else { btorrent.BLOCK.to_u64() * SECOND / std.num.max(speed, 50) }
+    let mine = p.members[me].delay + each
+    let late: Vec<Late> = []
+    for m in 0..p.members.len() {
+        if m == me.to_u64() || p.members[m].asked_count == 0 { continue }
+        let stalled = p.has_stalled(m.to_u32(), now)
+        let since = now - std.num.min(now, p.members[m].busy_since)
+        if !stalled && since < 200 * MS { continue }
+        let pace = (since - std.num.min(since, p.members[m].delay)) / std.num.max(p.members[m].came, 1).to_u64()
+        let ahead: u64 = 0
+        for l in p.members[m].asked {
+            let serves = has_bit(p.members[me].have, l.piece) && !p.members[me].owed.any({ o => o.piece == l.piece })
+            for i in 0..l.count {
+                ahead += 1
+                let takes = if stalled { FOREVER } else { pace * ahead }
+                if serves && takes > mine * 2 + 250 * MS { late.push(Late { due: 0, takes, block: Block { piece: l.piece, block: l.first + i } }) }
+            }
+        }
+    }
+    // One quick holder is enough to leave a block alone, so all of them have to be in the list.
+    late.sort_unstable_by({ a, b => if a.block.piece != b.block.piece { a.block.piece.cmp(b.block.piece) } else if a.block.block != b.block.block { a.block.block.cmp(b.block.block) } else { a.takes.cmp(b.takes) } })
+    let slow: Vec<Late> = []
+    let i: u64 = 0
+    while i < late.len() {
+        let l = late[i]
+        let n: u32 = 0
+        while i < late.len() && late[i].block == l.block {
+            n += 1
+            i += 1
+        }
+        if n < COPIES && p.pieces.requests(l.block) == n { slow.push(l) }
+    }
+    slow.sort_by({ a, b => b.takes.cmp(a.takes) })
+    let got: u32 = 0
+    for l in slow {
+        if got >= want || l.takes <= mine * 2 + 250 * MS { break }
+        if p.twin_owes(me, l.block) || !p.hand(me, l.block, How {}) { continue }
+        add_block(mut out, l.block)
+        mine += each
+        got += 1
+    }
+    got
+}
+
 /// How to choose for a peer, by libtorrent's rules. One differs with `deadline_race`: libtorrent picks its first
 /// four pieces at random even when some have a deadline, and random picks ignore priority.
 fn Picker.how(p: Picker, view: PeerView) -> How {
@@ -1043,6 +1108,10 @@ pub fn Picker.lease(mut p: Picker, peer: btorrent.lane.Peer, view: PeerView, wan
         got += l.count
     }
     p.picked = move picked
+    if got == 0 && p.rules.relieves && p.members[m].asked_count == 0 && !p.members[m].urgent && !view.choked && !view.snubbed && !view.parole {
+        got = p.relieve(m, std.num.min(left, RELIEF), now, mut out)
+        if got > 0 { add_why(mut why, Why.END_GAME) }
+    }
     p.members[m].end_game = got < left && !view.choked
     p.members[m].room = left - std.num.min(left, got)
     why
