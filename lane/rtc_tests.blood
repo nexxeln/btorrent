@@ -1,0 +1,170 @@
+/// libtorrent's fuzzer `rtc_peer_conn`: a peer that connects over a real WebRTC data channel and then sends
+/// anything at all.
+namespace btorrent.lane
+
+/// The hostile end: its own UDP socket and WebRTC, on the clock of the scene.
+priv struct Browser { fd: i32, own: std.sys.SocketAddr, peers: btorrent.rtc.Peers, out: btorrent.rtc.Output, socket: Option<btorrent.rtc.Id>, over: bool }
+
+priv fn Browser.new(seed: u8, now: u64) -> Browser needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(.localhost(0))?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let own = std.sys.SocketAddr.localhost((try std.sys.Net.local_port(fd)).ok() ?? 0)
+    let peers = btorrent.rtc.Peers.new(btorrent.rtc.Options {}, [seed; 32], 1_800_000_000, now)
+    peers.set_network([btorrent.rtc.Local { id: 1, address: own }], [])
+    Browser { fd: std.os.into_raw(move fd), own, peers, out: btorrent.rtc.Output.new(), socket: .None, over: false }
+}
+
+priv fn Browser.end(move b: Browser) needs { std.sys.Net } {
+    let Browser { fd, peers, .. } = b
+    peers.end()
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+/// Sends what is waiting and reads what came.
+priv fn Browser.turn(mut b: Browser, now: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(b.fd)
+    let rx = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_from(fd, mut rx, 2048)) is .Ok(d) {
+        let _ = b.peers.packet(1, d.addr, rx, now, mut b.out)
+        rx.clear()
+    }
+    if b.peers.next_deadline() is .Some(at) && at <= now { b.peers.tick(now, mut b.out) }
+    b.peers.flush(now, mut b.out)
+    for e in std.mem.take(mut b.out.events) {
+        match e {
+            .Connected { socket, .. } => { b.socket = .Some(socket) },
+            .Failed { socket, .. } => {
+                b.over = true
+                b.peers.close(socket, now)
+            },
+            .Readable { socket } => { let _ = b.peers.receive(socket, mut rx) },
+            _ => {},
+        }
+    }
+    b.peers.flush(now, mut b.out)
+    for r in b.out.runs {
+        let count = (r.len + r.segment - 1) / r.segment
+        for i in 0..count { let _ = try std.sys.Net.send_to(fd, r.to, b.out.datagram(r, i)) }
+    }
+    b.out.clear()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// A millisecond of both ends.
+priv fn Scene.pass(mut s: Scene, mut b: Browser) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    s.l.b.now += 1_000_000
+    b.turn(s.l.b.now)
+    s.l.read_port(0)
+    s.l.run_ports(s.held, s.homes, mut s.poller)
+}
+
+/// Sends bytes over the data channel, cut anywhere, until they went or the channel is gone.
+priv fn Scene.shout(mut s: Scene, mut b: Browser, bytes: [u8], mut t: btorrent.wire.Dice) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let .Some(id) = b.socket else { return }
+    let from: u64 = 0
+    for _ in 0..2000 {
+        if from == bytes.len() || b.over { break }
+        let to = if t.pick(3) == 0 { from + t.uint_span(1, bytes.len() - from) } else { bytes.len() }
+        from += b.peers.send(id, bytes[from..to])
+        s.pass(mut b)
+    }
+    for _ in 0..3 { s.pass(mut b) }
+}
+
+/// Lets a browser in, as if a tracker had passed its offer on.
+priv fn Scene.invite(mut s: Scene, mut b: Browser) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    b.peers.invite(TORRENT, 1, s.l.b.now, mut b.out)
+    for e in std.mem.take(mut b.out.events) {
+        let .Offers { offers, .. } = e else { continue }
+        s.l.web[0].rtc.peers.offered(TORRENT, 1, offers[0], s.l.b.now, mut s.l.web[0].out)
+    }
+    for e in std.mem.take(mut s.l.web[0].out.events) { if e is .Answered { answer, .. } { b.peers.answered(answer, s.l.b.now, mut b.out) } }
+    for _ in 0..400 { if b.socket is .None { s.pass(mut b) } }
+}
+
+/// The peers the lane told of since, and whether one of them finished its handshake.
+priv fn Scene.guests(mut s: Scene) -> (Vec<Peer>, bool) {
+    let (named, ready): (Vec<Peer>, bool) = ([], false)
+    for e in std.mem.take(mut s.l.b.events) {
+        match e {
+            .WebPeer { peer, .. } => named.push(peer),
+            .Ready { .. } => { ready = true },
+            .Counted { counters } => for m in GAUGES { s.l.b.desk.counters.add(m, counters.get(m)) },
+            _ => {},
+        }
+    }
+    (named, ready)
+}
+
+test "whatever a WebRTC peer sends, no lane traps, and nothing of it stays" (seed: u64) {
+    let t = btorrent.wire.Dice.new(seed)
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-browser")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        s.homes.crew.eager.store(true, .Relaxed)
+        s.tell(.Configure { settings: std.Box.new(btorrent.Settings {}) })
+        s.tell(.Listen { address: std.sys.SocketAddr.localhost(free_port()?), transport: .Utp })
+        let sender = s.l.slots.lookup(SENDER) ?? 0
+        s.l.conns[sender].live = false
+        s.l.b.desk.counters = btorrent.Counters.new()
+        s.tell(.Signal { request: std.Box.new(btorrent.tracker.Request { torrent: TORRENT, url: "ws://127.0.0.1:1/announce", socket: .None, hash: btorrent.Sha1Hash { bytes: [1; 20] }, peer: btorrent.PeerId { bytes: [2; 20] }, event: .None, left: 5, want: 1 }), servers: [] })
+        let (met, shaken): (bool, bool) = (true, true)
+        for n in 0..t.uint_span(1, 3) {
+            let b = Browser.new(n.to_u8() + 1, s.l.b.now)?
+            defer b.end()
+            s.invite(mut b)
+            met = met && b.socket is .Some(_)
+            let (named, _) = s.guests()
+            met = met && named.len() == 1
+            // As in libtorrent's fuzzer the handshake is mostly right, or little else would be reached.
+            let right = t.pick(4) > 0
+            let first = if right { hello(9).into_vec() } else { opening(mut t) }
+            if right { for i in 20u64..28 { first[i] = t.pick(256).to_u8() } }
+            // It may speak, or leave, before it is let in.
+            let early = t.bool()
+            if early { s.shout(mut b, first, mut t) }
+            let stays = t.pick(8) > 0
+            if !stays { if b.socket is .Some(id) { b.peers.close(id, s.l.b.now); for _ in 0..20 { s.pass(mut b) } } }
+            let yes = t.pick(8) > 0
+            for p in named { s.tell(.AdmitWeb { peer: p, yes }) }
+            if !stays || !yes { continue }
+            if !early { s.shout(mut b, first, mut t) }
+            let (_, ready) = s.guests()
+            if right { shaken = shaken && ready }
+            for _ in 0..t.uint_span(1, 12) {
+                if b.over { break }
+                match t.pick(6) {
+                    0 => for p in named { s.tell(.Request { peer: p, leases: [Lease { piece: t.pick(2).to_u32(), first: 0, count: 2 }] }) },
+                    1 => for p in named { s.tell(.Choke { peer: p, on: t.bool() }) },
+                    2 => {
+                        s.l.b.now += t.uint_span(0, 5) * 1_000_000_000
+                        s.l.tick(mut s.held, s.homes, mut s.poller)
+                        s.work()
+                    },
+                    _ => {},
+                }
+                let said = babble(mut t)
+                s.shout(mut b, said, mut t)
+            }
+            if t.bool() { if b.socket is .Some(id) { b.peers.close(id, s.l.b.now); for _ in 0..20 { s.pass(mut b) } } }
+        }
+        for i in 0..s.l.conns.len() { s.l.close(i, btorrent.Fault.of(.SessionIsClosing), .Bittorrent, s.held, mut s.poller) }
+        s.work()
+        s.l.forget_web(TORRENT)
+        // A channel that is being closed waits 10 seconds for the other side at most.
+        for _ in 0..12 {
+            s.l.b.now += 1_000_000_000
+            s.l.run_ports(s.held, s.homes, mut s.poller)
+        }
+        let _ = s.guests()
+        let gauges = GAUGES.any({ m => s.l.b.desk.counters.get(m) != 0 })
+        let left = s.l.web_len()
+        s.l.close_port(0, s.held, s.homes, mut s.poller)
+        assert met && shaken
+        assert !gauges && left == 0
+    }
+}
