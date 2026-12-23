@@ -121,6 +121,50 @@ pub fn Link.take(mut l: Link, now: u64) -> Option<(Way, Vec<u8>)> {
 
 priv const NEAR_PORT: u16 = 7901
 priv const FAR_PORT: u16 = 7902
+priv const BUFFER: u32 = 67_108_864
+
+/// The system's limits for how much a UDP socket holds. A link that is killed cannot put them back,
+/// so whoever kills it has to.
+pub struct Buffers { usual: str, most: str }
+
+pub fn Buffers.read() -> Buffers needs { std.sys.Fs } {
+    let usual = std.sys.Fs.read_text("/proc/sys/net/core/rmem_default") ?? "212992"
+    let most = std.sys.Fs.read_text("/proc/sys/net/core/rmem_max") ?? "212992"
+    Buffers { usual: usual.trim().clone(), most: most.trim().clone() }
+}
+
+priv fn widen() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run("sysctl -q -w net.core.rmem_max=$BUFFER net.core.rmem_default=$BUFFER")?
+}
+
+pub fn Buffers.restore(b: Buffers) needs { std.sys.Process } {
+    try { run("sysctl -q -w net.core.rmem_max=${b.most} net.core.rmem_default=${b.usual}")? } catch { std.sys.IoError { .. } => {}, std.sys.Nonzero { .. } => {} }
+}
+
+/// Packets lost between a namespace and the link, which nobody asked for. A measurement with any is
+/// not worth much.
+pub fn strays() -> u64 needs { std.sys.Fs } { strays_in(std.sys.Fs.read_text("/proc/net/udp") ?? "") }
+
+/// Adds up the last column, `drops`, of the link's four sockets.
+priv fn strays_in(table: str) -> u64 {
+    let sum: u64 = 0
+    for line in std.text.lines(table) {
+        for port in [":1EDD ", ":1EDE ", ":1EE7 ", ":1EE8 "] {
+            if (line.find(port) ?? 99) < 24 {
+                let trimmed = line.trim()
+                let from = trimmed.len()
+                while from > 0 && trimmed.byte(from - 1) != ' ' { from -= 1 }
+                sum += std.num.parse_u64(trimmed[from..]) ?? 0
+            }
+        }
+    }
+    sum
+}
+
+test "the link's own losses are the last column of its sockets" {
+    let table = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n13931: 0100007F:1EDE 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 295696 2 0000000000000000 82       \n13940: 0100007F:1EE7 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 298307 2 0000000000000000 26       \n 6140: 00000000:006F 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 13313 2 0000000000000000 5  \n"
+    assert strays_in(table) == 108
+}
 
 priv fn run(words: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let parts = std.text.split(words, " ")
@@ -131,7 +175,13 @@ priv fn run(words: str) needs { std.sys.Process } fails { std.sys.IoError, std.s
 
 /// Makes the namespaces `bt-near`, with the address 10.77.0.1, and `bt-far`, with 10.77.1.1 to
 /// 10.77.1.`hosts`, and carries packets between them until the program is stopped. Needs root.
-pub fn network(weather: Weather, hosts: u32, seed: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+pub fn network(weather: Weather, hosts: u32, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    // A virtual machine's host can stop this program for 20 ms, and then packets come in a burst that
+    // no real line would send. The system's usual 208 KiB for a UDP socket loses part of it, here and
+    // in the clients inside, so everything gets more room while the link runs.
+    let before = Buffers.read()
+    widen()?
+    defer { before.restore() }
     let near = std.sys.bind_udp(std.sys.SocketAddr.localhost(NEAR_PORT))?
     defer std.sys.Net.close_quiet(move near)
     let far = std.sys.bind_udp(std.sys.SocketAddr.localhost(FAR_PORT))?
@@ -153,7 +203,7 @@ priv fn tunnel(side: str, port: u16) -> std.sys.IoChild needs { std.sys.Process 
     let _ = try { run("ip netns del bt-$side")? } catch { std.sys.Nonzero { .. } => {}, _ => ? }
     run("ip netns add bt-$side")?
     let c = std.sys.command("socat")
-    c.args = ["-b65536", "TUN,tun-name=tun-$side,iff-no-pi", "UDP4-DATAGRAM:127.0.0.1:$port,bind=127.0.0.1:${port + 10}"]
+    c.args = ["-b65536", "TUN,tun-name=tun-$side,iff-no-pi", "UDP4-DATAGRAM:127.0.0.1:$port,bind=127.0.0.1:${port + 10},rcvbuf=$BUFFER"]
     let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
     errdefer std.sys.IoChild.abort(move child)
     let tries: u32 = 0
@@ -178,8 +228,11 @@ priv fn carry(move link: Link, near: std.os.Fd, far: std.os.Fd) needs { std.sys.
     let packet = std.bytes.Bytes.with_capacity(65536)
     loop {
         for way in [Way.ToFar, Way.ToNear] {
+            // Only so many at once, or a busy sender would hold up packets that are due.
             let more = true
-            while more {
+            let left: u32 = 16
+            while more && left > 0 {
+                left -= 1
                 packet.clear()
                 more = try {
                     let _ = if way == .ToFar { std.sys.Net.recv_from(near, mut packet, 65536)? } else { std.sys.Net.recv_from(far, mut packet, 65536)? }
