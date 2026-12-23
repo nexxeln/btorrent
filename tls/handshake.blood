@@ -25,6 +25,10 @@ priv const KEY_UPDATE: u8 = 24
 priv const MAX_MESSAGE: u64 = 65536
 /// Records in a row that may bring nothing.
 priv const MAX_IDLE: u8 = 32
+/// Warnings about its name a web server may send before its hello.
+priv const MAX_WARNINGS: u8 = 4
+/// Bytes the names of the offered protocols may take together.
+priv const MAX_PROTOCOLS: u64 = 4096
 
 /// The random value that makes a ServerHello a request to try again (§4.1.3).
 priv const RETRY: [u8; 32] = [
@@ -41,6 +45,9 @@ pub struct Handshake {
     /// The web server's Certificate message, until `check` has judged it.
     priv chain: Vec<u8>
     priv verdict: Option<Reason>
+    /// The protocols offered to a web server, the most wanted first (RFC 7301).
+    priv protocols: Vec<str>
+    priv warned: u8
     /// The rest of the handshake, with another side that has no TLS 1.3.
     priv old: Option<btorrent.tls.v12.Handshake>
     /// Whether a client asked for TLS 1.2, before the torrent is known.
@@ -94,7 +101,7 @@ pub enum Progress {
 
 priv fn handshake_new(client: bool, wait: Wait, sni: str, seed: [u8; 32], now: i64) -> Handshake {
     Handshake {
-        guard: tls.WipeGuard.new(), client, web: .None, chain: [], verdict: .None, old: .None, older: false, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
+        guard: tls.WipeGuard.new(), client, web: .None, chain: [], verdict: .None, protocols: [], warned: 0, old: .None, older: false, club: .None, own: .None, wait, now, seed, sni: sni.clone(), session: []
         suite: .Aes128GcmSha256, group: .X25519, retried: false, cookie: []
         messages: std.bytes.Bytes.new(), secrets: no_secrets()
         read: blank_half(), write: blank_half(), protected: false, sealing: false
@@ -129,6 +136,18 @@ pub fn Handshake.web(host: str, seed: [u8; 32], now: i64) -> Handshake fails { b
 
 /// Shows a web server `own` if it asks for a certificate. Call it before the first `step`.
 pub fn Handshake.show(mut hs: Handshake, move own: Identity) { wipe_identity(std.mem.replace<Option<Identity>>(mut hs.own, .Some(own))) }
+
+/// Offers a web server `protocols`, the most wanted first. It may choose one of them or none. Call it
+/// before the first `step`. Fails for a name that is empty or over 255 bytes, or over 4 KiB of them.
+pub fn Handshake.offer(mut hs: Handshake, protocols: Vec<str>) fails { Broken } {
+    let total: u64 = 0
+    for name in protocols {
+        if name.len() == 0 || name.len() > 255 { fail Broken.rule(.NoApplicationProtocol) }
+        total += 1 + name.len()
+    }
+    if total > MAX_PROTOCOLS { fail Broken.rule(.NoApplicationProtocol) }
+    hs.protocols = protocols.clone()
+}
 
 /// Answers `Progress.Check`: the server's certificates have to lead to one of `roots`, be valid now and
 /// name the host. Step again right after, which fails if they do not.
@@ -338,9 +357,15 @@ priv fn lift<T>(move r: Result<T, tls.RuleBroken>) -> T fails { Broken } {
 /// Puts the handshake content of one record in the inbox.
 priv fn take_record(mut hs: Handshake, outer: tls.RecordKind, record: [u8]) fails { Broken } {
     let body: [u8] = record[tls.RECORD_HEADER_LEN..record.len]
+    // Until the server chose a version its answer may be one of TLS 1.2, which has rules of its own: every
+    // record says 3, and keys change only after the hello.
+    let open: bool = hs.wait == .ServerHello && !hs.retried
+    if open && record[1] != 3 { fail Broken.rule(.BadRecord) }
     // A change_cipher_spec means nothing in this version, but one may come (§5).
     if outer is tls.RecordKind.ChangeCipherSpec {
-        if body.len != 1 || body[0] != 1 || (hs.wait == .ClientHello && !hs.retried) || hs.wait == .Over { fail Broken.rule(.BadChangeCipherSpec) }
+        if body.len != 1 || body[0] != 1 || (hs.wait == .ClientHello && !hs.retried) || open || hs.wait == .Over { fail Broken.rule(.BadChangeCipherSpec) }
+        // Nothing may come between the parts of a message (§5.1).
+        if hs.inbox.len() != 0 { fail unexpected() }
         return idle(mut hs.idle)?
     }
     let kind: tls.RecordKind = outer
@@ -358,9 +383,14 @@ priv fn take_record(mut hs: Handshake, outer: tls.RecordKind, record: [u8]) fail
             hs.inbox.push_bytes(content)
         }
         tls.RecordKind.Alert => {
+            // Between the parts of a message nobody may go on after a warning (§5.1).
+            if hs.inbox.len() != 0 && content.len() == 2 && content.byte(0) == 1 { fail unexpected() }
             // A web server without a certificate for the name may warn of it and go on with another,
             // which `check` judges.
-            if hs.wait == .ServerHello && hs.web is .Some(_) && std.bytes.eq(content, [1, 112]) { return idle(mut hs.idle)? }
+            if hs.wait == .ServerHello && hs.web is .Some(_) && hs.warned < MAX_WARNINGS && std.bytes.eq(content, [1, 112]) {
+                hs.warned += 1
+                return
+            }
             take_alert(content)?
         }
         _ => fail Broken.rule(.UnexpectedMessage)
@@ -369,8 +399,12 @@ priv fn take_record(mut hs: Handshake, outer: tls.RecordKind, record: [u8]) fail
 
 priv fn take_alert(body: [u8]) fails { Broken } {
     if body.len != 2 { fail decode() }
+    if !is_level(body[0]) { fail Broken.rule(.IllegalParameter) }
     fail Broken { reason: .Alert { code: body[1] } }
 }
+
+/// Whether an alert says it is a warning or fatal (§6).
+priv fn is_level(level: u8) -> bool { level == 1 || level == 2 }
 
 priv fn idle(mut count: u8) fails { Broken } {
     if count >= MAX_IDLE { fail Broken.rule(.UnexpectedMessage) }
@@ -396,7 +430,7 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
         .ServerHello => {
             if kind != SERVER_HELLO { fail unexpected() }
             if !hs.retried && !names_version(msg, body)? {
-                let config = btorrent.tls.v12.Config { server_name: asked_name(hs) }
+                let config = btorrent.tls.v12.Config { server_name: asked_name(hs), alpn: hs.protocols.clone() }
                 let arrived: Vec<u8> = msg.clone()
                 arrived.push_bytes(hs.inbox)
                 hs.inbox.clear()
@@ -410,7 +444,7 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
             let exts: Vec<Extension> = read_extensions(msg, mut body)?
             body.finish()?
             // Only what the hello offered may be answered (§4.2).
-            for e in exts { if e.code != EXT_SERVER_NAME && e.code != EXT_GROUPS { fail Broken.rule(.UnsupportedExtension) } }
+            for e in exts { take_encrypted(hs, msg, e)? }
             hs.messages.push_bytes(msg)
             hs.wait = .CertificateRequest
         }
@@ -467,6 +501,27 @@ priv fn take_message(mut hs: Handshake, msg: Vec<u8>, mut tx: std.bytes.Bytes) -
     .None
 }
 
+/// Takes one of the extensions of EncryptedExtensions.
+priv fn take_encrypted(hs: Handshake, msg: Vec<u8>, e: Extension) fails { Broken } {
+    let body: Cut = e.body
+    match e.code {
+        EXT_SERVER_NAME => {
+            if hs.sni.is_empty() { fail Broken.rule(.UnsupportedExtension) }
+            body.finish()?
+        }
+        EXT_GROUPS => { let _ = read_codes(msg, body, 2)? }
+        EXT_ALPN => {
+            if hs.protocols.is_empty() { fail Broken.rule(.UnsupportedExtension) }
+            let list: Cut = body.vec(msg, 2)?
+            body.finish()?
+            let name: Cut = list.vec(msg, 1)?
+            list.finish()?
+            if !hs.protocols.any({ p => std.bytes.eq(p, name.bytes(msg)) }) { fail Broken.rule(.IllegalParameter) }
+        }
+        _ => fail Broken.rule(.UnsupportedExtension)
+    }
+}
+
 priv fn unexpected() -> Broken { Broken.rule(.UnexpectedMessage) }
 
 /// Sends whole messages, sealed once there are keys, and adds them to the transcript.
@@ -492,7 +547,7 @@ priv fn push_client_hello(mut hs: Handshake, mut tx: std.bytes.Bytes) {
     let out = std.bytes.Bytes.new()
     // The first record names the version old equipment expects (§5.1).
     let version: u16 = if hs.retried { TLS12 } else { 0x0301 }
-    let config = btorrent.tls.v12.Config { server_name: asked_name(hs) }
+    let config = btorrent.tls.v12.Config { server_name: asked_name(hs), alpn: hs.protocols.clone() }
     btorrent.tls.v12.push_hello(config, btorrent.tls.v12.draw(hs.seed, "client random"), tls.array32(hs.session), hs.seed, hs.group, hs.cookie, mut out)
     push_messages(mut hs, out, version, mut tx)
 }
@@ -552,6 +607,8 @@ priv fn take_server_hello(mut hs: Handshake, msg: Vec<u8>, body: Cut, mut tx: st
     if version.u16(msg)? != TLS13 { fail Broken.rule(.VersionDowngrade) }
     version.finish()?
     if !std.bytes.eq(session, hs.session) || compression != 0 { fail Broken.rule(.IllegalParameter) }
+    // The mark of a server that was talked down, which one that speaks 1.3 has no use for (§4.1.3).
+    if std.bytes.eq(random[24..31], b"DOWNGRD") && random[31] <= 1 { fail Broken.rule(.IllegalParameter) }
     if std.bytes.eq(random, RETRY) {
         if hs.retried { fail Broken.rule(.SecondHelloRetry) }
         for e in exts { if e.code != EXT_VERSIONS && e.code != EXT_KEY_SHARE && e.code != EXT_COOKIE { fail Broken.rule(.UnsupportedExtension) } }
@@ -631,6 +688,13 @@ priv fn take_request(mut hs: Handshake, msg: Vec<u8>, body: Cut) fails { Broken 
     if context.len() != 0 { fail Broken.rule(.IllegalParameter) }
     let exts: Vec<Extension> = read_extensions(msg, mut c)?
     c.finish()?
+    // Known from other messages, and not allowed in this one (§4.2).
+    for e in exts {
+        match e.code {
+            EXT_SERVER_NAME | EXT_GROUPS | EXT_ALPN | EXT_VERSIONS | EXT_COOKIE | EXT_KEY_SHARE => fail Broken.rule(.UnsupportedExtension)
+            _ => ()
+        }
+    }
     let .Some(schemes) = find_extension(exts, EXT_SCHEMES) else { fail Broken.rule(.MissingExtension) }
     hs.schemes = read_codes(msg, schemes, 2)?
     hs.asked = true
