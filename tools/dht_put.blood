@@ -1,0 +1,198 @@
+/// Stores a value in the DHT or fetches one, signed with a key or found by its hash.
+namespace btorrent.tools.dht_put
+
+priv const USAGE: str = """
+USAGE:
+dht [options] <command> <arg>
+
+COMMANDS:
+get <hash>                - retrieves and prints out the immutable
+                            item stored under hash.
+put <string>              - puts the specified string as an immutable
+                            item onto the DHT. The resulting target hash
+gen-key <key-file>        - generate ed25519 keypair and save it in
+                            the specified file
+dump-key <key-file>       - dump ed25519 keypair from the specified key
+                            file.
+mput <key-file> <string> [salt]
+                          - puts the specified string as a mutable
+                            object under the public key in key-file,
+                            and optionally specified salt
+mget <public-key> [salt]  - get a mutable object under the specified
+                            public key, and salt (optional)
+
+OPTIONS:
+--log-packets               print DHT messages as they are sent and received
+--log-dht                   print DHT log messages
+"""
+
+/// How long to wait for alerts before looking again.
+priv const PAUSE: u64 = 5_000_000_000
+
+/// The exit code, when the program ends early, and what it says then.
+priv struct Quit { code: u8, why: str }
+
+priv fn usage(first: str = "") -> Quit { Quit { code: 1, why: "$first$USAGE\n" } }
+
+/// Which alerts to print while waiting.
+@derive(Copy)
+priv struct Watch { packets: bool = false, log: bool = false, spins: u64 = 0 }
+
+pub fn run(args: Vec<str>, reach: btorrent.tools.Reach = .Everyone) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    try {
+        let w = Watch {}
+        let i: u64 = 1
+        if args.len() < 2 { fail usage() }
+        while i + 1 < args.len() && args[i].starts_with("--") {
+            if args[i] == "--log-packets" { w.packets = true }
+            if args[i] == "--log-dht" { w.log = true }
+            i += 1
+        }
+        let command = args[i].clone()
+        let rest: Vec<str> = []
+        for k in i + 1..args.len() { rest.push(args[k].clone()) }
+        if command == "dump-key" || command == "gen-key" {
+            if rest.is_empty() { fail usage() }
+            if command == "dump-key" { dump_key(rest[0])? } else { generate_key(rest[0])? }
+            return 0
+        }
+        let state = try { btorrent.tools.dht_state.load(true)? } catch { e => fail Quit { code: 134, why: btorrent.tools.uncaught(e) } }
+        let ask = Ask.read(command, rest)?
+        let (s, lanes) = btorrent.start(btorrent.tools.dht_state.config(state, reach, std.i32.MAX.to_i64()))?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            btorrent.tools.say("bootstrapping\n")
+            let _ = w.wait(mut s, { a => a is .DhtBootstrap })?
+            btorrent.tools.say("bootstrap done.\n")
+            ask.answer(mut s, mut w)?
+            btorrent.tools.dht_state.save(s)
+        }
+        0
+    } catch {
+        Quit { code, why } => {
+            btorrent.tools.warn(why)
+            code
+        },
+        btorrent.Error { message, .. } => {
+            btorrent.tools.warn("$message\n")
+            1
+        },
+    }
+}
+
+/// What the program is asked to do.
+priv enum Ask {
+    Get(btorrent.Sha1Hash)
+    Put(str)
+    PutSigned { seed: [u8; 32], salt: str, value: str }
+    GetSigned { key: [u8; 32], name: str, salt: str }
+}
+
+priv fn Ask.read(command: str, rest: Vec<str>) -> Ask needs { std.sys.Fs } fails { Quit } {
+    if !(command == "get" || command == "put" || command == "mput" || command == "mget") || rest.is_empty() { fail usage() }
+    let salt = if rest.len() > 1 { rest[1].clone() } else { "" }
+    match command {
+        "get" => {
+            if rest[0].len() != 40 { fail usage("the hash is expected to be 40 hex characters\n") }
+            let .Some(target) = btorrent.Sha1Hash.read(from_hex(rest[0])) else { fail Quit { code: 1, why: "invalid hex encoding of target hash\n" } }
+            .Get(target)
+        },
+        "put" => .Put(rest[0].clone()),
+        "mput" => {
+            if rest.len() < 2 { fail usage() }
+            .PutSigned { seed: read_seed(rest[0])?, salt: if rest.len() > 2 { rest[2].clone() } else { "" }, value: rest[1].clone() }
+        },
+        _ => {
+            if rest[0].len() != 64 { fail Quit { code: 1, why: "public key is expected to be 64 hex digits\n" } }
+            let .Some(key) = btorrent.Sha256Hash.read(from_hex(rest[0])) else { fail Quit { code: 1, why: "invalid hex encoding of public key\n" } }
+            .GetSigned { key: key.bytes, name: rest[0].clone(), salt }
+        },
+    }
+}
+
+/// The bytes that hex digits stand for, or none.
+priv fn from_hex(text: str) -> Vec<u8> { try { std.enc.hex_decode_vec(text)? } catch { _ => [] } }
+
+/// Text as bencoding has it.
+priv fn encoded(text: str) -> str { "${text.len()}:$text" }
+
+/// A value of the DHT as text.
+priv fn shown(item: [u8]) -> str {
+    if item.is_empty() { return "<uninitialized>" }
+    btorrent.codec.Node.parse_partly(item, btorrent.codec.Limits {}).0.show(false)
+}
+
+priv fn Ask.answer(a: Ask, mut s: btorrent.Session, mut w: Watch) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    match a {
+        .Get(target) => {
+            s.dht_get_item(target)?
+            btorrent.tools.say("GET ${target.hex()}\n")
+            if w.wait(mut s, { a => a is .DhtImmutableItem { .. } })?.alert is .DhtImmutableItem { item, .. } { btorrent.tools.say("${shown(item)}\n") }
+        },
+        .Put(value) => {
+            let target = s.dht_put_item(std.bytes.of_str(encoded(value)))?
+            btorrent.tools.say("PUT ${target.hex()}\n")
+            btorrent.tools.say("${w.wait(mut s, { a => a is .DhtPut { .. } })?.message()}\n")
+        },
+        .PutSigned { seed, salt, value } => {
+            let key = s.dht_put_signed_item(seed, std.bytes.of_str(salt), std.bytes.of_str(encoded(value)))?
+            btorrent.tools.say("MPUT public key: ${std.enc.hex_str(key)} [salt: $salt]\n")
+            btorrent.tools.say("${w.wait(mut s, { a => a is .DhtPut { .. } })?.message()}\n")
+        },
+        .GetSigned { key, name, salt } => {
+            s.dht_get_signed_item(key, std.bytes.of_str(salt))?
+            btorrent.tools.say("MGET $name [salt: $salt]\n")
+            loop {
+                let p = w.wait(mut s, { a => a is .DhtMutableItem { .. } })?
+                let .DhtMutableItem { item, authoritative, .. } = p.alert else { return }
+                btorrent.tools.say("${if authoritative { "auth" } else { "non-auth" }}: ${shown(item)}\n")
+                if authoritative { return }
+            }
+        },
+    }
+}
+
+/// Waits for an alert, and answers the last such one that came with it.
+priv fn Watch.wait(mut w: Watch, mut s: btorrent.Session, wanted: |btorrent.Alert| -> bool) -> btorrent.Posted needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    loop {
+        let found: Option<btorrent.Posted> = .None
+        for p in s.wait_alerts(PAUSE)? {
+            if !w.packets && !w.log {
+                btorrent.tools.say("\r${["-", "\\", "|", "/"][w.spins % 4]}")
+                w.spins += 1
+            }
+            if match p.alert { .DhtPkt { .. } => w.packets, .DhtLog { .. } => w.log, .DhtError { .. } => true, _ => false } { btorrent.tools.say("${p.message()}\n") }
+            if wanted(p.alert) { found = .Some(p.clone()) }
+        }
+        if found is .Some(p) {
+            btorrent.tools.say("\r")
+            return p.clone()
+        }
+    }
+}
+
+priv fn read_seed(path: str) -> [u8; 32] needs { std.sys.Fs } fails { Quit } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => [] }
+    if bytes.len() < 32 { fail Quit { code: 1, why: "invalid key file.\n" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0u64..32 { seed[i] = bytes[i] }
+    seed
+}
+
+priv fn dump_key(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Quit } {
+    let secret = btorrent.dht.SecretKey.of(read_seed(path)?)
+    btorrent.tools.say("public key: ${std.enc.hex_str(secret.public())}\nprivate key: ${std.enc.hex_str(secret.bytes)}\n")
+}
+
+priv fn generate_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { Quit } {
+    let wrote: Option<()> = try {
+        let seed = std.sys.Random.bytes(32)?
+        btorrent.tools.store(path, seed)?
+    }
+    if wrote is .None { fail Quit { code: 1, why: "failed to write key file.\n" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, btorrent.device.System } { run(btorrent.tools.arguments()) } }
