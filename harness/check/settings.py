@@ -171,6 +171,7 @@ def silent(library, limit):
     """A peer that is asked for pieces and sends none."""
     with folder() as target, Node(library, **at(SEED), **TCP, piece_timeout=limit) as a:
         a.do(hands.add, BIG.bytes, target)
+        a.do(hands.heard, ("torrent_checked",))
         f = Fake(BIG, LEECH, (SEED, a.do(hands.port)))
         everything(f)
         f.message(UNCHOKE)
@@ -228,6 +229,8 @@ def shared(library, seconds):
     """Whether two peers of the same speed get pieces of their own, or send blocks of the same ones."""
     with folder() as target, Node(library, **at(SEED), **TCP, whole_pieces_threshold=seconds, max_out_request_queue=8) as a:
         a.do(hands.add, WIDE.bytes, target)
+        # libtorrent hangs up on a peer that comes before that.
+        a.do(hands.heard, ("torrent_checked",))
         fakes = [Fake(WIDE, address, (SEED, a.do(hands.port))) for address in (LEECH, "5.6.7.3")]
         for f in fakes:
             everything(f)
@@ -248,6 +251,7 @@ def shared(library, seconds):
                     givers.setdefault(piece, []).append(i)
         # Those begun once it was known how fast the peers are.
         late = list(givers.values())[12:]
+        assert len(late) == 12, "only %d pieces came" % len(givers)
         n = sum(len(set(g)) > 1 for g in late)
         return ["most pieces come from both" if n > len(late) / 2 else "most pieces come from one"]
 
