@@ -25,6 +25,10 @@ pub struct Torrent {
     pub payload_down: u64
     pub payload_up: u64
     pub added: i64
+    /// Pieces a reader waits for, soonest first, with the nanosecond each is due.
+    pub deadlines: Vec<(u32, u64)>
+    /// Where a reader goes on from: these pieces are fetched in order after the deadlines.
+    pub reading: Option<(u32, u32)>
     /// Something worth saving happened since resume data was last saved.
     pub progressed: bool
     pub changed: bool
@@ -41,7 +45,7 @@ pub fn Torrent.new(id: btorrent.TorrentId, hash: btorrent.InfoHash, move p: btor
         done: btorrent.Bitfield.new(0), selected: btorrent.Bitfield.new(0),
         file_priorities: p.file_priorities.clone(), trackers: p.trackers.clone(), web_seeds: p.web_seeds.clone(),
         download_limit: limit(p.download_limit), upload_limit: limit(p.upload_limit),
-        payload_down: 0, payload_up: 0, added: p.added_time,
+        payload_down: 0, payload_up: 0, added: p.added_time, deadlines: [], reading: .None,
         progressed: p.flags.need_save_resume, changed: p.flags.need_save_resume,
     }
     if p.metainfo is .Some(m) {
@@ -95,6 +99,66 @@ pub fn Torrent.settled(t: Torrent) -> btorrent.State {
     if t.metainfo is .None { .DownloadingMetadata } else if t.done.is_full() { .Seeding } else if t.is_finished() { .Finished } else { .Downloading }
 }
 
+/// Puts a range of a file first: its missing pieces are due a tenth of a second apart, and reading
+/// goes on from there to the end of the file. A range that ends the file moves nothing, because a
+/// player reads a file's last bytes for its index and then goes back to where it plays.
+/// Answers how many bytes from `offset` can be read now.
+pub fn Torrent.want(mut t: Torrent, file: u32, offset: u64, length: u64, now: u64) -> u64 fails { btorrent.Error } {
+    let .Some(m) = t.metainfo else { fail btorrent.Error.no_metadata() }
+    let ready = btorrent.session.readable(m.layout, t.done, file, offset, length)?
+    let (first, stop) = m.layout.piece_range(file, offset, length)
+    let (_, file_stop) = m.layout.piece_range(file, 0, m.layout.files[file.to_u64()].size)
+    let due = now
+    let deadlines: Vec<(u32, u64)> = []
+    for p in first..stop {
+        if t.done.has(p.to_u64()) { continue }
+        deadlines.push((p, due))
+        due += 100000000
+    }
+    for d in t.deadlines { if d.0 < first || d.0 >= stop { deadlines.push(d) } }
+    t.deadlines = move deadlines
+    if stop < file_stop { t.reading = .Some((first, file_stop)) }
+    ready
+}
+
+/// The torrent as callers see it. Peer counts and rates are the session's to fill in.
+pub fn Torrent.status(t: Torrent) -> btorrent.TorrentStatus {
+    let total: u64 = 0
+    let done: u64 = 0
+    let wanted: u64 = 0
+    let wanted_done: u64 = 0
+    let files: Vec<btorrent.FileProgress> = []
+    if t.metainfo is .Some(m) {
+        for p in 0u32..m.layout.pieces() {
+            let size = m.layout.piece_size(p).to_u64()
+            let has = t.done.has(p.to_u64())
+            total += size
+            if has { done += size }
+            if t.selected.has(p.to_u64()) {
+                wanted += size
+                if has { wanted_done += size }
+            }
+        }
+        let verified = btorrent.session.file_progress(m.layout, t.done)
+        for i in 0..m.layout.files.len() {
+            files.push(btorrent.FileProgress { file: i.to_u32(), size: m.layout.files[i].size, priority: t.file_priorities[i], verified: verified[i] })
+        }
+    }
+    btorrent.TorrentStatus {
+        torrent: t.id, info_hash: t.hash, name: t.name.clone(), save_path: t.save_path.clone(),
+        state: t.state, flags: t.flags, paused: t.flags.paused, error: t.fault.clone(), error_file: t.fault_file, has_metadata: t.metainfo is .Some(_),
+        download_rate: 0, upload_rate: 0, payload_download_rate: 0, payload_upload_rate: 0,
+        total_download: 0, total_upload: 0, total_payload_download: t.payload_down, total_payload_upload: t.payload_up,
+        total_failed_bytes: 0, total_redundant_bytes: 0, all_time_download: 0, all_time_upload: 0,
+        total, total_done: done, total_wanted: wanted, total_wanted_done: wanted_done,
+        pieces: t.done.clone(), num_pieces: t.done.count().to_u32(),
+        peers: 0, seeds: 0, known_peers: 0, known_seeds: 0, connect_candidates: 0, connections: 0, uploads: 0,
+        scrape_complete: .None, scrape_incomplete: .None, distributed_copies: 0, queue_position: .None, current_tracker: "",
+        next_announce: 0, active_seconds: 0, finished_seconds: 0, seeding_seconds: 0,
+        added_time: t.added, completed_time: 0, last_seen_complete: 0, needs_save: t.changed || t.progressed, moving_storage: false, files,
+    }
+}
+
 /// Two files of 20 and 25 bytes over three pieces of 16 bytes.
 pub fn sample_params() -> btorrent.AddTorrent {
     let layout = btorrent.FileLayout.new("sample", 16)
@@ -120,4 +184,19 @@ test "skipping a file leaves the piece it shares selected" {
     assert t.settled() == .Seeding
     t.set_priorities([btorrent.Priority.TOP, btorrent.Priority.SKIP])
     assert t.selected.has(0) && t.selected.has(1) && !t.selected.has(2)
+}
+
+test "a wanted range comes first and reading goes on after it" {
+    let t = Torrent.new(btorrent.TorrentId { number: 1 }, .V1(btorrent.Sha1Hash { bytes: [7; 20] }), sample_params())
+    t.done.insert(0)
+    assert t.want(0, 0, 4, 1000)? == 4
+    assert t.deadlines.is_empty()
+    assert t.reading == .Some((0, 2))
+    assert t.want(1, 0, 25, 1000)? == 0
+    assert t.deadlines.len() == 2
+    assert t.deadlines[0] == (1, 1000)
+    assert t.deadlines[1] == (2, 100001000)
+    assert t.reading == .Some((0, 2))
+    let s = t.status()
+    assert s.total == 45 && s.total_done == 16 && s.files[0].verified == 16
 }
