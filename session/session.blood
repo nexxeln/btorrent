@@ -96,6 +96,8 @@ pub linear struct Session {
     /// The program's own extensions, and what peers said under their names.
     priv inbox: Inbox
     priv doubts: Doubts
+    /// Bytes of info dictionaries that disk jobs are hashing.
+    priv hashing_info: u64
     /// When `Alert.Stats` was last due.
     priv counted: u64
 }
@@ -182,7 +184,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
         block_hashes: BlockHashes.new(), dht: DhtDesk.new(secret, kept.dht.clone(), config.settings, config.own_dht_store), extensions: kept.extensions.clone(),
         paused, config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, named: false, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
-        inbox: Inbox.new(), doubts: Doubts.new(),
+        inbox: Inbox.new(), doubts: Doubts.new(), hashing_info: 0,
         ports: btorrent.policy.PortFilter.new(),
         choker: btorrent.policy.Choker.new(std.sys.Clock.now()),
         line: btorrent.session.Line.new(),
@@ -371,6 +373,13 @@ priv fn Session.admit(mut s: Session, move params: AddTorrent) -> Added needs { 
             if h.v2() is .Some(x) && m.info_hash.v2() != .Some(x) { fail Error.of(.MismatchingInfoHash) }
         }
     }
+    // Its certificate decides who may connect from the start.
+    if params.metainfo is .Some(m) && !m.hash_checked && !(m.ssl_cert.is_empty() && params.root_certificate.is_empty()) {
+        if !m.info_hash.covers(m.info) { fail Error.of(.MismatchingInfoHash) }
+        let checked = m.clone()
+        checked.hash_checked = true
+        params.metainfo = .Some(move checked)
+    }
     let hash = match params.metainfo {
         .Some(m) => m.info_hash,
         .None => match params.info_hash {
@@ -453,6 +462,8 @@ priv fn Session.take_out(mut s: Session, id: TorrentId, what: Wipe) needs { std.
     // Without metadata there is nothing on disk to wait for, and libtorrent says at once that it is written.
     let bare = s.torrents[i].metainfo is .None
     let can = what != .Nothing && (s.torrents[i].home || s.torrents[i].loading || (s.torrents[i].metainfo is .Some(_) && s.open_files(i)))
+    // Files that a wrong info dictionary names may belong to somebody else.
+    let why = Fault.of(if s.torrents[i].info_state == .Unchecked { .MismatchingInfoHash } else { .NoMetadata })
     let held = s.withdraw(i, Leaving { torrent: id, name: name.clone(), hash, lanes: 0, removed: true, delete: if can { what } else { .Nothing }, quiet: false, bare })
     s.trackers.remove(s.torrents[i], s.ticked)
     s.classes.leave_all(mut s.torrents[i].classes)
@@ -462,7 +473,7 @@ priv fn Session.take_out(mut s: Session, id: TorrentId, what: Wipe) needs { std.
     s.dialer.remove(id)
     s.line.queue.remove(id)
     s.sort_soon()
-    if what != .Nothing && !can { s.alerts.answer(.TorrentDeleteFailed { torrent: id, info_hash: hash, error: Fault.of(.NoMetadata) }) }
+    if what != .Nothing && !can { s.alerts.answer(.TorrentDeleteFailed { torrent: id, info_hash: hash, error: move why }) }
     if !held && can { s.delete_files(id, name, hash, what) }
     if !held && !can {
         if bare { s.alerts.post(.CacheFlushed { torrent: id }) }
@@ -641,6 +652,10 @@ pub fn Session.save_resume_data(mut s: Session, id: TorrentId, save: SaveIf, inf
         s.alerts.answer(.SaveResumeDataFailed { torrent: id, error: Fault.of(.ResumeDataNotModified) })
         return
     }
+    if info && !s.prove_info(i) {
+        s.alerts.answer(.SaveResumeDataFailed { torrent: id, error: Fault.of(.MismatchingInfoHash) })
+        return
+    }
     // What changes from here on needs another save.
     s.torrents[i].unsaved = Unsaved {}
     if s.torrents[i].home {
@@ -656,7 +671,7 @@ pub fn Session.metainfo(s: Session, id: TorrentId) -> Vec<u8> fails { Error } {
     let i = s.known(id)?
     let t = s.torrents[i]
     if !t.trees.is_empty() && !t.hashes.has_pieces() { fail Error.no_metadata() }
-    match (try t.params(s.info_of(i)).to_torrent(WriteOptions {})) {
+    match (try t.params(s.right_info(i)?).to_torrent(WriteOptions {})) {
         .Ok(bytes) => bytes.clone(),
         .Err(fault) => fail Error.native(fault),
     }
@@ -664,8 +679,7 @@ pub fn Session.metainfo(s: Session, id: TorrentId) -> Vec<u8> fails { Error } {
 
 /// The bencoded info dictionary, from the moment `Alert.MetadataReceived` arrives.
 pub fn Session.info_dictionary(s: Session, id: TorrentId) -> Vec<u8> fails { Error } {
-    let i = s.known(id)?
-    s.info_of(i)
+    s.right_info(s.known(id)?)?
 }
 pub fn Session.layout(s: Session, id: TorrentId) -> FileLayout fails { Error } {
     let .Some(m) = s.torrents[s.index(id)?].metainfo else { fail Error.no_metadata() }

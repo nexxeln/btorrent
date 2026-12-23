@@ -12,7 +12,7 @@ STRUCTS = {
     "FileProgress": [["file", "u32"], ["size", "u64"], ["priority", "Priority"], ["verified", "u64"]],
     "FileSlice": [["file", "u32"], ["offset", "u64"], ["size", "u64"]],
     "FileTree": [["hashes", "Vec<Sha256Hash>"], ["mask", "Bitfield"], ["verified", "Bitfield"]],
-    "Metainfo": [["info_hash", "InfoHash"], ["layout", "FileLayout"], ["info", "Vec<u8>"], ["pieces_at", "Option<u32>"], ["piece_layers", "Vec<Vec<Sha256Hash>>"], ["private", "bool"], ["trackers", "Vec<Tracker>"], ["web_seeds", "Vec<str>"], ["dht_nodes", "Vec<(str, u16)>"], ["comment", "str"], ["created_by", "str"], ["created", "i64"], ["collections", "Vec<str>"], ["similar", "Vec<InfoHash>"], ["ssl_cert", "str"]],
+    "Metainfo": [["info_hash", "InfoHash"], ["layout", "FileLayout"], ["info", "Vec<u8>"], ["pieces_at", "Option<u32>"], ["piece_layers", "Vec<Vec<Sha256Hash>>"], ["private", "bool"], ["trackers", "Vec<Tracker>"], ["web_seeds", "Vec<str>"], ["dht_nodes", "Vec<(str, u16)>"], ["comment", "str"], ["created_by", "str"], ["created", "i64"], ["collections", "Vec<str>"], ["similar", "Vec<InfoHash>"], ["ssl_cert", "str"], ["hash_checked", "bool"]],
     "MissingCounts": [["missing", "u32"], ["unavailable", "u32"]],
     "OpenFile": [["file", "u32"], ["writable", "bool"], ["last_use", "u64"]],
     "PartialPiece": [["piece", "u32"], ["blocks", "Bitfield"]],

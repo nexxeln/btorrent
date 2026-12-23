@@ -1,0 +1,296 @@
+/// Torrents that were added with a hash the program knew, and what happens before that hash is checked.
+namespace btorrent
+
+/// Changes one letter of a file, `from` in the bytes `of`, so that it still reads as a torrent.
+priv fn spoil(bytes: [u8], of: [u8], from: u64, to: u8) -> Vec<u8> {
+    let out = codec.copy(bytes)
+    let at = std.bytes.find(bytes, 0, bytes.len(), of)
+    out[at + from] = to
+    out
+}
+
+/// The torrent `p` as the program reads its own copy of the file, not paused and not in the queue.
+priv fn known_of(p: AddTorrent, bytes: [u8], dir: str) -> AddTorrent fails { Fault } {
+    let k = AddTorrent.from_known_torrent(bytes, p.info_hash ?? .V1(Sha1Hash.zero()), dir, TorrentLimits {})?
+    k.flags = no_flags()
+    k
+}
+
+/// What has to be there for the test to go on.
+priv fn the<T>(move o: Option<T>) -> T fails { std.NotFound } { match move o { .Some(x) => x, .None => fail std.NotFound {} } }
+
+/// Runs the session until the torrent is in this state, for 10 seconds at most.
+priv fn gets(mut s: Session, t: TorrentId, state: State) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while std.sys.Clock.now() < end {
+        if s.status(t)?.state == state && s.torrents[s.index(t)?].info_state == .Checked { return true }
+        let _ = s.wait_alerts(1_000_000)?
+    }
+    false
+}
+
+priv fn mismatch(e: Option<Fault>) -> bool { e == .Some(Fault.of(.MismatchingInfoHash)) }
+
+test "a torrent with a known hash runs once a disk job has checked the hash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .V2, .Hybrid] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let p = sample_torrent(dir.path(), format)?
+            let bytes = p.to_torrent(WriteOptions {})?
+            let (s, lanes) = start(quiet())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(known_of(p, bytes, dir.path())?)?.torrent
+                assert s.torrents[0].info_state == .Unchecked
+                // The call hashes it by itself, and the torrent still waits for its own check.
+                assert s.info_dictionary(t)? == the(p.metainfo.clone())?.info && s.torrents[0].info_state == .Unchecked
+                assert gets(mut s, t, .Seeding)?
+                assert the(s.torrents[0].metainfo.clone())?.hash_checked && s.hashing_info == 0
+                assert Metainfo.parse(s.metainfo(t)?)?.info_hash == the(p.info_hash.clone())?
+            }
+        }
+    }
+}
+
+test "a damaged file with a known hash stops its torrent, which never looks at a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let empty = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move empty)
+        let p = two_files(dir.path())?
+        let bad = spoil(p.to_torrent(WriteOptions {})?, b"6:pieces", 20, 7)
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let k = known_of(p, bad, empty.path())?
+            k.flags.auto_managed = true
+            k.storage = .Allocate
+            let t = s.add(k)?.torrent
+            assert until(mut s, "torrent_error")? is .Some(.TorrentError { torrent, path, error }) && torrent == t && path == .Some("metadata") && mismatch(.Some(error.clone()))
+            let now = s.status(t)?
+            assert mismatch(now.error) && now.error_file == .Some(.Metadata) && now.paused && !now.flags.auto_managed
+            assert (try s.info_dictionary(t)) is .Err(e) && mismatch(e.fault)
+            assert (try s.metainfo(t)) is .Err(e) && mismatch(e.fault)
+            s.save_resume_data(t, .Always, true)?
+            assert until(mut s, "save_resume_data_failed")? is .Some(.SaveResumeDataFailed { error, .. }) && mismatch(.Some(error.clone()))
+            // Resuming it checks again.
+            s.resume(t)?
+            assert until(mut s, "torrent_error")?.is_some() && mismatch(s.status(t)?.error)
+            assert std.sys.Fs.list(empty.path())?.is_empty() && s.hashing_info == 0
+        }
+    }
+}
+
+test "a right file with somebody else's hash stops its torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let k = AddTorrent.from_known_torrent(p.to_torrent(WriteOptions {})?, .V1(Sha1Hash { bytes: [5; 20] }), dir.path(), TorrentLimits {})?
+            k.flags = no_flags()
+            let t = s.add(k)?.torrent
+            assert until(mut s, "torrent_error")?.is_some() && mismatch(s.status(t)?.error)
+        }
+    }
+}
+
+test "a hybrid torrent with one known hash has both, and both are checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = sample_torrent(dir.path(), .Hybrid)?
+        let hash = the(p.info_hash.clone())?
+        let bytes = p.to_torrent(WriteOptions {})?
+        let bad = spoil(bytes, b"6:pieces", 20, 7)
+        for half in [InfoHash.V1(the(hash.v1())?), InfoHash.V2(the(hash.v2())?)] {
+            let (s, lanes) = start(quiet())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let k = AddTorrent.from_known_torrent(bytes, half, dir.path(), TorrentLimits {})?
+                k.flags = no_flags()
+                assert k.info_hash == .Some(hash) && !the(k.metainfo.clone())?.hash_checked
+                let t = s.add(k)?.torrent
+                assert gets(mut s, t, .Seeding)?
+                s.remove(t, false)?
+                // The half that was worked out fits the damaged file. The other one does not.
+                let d = AddTorrent.from_known_torrent(bad, half, dir.path(), TorrentLimits {})?
+                d.flags = no_flags()
+                let u = s.add(d)?.torrent
+                assert until(mut s, "torrent_error")?.is_some() && mismatch(s.status(u)?.error)
+            }
+        }
+    }
+}
+
+test "a paused torrent with a known hash isn't hashed before it runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let pieces = the(p.metainfo.clone())?.layout.pieces().to_u64()
+        p.have_pieces = .Some(Bitfield.full(pieces))
+        let saved = p.to_resume_data()
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let k = AddTorrent.from_known_resume_data(saved, TorrentLimits {})?
+            assert !the(k.metainfo.clone())?.hash_checked
+            k.flags = no_flags()
+            k.flags.paused = true
+            let t = s.add(k)?.torrent
+            for _ in 0..30 { let _ = s.wait_alerts(5_000_000)? }
+            assert s.torrents[0].info_state == .Unchecked && s.torrents[0].jobs == 0 && !s.torrents[0].home
+            // It shows what its resume data says.
+            let now = s.status(t)?
+            assert now.state == .Seeding && now.paused && now.num_pieces.to_u64() == pieces && now.error is .None
+            // So does a session that is paused as a whole.
+            s.pause_session()
+            s.resume(t)?
+            for _ in 0..10 { let _ = s.wait_alerts(5_000_000)? }
+            assert s.torrents[0].info_state == .Unchecked
+            s.resume_session()
+            assert gets(mut s, t, .Seeding)? && s.torrents[0].home
+        }
+    }
+}
+
+test "the queue starts torrents with a known hash like any other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let k = known_of(p, p.to_torrent(WriteOptions {})?, dir.path())?
+            k.flags = TorrentFlags {}
+            let t = s.add(k)?.torrent
+            assert gets(mut s, t, .Seeding)?
+            let end = std.sys.Clock.now() + PATIENCE
+            while s.status(t)?.paused && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+            assert !s.status(t)?.paused
+        }
+    }
+}
+
+test "a call that needs the files checks the hash first, and a wrong one costs nobody a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = two_files(dir.path())?
+        let bytes = p.to_torrent(WriteOptions {})?
+        // The damaged file names t/c where the right one names t/b.
+        let bad = spoil(bytes, b"4:pathl1:be", 9, 99)
+        std.sys.Fs.write(dir.join("t/c")?, b"not ours")?
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let k = known_of(p, bad, dir.path())?
+            k.flags.paused = true
+            assert the(k.metainfo.clone())?.layout.files[1].path == "t/c"
+            let t = s.add(k)?.torrent
+            let to = dir.join("else")?
+            assert (try s.move_storage(t, to, .Replace)) is .Err(e) && mismatch(e.fault)
+            assert (try s.rename_file(t, 0, "new")) is .Err(_)
+            assert (try s.flush_cache(t)) is .Err(_)
+            s.remove(t, true)?
+            assert until(mut s, "torrent_delete_failed")? is .Some(.TorrentDeleteFailed { error, .. }) && error == Fault.of(.MismatchingInfoHash)
+            assert std.sys.Fs.read(dir.join("t/c")?)? == b"not ours" && std.sys.Fs.read(dir.join("t/a")?)?.len() == SIZE
+            // With the right file the same call works, though the torrent never ran.
+            let r = known_of(p, bytes, dir.path())?
+            r.flags.paused = true
+            let u = s.add(r)?.torrent
+            s.rename_file(u, 0, "t/new")?
+            assert until(mut s, "file_renamed")?.is_some() && std.sys.Fs.read(dir.join("t/new")?)?.len() == SIZE
+        }
+    }
+}
+
+/// A torrent file with `pieces` hashes that nobody has the data of.
+priv fn padded_file(name: str, pieces: u64) -> Vec<u8> {
+    let w = codec.Writer.new()
+    w.begin_dict()
+    w.key("info")
+    w.begin_dict()
+    w.key_int("length", (pieces * 16384).to_i64())
+    w.key_text("name", name)
+    w.key_int("piece length", 16384)
+    let hashes: Vec<u8> = Vec.filled(pieces * 20, 9)
+    w.key_text("pieces", hashes)
+    w.end()
+    w.end()
+    w.into_vec()
+}
+
+test "many long files are hashed a few at a time, and none is left behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-known")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            for n in 0u64..20 {
+                let bytes = padded_file("long $n", 50_000)
+                let k = AddTorrent.from_known_torrent(bytes, Metainfo.parse(bytes)?.info_hash, dir.path(), TorrentLimits {})?
+                k.flags = no_flags()
+                let _ = s.add(k)?
+            }
+            let most: u64 = 0
+            let end = std.sys.Clock.now() + PATIENCE
+            while s.torrents.any({ t => t.state != .Downloading }) && std.sys.Clock.now() < end {
+                let _ = s.wait_alerts(1_000_000)?
+                most = std.num.max(most, s.hashing_info)
+            }
+            assert s.torrents.all({ t => t.state == .Downloading && t.info_state == .Checked })
+            assert most <= 8_388_608 && s.hashing_info == 0
+        }
+    }
+}
+
+test "a certificate in a file with a known hash counts only when the hash is right" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let bytes = padded_file("certified", 3)
+            let k = AddTorrent.from_known_torrent(bytes, .V1(Sha1Hash { bytes: [5; 20] }), "/tmp", TorrentLimits {})?
+            let m = the(k.metainfo.clone())?.clone()
+            m.ssl_cert = "a certificate"
+            k.metainfo = .Some(move m)
+            assert (try s.add(k)) is .Err(e) && mismatch(e.fault)
+            assert s.torrents().is_empty()
+        }
+    }
+}
