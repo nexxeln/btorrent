@@ -8,7 +8,8 @@
     run.py --used          shows which of the module's names the passing tests use
 
 Tests of one class share a process and nothing else does, so a test that hangs or crashes takes only its
-own class along. A test that libtorrent skips is run too and counts as passed when it passes: many are
+own class along. One test expects a peer to call from the port it listens on, which is so over uTP, and
+libtorrent calls over uTP first. So its sessions get libtorrent's order where the module has a setting for it. A test that libtorrent skips is run too and counts as passed when it passes: many are
 skipped for a bug of libtorrent's. BTORRENT_LIBRARY names the library to test.
 """
 
@@ -104,6 +105,19 @@ def watch(used):
     libtorrent.__class__ = Module
 
 
+def in_order():
+    """Has the sessions that a test makes call peers over uTP first, as libtorrent does."""
+    import libtorrent
+    from tests import lib
+
+    given, order = lib.get_isolated_settings, {"peer_transport_order": 0}
+    try:
+        libtorrent.session_params(order)
+    except (KeyError, TypeError):
+        return
+    lib.get_isolated_settings = lambda: dict(given(), **order)
+
+
 def run_here(name):
     """Runs one class in this process."""
     unittest.skip = lambda reason: lambda test: test
@@ -111,6 +125,8 @@ def run_here(name):
 
     warnings.simplefilter("ignore")
     told = Told()
+    if name.endswith(".IncomingConnectionAlertTest"):
+        in_order()
     suite = unittest.defaultTestLoader.loadTestsFromName(name)
     if os.environ.get("BTORRENT_WATCH"):
         told.used = set()

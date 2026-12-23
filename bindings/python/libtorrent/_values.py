@@ -2017,11 +2017,14 @@ _TAKERS = {"s": string, "i": i64, "b": truth}
 
 
 def settings_from(d):
-    """The settings a dictionary names. An unknown name and a value of the wrong kind are errors."""
+    """The settings a dictionary names. An unknown name and a value of the wrong kind are errors. Settings that only
+    btorrent has can be named too, though they are in no list of settings, as libtorrent's lists have no others."""
     out = {}
     for k, v in d.items():
         k = string(k).decode()
         kind = _KINDS.get(k)
+        if kind is None and k in _own_settings():
+            kind = ("s" if isinstance(_ours[k], bytes) else "i", None)
         if kind is None:
             raise KeyError("unknown name in settings_pack: " + k)
         if k not in d:
@@ -2047,10 +2050,15 @@ def default_settings():
 _ours = {}
 
 
-def _default(k):
+def _own_settings():
     if not _ours:
         for n, v in call("defaults").items():
             _ours[n.decode()] = v
+    return _ours
+
+
+def _default(k):
+    _own_settings()
     kind, value = _KINDS[k]
     if k not in _ours:
         return value
