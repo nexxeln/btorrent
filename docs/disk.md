@@ -140,4 +140,5 @@ To measure again: `blood build btorrent.disk.bench.main -o dbench`, then `dbench
 
 ## What is not known
 
-- How it does on a real disk, on macOS and on real Windows. Everything here ran on Linux, and in Wine as [platforms](platforms.md) says.
+- How fast it is on a real disk, on macOS and on Windows. The tests pass there as [platforms](platforms.md) says, but the speeds here are from Linux.
+- What a full or failing disk does on Windows. Those tests use a simulated disk with Linux's paths.
