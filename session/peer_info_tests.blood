@@ -115,10 +115,12 @@ priv fn while_downloading(part: u32) -> Seen needs { std.sys.Net, std.sys.Poll, 
 
 test "a session tells how each peer does while it downloads" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
-        assert match while_connecting()? { .Some(x) => x.handshaking && !x.extends && x.outgoing && x.transport == .Utp, .None => false }
+        assert match while_connecting()? { .Some(x) => flags_of(x) == 0xaa && x.transport == .Utp && x.reading == .Nothing && x.writing == .Nothing, .None => false }
         let seen = while_downloading(5000)?
         let (Some(silent), Some(greeted), Some(x)) = (seen.silent, seen.greeted, seen.halfway) else { assert false }
-        assert silent.handshaking && !silent.extends && !silent.interesting
+        // The numbers are what libtorrent 2.1.2 gave for the same two peers, one that never answers over uTP and
+        // one that takes the connection and says nothing.
+        assert flags_of(silent) == 0x6a && silent.reading == .Network && silent.writing == .Nothing
         assert !greeted.handshaking && greeted.client == "scripted 1" && greeted.remote_choked && greeted.requests_out == 0 && greeted.late_in is .None
         assert !x.connecting && !x.handshaking && x.outgoing && x.seed && x.interesting
         assert x.choked && !x.remote_choked && !x.remote_interested
@@ -160,7 +162,7 @@ priv fn while_seeding(count: u32) -> bool needs { std.sys.Net, std.sys.Poll, std
         out.clear()
         for i in 0..count { btorrent.wire.write_request(mut out, Request { piece: i / 4 % 68, start: i % 4 * BLOCK, length: BLOCK }) }
         let _ = std.sys.Net.send(fd, out)?
-        let .Some(x) = peer_once(mut s, t, { x => x.requests_in > 0 })? else { return false }
+        let .Some(x) = peer_once(mut s, t, { x => x.requests_in > 0 && x.unsent > 0 && x.writing == .Network })? else { return false }
         x.remote_interested && !x.choked && x.remote_choked && !x.interesting && x.requests_in <= count && x.send_room > 0
             && !x.outgoing && !x.seed && x.address == at && x.local == std.sys.SocketAddr.localhost(s.listen_port())
     }
@@ -168,4 +170,69 @@ priv fn while_seeding(count: u32) -> bool needs { std.sys.Net, std.sys.Poll, std
 
 test "a session tells how a peer does that asks and does not read" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert while_seeding(1000)? }
+}
+
+/// How a torrent with a rate limit looks while its peer sends faster than that, and while it owes the peer more.
+priv fn while_limited() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-limited")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let wrong: Vec<str> = []
+    for seeding in [false, true] {
+        let p = sample_torrent(dir.path(), .V1)?
+        if !seeding {
+            p = saved_to(p, dir.join("none")?)
+            p.have_pieces = .None
+        }
+        let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            s.set_limits(t, 20000, 20000)?
+            while s.listen_port() == 0 || (seeding && s.status(t)?.state != .Seeding) { let _ = s.wait_alerts(1_000_000)? }
+            let (fd, _) = call_in(s.listen_port(), hash, 9, false)?
+            defer std.sys.Net.close_quiet(move fd)
+            let out = std.bytes.Bytes.new()
+            let input = std.bytes.Bytes.new()
+            let end = std.sys.Clock.now() + PATIENCE
+            if seeding {
+                btorrent.wire.write_have_none(mut out)
+                btorrent.wire.write_interested(mut out)
+            } else {
+                btorrent.wire.write_have_all(mut out)
+                btorrent.wire.write_unchoke(mut out)
+            }
+            std.sys.Net.send(fd, out)?
+            out.clear()
+            if seeding {
+                while !got_message(fd, mut input, 1) && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+                for i in 0u32..20 { btorrent.wire.write_request(mut out, Request { piece: i, start: 0, length: BLOCK }) }
+            } else {
+                let asked: Vec<Request> = []
+                while asked.len() < 4 && std.sys.Clock.now() < end {
+                    let _ = s.wait_alerts(5_000_000)?
+                    read_requests(fd, mut input, mut asked)
+                }
+                // Blocks nobody checks: their pieces never get whole before the test ends.
+                for r in asked {
+                    btorrent.wire.write_piece(mut out, r)
+                    for _ in 0..r.length { out.push_byte(0) }
+                }
+            }
+            std.sys.Net.send(fd, out)?
+            let seen = if seeding { peer_once(mut s, t, { x => x.writing == .Limiter })? } else { peer_once(mut s, t, { x => x.reading == .Limiter })? }
+            if seen is .Some(x) {
+                if seeding && (x.unsent == 0 || x.write_quota != .Some(0) || x.reading != .Network) { wrong.push("seed: ${x.unsent} unsent") }
+                if !seeding && (x.read_quota != .Some(0) || x.writing != .Nothing) { wrong.push("leech") }
+            } else { wrong.push("never waited, seeding: $seeding") }
+        }
+    }
+    wrong
+}
+
+test "a session tells which peers wait for the rate limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert while_limited()? == [] }
 }
