@@ -10,6 +10,6 @@ if [ -z "${CI:-}" ] && base=$(git merge-base HEAD origin/main 2>/dev/null) &&
   git diff --quiet "$base" -- bindings core session && [ -z "$(git status --porcelain -- bindings core session)" ]; then
   skip=(--skip-tag python)
 fi
-blood test ${skip[@]+"${skip[@]}"}
+./offline.sh blood test ${skip[@]+"${skip[@]}"}
 blood build btorrent.parity.main -o .blood/parity >/dev/null
 .blood/parity
