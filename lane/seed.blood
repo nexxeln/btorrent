@@ -1,0 +1,253 @@
+/// A connection to a web seed: a web server that has the torrent's files. What it is asked and what
+/// its answers mean is in `http.WebSeed`. The blocks go the same way as those of peers.
+namespace btorrent.lane
+
+/// Blocks a server is asked for at first, and at most: 4 MiB and 64 MiB.
+priv const FEW: u32 = 256
+priv const MANY: u32 = 4096
+
+priv struct Seed {
+    web: btorrent.http.WebSeed
+    dial: btorrent.http.Dial
+    /// Blocks it was asked for that have not come.
+    owed: u32 = 0
+    /// Blocks to have asked for. It doubles while the server sends half of them within a second.
+    target: u32 = FEW
+    /// The session was told that more could be asked for.
+    hungry: bool = false
+    fed: u64
+    /// Bytes per second, and what it follows from.
+    rate: u64 = 0
+    counted: u64 = 0
+    since: u64
+    /// The server said goodbye in TLS. The connection closes once all it sent is used.
+    ended: bool = false
+}
+
+/// Opens a connection to a web seed. `SeedClosed` answers when that fails too.
+fn Lane.connect_seed(mut l: Lane, peer: Peer, torrent: btorrent.TorrentId, dial: btorrent.http.Dial, source: btorrent.http.SeedSource, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    match (try l.seed_route(torrent, dial, source, held)) {
+        .Err(f) => l.b.events.push(.SeedClosed { peer, fault: f.fault.clone(), operation: f.operation, report: std.Box.new(btorrent.http.SeedReport {}) }),
+        .Ok((web, to)) => {
+            let far = if dial.address is .Some(ip) { std.sys.SocketAddr.from_ip(ip, dial.port) } else { std.sys.SocketAddr.unspecified(dial.port) }
+            let slot = l.place(peer, far, .Tcp, true)
+            l.conns[slot].torrent = .Some(torrent)
+            l.conns[slot].through = dial.tunnel
+            l.conns[slot].seed.push(Seed { web, dial: dial.clone(), fed: l.b.now, since: l.b.now })
+            l.dial(slot, to, mut poller)
+        },
+    }
+}
+
+/// Where to connect for a web seed. It fails when that would not be the way the settings ask for.
+priv fn Lane.seed_route(l: Lane, torrent: btorrent.TorrentId, dial: btorrent.http.Dial, source: btorrent.http.SeedSource, held: Vec<Held>) -> (btorrent.http.WebSeed, std.sys.SocketAddr) fails { Failure } {
+    if l.offline() is .Some(fault) { fail Failure { fault, operation: .SockOpen } }
+    let no_way = Failure { fault: btorrent.Fault.system(std.sys.io_of(std.os.EHOSTUNREACH, "")), operation: .Connect }
+    let proxy = btorrent.http.Proxy.of(l.settings)
+    let proxied = btorrent.carrier.proxied(l.settings, .Peers)
+    // A tunnel needs a proxy. Without one, only the proxy itself may be asked while there is one.
+    if dial.tunnel != (proxied && dial.tunnel) || (proxied && !dial.tunnel && (dial.host != proxy.host || dial.port != proxy.port)) { fail no_way }
+    let to = if dial.tunnel {
+        match (try std.sys.SocketAddr.parse_ip(proxy.host, proxy.port)) {
+            .Ok(a) => a,
+            .Err(_) => fail Failure { fault: no_way.fault.clone(), operation: .HostnameLookup },
+        }
+    } else {
+        let .Some(ip) = dial.address else { fail no_way }
+        std.sys.SocketAddr.from_ip(ip, dial.port)
+    }
+    let .Some(i) = find(held.view_linear(), .Some(torrent)) else { fail protocol(btorrent.Fault.of(.TorrentRemoved)) }
+    let web: Option<Result<btorrent.http.WebSeed, btorrent.Fault>> = held.view_linear()[i].home.with({ home =>
+        if home.files() is .Some(c) { .Some(try btorrent.http.WebSeed.new(source, c.store.layout())) } else { .None }
+    })
+    match web {
+        .None => fail protocol(btorrent.Fault.of(.NoMetadata)),
+        .Some(.Err(f)) => fail protocol(f),
+        .Some(.Ok(w)) => (w, to),
+    }
+}
+
+/// Who a proxy has to connect us to.
+fn Conn.target(c: Conn) -> btorrent.carrier.Target {
+    if c.seed.len() == 0 { return .Address(c.address) }
+    let d = c.seed[0].dial
+    if d.address is .Some(ip) && !d.name_host { .Address(std.sys.SocketAddr.from_ip(ip, d.port)) } else { .named(d.host, d.port) }
+}
+
+/// The way to a web seed is open. False when TLS could not begin.
+fn Lane.greet_seed(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !l.conns[slot].seed[0].dial.tls {
+        l.conns[slot].phase = .Fetching
+        l.nourish(slot)
+        return true
+    }
+    l.conns[slot].phase = .Shaking
+    let host = l.conns[slot].seed[0].dial.host.clone()
+    let unix = (l.b.now / 1_000_000_000).to_i64() + l.unix
+    let failed: Option<btorrent.Fault> = try {
+        l.shields.start(slot, host, unix, mut l.conns[slot].out)?
+        .None
+    } catch { f => .Some(f) }
+    if failed is .Some(f) {
+        l.close(slot, f, .SslHandshake, held, mut poller)
+        return false
+    }
+    true
+}
+
+/// Uses bytes a web seed sent.
+fn Lane.hear_seed(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+    l.conns[slot].seed[0].web.hear(l.b.now)
+    if !l.conns[slot].seed[0].dial.tls {
+        l.fetch(slot, held, input, mut poller)
+        return
+    }
+    let plain = std.mem.take(mut l.plain)
+    plain.clear()
+    let was = l.conns[slot].phase
+    let opened = try { l.shields.take(slot, input, mut plain, mut l.conns[slot].out)? }
+    if opened is .Ok(u) && u.ready {
+        l.conns[slot].phase = .Fetching
+        l.nourish(slot)
+    }
+    if plain.len() > 0 { l.fetch(slot, held, plain, mut poller) }
+    l.plain = move plain
+    if !l.conns[slot].live { return }
+    match opened {
+        .Ok(u) => if u.closed {
+            l.conns[slot].seed[0].ended = true
+            l.end_seed(slot, held, mut poller)
+        },
+        .Err(f) => {
+            // The server should hear why.
+            let _ = l.put(slot)
+            l.close(slot, f, if was == .Shaking { .SslHandshake } else { .SockRead }, held, mut poller)
+        },
+    }
+}
+
+/// Takes the answers of a web seed apart. Without input it does what needs none, such as padding.
+priv fn Lane.fetch(mut l: Lane, slot: u64, held: Vec<Held>, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+    let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return }
+    let failed: Option<Failure> = held.view_linear()[i].home.with({ home =>
+        try {
+            l.conns[slot].collect(input, home, mut l.b)?
+            .None
+        } catch { f => .Some(f) }
+    })
+    if failed is .Some(f) {
+        l.close(slot, f.fault, f.operation, held, mut poller)
+        return
+    }
+    l.mark(slot)
+    if l.conns[slot].stall.len() > 0 { l.stall(slot) }
+    l.nourish(slot)
+}
+
+/// Writes and hashes the blocks in some bytes of a web seed's answers.
+fn Conn.collect(mut c: Conn, input: [u8], home: Home, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    let .Some(content) = home.files() else { return }
+    let at: u64 = 0
+    let zeros: Vec<u8> = []
+    loop {
+        let next = try { c.seed[0].web.next(content.store.layout(), input, mut at)? } catch { f => fail protocol(f) }
+        let e = match next { .Some(e) => e, .None => return }
+        let busy = match e {
+            .Payload { piece, start, from, to, done } => {
+                c.moved.payload_down += to - from
+                c.seed[0].counted += to - from
+                c.bring(content, home, piece, start, input[from..to], done, mut b)?
+            },
+            .Zeros { piece, start, length, done } => {
+                if zeros.len() < length { zeros = Vec.filled(length.to_u64(), 0u8) }
+                c.bring(content, home, piece, start, zeros[0..length.to_u64()], done, mut b)?
+            },
+            .Kept { piece, start } => {
+                let kept = c.seed[0].web.kept().to_vec()
+                c.bring(content, home, piece, start, kept, false, mut b)?
+            },
+        }
+        if busy {
+            c.stall[0].rest = input[at..].to_vec()
+            return
+        }
+    }
+}
+
+/// Takes a part of a block that starts at `start` in its piece. True when a job has the files: then the
+/// part waits in `stall`.
+priv fn Conn.bring(mut c: Conn, content: Content, home: Home, piece: u32, start: u32, bytes: [u8], done: bool, mut b: Bench) -> bool needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    let layout = content.store.layout()
+    if done && c.seed[0].owed > 0 { c.seed[0].owed -= 1 }
+    if start % btorrent.BLOCK == 0 {
+        let size = layout.piece_size(piece)
+        c.begin(btorrent.Request { piece, start, length: std.num.min(size - start, btorrent.BLOCK) }, .Yes, home, mut b)
+    }
+    if c.arriving is .None { return false }
+    if c.arrive(content, start, bytes, done, mut b) is .Err(x) {
+        if !x.is_busy() { fail c.spoil(home, x, mut b) }
+        c.stall.push(Stall { start, bytes: bytes.to_vec(), done, rest: [] })
+        return true
+    }
+    false
+}
+
+/// Goes on with a web seed after a stall, or closes it when it ended meanwhile.
+fn Lane.resume_seed(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    l.conns[slot].seed[0].web.hear(l.b.now)
+    l.nourish(slot)
+    l.end_seed(slot, held, mut poller)
+}
+
+priv fn Lane.end_seed(mut l: Lane, slot: u64, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if l.conns[slot].seed[0].ended && l.conns[slot].stall.len() == 0 { l.close(slot, end_of_file(), .SockRead, held, mut poller) }
+}
+
+/// Tells the session when a web seed could be asked for more.
+fn Lane.nourish(mut l: Lane, slot: u64) {
+    if l.conns[slot].phase != .Fetching || l.conns[slot].seed[0].hungry || !l.conns[slot].seed[0].web.can_request() { return }
+    let s = l.conns[slot].seed[0]
+    if s.owed > s.target / 2 { return }
+    if s.counted > 0 && l.b.now - s.fed < 1_000_000_000 && s.target < MANY { l.conns[slot].seed[0].target *= 2 }
+    l.conns[slot].seed[0].hungry = true
+    l.conns[slot].report(mut l.b.events)
+    let now = l.conns[slot].seed[0]
+    l.b.events.push(.Hungry { peer: l.conns[slot].name, queued: now.owed, want: now.target - now.owed, rate: now.rate, round_trip: 0 })
+}
+
+/// Asks a web seed for blocks.
+fn Lane.order(mut l: Lane, slot: u64, leases: Vec<Lease>, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } {
+    if l.conns[slot].phase != .Fetching { return }
+    let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return }
+    for x in leases { l.conns[slot].seed[0].owed += x.count }
+    l.conns[slot].seed[0].hungry = false
+    l.conns[slot].seed[0].fed = l.b.now
+    let asks = std.bytes.Bytes.new()
+    held.view_linear()[i].home.with({ home => if home.files() is .Some(c) { l.conns[slot].seed[0].web.request(c.store.layout(), leases, l.b.now, mut asks) } })
+    if l.conns[slot].seed[0].dial.tls {
+        let failed: Option<btorrent.Fault> = try {
+            l.shields.seal(slot, asks, mut l.conns[slot].out)?
+            .None
+        } catch { f => .Some(f) }
+        if failed is .Some(f) {
+            l.close(slot, f, .SockWrite, held, mut poller)
+            return
+        }
+    } else { l.conns[slot].out.push_bytes(asks) }
+    if l.conns[slot].stall.len() == 0 { l.fetch(slot, held, [], mut poller) }
+    l.push(slot, held, mut poller)
+}
+
+/// Measures how fast a web seed sends, and answers why it has to go, if it does.
+fn Lane.time_seed(mut l: Lane, slot: u64) -> Option<btorrent.Fault> {
+    if l.conns[slot].phase != .Fetching {
+        return if l.b.now - l.conns[slot].opened > l.rules.handshake_timeout { .Some(btorrent.Fault.of(.TimedOutNoHandshake)) } else { .None }
+    }
+    let passed = std.num.max(l.b.now - l.conns[slot].seed[0].since, 1)
+    let new = (l.conns[slot].seed[0].counted.to_f64() * 1e9 / passed.to_f64()).to_u64()
+    l.conns[slot].seed[0].rate = if l.conns[slot].seed[0].rate == 0 { new } else { (l.conns[slot].seed[0].rate + new) / 2 }
+    l.conns[slot].seed[0].counted = 0
+    l.conns[slot].seed[0].since = l.b.now
+    if l.conns[slot].stall.len() > 0 || !l.conns[slot].may_read() { l.conns[slot].seed[0].web.hear(l.b.now) }
+    if l.conns[slot].seed[0].web.deadline() is .Some(at) && at <= l.b.now { .Some(btorrent.Fault.of(.TimedOutInactivity)) } else { .None }
+}

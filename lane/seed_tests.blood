@@ -1,0 +1,206 @@
+/// A lane that downloads from a web server, over real sockets and files.
+namespace btorrent.lane
+
+/// How the server behaves.
+@derive(Copy)
+priv struct Manner {
+    /// It closes after every answer.
+    curt: bool = false
+    /// The lane reaches it through a proxy.
+    tunnel: bool = false
+    /// Jobs take the files away all the time.
+    jobs: bool = false
+    /// One byte it sends is wrong.
+    spoil: bool = false
+    /// The lane may have only as many bytes as it was granted.
+    metered: bool = false
+}
+
+/// Two files with padding between them. `b` starts and ends inside a block.
+priv fn shelf() -> (btorrent.FileLayout, Vec<Vec<u8>>) {
+    let layout = btorrent.FileLayout.new("shelf", 65536)
+    layout.push(btorrent.FileEntry { path: "shelf/a b", size: 100_000, offset: 0 })
+    layout.push(btorrent.FileEntry { path: "shelf/.pad/31072", size: 31072, offset: 100_000, pad: true })
+    layout.push(btorrent.FileEntry { path: "shelf/b", size: 400_001, offset: 131072 })
+    layout.push(btorrent.FileEntry { path: "shelf/c", size: 700_000, offset: 531073 })
+    (layout, [piece_data(1, 100_000), Vec.filled(31072, 0u8), piece_data(2, 400_001), piece_data(3, 700_000)])
+}
+
+/// Serves the files until `over`, and answers `CONNECT` as a proxy does that has us as its only target.
+priv fn keep_shelf(door: std.os.Fd, manner: Manner, over: Atomic<bool>) -> u32 needs { std.sys.Net, std.sys.Clock } {
+    let (layout, files) = shelf()
+    if manner.spoil { files[2][5] = files[2][5] ^ 1 }
+    let connects: u32 = 0
+    while !over.load(.Acquire) {
+        let taken = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
+        if taken < 0 {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        let fd = std.os.from_raw(taken)
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        let got = std.bytes.Bytes.new()
+        let open = true
+        while open {
+            let text = std.text.from_utf8_lossy(got)
+            let .Some(end) = (try std.text.find(text, "\r\n\r\n")).ok() else {
+                let n = try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }
+                if n == 0 { open = false }
+                continue
+            }
+            let head = text[0..end].clone()
+            got.consume(end + 4)
+            let out = std.bytes.Bytes.new()
+            if head.starts_with("CONNECT ") {
+                connects += 1
+                out.push_str("HTTP/1.1 200 Connection established\r\n\r\n")
+            } else {
+                let path = head.split(" ")[1]
+                let found: Option<u64> = .None
+                for i in 0..layout.files.len() { if path == "/pub/${btorrent.http.escape_path(layout.files[i].path)}" && !layout.files[i].pad { found = .Some(i) } }
+                let ends = first_line(head, "Range: bytes=").split("-")
+                if found is .Some(i) && ends.len() == 2 {
+                    let from = std.num.parse_u64(ends[0]) ?? 0
+                    let to = std.num.parse_u64(ends[1]) ?? 0
+                    out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to + 1 - from}\r\nContent-Range: bytes $from-$to/${files[i].len()}\r\n${if manner.curt { "Connection: close\r\n" } else { "" }}\r\n")
+                    out.push_bytes(files[i].view_of()[from..to + 1])
+                } else { out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") }
+                if manner.curt { open = false }
+            }
+            if (try std.sys.Net.send(fd, out)) is .Err(_) { open = false }
+        }
+    }
+    connects
+}
+
+/// What follows `key` on its line, or nothing.
+priv fn first_line(text: str, key: str) -> str {
+    let .Some(at) = (try std.text.find(text, key)).ok() else { return "" }
+    let rest = text[at + key.len()..].clone()
+    let line: str = rest.split("\r\n")[0].clone()
+    line
+}
+
+/// Downloads the files from a server with these manners. Answers how many pieces passed and failed, how
+/// many connections it took, and how many of them a proxy opened.
+priv fn from_shelf(dir: str, manner: Manner) -> (u32, u32, u32, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device, std.tasks.Tasks } fails { std.sys.IoError, btorrent.disk.Failure } {
+    let (layout, files) = shelf()
+    let whole: Vec<u8> = []
+    for f in files { whole.push_bytes(f) }
+    let hashes: Vec<u8> = []
+    for i in 0..layout.pieces() { hashes.push_bytes(std.crypto.sha1(whole.view_of()[i.to_u64() * 65536..i.to_u64() * 65536 + layout.piece_size(i).to_u64()])) }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let port = std.sys.Net.local_port(door)?
+    let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+    defer btorrent.disk.Disk.close(move disk)
+    let side = Side.new()?
+    defer side.close()
+    side.homes.put(home(2, hashes, btorrent.disk.Store.open(disk, layout.clone(), dir, btorrent.disk.Options {})?, btorrent.Bitfield.new(layout.pieces().to_u64())))
+    let session = std.sys.Poll.open()?
+    let waker = session.waker(std.sys.WAKE_TOKEN)?
+    defer waker.release()
+    let settings = btorrent.Settings {}
+    if manner.tunnel {
+        settings.proxy_type = .Http
+        settings.proxy_hostname = "127.0.0.1"
+        settings.proxy_port = port.to_i64()
+    }
+    let host = if manner.tunnel { "files.example" } else { "127.0.0.1" }
+    let address: Option<std.sys.IpAddr> = if manner.tunnel { .None } else { .Some(.V4(std.sys.Ipv4Addr.LOCALHOST)) }
+    let dial = btorrent.http.Dial { host: host.clone(), port, address, tls: false, tunnel: manner.tunnel, name_host: false }
+    let source = btorrent.http.SeedSource { url: "http://$host:$port/pub/", max_request: 200_000 }
+    let tally: (u32, u32, u32, u32) = (0, 0, 1, 0)
+    scope {
+        let over: Atomic<bool> = Atomic.new(false)
+        let server = fork { keep_shelf(door, manner, over) }
+        let jobs = fork { if manner.jobs { work(side.homes, over) } }
+        let lane = fork { side.run(waker) }
+        let peer = Peer { number: 0 }
+        side.tell([.Configure { settings: std.Box.new(settings) }, .ConnectSeed { peer, torrent: TORRENT, dial: std.Box.new(dial.clone()), source: std.Box.new(source.clone()) }])
+        if manner.metered { side.tell([.Meter { peer, down: true, up: false }]) }
+        // Blocks not asked for. Those that are only padding count as here, so the session never asks for them.
+        let todo: Vec<Lease> = []
+        for i in 0..layout.pieces() { for b in 0..layout.blocks(i) { if i != 1 || b < 3 { todo.push(Lease { piece: i, first: b, count: 1 }) } } }
+        let asked: Vec<Lease> = []
+        let seen: Vec<std.sys.PollEvent> = []
+        let stop = std.sys.Clock.now() + 20_000_000_000
+        while tally.0 + tally.1 < layout.pieces() && std.sys.Clock.now() < stop {
+            let _ = try { std.sys.Poll.wait(mut session, mut seen, .Some(1_000_000_000))? } catch { _ => 0 }
+            while side.events.try_recv() is .Ok(batch) {
+                for e in batch {
+                    match e {
+                        .Hungry { .. } => {
+                            let now: Vec<Lease> = []
+                            while now.len() < 40 && !todo.is_empty() { now.push(todo.remove(0) ?? Lease { piece: 0, first: 0, count: 0 }) }
+                            asked.append_copy(now)
+                            if now.len() > 0 { side.tell([.Request { peer, leases: move now }]) }
+                        },
+                        .Arrived { lease, .. } => for b in lease.first..lease.first + lease.count { asked.retain { x => x.piece != lease.piece || x.first != b } },
+                        .Returned { lease, .. } => todo.push(lease),
+                        .Asks { down, .. } => side.tell([.Grant { peer, down, up: 0 }]),
+                        .Passed { .. } => { tally.0 += 1 },
+                        .Failed { .. } => { tally.1 += 1 },
+                        .SeedClosed { report, .. } => {
+                            let again = asked.clone()
+                            again.append_copy(todo)
+                            todo = again
+                            asked.clear()
+                            if todo.is_empty() { continue }
+                            tally.2 += 1
+                            source.kept = report.get().kept.clone()
+                            side.tell([.ConnectSeed { peer, torrent: TORRENT, dial: std.Box.new(dial.clone()), source: std.Box.new(source.clone()) }])
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        side.tell([.Stop])
+        over.store(true, .Release)
+        std.tasks.Task.join_ok(move jobs)
+        std.tasks.Task.join_ok(move lane)
+        tally.3 = std.tasks.Task.join_ok(move server)
+    }
+    std.sys.Poll.close(mut session)?
+    tally
+}
+
+/// Runs a download and answers its counts, or nothing when a file came out wrong.
+priv fn shelved(manner: Manner) -> Option<(u32, u32, u32, u32)> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, btorrent.device.Device, std.tasks.Tasks } fails { std.sys.IoError, btorrent.disk.Failure } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-webseed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let got = from_shelf(dir.path(), manner)?
+    let (layout, files) = shelf()
+    for i in 0..files.len() { if !layout.files[i].pad && !manner.spoil && std.sys.Fs.read("${dir.path()}/${layout.files[i].path}")? != files[i] { return .None } }
+    .Some(got)
+}
+
+test "a torrent comes from a web server that keeps the connection open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert shelved(Manner {})? == .Some((19, 0, 1, 0)) }
+}
+
+test "a torrent comes from a web server that closes after every answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let .Some(got) = shelved(Manner { curt: true })? else { fail std.sys.io_of(std.os.EIO, "") }
+        assert got.0 == 19 && got.1 == 0 && got.2 > 3
+    }
+}
+
+test "a torrent comes from a web server while jobs take its files away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert shelved(Manner { jobs: true })? == .Some((19, 0, 1, 0)) }
+}
+
+test "a proxy opens the way to a web server and looks its name up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert shelved(Manner { tunnel: true })? == .Some((19, 0, 1, 1)) }
+}
+
+test "a web server sends no more than it is granted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert shelved(Manner { metered: true })? == .Some((19, 0, 1, 0)) }
+}
+
+test "a wrong byte from a web server fails its piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert shelved(Manner { spoil: true })? == .Some((18, 1, 1, 0)) }
+}
