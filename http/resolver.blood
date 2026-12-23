@@ -1,0 +1,309 @@
+/// Looks host names up: through the system, or at the servers in `dns_servers`. The system asks over any interface
+/// it likes and can't be told otherwise, so a session that has to keep to one needs servers of its own.
+namespace btorrent.http
+
+/// How names are looked up now. The session changes it while lookups go on.
+pub struct Guide {
+    /// Nobody else is asked, unless `system` is set.
+    priv servers: Vec<std.sys.SocketAddr> = []
+    priv system: bool = true
+    /// `outgoing_interfaces`.
+    priv exits: str = ""
+    /// Nobody may be asked now, because the session is changing its way out. Lookups go on afterwards.
+    priv waits: bool = false
+    /// The session ends, and so do all lookups that aren't the system's.
+    priv over: bool = false
+    /// Counts changes, so that a lookup notices one.
+    priv turn: u64 = 0
+    /// How long servers have in all.
+    patience: u64 = 10_000_000_000
+}
+
+pub fn Guide.new() -> Guide { Guide {} }
+
+/// Takes other settings, whose `dns_servers` have to be right. Lookups that go on begin again.
+pub fn Guide.follow(mut g: Guide, settings: btorrent.Settings, waits: bool) {
+    let servers = (try dns_servers(settings.dns_servers)).ok() ?? []
+    let system = settings.dns_servers.trim().len == 0
+    if servers == g.servers && system == g.system && settings.outgoing_interfaces == g.exits && waits == g.waits { return }
+    g.servers = servers
+    g.system = system
+    g.exits = settings.outgoing_interfaces.clone()
+    g.waits = waits
+    g.turn += 1
+}
+
+pub fn Guide.stop(mut g: Guide) {
+    g.over = true
+    g.turn += 1
+}
+
+/// The servers in a `dns_servers` setting: addresses with commas between them, each with a port or for port 53.
+/// None only when the setting is empty.
+pub fn dns_servers(text: str) -> Vec<std.sys.SocketAddr> fails { btorrent.Error } {
+    let out: Vec<std.sys.SocketAddr> = []
+    for part in text.split(",") {
+        let one = part.trim().clone()
+        if one.is_empty() { continue }
+        let at = if (try std.sys.IpAddr.parse(one)) is .Ok(ip) { std.sys.SocketAddr.from_ip(ip, 53) } else { std.sys.SocketAddr.parse(one) catch { _ => fail no_server(one) } }
+        if at.port() == 0 || at.ip() == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || at.ip() == .V6(std.sys.Ipv6Addr.UNSPECIFIED) { fail no_server(one) }
+        out.push(at)
+    }
+    if out.is_empty() && text.trim().len > 0 { fail no_server(text) }
+    out
+}
+
+priv fn no_server(text: str) -> btorrent.Error { btorrent.Error.invalid("dns_servers takes addresses of DNS servers, and this is none: $text") }
+
+/// What a host name resolved to.
+pub struct NameFound { pub host: str, pub result: Result<Vec<std.sys.IpAddr>, btorrent.Fault> }
+
+/// Looks names up until `asks` closes, and wakes the session after each. A lookup may wait for
+/// seconds, so run this in a few tasks of its own. They can share the two channels.
+pub fn look_up_names(asks: std.sync.Channel<str>, answers: std.sync.Channel<NameFound>, session: std.sys.Waker, guide: std.sync.Mutex<Guide>) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    loop {
+        let host = try { asks.recv()? } catch { _ => return }
+        let result = look_up_by(guide, host)
+        let _ = answers.send(NameFound { host, result })
+        session.wake()
+    }
+}
+
+/// How long a lookup waits before it looks whether the settings changed.
+priv const GLANCE: u64 = 50_000_000
+/// How long one has until the next is asked too, or the same one again.
+priv const NEXT_SERVER: u64 = 1_000_000_000
+/// How long addresses of one family wait for those of the other.
+priv const OTHER_FAMILY: u64 = 300_000_000
+/// How often servers are asked for one name.
+priv const ROUNDS: u64 = 6
+
+/// Looks up a name the way the guide says at that moment, and waits for the answer.
+pub fn look_up_by(guide: std.sync.Mutex<Guide>, host: str) -> Result<Vec<std.sys.IpAddr>, btorrent.Fault> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    loop {
+        let g = guide.with({ g => g.clone() })
+        if g.over { return .Err(try_again()) }
+        if g.waits {
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
+        if g.system { return look_up_name(host) }
+        if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return .Ok([ip]) }
+        if is_own_name(host) { return .Ok([.V4(std.sys.Ipv4Addr.LOCALHOST), .V6(std.sys.Ipv6Addr.LOCALHOST)]) }
+        let probe = std.bytes.Bytes.new()
+        if !write_question(mut probe, 0, host, .V4) { return .Err(host_not_found()) }
+        let l = Lookup { g, host: host.clone() }
+        let said = try { l.run(guide)? }
+        for q in l.open { shut(q.raw) }
+        match said {
+            .Ok(.Some(r)) => return r,
+            .Ok(.None) => {},
+            .Err(e) => return .Err(btorrent.Fault.system(e)),
+        }
+    }
+}
+
+/// This machine's name for itself, which nobody else is asked for (RFC 6761).
+priv fn is_own_name(host: str) -> bool {
+    let name = wire_name(host) ?? []
+    let own = wire_name("localhost") ?? []
+    name.len() >= own.len() && name[name.len() - own.len()..] == own[..]
+}
+
+/// "Try again later", for when no server answered.
+priv fn try_again() -> btorrent.Fault { btorrent.Fault { category: "asio.netdb", code: 2, message: "Host not found (non-authoritative), try again later" } }
+
+priv fn shut(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// A question to one server, on a socket of its own, so that its port is as hard to guess as its number.
+priv struct Question {
+    raw: i32
+    record: Record
+    number: u16
+    server: std.sys.SocketAddr
+    /// Over TCP, where each message comes after its length.
+    stream: bool
+    connected: bool = false
+    out: std.bytes.Bytes
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    over: bool = false
+}
+
+/// A name that the servers are asked for.
+priv struct Lookup {
+    g: Guide
+    host: str
+    open: Vec<Question> = []
+    v4: Option<Vec<std.sys.IpAddr>> = .None
+    v6: Option<Vec<std.sys.IpAddr>> = .None
+    rounds: u64 = 0
+    /// When to ask the next server.
+    next: u64 = 0
+    refused: bool = false
+    /// Why a question could not leave.
+    stuck: Option<btorrent.Fault> = .None
+}
+
+/// Asks until there is an answer. None when the settings changed meanwhile.
+priv fn Lookup.run(mut l: Lookup, guide: std.sync.Mutex<Guide>) -> Option<Result<Vec<std.sys.IpAddr>, btorrent.Fault>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let out = try { l.ask_all(guide, mut poller)? }
+    let _ = try std.sys.Poll.close(mut poller)
+    out?
+}
+
+priv fn Lookup.ask_all(mut l: Lookup, guide: std.sync.Mutex<Guide>, mut poller: std.sys.Poller) -> Option<Result<Vec<std.sys.IpAddr>, btorrent.Fault>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let end = start + l.g.patience
+    let seen: Vec<std.sys.PollEvent> = []
+    loop {
+        if guide.with({ g => g.turn }) != l.g.turn { return .None }
+        let now = std.sys.Clock.now()
+        if l.v4 is .Some(a) && l.v6 is .Some(b) {
+            let all = a.clone()
+            all.append_copy(b)
+            return .Some(if all.is_empty() { .Err(host_not_found()) } else { .Ok(all) })
+        }
+        if now >= end { return .Some(l.outcome()) }
+        while now >= l.next && l.rounds < ROUNDS {
+            if l.g.servers.is_empty() { return .Some(.Err(try_again())) }
+            let to = l.g.servers[l.rounds % l.g.servers.len()]
+            l.rounds += 1
+            l.next = now + NEXT_SERVER
+            let any = false
+            for r in [Record.V4, .V6] {
+                if match r { .V4 => l.v4.is_some(), .V6 => l.v6.is_some() } { continue }
+                if l.ask(r, to, false, mut poller) { any = true }
+            }
+            // Another server may be on a network that can be reached.
+            if !any { l.next = now }
+        }
+        if l.rounds >= ROUNDS && l.open.all({ q => q.over }) { return .Some(l.outcome()) }
+        let wake = std.num.min(end, now + GLANCE)
+        if l.rounds < ROUNDS { wake = std.num.min(wake, l.next) }
+        seen.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut seen, .Some(wake.saturating_sub(now)))?
+        for e in seen {
+            let i = e.token.raw
+            if i >= l.open.len() || l.open[i].over { continue }
+            l.heed(i, mut poller)
+            if l.open[i].over { let _ = try std.sys.Poll.deregister(mut poller, l.open[i].raw) }
+        }
+        // One family is enough once the other had its time.
+        if l.v4.is_some() != l.v6.is_some() && (l.v4 ?? l.v6 ?? []).len() > 0 { end = std.num.min(end, std.sys.Clock.now() + OTHER_FAMILY) }
+    }
+}
+
+/// What to say when not all is known.
+priv fn Lookup.outcome(l: Lookup) -> Result<Vec<std.sys.IpAddr>, btorrent.Fault> {
+    let all: Vec<std.sys.IpAddr> = []
+    if l.v4 is .Some(a) { all.append_copy(a) }
+    if l.v6 is .Some(b) { all.append_copy(b) }
+    if !all.is_empty() { return .Ok(all) }
+    if l.refused { return .Err(btorrent.Fault { category: "asio.netdb", code: 3, message: "A non-recoverable error occurred during database lookup" }) }
+    if l.stuck is .Some(f) && l.open.is_empty() { return .Err(f.clone()) }
+    .Err(try_again())
+}
+
+/// Sends a question. False when it can't leave the way it has to.
+priv fn Lookup.ask(mut l: Lookup, record: Record, to: std.sys.SocketAddr, stream: bool, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, btorrent.device.Device } {
+    let went: Result<(), std.sys.IoError> = try {
+        let r = std.sys.Random.bytes(2) catch { _ => fail std.sys.io_of(std.os.EAGAIN, "") }
+        let number = r[0].to_u16() << 8 | r[1].to_u16()
+        let text = std.bytes.Bytes.new()
+        let _ = write_question(mut text, number, l.host, record)
+        let out = std.bytes.Bytes.new()
+        if stream { out.push_u16_be(text.len().to_u16()) }
+        out.push_bytes(text)
+        // No interface leads to a server on this machine.
+        let exits = btorrent.carrier.Exits.of(btorrent.Settings { outgoing_interfaces: if btorrent.carrier.is_here(to.ip()) { "" } else { l.g.exits.clone() } }, l.rounds.to_u32())
+        let raw = std.os.into_raw(exits.connect(to, if stream { .Stream } else { .Datagram })?)
+        l.open.push(Question { raw, record, number, server: to, stream, out: move out })
+        let i = l.open.len() - 1
+        let fd = std.os.from_raw(raw)
+        let watched = try { std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: i }, std.sys.Interest.of(if stream { .Writable } else { .Readable }))? }
+        let sent = if stream { Result<u64, std.sys.IoError>.Ok(0) } else { try { std.sys.Net.send_from(fd, l.open[i].out, 0)? } }
+        let _ = std.os.into_raw(move fd)
+        watched?
+        let _ = sent?
+    }
+    if went is .Err(e) {
+        let f = btorrent.Fault.system(e)
+        f.message = "No server in dns_servers could be asked: ${f.message}"
+        l.stuck = .Some(f)
+        return false
+    }
+    true
+}
+
+/// Goes on with a question whose socket is ready.
+priv fn Lookup.heed(mut l: Lookup, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    let fd = std.os.from_raw(l.open[i].raw)
+    let read: Result<bool, std.sys.IoError> = try { read_on(fd, i, mut l.open[i], mut poller)? }
+    let _ = std.os.into_raw(move fd)
+    let (record, number, server, stream) = (l.open[i].record, l.open[i].number, l.open[i].server, l.open[i].stream)
+    match read {
+        .Err(e) => {
+            if e.kind is .WouldBlock { return }
+            l.open[i].over = true
+            l.next = 0
+            return
+        },
+        .Ok(whole) => if !whole { return },
+    }
+    let from: u64 = if stream { 2 } else { 0 }
+    let said = read_answer(l.open[i].got.view_range(from, l.open[i].got.len()), number, l.host, record)
+    if !stream { l.open[i].got.clear() }
+    let .Some(s) = said else {
+        // Over UDP the real answer may still come.
+        if stream {
+            l.open[i].over = true
+            l.next = 0
+        }
+        return
+    }
+    l.open[i].over = true
+    let found: Vec<std.sys.IpAddr> = []
+    match s {
+        .Addresses(all) => { found = all.clone() },
+        .NoHost => {},
+        .Cut => {
+            if stream || !l.ask(record, server, true, mut poller) { l.next = 0 }
+            return
+        },
+        .Refused => {
+            l.refused = true
+            l.next = 0
+            return
+        },
+    }
+    match record {
+        .V4 => if l.v4 is .None { l.v4 = .Some(found) },
+        .V6 => if l.v6 is .None { l.v6 = .Some(found) },
+    }
+}
+
+/// Reads what came, or over TCP says what waits. True once there is a whole message.
+priv fn read_on(fd: std.os.Fd, i: u64, mut q: Question, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if !q.stream {
+        let _ = std.sys.Net.recv_upto(fd, mut q.got, 65535)?
+        return true
+    }
+    if !q.connected {
+        std.sys.Net.connect_finish(fd)?
+        q.connected = true
+    }
+    if q.out.len() > 0 {
+        let n = std.sys.Net.send_from(fd, q.out, 0)?
+        q.out.consume(n)
+        if q.out.len() == 0 { std.sys.Poll.modify(mut poller, q.raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))? }
+        return false
+    }
+    let n = std.sys.Net.recv_upto(fd, mut q.got, 65537 - std.num.min(q.got.len(), 65537))?
+    if n == 0 { fail std.sys.io_of(std.os.ECONNRESET, "") }
+    if q.got.len() < 2 { return false }
+    let size = 2 + std.bytes.load_u16_be(q.got, 0).to_u64()
+    if q.got.len() < size { return false }
+    q.got.truncate(size)
+    true
+}
