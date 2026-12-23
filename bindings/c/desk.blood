@@ -1,0 +1,303 @@
+/// A session for callers that are not Blood tasks. It runs on a thread of its own, and any thread may
+/// leave a request at its desk and wait for the answer.
+///
+/// Callers hold a number, never an address. A number that was closed, made up or meant for something
+/// else is answered with `BAD_HANDLE`, because `std.hot` checks every one of them.
+namespace btorrent.c
+
+/// What the exported functions answer with. 0 is what a caller gets when the call trapped.
+pub const OK: i32 = 1
+/// The reply holds an error.
+pub const FAILED: i32 = -1
+pub const BAD_HANDLE: i32 = -2
+/// The session is closed, or its thread trapped.
+pub const CLOSED: i32 = -3
+pub const BAD_REQUEST: i32 = -4
+pub const TIMED_OUT: i32 = -5
+
+/// How often a waiting caller looks whether the session's thread is still there, in nanoseconds.
+priv const LOOK: u64 = 200_000_000
+/// How long the session waits for something to happen before it looks up.
+priv const NAP: u64 = 1_000_000_000
+
+pub struct Answer { pub code: i32, pub bytes: Vec<u8> }
+
+priv struct Letter { request: Vec<u8>, back: std.sync.Sink<Answer> }
+
+/// Alerts that nobody has taken yet.
+pub struct Tray { pub alerts: Vec<btorrent.Posted> }
+
+pub struct Desk {
+    priv letters: std.sync.Channel<Letter>
+    /// Holds something while there may be alerts in the tray.
+    priv bell: std.sync.Channel<u8>
+    priv tray: std.sync.Mutex<Tray>
+    priv waker: std.sync.Mutex<Vec<btorrent.Waker>>
+    priv config: std.sync.Mutex<Vec<btorrent.Config>>
+    /// How many alerts the tray holds at most.
+    priv room: Atomic<u64>
+    priv closing: Atomic<bool>
+    priv ended: Atomic<bool>
+    priv thread: Atomic<u64>
+}
+
+priv const DESK: std.hot.BoxKey<std.sync.Shared<Desk>> = std.hot.box_key<std.sync.Shared<Desk>>()
+
+priv fn Desk.new(move config: btorrent.Config) -> Desk {
+    let wakers = Vec.new_linear<btorrent.Waker>()
+    Desk {
+        letters: std.sync.Channel.new<Letter>(0), bell: std.sync.Channel.new<u8>(1), tray: std.sync.Mutex.new(Tray { alerts: [] }),
+        waker: std.sync.Mutex.new(move wakers), config: std.sync.Mutex.new([move config]), room: Atomic.new(1000), closing: Atomic.new(false),
+        ended: Atomic.new(false), thread: Atomic.new(0),
+    }
+}
+
+fn Desk.scrap(move d: Desk) {
+    let Desk { letters, bell, tray, waker, config, room: _, closing: _, ended: _, thread: _ } = move d
+    std.sync.Channel.close_drain(move letters, { move l => l.refuse() })
+    std.sync.Channel.release(move bell)
+    let _ = std.sync.Mutex.into_inner(move tray)
+    let _ = std.sync.Mutex.into_inner(move config)
+    let wakers = std.sync.Mutex.into_inner(move waker)
+    wakers.drain_with({ move w => w.release() })
+}
+
+fn Desk.release(move d: std.sync.Shared<Desk>) { std.sync.Shared.release_with(move d, { move x => x.scrap() }) }
+
+priv fn Letter.refuse(move l: Letter) { l.reply(Answer { code: CLOSED, bytes: [] }) }
+
+priv fn Letter.reply(move l: Letter, move a: Answer) {
+    let Letter { request: _, back } = move l
+    let _ = back.try_send(move a)
+    std.sync.Sink.release(move back)
+}
+
+/// Another hold on the desk behind a number.
+pub fn desk_of(handle: u64) -> Option<std.sync.Shared<Desk>> needs { std.sys.Clock } {
+    for _ in 0u32..20000 {
+        if std.hot.try_with_box<std.sync.Shared<Desk>, std.sync.Shared<Desk>>(handle, { s => s.share() }) is .Some(d) { return .Some(move d) }
+        match std.hot.try_box_lease<std.sync.Shared<Desk>>(handle, DESK) {
+            .Claimed { value } => {
+                let (lease, s) = move value
+                let copy = s.share()
+                std.hot.box_restore(move lease, move s)
+                return .Some(move copy)
+            },
+            .Invalid => return .None,
+            .Busy => std.sys.Clock.sleep(std.time.nanos(20000)),
+        }
+    }
+    .None
+}
+
+/// Leaves a request and waits for the answer.
+pub fn Desk.ask(d: Desk, request: [u8]) -> Answer {
+    if d.ended.load(.Acquire) || d.closing.load(.Acquire) { return Answer { code: CLOSED, bytes: [] } }
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    match d.letters.try_send(Letter { request: request.to_vec(), back: answers.sink() }) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => item.refuse(),
+        .Err(.Closed { item }) => item.refuse(),
+    }
+    d.nudge()
+    let out = d.hear(answers)
+    std.sync.Channel.release(move answers)
+    out
+}
+
+/// Waits for an answer, or for the session's thread to end without one.
+priv fn Desk.hear(d: Desk, answers: std.sync.Channel<Answer>) -> Answer {
+    while !d.ended.load(.Acquire) && !answers.is_closed() {
+        let got = answers.recv_timeout(LOOK).ok()
+        if move got is .Some(a) { return a }
+    }
+    let last = answers.try_recv().ok()
+    if move last is .Some(a) { a } else { Answer { code: CLOSED, bytes: [] } }
+}
+
+fn Desk.nudge(d: Desk) { d.waker.with({ mut w => for x in w { x.wake() } }) }
+
+/// Whether an alert waits, after at most `timeout` nanoseconds.
+pub fn Desk.wait(d: Desk, timeout: u64) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(timeout)
+    loop {
+        if d.tray.with({ mut t => !t.alerts.is_empty() }) {
+            let _ = d.bell.try_send(1)
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= end || d.ended.load(.Acquire) { return false }
+        let _ = d.bell.recv_timeout(std.num.min(end - now, LOOK))
+    }
+}
+
+/// Whether the session's thread is gone.
+pub fn Desk.over(d: Desk) -> bool { d.ended.load(.Acquire) }
+
+/// Every waiting alert.
+pub fn Desk.take(d: Desk) -> Tray {
+    let out = Tray { alerts: [] }
+    d.tray.with({ mut t => std.mem.swap(mut out, mut t) })
+    let _ = d.bell.try_recv()
+    out
+}
+
+fn Desk.file(d: Desk, move alerts: Vec<btorrent.Posted>) needs { std.sys.Clock } {
+    if alerts.is_empty() { return }
+    let room = d.room.load(.Acquire)
+    let now = std.sys.Clock.now()
+    d.tray.with({ mut t =>
+        let dropped: Vec<u32> = []
+        for a in move alerts {
+            if t.alerts.len() / (1 + a.alert.priority().to_u64()) < room {
+                t.alerts.push(move a)
+            } else if !dropped.contains(a.alert.number()) {
+                dropped.push(a.alert.number())
+            }
+        }
+        if !dropped.is_empty() { t.alerts.push(btorrent.Posted { alert: .AlertsDropped { dropped }, at: now }) }
+    })
+    let _ = d.bell.try_send(1)
+}
+
+/// Runs the session until its desk closes. Answers why it could not start, or `OK`.
+priv fn Desk.serve(d: Desk, ready: std.sync.Sink<Answer>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } {
+    let .Some(config) = d.config.with({ mut c => (try c.pop()).ok() }) else { return }
+    d.room.store(std.num.max(config.settings.alert_queue_size, 0).to_u64(), .Release)
+    match (try btorrent.start(move config)) {
+        .Err(e) => { let _ = ready.try_send(refusal(e)) },
+        .Ok(made) => {
+            let (session, lanes) = move made
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer session.stop()
+                d.waker.with({ mut w => w.push_linear(session.waker()) })
+                let _ = ready.try_send(Answer { code: OK, bytes: [] })
+                while !d.closing.load(.Acquire) {
+                    match (try session.wait_alerts(NAP)) {
+                        .Ok(alerts) => d.file(move alerts),
+                        .Err(e) => { d.file([btorrent.Posted { alert: .SessionError { message: e.message.clone(), error: e.fault ?? btorrent.Fault.of(.NoError) }, at: std.sys.Clock.now() }]) },
+                    }
+                    while d.letters.try_recv() is .Ok(letter) {
+                        let a = answer(mut session, d, letter.request)
+                        letter.reply(move a)
+                    }
+                }
+            }
+        },
+    }
+}
+
+shareable extern service Threads {
+    fn create(mut id: u64, options: std.Option<std.ffi.Ptr<u8>>, start: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create";
+    fn join(id: u64, out: std.Option<std.ffi.Ptr<u8>>) -> i32 = "pthread_join";
+}
+shareable extern service Entry {
+    @c_symbol("bt_thread") fn thread() -> std.ffi.CFn<u64>;
+    fn serve(start: u64) -> i32 = "bt_serve";
+}
+
+/// What a new thread takes with it.
+priv struct Start { desk: std.sync.Shared<Desk>, ready: std.sync.Sink<Answer> }
+
+/// The body of a session's thread. A trap in it ends here and not in the program.
+@export("bt_serve")
+pub fn serve(start: u64) -> i32 {
+    let .Some(s) = std.hot.try_box_into_inner<Start>(start) else { return BAD_HANDLE }
+    let Start { desk, ready } = move s
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { desk.with({ d => d.serve(ready) }) }
+    std.sync.Sink.release(move ready)
+    Desk.release(move desk)
+    OK
+}
+
+/// Tells everyone waiting at the desk that the session is over, also when `serve` trapped.
+@c_fn("bt_thread")
+pub fn thread(arg: u64) -> u64 {
+    let desk = std.hot.try_with_box<Start, std.sync.Shared<Desk>>(arg, { s => s.desk.share() })
+    let code = provide { Entry } { Entry.serve(arg) }
+    match move desk {
+        .Some(d) => {
+            d.with({ x =>
+                x.ended.store(true, .Release)
+                std.sync.Channel.close(x.letters)
+                let _ = x.bell.try_send(1)
+            })
+            Desk.release(move d)
+        },
+        .None => {},
+    }
+    code.to_i64().to_u64()
+}
+
+/// Starts a session on its own thread. `handle` is its number.
+pub fn open(move config: btorrent.Config, mut handle: u64) -> Answer needs { Threads, Entry } {
+    handle = 0
+    let desk = std.sync.Shared.new(Desk.new(move config))
+    let first: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    let start = std.hot.try_box_new_shared<Start>(Start { desk: desk.share(), ready: first.sink() })
+    let begun = match move start {
+        .Ok(number) => {
+            let entry = Entry.thread()
+            let id: u64 = 0
+            let rc = Threads.create(mut id, .None, entry, number)
+            if rc == 0 {
+                desk.with({ d => d.thread.store(id, .Release) })
+            } else if std.hot.try_box_into_inner<Start>(number) is .Some(s) {
+                s.drop_it()
+            }
+            rc == 0
+        },
+        .Err(s) => { s.drop_it(); false },
+    }
+    let out = if begun { desk.with({ d => d.hear(first) }) } else { Answer { code: CLOSED, bytes: [] } }
+    std.sync.Channel.release(move first)
+    if out.code == OK {
+        match std.hot.try_box_new_shared_with_key<std.sync.Shared<Desk>>(move desk, DESK) {
+            .Ok(h) => { handle = h },
+            .Err(d) => {
+                d.with({ x => x.shut() })
+                Desk.release(move d)
+                out = Answer { code: CLOSED, bytes: [] }
+            },
+        }
+    } else {
+        desk.with({ x => x.shut() })
+        Desk.release(move desk)
+    }
+    out
+}
+
+priv fn Start.drop_it(move s: Start) {
+    let Start { desk, ready } = move s
+    std.sync.Sink.release(move ready)
+    Desk.release(move desk)
+}
+
+/// Stops the session and waits for its thread.
+priv fn Desk.shut(d: Desk) needs { Threads } {
+    d.closing.store(true, .Release)
+    d.nudge()
+    let id = d.thread.swap(0, .AcqRel)
+    if id != 0 { let _ = Threads.join(id, .None) }
+}
+
+/// Closes the session behind a number. Calls still waiting are answered with `CLOSED`.
+pub fn close(handle: u64) -> i32 needs { Threads, std.sys.Clock } {
+    for _ in 0u32..20000 {
+        match std.hot.try_box_lease<std.sync.Shared<Desk>>(handle, DESK) {
+            .Claimed { value } => {
+                let (lease, desk) = move value
+                std.hot.box_retire(move lease)
+                desk.with({ d => d.shut() })
+                Desk.release(move desk)
+                return OK
+            },
+            .Invalid => return BAD_HANDLE,
+            .Busy => std.sys.Clock.sleep(std.time.nanos(20000)),
+        }
+    }
+    BAD_HANDLE
+}

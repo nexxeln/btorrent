@@ -1,0 +1,194 @@
+/// What callers may ask, by name. A request is a list: the name, then its arguments.
+namespace btorrent.c
+
+/// Work that fails with one of btorrent's errors, or because the request makes no sense.
+const NO_CALL: str = "no such call"
+
+/// An error as callers get it: its kind, its words, and the fault behind it if there is one.
+pub fn refusal(e: btorrent.Error) -> Answer {
+    let w = btorrent.codec.Writer.new()
+    w.begin_list()
+    w.int(match e.kind { .UnknownTorrent => 1, .NoMetadata => 2, .InvalidInput => 3, .Native => 4, .NoRoute => 5 })
+    w.text(std.bytes.of_str(e.message))
+    if e.fault is .Some(f) { put_fault(mut w, f) }
+    w.end()
+    Answer { code: FAILED, bytes: w.into_vec() }
+}
+
+fn done(move w: btorrent.codec.Writer) -> Answer { Answer { code: OK, bytes: w.into_vec() } }
+
+fn malformed() -> Answer { Answer { code: BAD_REQUEST, bytes: [] } }
+
+priv fn levels(mut r: Reader) -> Vec<btorrent.Priority> fails { Malformed } {
+    let out: Vec<btorrent.Priority> = []
+    r.open()?
+    while r.more() { out.push(btorrent.Priority { level: r.number(0, 7)?.to_u8() }) }
+    out
+}
+
+priv fn put_levels(mut w: btorrent.codec.Writer, list: Vec<btorrent.Priority>) {
+    w.begin_list()
+    for p in list { w.int(p.level.to_i64()) }
+    w.end()
+}
+
+/// Settings as a dictionary, all of them.
+fn put_settings(mut w: btorrent.codec.Writer, s: btorrent.Settings) {
+    w.begin_dict()
+    for n in btorrent.Settings.names() {
+        w.key(std.bytes.of_str(n.name))
+        match n.kind {
+            .Text => w.text(std.bytes.of_str(s.text(n.name) ?? "")),
+            .Flag => w.flag(s.flag(n.name) ?? false),
+            .Number => w.int(s.number(n.name) ?? 0),
+        }
+    }
+    w.end()
+}
+
+/// Changes the settings a request names, as a list of names and values.
+fn take_settings(mut r: Reader, mut s: btorrent.Settings) fails { Malformed } {
+    r.open()?
+    while r.more() {
+        let name = r.words()?
+        if s.text(name) is .Some(_) {
+            let _ = s.set_text(name, r.words()?)
+        } else if s.flag(name) is .Some(_) {
+            let _ = s.set_flag(name, r.number(std.i64.MIN, std.i64.MAX)? != 0)
+        } else {
+            if !s.set_number(name, r.number(std.i64.MIN, std.i64.MAX)?) { fail Malformed {} }
+        }
+    }
+}
+
+/// Answers one request to a session.
+fn answer(mut s: btorrent.Session, d: Desk, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let r = Reader { data: request, at: 0 }
+    try { done(reply(mut s, d, mut r)?) } catch {
+        Malformed {} => malformed(),
+        btorrent.Error { kind, message, fault } => refusal(btorrent.Error { kind, message: message.clone(), fault: fault.clone() }),
+    }
+}
+
+priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec.Writer needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Malformed, btorrent.Error } {
+    let w = btorrent.codec.Writer.new()
+    r.open()?
+    let op = r.words()?
+    let known = match op {
+        "settings" => { put_settings(mut w, s.settings()); true },
+        "apply" => {
+            let settings = s.settings()
+            take_settings(mut r, mut settings)?
+            d.room.store(std.num.max(settings.alert_queue_size, 0).to_u64(), .Release)
+            s.apply(move settings)?
+            true
+        },
+        "torrents" => {
+            w.begin_list()
+            for id in s.torrents() { w.int(id.number.to_i64()) }
+            w.end()
+            true
+        },
+        "find" => {
+            if s.find(btorrent.Sha1Hash { bytes: r.bytes_20()? }) is .Some(id) { w.int(id.number.to_i64()) } else { w.int(0) }
+            true
+        },
+        "add" => {
+            let added = s.add(take_add_torrent(mut r)?)?
+            w.begin_list()
+            w.int(added.torrent.number.to_i64())
+            w.flag(added.existed)
+            w.end()
+            true
+        },
+        "listen_port" => { w.int(s.listen_port().to_i64()); true },
+        "dht_nodes" => { w.int(s.dht_nodes().to_i64()); true },
+        "restart_dht" => { s.restart_dht()?; true },
+        "save_state" => { w.text(s.save_state()?); true },
+        "counters" => {
+            w.begin_list()
+            for v in s.counters().all() { w.int(v) }
+            w.end()
+            true
+        },
+        _ => false,
+    }
+    if known { return w }
+    let id = btorrent.TorrentId { number: r.number(0, 4294967295)?.to_u32() }
+    match op {
+        "info_hash" => put_info_hash(mut w, s.info_hash(id)?),
+        "remove" => s.remove(id, r.number(0, 1)? == 1)?,
+        "pause" => s.pause(id)?,
+        "resume" => s.resume(id)?,
+        "set_flags" => s.set_flags(id, take_torrent_flags(mut r)?)?,
+        "recheck" => s.recheck(id)?,
+        "reannounce" => {
+            let tracker = r.number(-1, 4294967295)?
+            s.reannounce(id, if tracker < 0 { .None } else { .Some(tracker.to_u32()) })?
+        },
+        "announce_to_dht" => s.announce_to_dht(id)?,
+        "connect_peer" => s.connect_peer(id, r.address()?)?,
+        "add_web_seed" => s.add_web_seed(id, r.words()?)?,
+        "add_tracker" => s.add_tracker(id, take_tracker(mut r)?)?,
+        "set_limits" => {
+            let down = r.number(0, std.i64.MAX)?.to_u64()
+            s.set_limits(id, down, r.number(0, std.i64.MAX)?.to_u64())?
+        },
+        "save_resume_data" => {
+            let save: btorrent.SaveIf = match r.number(0, 2)? { 0 => .Always, 1 => .Progressed, _ => .Changed }
+            s.save_resume_data(id, save)?
+        },
+        "metainfo" => w.text(s.metainfo(id)?),
+        "info_dictionary" => w.text(s.info_dictionary(id)?),
+        "layout" => put_file_layout(mut w, s.layout(id)?),
+        "status" => put_torrent_status(mut w, s.status(id)?),
+        "peers" => {
+            w.begin_list()
+            for p in s.peers(id)? { put_peer_info(mut w, p) }
+            w.end()
+        },
+        "trackers" => {
+            w.begin_list()
+            for t in s.trackers(id)? { put_tracker_status(mut w, t) }
+            w.end()
+        },
+        "read_piece" => s.read_piece(id, r.number(0, 4294967295)?.to_u32())?,
+        "file_priorities" => put_levels(mut w, s.file_priorities(id)?),
+        "set_file_priorities" => s.set_file_priorities(id, levels(mut r)?)?,
+        "set_file_priority" => {
+            let file = r.number(0, 4294967295)?.to_u32()
+            s.set_file_priority(id, file, btorrent.Priority { level: r.number(0, 7)?.to_u8() })?
+        },
+        "post_file_priorities" => s.post_file_priorities(id)?,
+        "piece_priorities" => put_levels(mut w, s.piece_priorities(id)?),
+        "set_piece_priorities" => {
+            let changes: Vec<(u32, btorrent.Priority)> = []
+            r.open()?
+            while r.more() {
+                let piece = r.number(0, 4294967295)?.to_u32()
+                changes.push((piece, btorrent.Priority { level: r.number(0, 7)?.to_u8() }))
+            }
+            s.set_piece_priorities(id, changes)?
+        },
+        "set_piece_deadline" => {
+            let piece = r.number(0, 4294967295)?.to_u32()
+            s.set_piece_deadline(id, piece, r.number(0, std.i64.MAX)?.to_u64())?
+        },
+        "clear_piece_deadline" => s.clear_piece_deadline(id, r.number(0, 4294967295)?.to_u32())?,
+        "clear_piece_deadlines" => s.clear_piece_deadlines(id)?,
+        "piece_availability" => {
+            w.begin_list()
+            for n in s.piece_availability(id)? { w.int(n.to_i64()) }
+            w.end()
+        },
+        "post_piece_availability" => s.post_piece_availability(id)?,
+        "downloading_pieces" => {
+            w.begin_list()
+            for p in s.downloading_pieces(id)? { put_downloading_piece(mut w, p) }
+            w.end()
+        },
+        "post_downloading_pieces" => s.post_downloading_pieces(id)?,
+        _ => fail btorrent.Error.invalid(NO_CALL),
+    }
+    w
+}
