@@ -149,13 +149,11 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     if !config.state.is_empty() { kept = try { SessionState.read(config.state, StateParts { settings: false })? } catch { f => fail Error.native(f) } }
     config.state = []
     let lanes = if config.lanes > 0 { config.lanes } else { std.tasks.Tasks.width().to_u32() }
-    // Each waits for a disk most of the time, and the lanes write pieces themselves. `aio_threads` says how many may work.
-    let workers = lanes
     let here = try { btorrent.disk.raw_resolve(".")? } catch { e => fail Error.native(Fault.system(e)) }
     let secret = try { std.sys.Random.bytes(32)? } catch { e => fail Error.native(Fault.system(std.sys.io_of(e.code, ""))) }
     let poller = try { std.sys.Poll.open()? } catch { e => fail Error.native(Fault.system(e)) }
     let waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch { e => fail Error.native(Fault.system(e)) }
-    let made = try { btorrent.session.Fabric.new(lanes, workers, waker.share())? }
+    let made = try { btorrent.session.Fabric.new(lanes, lanes, waker.share())? }
     let fabric = match move made {
         .Ok(f) => std.sync.Shared.new(move f),
         .Err(e) => {
@@ -167,12 +165,12 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     let proxy = btorrent.session.ProxyWay.new(config.settings)
     let trackers = btorrent.session.Trackers.new(key, fabric.with({ f => f.homes.roots.share() }), config.settings)
     trackers.set_badges(fabric.with({ f => f.homes.share_badges() }))
-    fabric.with({ f => f.jobs.allow(disk_tasks(config.settings)) })
+    fabric.with({ f => f.allow_jobs(disk_tasks(config.settings)) })
     let alerts = btorrent.session.AlertQueue.new(config.settings.alert_mask, config.settings.alert_queue_size)
     let disk = btorrent.disk.Disk.new(config.settings)
     // A file that is opened before the first tick would otherwise count as unused since the machine started.
     disk.tick(std.sys.Clock.now(), 0)
-    let shared = Lanes { count: lanes, workers, fabric: fabric.share() }
+    let shared = Lanes { count: lanes, fabric: fabric.share() }
     let paused = config.paused
     let first = first_turnover(config.settings, std.sys.Clock.now())
     let s = Session {
@@ -220,39 +218,52 @@ pub fn Session.trusted_roots(s: Session) -> Option<std.sync.Shared<tls.TrustStor
 priv const RESOLVERS: u32 = 4
 
 /// The tasks that own connections, files being written and hashing.
-pub struct Lanes { priv count: u32, priv workers: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
+pub struct Lanes { priv count: u32, priv fabric: std.sync.Shared<btorrent.session.Fabric> }
 
 /// Moves bytes until `Session.stop`. Run it in a task beside the one that owns the session.
 pub fn Lanes.run(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } {
+    let free = std.sync.Channel.unbounded<u32>()
+    defer std.sync.Channel.release(move free)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         tasks.push_linear(fork { serve(l) })
-        for _ in 0u32..l.workers { tasks.push_linear(fork { work(l) }) }
         for _ in 0u32..RESOLVERS { tasks.push_linear(fork { look_up(l) }) }
-        let apart = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while l.fabric.with({ f => f.wants_task() }) {
-            if l.fabric.with({ f => f.are_roots_due() }) {
-                tasks.push_linear(fork { read_roots(l) })
-                continue
+        // This task has nothing else to do, so it starts the others when they are needed. A place is used again
+        // once the task there ended.
+        let places: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while l.fabric.with({ f => f.called() }) is .Some(h) {
+            let place = free.try_recv().ok() ?? places.len().to_u32()
+            match h {
+                .Lane => places.push(fork { serve_apart(l, place, free) }),
+                .Disk => places.push(fork { work(l, place, free) }),
+                .Roots => places.push(fork { read_roots(l, place, free) }),
             }
-            if !apart.is_empty_linear() && l.fabric.with({ f => f.all_ended(apart.len_linear().to_u32()) }) {
-                for t in move apart { t.join_ok() }
-                apart = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            }
-            apart.push_linear(fork { serve_apart(l) })
+            // The one that ended goes, and the last takes its place.
+            if place.to_u64() + 1 < places.len() && move (try places.swap_remove(place.to_u64())) is .Ok(old) { std.tasks.Task.join_ok(move old) }
         }
-        for t in move apart { t.join_ok() }
+        for t in move places { std.tasks.Task.join_ok(move t) }
         for t in move tasks { t.join_ok() }
     }
 }
 
 priv fn serve(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { l.fabric.with({ f => f.serve() }) }
 
-priv fn serve_apart(l: Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } { l.fabric.with({ f => f.serve_apart() }) }
+/// Runs a lane for as long as it needs a task of its own, and then gives its place back.
+priv fn serve_apart(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.serve_apart() })
+}
 
-priv fn work(l: Lanes) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } { l.fabric.with({ f => f.work() }) }
+/// Does disk jobs, and then gives its place back.
+priv fn work(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.work() })
+}
 
-priv fn read_roots(l: Lanes) needs { std.sys.TlsRoots } { l.fabric.with({ f => f.read_roots() }) }
+priv fn read_roots(l: Lanes, place: u32, free: std.sync.Channel<u32>) needs { std.sys.TlsRoots } {
+    defer { let _ = free.send(place) }
+    l.fabric.with({ f => f.read_roots() })
+}
 
 priv fn look_up(l: Lanes) needs { std.sys.Dns } { l.fabric.with({ f => f.look_up() }) }
 
@@ -268,7 +279,7 @@ pub fn Lanes.halt(l: Lanes) {
 
 /// Gives up the lanes, once `Lanes.run` has returned.
 pub fn Lanes.close(move l: Lanes) needs { std.sys.Fs } {
-    let Lanes { count: _, workers: _, fabric } = move l
+    let Lanes { count: _, fabric } = move l
     std.sync.Shared.release_with(move fabric, { move f => f.close() })
 }
 
@@ -739,7 +750,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     let ports = settings.no_connect_privileged_ports && !s.config.settings.no_connect_privileged_ports
     s.disk.apply(settings)
     let tasks = disk_tasks(settings)
-    s.fabric.with({ f => f.jobs.allow(tasks) })
+    s.fabric.with({ f => f.allow_jobs(tasks) })
     let before = s.config.settings.clone()
     s.config.settings = move settings
     if ports { for i in 0..s.torrents.len() { s.sift_privileged(i) } }

@@ -947,22 +947,74 @@ test "a removed download leaves its file when only its part file is to go" {
     }
 }
 
-test "as many disk tasks run as aio_threads says, and none once the session stopped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+/// Makes four torrents of one file each in `dir`, whose files a rename keeps from others.
+priv fn four_torrents(mut s: Session, dir: std.r#test.TempDir) -> Vec<TorrentId> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let all: Vec<TorrentId> = []
+    for i in 0u32..4 {
+        let p = torrent_of(dir.path(), [("f$i", 40_000 + i.to_u64())], CreateOptions { format: .V1, piece_length: 16384 })?
+        p.flags.paused = false
+        p.flags.auto_managed = false
+        all.push(s.add(p)?.torrent)
+    }
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let busy = false
+        for t in all { if s.status(t)?.state != .Seeding { busy = true } }
+        if !busy { break }
+        let _ = s.wait_alerts(1_000_000)?
+    }
+    all
+}
+
+/// Waits until so many disk tasks work, and answers how many do.
+priv fn disk_tasks_at(mut s: Session, want: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while s.counters().get(.NumRunningThreads) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+    s.counters().get(.NumRunningThreads)
+}
+
+/// Has four torrents renamed at once while renames wait, with each of these `aio_threads` in turn and 4 lanes. Answers how many
+/// disk tasks worked before, during and after each.
+priv fn working(limits: Vec<i64>) -> Vec<(i64, i64, i64)> needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-tasks")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let (go, writes) = (std.sync.Shared.new_atomic(true), std.sync.Shared.new_atomic(true))
+    defer std.sync.Shared.release_atomic(move go)
+    defer std.sync.Shared.release_atomic(move writes)
+    let out: Vec<(i64, i64, i64)> = []
+    provide { Kept(go, writes) } {
         let config = alone()
         config.lanes = 4
-        config.settings.aio_threads = 3
+        config.settings.aio_threads = limits[0]
+        let settings = config.settings.clone()
         let (s, lanes) = start(config)?
         defer lanes.close()
         scope {
             let work = fork { lanes.run() }
             defer work.join_ok()
             defer s.stop()
-            let end = std.sys.Clock.now() + 10_000_000_000
-            while s.counters().get(.NumRunningThreads) < 3 && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
-            assert s.counters().get(.NumRunningThreads) == 3
+            defer go.with({ g => g.store(true, .Release) })
+            let all = four_torrents(mut s, dir)?
+            for n in 0..limits.len() {
+                let limit = limits[n]
+                settings.aio_threads = limit
+                s.apply(settings.clone())?
+                let before = disk_tasks_at(mut s, 0)?
+                go.with({ g => g.store(false, .Release) })
+                for t in all { s.rename_file(t, 0, "g$n-${t.number}")? }
+                let during = disk_tasks_at(mut s, std.num.clamp(limit, 1, 4))?
+                for _ in 0..5 { let _ = s.wait_alerts(2_000_000)? }
+                during = std.num.max(during, s.counters().get(.NumRunningThreads))
+                go.with({ g => g.store(true, .Release) })
+                out.push((before, during, disk_tasks_at(mut s, 0)?))
+            }
         }
     }
+    out
+}
+
+test "as many disk tasks run as aio_threads says, and none while there is nothing to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert working([3])? == [(0, 3, 0)] }
 }
 
 test "a web seed can be taken from a torrent that has no metadata yet" {
@@ -1074,26 +1126,7 @@ test "a session can be handed to a function that stops it" {
 }
 
 test "aio_threads can change while the session runs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
-        let config = alone()
-        config.lanes = 4
-        config.settings.aio_threads = 2
-        let settings = config.settings.clone()
-        let (s, lanes) = start(config)?
-        defer lanes.close()
-        scope {
-            let work = fork { lanes.run() }
-            defer work.join_ok()
-            defer s.stop()
-            for (asked, want) in [(2i64, 2i64), (3, 3), (1, 1), (0, 1), (100, 4)] {
-                settings.aio_threads = asked
-                s.apply(settings.clone())?
-                let end = std.sys.Clock.now() + 10_000_000_000
-                while s.counters().get(.NumRunningThreads) != want && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
-                assert s.counters().get(.NumRunningThreads) == want
-            }
-        }
-    }
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert working([2, 3, 1, 0, 100])? == [(0, 2, 0), (0, 3, 0), (0, 1, 0), (0, 1, 0), (0, 4, 0)] }
 }
 
 /// What libtorrent did, by the start of the line. `docs/disk.md` says how that was recorded.

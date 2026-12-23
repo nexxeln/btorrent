@@ -82,72 +82,91 @@ pub trait Stores {
 }
 
 /// The waiting jobs. Those of one torrent run in the order they were sent. Those of different
-/// torrents run beside each other, as many as there are tasks.
+/// torrents run beside each other, as many as [[Jobs.allow]] says.
+///
+/// No task waits for a job, because each would hold a thread. [[Jobs.send]] and `allow` answer when one more
+/// is needed, and it ends when it finds nothing to do.
 pub struct Jobs {
-    priv lines: Vec<std.sync.Channel<Vec<Order>>>
+    priv desk: Mutex<Roster>
     /// Jobs of each kind that were sent and are not done.
     priv open: Vec<Atomic<u64>>
     priv running: Atomic<u64>
-    priv serving: Atomic<u64>
-    /// One permit for each task that may work now.
-    priv turns: std.sync.Semaphore
-    priv share: Mutex<Share>
+    /// The most tasks that `allow` can ask for.
+    priv most: u64
 }
 
-/// `owed` tasks still work and must not go on after that.
-priv struct Share { limit: u64, owed: u64 }
+priv struct Roster {
+    /// Torrents with a job that waits or runs, and those that wait.
+    torrents: Map<btorrent.TorrentId, Vec<Order>>
+    /// Those of them that no task works for, the first in line first.
+    ready: std.VecDeque<btorrent.TorrentId>
+    limit: u64
+    /// Tasks that were asked for and have not ended.
+    tasks: u64
+    /// Those of them that have not begun.
+    coming: u64
+    stopped: bool
+}
 
-pub fn Jobs.new(tasks: u32) -> Jobs {
-    let lines = Vec.new_linear<std.sync.Channel<Vec<Order>>>()
-    let all = std.num.max(tasks, 1).to_u64()
-    for _ in 0..all { lines.push_linear(std.sync.Channel.unbounded<Vec<Order>>()) }
+/// `most` is the most tasks at once, whatever `allow` says later.
+pub fn Jobs.new(most: u32) -> Jobs {
     let open: Vec<Atomic<u64>> = []
     for _ in 0u64..KINDS { open.push(Atomic.new(0)) }
-    Jobs { lines: move lines, open: move open, running: Atomic.new(0), serving: Atomic.new(0), turns: std.sync.Semaphore.new(all), share: Mutex.new(Share { limit: all, owed: 0 }) }
+    let all = std.num.max(most, 1).to_u64()
+    Jobs { desk: Mutex.new(Roster { torrents: Map.new(), ready: std.VecDeque.new(), limit: all, tasks: 0, coming: 0, stopped: false }), open: move open, running: Atomic.new(0), most: all }
 }
 
-/// Lets at most `tasks` of the tasks work at once from now on, and at least one. Jobs that began go on.
-pub fn Jobs.allow(j: Jobs, tasks: u32) {
-    let limit = std.num.clamp(tasks, 1, j.tasks()).to_u64()
-    j.share.with { mut s =>
-        if limit > s.limit {
-            let more = limit - s.limit
-            let kept = std.num.min(s.owed, more)
-            s.owed -= kept
-            j.turns.release(more - kept)
-        } else { s.owed += s.limit - limit }
-        while s.owed > 0 && j.turns.try_acquire_one() { s.owed -= 1 }
-        s.limit = limit
+/// Whether to ask for one more task. It counts as asked for then.
+priv fn Roster.calls(mut d: Roster) -> bool {
+    if d.ready.len() <= d.coming || d.tasks >= d.limit { return false }
+    d.tasks += 1
+    d.coming += 1
+    true
+}
+
+/// Lets at most `tasks` tasks work at once from now on, and at least one. Jobs that began go on. Answers how
+/// many more tasks to start, each with [[Jobs.serve]].
+pub fn Jobs.allow(j: Jobs, tasks: u32) -> u64 {
+    j.desk.with { mut d =>
+        d.limit = std.num.clamp(tasks.to_u64(), 1, j.most)
+        let more: u64 = 0
+        while d.calls() { more += 1 }
+        more
     }
 }
 
-/// How many tasks have to call [[Jobs.serve]].
-pub fn Jobs.tasks(j: Jobs) -> u32 { j.lines.len_linear().to_u32() }
-
-pub fn Jobs.send(j: Jobs, torrent: btorrent.TorrentId, move job: Job) {
-    let all = j.lines.view_linear()
-    j.note(job.kind(), true)
-    let _ = all[torrent.number.to_u64() % all.len()].send([Order { torrent, job: move job }])
+/// Takes a job, and answers whether to start one more task for it, with [[Jobs.serve]].
+pub fn Jobs.send(j: Jobs, torrent: btorrent.TorrentId, move job: Job) -> bool {
+    let kind = job.kind()
+    let orders: Vec<Order> = [Order { torrent, job: move job }]
+    let taken = false
+    let more = j.desk.with { mut d =>
+        if d.stopped { return false }
+        taken = true
+        let known = d.torrents.modify(torrent, |mut all| { if (try orders.pop()) is .Ok(o) { all.push(move o) } })
+        if !known {
+            let _ = d.torrents.insert(torrent, std.mem.take(mut orders))
+            d.ready.push_back(torrent)
+        }
+        d.calls()
+    }
+    if taken { j.note(kind, true) }
+    more
 }
 
-/// Ends every [[Jobs.serve]] once the jobs already sent are done.
-pub fn Jobs.stop(j: Jobs) { for line in j.lines.view_linear() { line.close() } }
+/// Takes no more jobs. Those already sent are still done.
+pub fn Jobs.stop(j: Jobs) { j.desk.with { mut d => d.stopped = true } }
 
 /// Gives up the jobs. Those that never ran are dropped.
 pub fn Jobs.close(move j: Jobs) {
-    let Jobs { lines, open: _, running: _, serving: _, turns: _, share } = move j
-    let _ = Mutex.into_inner(move share)
-    lines.drain_with({ move line => line.release() })
+    let Jobs { desk, .. } = move j
+    let _ = Mutex.into_inner(move desk)
 }
 
-/// Does the jobs of task `index` until [[Jobs.stop]]. Each ends in one report, after which `session`
-/// is woken.
-pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, index: u32, stores: S, reports: std.sync.Channel<Report>, session: std.sys.Waker) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
-    j.came()
-    defer j.went()
-    while j.next(index) is .Some(orders) {
-        j.enter()
-        defer j.leave()
+/// Does jobs until none is left for this task. Each ends in one report, after which `session` is woken.
+pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, stores: S, reports: std.sync.Channel<Report>, session: std.sys.Waker) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    let last: Option<btorrent.TorrentId> = .None
+    while j.next(last) is .Some(orders) {
         for o in orders {
             let found = false
             j.began()
@@ -158,14 +177,31 @@ pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, index: u32, sto
             j.ended()
             if !found { let _ = reports.send(o.gone()) }
             j.over(o, session)
+            last = .Some(o.torrent)
         }
     }
 }
 
-/// Waits for jobs of task `index`. `None` after [[Jobs.stop]]. Run each with its store, or not at all
-/// when it has none, and then say that it is over. [[Jobs.serve]] does all this for stores that can be
-/// lent without closing files.
-pub fn Jobs.next(j: Jobs, index: u32) -> Option<Vec<Order>> { (try j.lines.view_linear()[index.to_u64()].recv()).ok() }
+/// The next jobs of one torrent for a task, which gives the torrent whose jobs it had before. `None` ends the
+/// task. Run each job with its store, or not at all when it has none, and then say that it is over.
+/// [[Jobs.serve]] does all this for stores that can be lent without closing files.
+pub fn Jobs.next(j: Jobs, last: Option<btorrent.TorrentId>) -> Option<Vec<Order>> {
+    j.desk.with { mut d =>
+        if last is .Some(t) {
+            let more = false
+            let _ = d.torrents.modify(t, |mut all| { more = !all.is_empty() })
+            if more { d.ready.push_back(t) } else { let _ = d.torrents.remove(t) }
+        } else { d.coming -= 1 }
+        let next = if d.tasks > d.limit { Option<btorrent.TorrentId>.None } else { d.ready.pop_front() }
+        let .Some(t) = next else {
+            d.tasks -= 1
+            return .None
+        }
+        let orders: Vec<Order> = []
+        let _ = d.torrents.modify(t, |mut all| { orders = std.mem.take(mut all) })
+        .Some(orders)
+    }
+}
 
 /// The piece to write and whether to overwrite what is there, if the job is [[Job.Put]].
 pub fn Order.gives(o: Order, f: |u32, [u8], bool| -> ()) -> bool {
@@ -214,15 +250,6 @@ pub fn Order.gone(o: Order) -> Report {
     Report { torrent: o.torrent, kind: o.job.kind(), done: move done }
 }
 
-/// Call these around the jobs of one [[Jobs.next]]. The first waits until no more tasks work than
-/// [[Jobs.allow]] says.
-pub fn Jobs.enter(j: Jobs) { j.turns.acquire(1) }
-pub fn Jobs.leave(j: Jobs) { j.share.with { mut s => if s.owed > 0 { s.owed -= 1 } else { j.turns.release(1) } } }
-
-/// Call these around a loop over [[Jobs.next]], for the counters.
-pub fn Jobs.came(j: Jobs) { count(j.serving, 1) }
-pub fn Jobs.went(j: Jobs) { uncount(j.serving) }
-
 /// Call these around [[Order.on]], for the counters.
 pub fn Jobs.began(j: Jobs) { count(j.running, 1) }
 pub fn Jobs.ended(j: Jobs) { uncount(j.running) }
@@ -249,7 +276,7 @@ pub fn Jobs.count(j: Jobs, mut c: btorrent.Counters) {
     for k in [JobKind.Load, .Check, .Move, .Rename, .Priorities, .Read, .Flush, .Release, .Truncate, .Delete, .ReadBack, .HashBlocks, .HashPieces] { all += j.pending(k) }
     let running = j.running.load(.Relaxed)
     let set: Vec<(btorrent.Metric, u64)> = [
-        (.NumJobs, all), (.NumRunningDiskJobs, running), (.QueuedDiskJobs, all.saturating_sub(running)), (.NumRunningThreads, std.num.min(j.serving.load(.Relaxed), j.share.with { mut s => s.limit })),
+        (.NumJobs, all), (.NumRunningDiskJobs, running), (.QueuedDiskJobs, all.saturating_sub(running)), (.NumRunningThreads, j.desk.with { mut d => d.tasks - d.coming }),
         (.NumReadJobs, j.pending(.Read)), (.NumFencedMoveStorage, j.pending(.Move)),
         (.NumFencedReleaseFiles, j.pending(.Release)), (.NumFencedDeleteFiles, j.pending(.Delete)),
         (.NumFencedCheckFastresume, j.pending(.Load)), (.NumFencedRenameFile, j.pending(.Rename)),
