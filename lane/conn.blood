@@ -15,6 +15,12 @@ priv enum Phase {
     Open
 }
 
+/// Bytes that came while a job, such as a move, has the torrent's files. `rest` came after them.
+priv struct Stall { start: u32, bytes: Vec<u8>, done: bool, rest: Vec<u8> }
+
+/// A piece that is written and waits for the files to be read back.
+pub struct Owed { torrent: btorrent.TorrentId, from: Arriving, first: u32, count: u32, sha: std.crypto.Sha1 }
+
 /// The block whose bytes are arriving.
 @derive(Copy)
 priv struct Arriving {
@@ -76,6 +82,10 @@ pub struct Conn {
     /// What the poller watches for.
     interest: std.sys.Interest
     arriving: Option<Arriving>
+    /// At most one. Until the disk takes it, nothing more is read.
+    stall: Vec<Stall>
+    /// A block to send that the disk could not give yet.
+    unread: Option<btorrent.Request>
     /// Blocks kept since the last event that says so.
     kept: Vec<Lease>
     /// What the session was told last.
@@ -100,7 +110,7 @@ pub fn Conn.new(name: Peer, turn: u32, address: std.sys.SocketAddr, transport: b
         encrypt: false, settled: outgoing, early: std.bytes.Bytes.new(), through: false, tunnel: [], seal: [], cipher: [], sealed: false, shaken: false
         p: btorrent.wire.Peer.new(outgoing, settings, now)
         out: std.bytes.Bytes.new(), sent: 0, coded: 0, room: LEAST_ROOM, blocks_out: 0, interest: std.sys.Interest.empty()
-        arriving: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asking: false, moved: Moved {}, busy: false
+        arriving: .None, stall: [], unread: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asking: false, moved: Moved {}, busy: false
     }
 }
 
@@ -109,7 +119,7 @@ pub fn Conn.new(name: Peer, turn: u32, address: std.sys.SocketAddr, transport: b
 pub fn Conn.queued(c: Conn) -> u64 { c.out.len() - c.sent }
 
 @inline
-pub fn Conn.may_read(c: Conn) -> bool { if c.down_left is .Some(n) { n > 0 } else { true } }
+pub fn Conn.may_read(c: Conn) -> bool { if c.stall.len() > 0 { false } else if c.down_left is .Some(n) { n > 0 } else { true } }
 @inline
 pub fn Conn.may_send(c: Conn) -> bool { if c.up_left is .Some(n) { n > 0 } else { true } }
 
@@ -167,10 +177,11 @@ pub struct Bench {
     desk: btorrent.wire.Desk
     scratch: std.bytes.Bytes
     events: Vec<Event>
+    owed: Vec<Owed>
 }
 
 /// Takes a peer's bytes apart and acts on every message in them. Fails when the connection has to close.
-pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs } fails { Failure } {
+pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     let at: u64 = 0
     loop {
         let next = try { c.p.next(t, input, mut at, b.now, mut c.out, mut b.desk)? } catch { f => fail protocol(f) }
@@ -178,21 +189,13 @@ pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, m
         match e {
             .Payload { start, from, to, done, .. } => {
                 c.moved.payload_down += (to - from).to_u64()
-                let .Some(now) = c.arriving else { continue }
+                if c.arriving is .None { continue }
                 let .Some(content) = home.files() else { continue }
-                let failed = try {
-                    c.arrive(content, start, input[from..to], done, mut b)?
-                    false
-                } catch {
-                    x => {
-                        c.arriving = .None
-                        content.pieces.with({ mut p => p.reset(now.piece, now.turn) })
-                        c.report(mut b.events)
-                        b.events.push(.DiskError { torrent: home.torrent, piece: now.piece, file: x.file, operation: x.operation, fault: x.fault.clone() })
-                        true
-                    },
+                if c.arrive(content, start, input[from..to], done, mut b) is .Err(x) {
+                    if !x.is_busy() { fail c.spoil(home, x, mut b) }
+                    c.stall.push(Stall { start, bytes: input[from..to].to_vec(), done, rest: input[at..].to_vec() })
+                    return
                 }
-                if failed { fail protocol(btorrent.Fault.of(.TorrentPaused)) }
             },
             .Block { request, asked } => c.begin(request, asked, home, mut b),
             .Choked => b.events.push(.Choked { peer: c.name, on: true }),
@@ -223,6 +226,37 @@ pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, m
     c.tell_haves(mut b.events)
 }
 
+/// Gives up the piece that is arriving, because the disk would not take or give its bytes. Answers why
+/// the connection closes.
+pub fn Conn.spoil(mut c: Conn, home: Home, x: btorrent.disk.Failure, mut b: Bench) -> Failure {
+    let .Some(a) = c.arriving else { return Failure { fault: x.fault.clone(), operation: x.operation } }
+    // Padding that isn't zero. Only this block is lost: the connection gives it back as it closes.
+    if x.fault == btorrent.Fault.of(.FailedHashCheck) { return protocol(btorrent.Fault.of(.InvalidPiece)) }
+    c.arriving = .None
+    c.report(mut b.events)
+    if home.files() is .Some(content) {
+        content.pieces.with({ mut p =>
+            p.reset(a.piece, a.turn)
+            p.release(a.piece, a.turn, a.block, false)
+        })
+    }
+    b.events.push(.DiskError { torrent: home.torrent, piece: a.piece, file: x.file, operation: x.operation, fault: x.fault.clone() })
+    protocol(btorrent.Fault.of(.TorrentPaused))
+}
+
+/// Tries the bytes again that the disk was too busy for, and then what came after them.
+pub fn Conn.resume(mut c: Conn, home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    let .Some(s) = c.stall.try_pop() else { return }
+    if home.files() is .Some(content) && c.arriving is .Some(_) {
+        if c.arrive(content, s.start, s.bytes, s.done, mut b) is .Err(x) {
+            if !x.is_busy() { fail c.spoil(home, x, mut b) }
+            c.stall.push(s)
+            return
+        }
+    }
+    c.take(s.rest, home, t, mut b)?
+}
+
 priv fn Conn.tell_haves(mut c: Conn, mut events: Vec<Event>) {
     if c.haves.len() > 0 { events.push(.PeerHas { peer: c.name, pieces: std.mem.take(mut c.haves) }) }
 }
@@ -234,7 +268,7 @@ pub fn Conn.tell_pieces(mut c: Conn, t: btorrent.wire.Swarm, mut events: Vec<Eve
 }
 
 /// A block starts. Its bytes are only kept if we asked for it and no other peer is sending it.
-priv fn Conn.begin(mut c: Conn, r: btorrent.Request, asked: btorrent.wire.Asked, home: Home, mut b: Bench) {
+pub fn Conn.begin(mut c: Conn, r: btorrent.Request, asked: btorrent.wire.Asked, home: Home, mut b: Bench) {
     c.arriving = .None
     let .Some(content) = home.files() else { return }
     let block = r.start / btorrent.BLOCK
@@ -258,9 +292,11 @@ priv fn Conn.begin(mut c: Conn, r: btorrent.Request, asked: btorrent.wire.Asked,
     }
 }
 
-/// Hashes and writes some bytes of the arriving block, and finishes the piece if they are its last.
-priv fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done: bool, mut b: Bench) needs { std.sys.Fs } fails { btorrent.disk.Failure } {
-    let .Some(a) = c.arriving else { return }
+/// Writes and hashes some bytes of the arriving block, and finishes the piece if they are its last.
+/// After a failure that `is_busy`, nothing has changed, and the same call can come again.
+pub fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done: bool, mut b: Bench) -> Result<(), btorrent.disk.Failure> needs { std.sys.Fs, btorrent.device.Device } {
+    let .Some(a) = c.arriving else { return .Ok(()) }
+    if (try content.store.write(a.piece, start, bytes)) is .Err(e) { return .Err(e) }
     if a.sha is .Some(s) {
         let sha = s
         sha.update(bytes)
@@ -273,9 +309,7 @@ priv fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done
         a.leaf = .Some(leaf)
     }
     c.arriving = .Some(a)
-    content.store.write(a.piece, start, bytes)?
-    if !done { return }
-    c.arriving = .None
+    if !done { return .Ok(()) }
     c.keep(a.piece, a.block)
     let leaf: Option<btorrent.Sha256Hash> = .None
     if a.leaf is .Some(s) {
@@ -283,6 +317,21 @@ priv fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done
         leaf = .Some(btorrent.Sha256Hash { bytes: h.finish() })
     }
     let step = content.pieces.with({ mut p => p.wrote(a.piece, a.turn, a.block, a.sha, leaf) })
+    if !(step is .Nothing) { c.report(mut b.events) }
+    let torrent = c.torrent ?? btorrent.TorrentId { number: 0 }
+    let went = try { finish(content, torrent, a, step, mut b)? }
+    if went is .Err(e) {
+        // When the files are busy, the rest waits in `b.owed` and needs this connection no more.
+        if !e.is_busy() { return .Err(e) }
+    }
+    c.arriving = .None
+    .Ok(())
+}
+
+/// Hashes blocks of a piece that were written before their turn, and settles the piece once it is whole.
+/// When a job has the files, what is left goes to `b.owed`.
+pub fn finish(content: Content, torrent: btorrent.TorrentId, a: Arriving, move first: Step, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { btorrent.disk.Failure } {
+    let step = move first
     loop {
         match step {
             .Nothing => return,
@@ -294,7 +343,10 @@ priv fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done
                 while from < end {
                     let n = if end - from < READ_BACK { end - from } else { READ_BACK }
                     b.scratch.clear()
-                    content.store.read_back(a.piece, from, n, mut b.scratch)?
+                    if (try content.store.read_back(a.piece, from, n, mut b.scratch)) is .Err(e) {
+                        if e.is_busy() { b.owed.push(Owed { torrent, from: a, first, count, sha }) }
+                        fail e
+                    }
                     s.update(b.scratch)
                     from += n
                 }
@@ -305,8 +357,6 @@ priv fn Conn.arrive(mut c: Conn, content: Content, start: u32, bytes: [u8], done
                 let right: Option<bool> = if sha is .Some(h) { .Some(std.slice.eq(h.bytes, content.hashes.view_of()[at..at + 20])) } else { .None }
                 let root: Option<btorrent.Sha256Hash> = if width > 0 { .Some(btorrent.codec.merkle.root(leaves, width.to_u64(), btorrent.Sha256Hash.zero())) } else { .None }
                 let verdict = content.pieces.with({ mut p => p.settle(a.piece, right, root) })
-                let torrent = c.torrent ?? btorrent.TorrentId { number: 0 }
-                c.report(mut b.events)
                 match verdict {
                     .Passed(from) => {
                         content.store.passed(a.piece)
@@ -328,6 +378,8 @@ pub fn Conn.abandon(mut c: Conn, home: Home) {
         content.pieces.with({ mut p => p.release(a.piece, a.turn, a.block, a.sha is .Some(_)) })
     }
     c.arriving = .None
+    c.stall.clear()
+    c.unread = .None
 }
 
 priv const LEAST_ROOM: u64 = 32768
@@ -336,14 +388,23 @@ priv const MOST_ROOM: u64 = 262144
 /// Puts blocks the peer asked for into its buffer while there is room. They are read as the socket
 /// takes them, so libtorrent's send watermarks, which hide the wait for its disk threads, only set
 /// the upper limit here.
-pub fn Conn.upload(mut c: Conn, home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs } fails { Failure } {
+pub fn Conn.upload(mut c: Conn, home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     let .Some(content) = home.files() else { return }
     if c.p.metadata_waiting() { c.p.serve_metadata(content.info, c.queued(), b.now, mut c.out, mut b.desk) }
     let room = std.num.min(c.room, std.num.max(t.settings.high_watermark, 1))
     while c.queued() < room {
-        let r = match c.p.upload(t, 0, mut c.out, mut b.desk) { .Some(r) => r, .None => break }
+        let next = c.unread
+        c.unread = .None
+        if next is .None { next = c.p.upload(t, 0, mut c.out, mut b.desk) }
+        let .Some(r) = next else { break }
+        let end = c.out.len()
         btorrent.wire.write_piece(mut c.out, r)
-        try { content.store.read(r.piece, r.start, r.length, mut c.out)? } catch { e => fail Failure { fault: e.fault.clone(), operation: e.operation } }
+        if (try content.store.read(r.piece, r.start, r.length, mut c.out)) is .Err(e) {
+            if !e.is_busy() { fail Failure { fault: e.fault.clone(), operation: e.operation } }
+            c.out.truncate(end)
+            c.unread = .Some(r)
+            break
+        }
         c.blocks_out += r.length.to_u64()
     }
 }
@@ -395,6 +456,6 @@ pub fn Conn.watches(c: Conn) -> std.sys.Interest {
     let i = std.sys.Interest.empty()
     if c.phase == .Connecting { return i.with(.Writable) }
     if c.may_read() { i = i.with(.Readable) }
-    if (c.queued() > 0 || c.p.uploads_waiting() > 0) && c.may_send() { i = i.with(.Writable) }
+    if (c.queued() > 0 || (c.p.uploads_waiting() > 0 && c.unread is .None)) && c.may_send() { i = i.with(.Writable) }
     i
 }
