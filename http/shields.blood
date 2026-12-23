@@ -1,6 +1,9 @@
 /// TLS towards web servers for a table of connections. It moves bytes and knows no sockets.
 namespace btorrent.http
 
+/// What a server may send before it was checked against the list. Its last words before that fit many times.
+priv const MOST_EARLY: u64 = 262_144
+
 /// TLS on the connection in one slot. One of the lists holds one item.
 priv struct Shield {
     slot: u64
@@ -10,6 +13,8 @@ priv struct Shield {
     roots: Option<tls.TrustStore>
     /// Whether the server has to prove itself at all.
     checks: bool
+    /// The server showed its certificates, and the list to check them against is still being read.
+    waits: bool = false
     /// Received, and not opened yet.
     sealed: std.bytes.Bytes
 }
@@ -26,7 +31,9 @@ pub struct Unsealed {
 /// The connections of one owner that speak TLS. End it with `close`, which wipes their keys.
 pub struct Shields {
     priv all: Vec<Shield>
-    priv roots: std.sync.Shared<tls.TrustStore>
+    priv roots: std.sync.Shared<Roots>
+    /// The list has to be read. Whoever sees to that sets it back.
+    pub asks: bool = false
     priv secret: [u8; 32]
     /// Counts what is drawn from `secret`.
     priv drawn: u64 = 0
@@ -36,18 +43,28 @@ pub struct Shields {
 }
 
 /// `secret` is 32 random bytes. `roots` are the certificates servers are checked against.
-pub fn Shields.new(secret: [u8; 32], move roots: std.sync.Shared<tls.TrustStore>) -> Shields { Shields { all: Vec.new_linear<Shield>(), roots: move roots, secret } }
+pub fn Shields.new(secret: [u8; 32], move roots: std.sync.Shared<Roots>) -> Shields { Shields { all: Vec.new_linear<Shield>(), roots: move roots, secret } }
 
 /// What `new` does, for one that has no connections yet.
-pub fn Shields.trust(mut s: Shields, secret: [u8; 32], move roots: std.sync.Shared<tls.TrustStore>) {
+pub fn Shields.trust(mut s: Shields, secret: [u8; 32], move roots: std.sync.Shared<Roots>) {
     s.secret = secret
-    std.sync.Shared.release(std.mem.replace(mut s.roots, move roots))
+    let_go_roots(std.mem.replace(mut s.roots, move roots))
 }
 
 pub fn Shields.close(move s: Shields) {
     let Shields { all, roots, .. } = move s
-    std.sync.Shared.release(move roots)
+    let_go_roots(move roots)
     all.drain_with({ move x => x.end() })
+}
+
+priv fn let_go_roots(move r: std.sync.Shared<Roots>) { std.sync.Shared.release_with(move r, { move x => x.close() }) }
+
+/// The connections that can go on, now that the list was read. Call `take` for each, without bytes.
+pub fn Shields.resumed(s: Shields) -> Vec<u64> {
+    let all = s.all.view_linear()
+    let out: Vec<u64> = []
+    for k in 0..all.len() { if all[k].waits { out.push(all[k].slot) } }
+    if out.is_empty() || !s.roots.with({ r => r.is_settled() }) { [] } else { out }
 }
 
 /// 32 bytes nobody can guess, others on every call.
@@ -90,6 +107,8 @@ pub fn Shields.start_member(mut s: Shields, slot: u64, badges: std.sync.Shared<b
 
 priv fn Shields.begin(mut s: Shields, slot: u64, move hs: btorrent.tls.Handshake, move roots: Option<tls.TrustStore>, checks: bool, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
     s.drop(slot)
+    // The list is read while the connection shakes hands.
+    if checks && roots is .None && s.roots.with({ r => r.want() }) { s.asks = true }
     let handshake = Vec.new_linear<btorrent.tls.Handshake>()
     handshake.push_linear(move hs)
     s.all.push_linear(Shield { slot, handshake: move handshake, conn: Vec.new_linear<btorrent.tls.Conn>(), roots: move roots, checks, sealed: std.bytes.Bytes.new() })
@@ -103,11 +122,16 @@ pub fn Shields.take(mut s: Shields, slot: u64, bytes: [u8], mut plain: std.bytes
     let .Some(k) = s.at(slot) else { return Unsealed {} }
     let found = Unsealed {}
     s.all[k].sealed.push_bytes(bytes)
+    if s.all[k].waits {
+        if s.all[k].sealed.len() > MOST_EARLY { fail (btorrent.tls.Reason.Rule { rule: .UnexpectedMessage }).fault() }
+        s.all[k].waits = false
+        if (try s.all[k].handshake.pop_linear()) is .Ok(hs) { if !s.judge(k, move hs)? { return found } }
+    }
     while (try s.all[k].handshake.pop_linear()) is .Ok(hs) {
         let went = try { hs.step(mut s.all[k].sealed, mut out)? }
         match move went {
             .Ok(.More { hs: next }) => { s.all[k].handshake.push_linear(move next); return found },
-            .Ok(.Check { hs: next }) => { if !s.all[k].checks { next.believe() } else if s.all[k].roots is .Some(own) { next.check(own) } else { s.roots.with({ r => next.check(r) }) }; s.all[k].handshake.push_linear(move next) },
+            .Ok(.Check { hs: next }) => if !s.judge(k, move next)? { return found },
             .Ok(.Asked { hs: next, .. }) => { next.abort(); fail btorrent.Fault.of(.InvalidSslCert) },
             .Ok(.Done { conn }) => { s.all[k].conn.push_linear(move conn); found.ready = true },
             .Err(e) => fail e.reason.fault(),
@@ -118,6 +142,20 @@ pub fn Shields.take(mut s: Shields, slot: u64, bytes: [u8], mut plain: std.bytes
     if opened is .Err(e) { fail e.reason.fault() }
     found.closed = s.all[k].conn[0].is_closed()
     found
+}
+
+/// Checks the server that showed its certificates. False while the list to check them against is being read.
+priv fn Shields.judge(mut s: Shields, k: u64, move hs: btorrent.tls.Handshake) -> bool fails { btorrent.Fault } {
+    let next = move hs
+    let judged: Result<Judged, btorrent.Fault> = .Ok(.Done)
+    if !s.all[k].checks { next.believe() } else if s.all[k].roots is .Some(own) { next.check(own) } else { judged = s.roots.with({ r => try { r.judge(mut next)? } }) }
+    if judged is .Err(why) {
+        next.abort()
+        fail why.clone()
+    }
+    s.all[k].handshake.push_linear(move next)
+    s.all[k].waits = judged is .Ok(.Later)
+    !s.all[k].waits
 }
 
 /// Appends `bytes` to `out`, sealed. Before the server is `ready` nothing can be sent.
