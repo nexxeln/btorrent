@@ -84,7 +84,8 @@ for job in "${chosen[@]:1}"; do
   if [[ "$(steps "$job")" == *libtorrent.sh* ]]; then alone+=("$job"); else beside+=("$job"); fi
 done
 (run_job "${chosen[0]}") & first=$!
-for job in ${beside[@]+"${beside[@]}"}; do (run_job "$job"); done
+# The first job's tests look at the clock, so the others only get the processors when it leaves them free.
+for job in ${beside[@]+"${beside[@]}"}; do (renice -n 19 $BASHPID >/dev/null; run_job "$job"); done
 wait $first
 for job in ${alone[@]+"${alone[@]}"}; do (run_job "$job"); done
 
