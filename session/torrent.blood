@@ -24,6 +24,8 @@ pub struct Torrent {
     /// Pieces the caller wants.
     pub selected: btorrent.Bitfield
     pub file_priorities: Vec<btorrent.Priority>
+    /// Somebody chose the file priorities.
+    pub ranked: bool
     pub trackers: Vec<btorrent.Tracker>
     pub seeds: btorrent.http.WebSeeds
     /// Bytes per second, 0 for no limit.
@@ -106,8 +108,11 @@ fn Torrent.set_peer_limits(mut t: Torrent, uploads: Option<u32>, connections: Op
     t.unsaved.config = true
 }
 
-/// libtorrent writes "no limit" as -1 or 0.
-priv fn count_limit(x: i32) -> Option<u32> { if x > 0 { .Some(x.to_u32()) } else { .None } }
+/// What libtorrent writes for a count that no tracker told, and for no limit on peers.
+priv const UNKNOWN: i32 = 0xffffff
+
+/// libtorrent writes "no limit" as -1, 0 or [[UNKNOWN]].
+priv fn count_limit(x: i32) -> Option<u32> { if x > 0 && x < UNKNOWN { .Some(x.to_u32()) } else { .None } }
 priv fn limit(x: i32) -> u64 { if x > 0 { x.to_u64() } else { 0 } }
 
 /// Fills the peer list with the peers the torrent came with. `seed` should be random.
@@ -127,7 +132,7 @@ pub fn Torrent.new(id: btorrent.TorrentId, hash: btorrent.InfoHash, move p: btor
         name: p.name.clone(), save_path: p.save_path.clone(), flags: p.flags,
         state: .DownloadingMetadata, fault: .None, fault_file: .None, metainfo: .None,
         done: btorrent.Bitfield.new(0), pieces: [], early: p.piece_priorities.clone(), selected: btorrent.Bitfield.new(0),
-        file_priorities: p.file_priorities.clone(), trackers: all.0, seeds: btorrent.http.WebSeeds.new(),
+        file_priorities: p.file_priorities.clone(), ranked: !p.file_priorities.is_empty(), trackers: all.0, seeds: btorrent.http.WebSeeds.new(),
         download_limit: limit(p.download_limit), upload_limit: limit(p.upload_limit),
         down: 0, up: 0, payload_down: 0, payload_up: 0, recent: btorrent.session.Traffic {}, rate: btorrent.session.Traffic {}, failed_down: 0, redundant_down: 0, added: p.added_time, times: Times {
             active: p.active_seconds * SECOND, finished: p.finished_seconds * SECOND, seeding: p.seeding_seconds * SECOND
@@ -139,12 +144,18 @@ pub fn Torrent.new(id: btorrent.TorrentId, hash: btorrent.InfoHash, move p: btor
     for url in all.1 { let _ = t.seeds.add(url, "", []) }
     if move metainfo is .Some(m) {
         t.set_metainfo(move m)
-        if p.have_pieces is .Some(have) && have.len() <= t.done.len() {
-            t.done = have.clone()
-            t.done.resize(t.layout_pieces(), false)
-        }
+        t.recall_pieces()
     }
     t
+}
+
+/// Takes the pieces that resume data says are here, once the metadata tells how many there are.
+fn Torrent.recall_pieces(mut t: Torrent) {
+    // Resume data without the metadata counts eight pieces for the last ones.
+    if t.origin.have_pieces is .Some(have) && t.done.len() > 0 {
+        t.done = have.clone()
+        t.done.resize(t.layout_pieces(), false)
+    }
 }
 
 priv fn Torrent.layout_pieces(t: Torrent) -> u64 { match t.metainfo { .Some(m) => m.layout.pieces().to_u64(), .None => 0 } }
@@ -156,7 +167,10 @@ pub fn Torrent.params(t: Torrent) -> btorrent.AddTorrent {
     p.metainfo = t.metainfo.clone()
     if !t.trees.is_empty() {
         p.trees = []
-        for x in t.trees { p.trees.push(x.to_sparse()) }
+        for i in 0..t.trees.len() {
+            let pad = if t.metainfo is .Some(m) { m.layout.files[i].pad } else { false }
+            p.trees.push(if pad { btorrent.FileTree {} } else { t.trees[i].to_sparse() })
+        }
     }
     p.name = t.name.clone()
     p.save_path = t.save_path.clone()
@@ -165,7 +179,13 @@ pub fn Torrent.params(t: Torrent) -> btorrent.AddTorrent {
     p.replaces_trackers = true
     p.web_seeds = t.seeds.kept()
     p.replaces_web_seeds = true
-    p.file_priorities = t.file_priorities.clone()
+    // A seed that was not checked says that every file is here.
+    p.file_priorities = if t.ranked && !t.flags.seed_mode { t.file_priorities.clone() } else { [] }
+    if count_limit(p.max_uploads) is .None { p.max_uploads = UNKNOWN }
+    if count_limit(p.max_connections) is .None { p.max_connections = UNKNOWN }
+    if counted(p.tracker_complete) is .None { p.tracker_complete = UNKNOWN }
+    if counted(p.tracker_incomplete) is .None { p.tracker_incomplete = UNKNOWN }
+    if counted(p.tracker_downloaded) is .None { p.tracker_downloaded = UNKNOWN }
     p.renamed_files = t.renamed.clone()
     p.download_limit = to_limit(t.download_limit)
     p.upload_limit = to_limit(t.upload_limit)
@@ -180,7 +200,8 @@ pub fn Torrent.params(t: Torrent) -> btorrent.AddTorrent {
     p.verified_pieces = .None
     p.partial_pieces = []
     if t.metainfo is .Some(m) {
-        p.have_pieces = .Some(t.done.clone())
+        // Without the pieces the files are checked when the torrent is loaded again.
+        p.have_pieces = if t.checked is .Some(_) || t.recheck { .None } else if !t.home && t.done.is_clear() { t.origin.have_pieces.clone() } else { .Some(t.done.clone()) }
         if t.flags.seed_mode && t.proven.len() > 0 { p.verified_pieces = .Some(t.proven.clone()) }
         p.piece_priorities = if t.pieces == btorrent.picker.piece_priorities(m.layout, t.file_priorities) { [] } else { t.pieces.clone() }
     }
@@ -210,7 +231,9 @@ pub fn Torrent.set_metainfo(mut t: Torrent, move m: btorrent.Metainfo) {
     t.state = .CheckingResumeData
     let wanted = t.file_priorities.clone()
     if t.flags.share_mode { wanted = Vec.filled(t.file_count(), btorrent.Priority.SKIP) }
+    let ranked = !wanted.is_empty() || t.flags.default_dont_download
     t.set_priorities(wanted)
+    t.ranked = ranked
     let early = std.mem.take(mut t.early)
     for i in 0..std.num.min(early.len(), pieces) { t.set_piece(i.to_u32(), early[i]) }
 }
@@ -225,8 +248,18 @@ pub fn Torrent.set_piece(mut t: Torrent, piece: u32, priority: btorrent.Priority
     if priority.level == 0 { t.selected.remove(p) } else { t.selected.insert(p) }
 }
 
+/// The file priorities as callers see them. Padding is never fetched, but until somebody chooses
+/// priorities it shows the default, as in libtorrent.
+fn Torrent.shown_priorities(t: Torrent) -> Vec<btorrent.Priority> {
+    let out = t.file_priorities.clone()
+    if t.ranked { return out }
+    if t.metainfo is .Some(m) { for i in 0..out.len() { if m.layout.files[i].pad { out[i] = btorrent.Priority.NORMAL } } }
+    out
+}
+
 /// Sets the first priorities of the list. Files past its end keep theirs, or take the default.
 pub fn Torrent.set_priorities(mut t: Torrent, wanted: Vec<btorrent.Priority>) {
+    t.ranked = true
     let .Some(m) = t.metainfo else {
         t.file_priorities = wanted.clone()
         return
@@ -323,7 +356,7 @@ pub fn Torrent.want(mut t: Torrent, file: u32, offset: u64, length: u64, now: u6
     ready
 }
 
-priv fn counted(n: i32) -> Option<u32> { if n < 0 { .None } else { .Some(n.to_u32()) } }
+priv fn counted(n: i32) -> Option<u32> { if n < 0 || n == UNKNOWN { .None } else { .Some(n.to_u32()) } }
 
 /// The torrent as callers see it. Peer counts and rates are the session's to fill in.
 pub fn Torrent.status(t: Torrent) -> btorrent.TorrentStatus {
@@ -343,6 +376,20 @@ test "a share is right for nothing, for little and for more than a petabyte" {
     assert ppm(1 << 62, 1 << 63) == 500_000 && ppm(1 << 43, 1 << 43) == 1_000_000
 }
 
+/// Bytes of padding in each piece. Empty for a torrent without any.
+priv fn padding_of(l: btorrent.FileLayout) -> Vec<u64> {
+    if !l.files.any({ f => f.pad }) { return [] }
+    let size = l.piece_length.to_u64()
+    let out: Vec<u64> = Vec.filled(l.pieces().to_u64(), 0u64)
+    for f in l.files {
+        if !f.pad || f.size == 0 { continue }
+        for p in f.offset / size..(f.offset + f.size - 1) / size + 1 {
+            out[p] += std.num.min(f.offset + f.size, (p + 1) * size) - std.num.max(f.offset, p * size)
+        }
+    }
+    out
+}
+
 priv fn Torrent.status_with(t: Torrent, have: btorrent.Bitfield, checked: Option<u32>) -> btorrent.TorrentStatus {
     let total: u64 = 0
     let done: u64 = 0
@@ -351,8 +398,10 @@ priv fn Torrent.status_with(t: Torrent, have: btorrent.Bitfield, checked: Option
     let files: Vec<btorrent.FileProgress> = []
     if t.metainfo is .Some(m) {
         let whole = have.is_full()
+        let padding = padding_of(m.layout)
         for p in 0u32..m.layout.pieces() {
             let size = m.layout.piece_size(p).to_u64()
+            if padding.len() > 0 { size -= padding[p.to_u64()] }
             let has = have.has(p.to_u64())
             total += size
             if has { done += size }
@@ -363,8 +412,9 @@ priv fn Torrent.status_with(t: Torrent, have: btorrent.Bitfield, checked: Option
             }
         }
         let verified = btorrent.session.file_progress(m.layout, have)
+        let priorities = t.shown_priorities()
         for i in 0..m.layout.files.len() {
-            files.push(btorrent.FileProgress { file: i.to_u32(), size: m.layout.files[i].size, priority: t.file_priorities[i], verified: verified[i] })
+            files.push(btorrent.FileProgress { file: i.to_u32(), size: m.layout.files[i].size, priority: priorities[i], verified: verified[i] })
         }
     }
     btorrent.TorrentStatus {

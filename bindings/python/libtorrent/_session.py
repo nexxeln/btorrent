@@ -615,12 +615,13 @@ class torrent_handle:
 
     def save_resume_data(self, flags=0):
         x = _flags(flags)
+        info = 3 if x & 2 else 0
         if x & 0xF8:
             unsaved = _unsaved(self._status().needs_save)
             if not unsaved & x:
-                self._ask("save_resume_data", 2)
+                self._ask("save_resume_data", 2 + info)
                 return
-        self._ask("save_resume_data", 0)
+        self._ask("save_resume_data", info)
 
     def need_save_resume_data(self, flags=0xFFFFFFFF):
         return bool(_unsaved(self._status().needs_save) & _flags(flags))

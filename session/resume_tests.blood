@@ -3,7 +3,7 @@ namespace btorrent
 
 /// What a torrent saves, read back.
 priv fn saved_of(mut s: Session, id: TorrentId) -> AddTorrent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error, Fault, std.NotFound } {
-    s.save_resume_data(id, .Always)?
+    s.save_resume_data(id, .Always, true)?
     let end = std.sys.Clock.now() + 10_000_000_000
     while std.sys.Clock.now() < end {
         for a in s.wait_alerts(1_000_000_000)? {
@@ -518,6 +518,126 @@ test "a torrent told to stop when ready is checked and then stops before it anno
                 s.set_flags(id, flags)?
                 assert s.status(id)?.flags.paused && !s.status(id)?.flags.stop_when_ready
             }
+        }
+    }
+}
+
+/// What a torrent saves, as the bytes.
+priv fn bytes_of(mut s: Session, id: TorrentId, info: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error, std.NotFound } {
+    s.save_resume_data(id, .Always, info)?
+    let a = until(mut s, "save_resume_data")?
+    if a is .Some(.SaveResumeData { data, .. }) { return data.clone() }
+    fail std.NotFound {}
+}
+
+test "resume data has what libtorrent's has, and the metadata only when asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let files: Vec<FileEntry> = [FileEntry { path: "a/1", size: 20000, offset: 0 }, FileEntry { path: "a/2", size: 100, offset: 0 }, FileEntry { path: "a/3", size: 50000, offset: 0 }]
+            let made = NewTorrent.new(files, CreateOptions { format: .Hybrid, piece_length: 16384 })?
+            for p in 0..made.layout.pieces() { made.set_piece(p, made.hash_piece(p, Vec.filled(made.layout.piece_size(p).to_u64(), 0u8)))? }
+            let p = AddTorrent.from_torrent(made.write()?, "./btorrent-none")?
+            let pads: u64 = 0
+            for f in made.layout.files { if f.pad { pads += 1 } }
+            assert pads > 0
+            let id = s.add(p)?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            let here = std.sys.Fs.resolve(".")?
+            for info in [false, true] {
+                let b = bytes_of(mut s, id, info)?
+                let doc = codec.Node.parse(b, codec.Limits {})?
+                let n = doc.root()
+                assert n.get("info").is_some() == info && n.get("file_priority").is_none() && n.get("piece_priority").is_none()
+                assert n.get_text("libtorrent-version") is .Some(v) && codec.repair(v) == "2.1.2.0"
+                for key in ["max_connections", "max_uploads", "num_complete", "num_incomplete", "num_downloaded"] { assert n.get_int(key) == .Some(16777215) }
+                assert n.get_text("save_path") is .Some(v) && codec.repair(v) == "$here/btorrent-none"
+                let .Some(trees) = n.get_list("trees") else { fail std.NotFound {} }
+                let at = trees.first()
+                for f in made.layout.files {
+                    let .Some(t) = at else { fail std.NotFound {} }
+                    assert t.get("hashes").is_some() && (t.get_text("hashes") ?? []).is_empty() == (f.size <= 16384) && (t.get("mask").is_some() && t.get("verified").is_some()) == !f.pad
+                    at = t.after()
+                }
+            }
+            let now = s.status(id)?
+            assert now.uploads_limit is .None && now.connections_limit is .None && now.scrape_complete is .None
+            // Padding counts nowhere, and shows the default priority until somebody sets one.
+            assert now.total == 70100 && now.total_wanted == 70100
+            for f in 0..made.layout.files.len() { assert now.files[f].priority == Priority.NORMAL && s.file_priorities(id)?[f] == Priority.NORMAL }
+            s.set_file_priority(id, 0, Priority.SKIP)?
+            for f in 0..made.layout.files.len() { assert s.file_priorities(id)?[f] == (if f == 0 || made.layout.files[f].pad { Priority.SKIP } else { Priority.NORMAL }) }
+            assert s.status(id)?.total_wanted == 50100 && s.status(id)?.total == 70100
+            assert codec.Node.parse(bytes_of(mut s, id, false)?, codec.Limits {})?.root().get("file_priority").is_some()
+        }
+    }
+}
+
+test "a torrent saved without its metadata knows its pieces again once the metadata is back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .Hybrid, .V2] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-bare")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            lay_files(dir.path())?
+            let (s, lanes) = start(local())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let p = true_files(format)?
+                p.save_path = dir.path()
+                let .Some(m) = p.metainfo.clone() else { fail std.NotFound {} }
+                let id = s.add(move p)?.torrent
+                assert until(mut s, "torrent_checked")? is .Some(_)
+                let saved = bytes_of(mut s, id, false)?
+                s.remove(id, false)?
+                // One piece is spoiled now, so only the saved pieces can say that all are here.
+                std.sys.Fs.write(dir.join("test_resume/tmp2"), Vec.filled(131072, 1u8))?
+                for by_file in [false, true] {
+                    let q = AddTorrent.from_resume_data(saved)?
+                    assert q.metainfo is .None && q.info_hash == .Some(m.info_hash)
+                    if by_file { q.metainfo = .Some(m.clone()) }
+                    let again = s.add(move q)?.torrent
+                    if !by_file { assert !s.status(again)?.has_metadata && s.set_metadata(again, m.info)? }
+                    assert until(mut s, "torrent_checked")? is .Some(_)
+                    assert s.status(again)?.state == .Seeding && s.status(again)?.pieces.is_full() && s.layout(again)?.files == m.layout.files
+                    s.remove(again, false)?
+                }
+            }
+        }
+    }
+}
+
+test "resume data saved before a check ends does not say that pieces are missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-early")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        lay_files(dir.path())?
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = true_files(.V1)?
+            p.save_path = dir.path()
+            p.flags = TorrentFlags { paused: true, auto_managed: false }
+            let id = s.add(move p)?.torrent
+            let saved = saved_of(mut s, id)?
+            assert saved.have_pieces is .None
+            s.remove(id, false)?
+            saved.flags.paused = false
+            let again = s.add(saved)?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(again)?.state == .Seeding
+            s.pause(again)?
+            s.recheck(again)?
+            assert saved_of(mut s, again)?.have_pieces is .None
         }
     }
 }
