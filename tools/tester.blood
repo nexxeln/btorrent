@@ -1,0 +1,582 @@
+/// The connections connection_tester opens to a client: seeds that make up the data as they send it,
+/// and downloaders that throw away what they get.
+namespace btorrent.tools.tester
+
+pub const BLOCK: u64 = 16384
+priv const MS: u64 = 1_000_000
+/// Requests a downloader keeps waiting for.
+priv const PIPELINE: i64 = 40
+/// The longest message the client may send.
+priv const LONGEST: u64 = 17408
+priv const HANDSHAKE: u64 = 68
+
+@derive(Copy, Eq)
+pub enum Mode { Upload, Download, Dual, HashStress }
+
+/// All nodes of the hash tree of one file, from the root down.
+pub struct HashTree { pub root: btorrent.Sha256Hash, pub nodes: Vec<btorrent.Sha256Hash>, pub blocks: u64, pub piece_blocks: u64 }
+
+pub fn HashTree.wide(t: HashTree) -> u64 { (t.nodes.len() + 1) / 2 }
+
+/// What every connection needs to know. It does not change while they run.
+pub struct Job {
+    pub mode: Mode
+    pub address: std.sys.SocketAddr
+    /// Give each connection an address of its own, 127.0.0.1 and on. Most clients allow one
+    /// connection for each address.
+    pub spread: bool
+    pub hash: btorrent.Sha1Hash
+    pub v2: bool
+    pub pieces: u32
+    pub piece_blocks: u32
+    pub last_piece: u32
+    pub trees: Vec<HashTree>
+    /// Where the padding is, in order. It is sent as zeros.
+    pub padding: Vec<(u64, u64)>
+    pub corrupt: bool
+    /// Connect again after this many blocks. 0 for never.
+    pub churn: u32
+    /// Print how each connection does every so many seconds. 0 for never.
+    pub status: u64
+}
+
+/// What the connections count together.
+pub struct Tally {
+    pub seeds: std.sync.Atomic<i64>
+    pub suggested: std.sync.Atomic<u32>
+    pub took_suggestion: std.sync.Atomic<u32>
+    /// Addresses given out.
+    pub addresses: std.sync.Atomic<u32>
+}
+
+/// What one connection did.
+@derive(Copy)
+pub struct Count { pub sent: u64 = 0, pub received: u64 = 0, pub asked: u64 = 0, pub hashes_sent: u64 = 0, pub hashes_received: u64 = 0, pub refused: u64 = 0, pub refusals: u64 = 0 }
+
+pub fn Count.add(mut c: Count, o: Count) {
+    c.sent += o.sent
+    c.received += o.received
+    c.asked += o.asked
+    c.hashes_sent += o.hashes_sent
+    c.hashes_received += o.hashes_received
+    c.refused += o.refused
+    c.refusals += o.refusals
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Waiting, Connecting, Greeting, Open, Over }
+
+priv struct Conn {
+    /// -1 for none.
+    fd: i32
+    phase: Phase
+    seed: bool
+    corrupt: bool
+    /// Blocks until the next one that is spoiled.
+    spoil: u32
+    fast: bool
+    choked: bool = true
+    pieces: Vec<u32>
+    suggested: Vec<u32>
+    allowed: Vec<u32>
+    piece: Option<u32> = .None
+    piece_allowed: bool = false
+    block: u32 = 0
+    waiting: i64 = 0
+    count: Count
+    shown: Count
+    began: u64
+    status_at: u64 = 0
+    /// Bytes received, understood up to `at`.
+    input: std.bytes.Bytes
+    at: u64 = 0
+    output: std.bytes.Bytes
+    sent: u64 = 0
+    /// Connect again once all is sent.
+    again: bool = false
+    wants_write: bool = true
+    local: str
+}
+
+/// Fills a block, or its beginning, as every file of a test torrent is filled.
+pub fn fill(mut into: [u8], piece: u32, start: u32) {
+    let word = piece << 8 | (start / 16384 & 255)
+    let bytes: [u8; 4] = [(word & 255).to_u8(), (word >> 8 & 255).to_u8(), (word >> 16 & 255).to_u8(), (word >> 24).to_u8()]
+    let whole = into.len() / 8 * 8
+    let twice = word.to_u64() << 32 | word.to_u64()
+    let at: u64 = 0
+    while at < whole {
+        std.bytes.store_u64_le_slice(mut into, at, twice)
+        at += 8
+    }
+    for i in whole..into.len() { into[i] = bytes[i & 3] }
+}
+
+/// Runs every `step`th connection from `first` on until all are over, and answers what they counted.
+pub fn run(j: Job, t: Tally, count: u32, first: u32, step: u32, began: u64) -> Count needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError } {
+    let seed = try { std.sys.Random.bytes(8)? } catch { _ => fail std.sys.io_of(std.os.EIO, "") }
+    let rng = std.rand.seeded(std.bytes.load_u64_be(seed, 0))
+    let poller = std.sys.Poll.open()?
+    defer try std.sys.Poll.close(mut poller)
+    let all: Vec<Conn> = []
+    let i = first
+    while i < count {
+        let seed = j.mode == .Upload || (j.mode == .Dual && i % 2 == 1)
+        all.push(Conn {
+            fd: -1, phase: .Waiting, seed, corrupt: j.corrupt && i % 2 == 0, spoil: rng.below(1000).to_u32(), fast: false, pieces: [], suggested: [], allowed: []
+            count: Count {}, shown: Count {}, began: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), local: "0.0.0.0:0"
+        })
+        i += step
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        let next = std.u64.MAX
+        let running = false
+        for i in 0..all.len() {
+            if all[i].phase == .Over { continue }
+            running = true
+            // One connection starts every millisecond.
+            let due = began + (first.to_u64() + i * step.to_u64()) * MS
+            if all[i].phase == .Waiting {
+                if due <= now {
+                    all[i].began = now
+                    all[i].connect(j, t, i, mut poller)
+                } else { next = std.num.min(next, due) }
+            }
+            if all[i].phase == .Open && j.status > 0 {
+                if now >= all[i].status_at { all[i].show(j, now) }
+                next = std.num.min(next, all[i].status_at)
+            }
+        }
+        if !running { break }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, if next == std.u64.MAX { .None } else { .Some(next - std.num.min(next, now)) })?
+        for e in events {
+            if all[e.token.raw].phase != .Over { all[e.token.raw].turn(j, t, e.token.raw, mut rng, mut poller) }
+        }
+    }
+    let sum = Count {}
+    for i in 0..all.len() {
+        all[i].hang_up(mut poller)
+        sum.add(all[i].count)
+    }
+    sum
+}
+
+priv fn reason(e: std.sys.IoError) -> str { btorrent.Fault.system(e).message }
+
+priv fn Conn.hang_up(mut c: Conn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if c.fd < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut poller, c.fd)
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    c.fd = -1
+}
+
+priv fn Conn.connect(mut c: Conn, j: Job, t: Tally, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, btorrent.device.Device } {
+    c.input.clear()
+    c.at = 0
+    c.output.clear()
+    c.sent = 0
+    c.again = false
+    c.wants_write = true
+    c.phase = .Connecting
+    let opened = try {
+        let fd = std.sys.Net.socket(j.address.ip().family(), .Stream)?
+        c.fd = std.os.into_raw(move fd)
+    }
+    if opened is .Err(e) { return c.end(t, "ERROR OPEN", reason(e), mut poller) }
+    let own = std.os.from_raw(c.fd)
+    if j.spread {
+        let from = std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: (127 << 24) + t.addresses.fetch_add(1, .Relaxed) + 1 })
+        let bound = try std.sys.Net.bind(own, std.sys.SocketAddr.from_ip(from, 0))
+        if bound is .Err(e) {
+            let _ = std.os.into_raw(move own)
+            return c.end(t, "ERROR BIND", reason(e), mut poller)
+        }
+    }
+    let went = try {
+        std.sys.Net.set_nonblocking(own, true)?
+        try { std.sys.Net.connect_fd(own, j.address)? } catch { e => if !(e.kind is .WouldBlock) && e != std.sys.io_of(std.os.EINPROGRESS, "") { fail e } }
+        std.sys.Poll.register(mut poller, c.fd, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable).with(.Writable))?
+    }
+    if (try btorrent.device.Device.local(own)) is .Ok(a) { c.local = a.text() }
+    let _ = std.os.into_raw(move own)
+    if went is .Err(e) { c.end(t, "ERROR CONNECT", reason(e), mut poller) }
+}
+
+/// Prints what became of the connection. Its socket stays open until every connection is over.
+priv fn Conn.end(mut c: Conn, t: Tally, what: str, why: str, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let time = std.num.max((std.sys.Clock.now() - c.began) / MS, 1)
+    let up = btorrent.tools.fixed((c.count.sent * BLOCK / time).to_f64() / 1000.0, 1)
+    let down = btorrent.tools.fixed((c.count.received * BLOCK / time).to_f64() / 1000.0, 1)
+    let choked = if c.choked { "yes" } else { "no" }
+    btorrent.tools.say("$what: $why ep: ${c.local} sent: ${c.count.sent} received: ${c.count.received} duration: $time ms up: ${up}MB/s down: ${down}MB/s outstanding: ${c.waiting} choked: $choked pieces-queued: ${c.pieces.len()}\n")
+    if c.seed { let _ = t.seeds.fetch_sub(1, .Relaxed) }
+    if c.fd >= 0 { let _ = try std.sys.Poll.deregister(mut poller, c.fd) }
+    c.phase = .Over
+}
+
+priv fn Conn.show(mut c: Conn, j: Job, now: u64) needs { std.sys.Stdio } {
+    let role = if c.seed { "seed" } else { "leech" }
+    let choked = if c.choked { "yes" } else { "no" }
+    let piece = if c.piece is .Some(p) { "$p" } else { "-1" }
+    btorrent.tools.warn("STATUS $role recv=${c.count.received}(+${c.count.received - c.shown.received}) sent=${c.count.sent}(+${c.count.sent - c.shown.sent}) outstanding=${c.waiting} choked=$choked pieces-queued=${c.pieces.len()} current-piece=$piece block=${c.block} hash-req-sent=${c.count.asked} hashes-recv=${c.count.hashes_received} hashes-rejected=${c.count.refused}\n")
+    c.shown = c.count
+    c.status_at = now + j.status * 1000 * MS
+}
+
+/// Does all the socket allows now.
+priv fn Conn.turn(mut c: Conn, j: Job, t: Tally, i: u64, mut rng: std.rand.Rng, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, btorrent.device.Device } {
+    if c.phase == .Connecting {
+        let own = std.os.from_raw(c.fd)
+        let done = try std.sys.Net.connect_finish(own)
+        if (try btorrent.device.Device.local(own)) is .Ok(a) { c.local = a.text() }
+        let _ = std.os.into_raw(move own)
+        if done is .Err(e) { return c.end(t, "ERROR CONNECT", reason(e), mut poller) }
+        c.phase = .Greeting
+        let id: [u8; 20] = [0; 20]
+        for k in 0u64..20 { id[k] = rng.below(256).to_u8() }
+        btorrent.wire.write_handshake(mut c.output, btorrent.wire.Features { bits: if j.v2 { 0x14 } else { 4 } }, j.hash, btorrent.PeerId { bytes: id })
+        if !c.seed { btorrent.wire.write_interested(mut c.output) }
+    }
+    loop {
+        // Nothing is read while something is left to send, as in libtorrent's program.
+        while c.sent < c.output.len() {
+            let own = std.os.from_raw(c.fd)
+            let went = try std.sys.Net.send_from(own, c.output, c.sent)
+            let _ = std.os.into_raw(move own)
+            match went {
+                .Ok(n) => c.sent += n,
+                .Err(e) => {
+                    if e.kind is .WouldBlock { return c.watch(t, i, true, mut poller) }
+                    let what = if c.phase == .Greeting { "ERROR SEND HANDSHAKE" } else if c.seed { "ERROR SENT PIECE" } else { "ERROR SEND REQUEST" }
+                    return c.end(t, what, reason(e), mut poller)
+                },
+            }
+        }
+        c.output.clear()
+        c.sent = 0
+        if c.again {
+            c.hang_up(mut poller)
+            return c.connect(j, t, i, mut poller)
+        }
+        if c.take(j, t, mut rng, mut poller) { continue }
+        if c.phase == .Over { return }
+        if c.at > 0 {
+            c.input.consume(c.at)
+            c.at = 0
+        }
+        let own = std.os.from_raw(c.fd)
+        let got = try std.sys.Net.recv_upto(own, mut c.input, 65536)
+        let _ = std.os.into_raw(move own)
+        let what = if c.phase == .Greeting { "ERROR READ HANDSHAKE" } else if c.input.len() >= 4 { "ERROR RECEIVE MESSAGE" } else { "ERROR RECEIVE MESSAGE PREFIX" }
+        match got {
+            .Ok(n) => if n == 0 { return c.end(t, what, "End of file", mut poller) },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return c.watch(t, i, false, mut poller) }
+                return c.end(t, what, reason(e), mut poller)
+            },
+        }
+    }
+}
+
+priv fn Conn.watch(mut c: Conn, t: Tally, i: u64, write: bool, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if c.wants_write == write { return }
+    c.wants_write = write
+    let went = try std.sys.Poll.modify(mut poller, c.fd, std.sys.Token { raw: i }, std.sys.Interest.of(if write { .Writable } else { .Readable }))
+    if went is .Err(e) { c.end(t, "ERROR RECEIVE MESSAGE PREFIX", reason(e), mut poller) }
+}
+
+/// Handles one message of the client, if there is a whole one. False when there is none, or the
+/// connection is over.
+priv fn Conn.take(mut c: Conn, j: Job, t: Tally, mut rng: std.rand.Rng, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if c.phase == .Greeting {
+        if c.input.len() < HANDSHAKE { return false }
+        c.fast = c.input.byte(27) & 4 != 0
+        c.at = HANDSHAKE
+        c.phase = .Open
+        if j.status > 0 { c.status_at = std.sys.Clock.now() + j.status * 1000 * MS }
+        if !c.seed { return c.work(j, t, mut rng, mut poller) }
+        if c.fast { btorrent.wire.write_have_all(mut c.output) } else {
+            // Every bit is set, those past the last piece too.
+            let size = (j.pieces + 7) / 8
+            c.output.push_u32_be(size + 1)
+            c.output.push_byte(5)
+            for _ in 0..size { c.output.push_byte(255) }
+        }
+        btorrent.wire.write_unchoke(mut c.output)
+        return true
+    }
+    let left = c.input.len() - c.at
+    if left < 4 { return false }
+    let size = number(c.input, c.at).to_u64()
+    if size > LONGEST {
+        btorrent.tools.warn("len: $size\n")
+        c.end(t, "ERROR RECEIVE MESSAGE PREFIX: packet too big", "", mut poller)
+        return false
+    }
+    if left < 4 + size { return false }
+    let at = c.at + 4
+    c.at = at + size
+    if j.mode == .Dual && t.seeds.load(.Relaxed) == 0 {
+        c.end(t, "NO MORE SEEDS, test done", "", mut poller)
+        return false
+    }
+    if size == 0 { return true }
+    let kind = c.input.byte(at)
+    if c.seed { return c.serve(j, t, kind, at + 1, size - 1, mut poller) }
+    c.hear(j, t, kind, at + 1, size - 1, mut rng)
+    if c.phase == .Over { return false }
+    c.work(j, t, mut rng, mut poller)
+}
+
+priv fn number(b: std.bytes.Bytes, at: u64) -> u32 { std.bytes.load_u32_be(b.view_of(), at) }
+
+/// A seed's side of a message. `at` is where its body starts.
+priv fn Conn.serve(mut c: Conn, j: Job, t: Tally, kind: u8, at: u64, size: u64, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    match kind {
+        6 => {
+            if size != 12 {
+                c.end(t, "REQUEST packet has invalid size", "", mut poller)
+                return false
+            }
+            c.send_piece(j, number(c.input, at), number(c.input, at + 4), number(c.input, at + 8))
+        },
+        21 => {
+            if size != 48 {
+                c.end(t, "HASH_REQUEST packet has invalid size", "", mut poller)
+                return false
+            }
+            c.send_hashes(j, at)
+        },
+        3 => {
+            c.end(t, "DONE", "", mut poller)
+            return false
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn Conn.send_piece(mut c: Conn, j: Job, piece: u32, start: u32, length: u32) {
+    if length.to_u64() > LONGEST { return }
+    c.output.push_u32_be(9 + length)
+    c.output.push_byte(7)
+    c.output.push_u32_be(piece)
+    c.output.push_u32_be(start)
+    let from = c.output.len()
+    c.output.resize(from + length.to_u64(), 0)
+    fill(mut c.output.slice_mut(from, from + length.to_u64()), piece, start)
+    let begin = piece.to_u64() * j.piece_blocks.to_u64() * BLOCK + start.to_u64()
+    blank(j.padding, begin, mut c.output.slice_mut(from, from + length.to_u64()))
+    if c.corrupt {
+        c.spoil = c.spoil.wrapping_sub(1)
+        if c.spoil == 0 {
+            c.spoil = 1000
+            for i in 0..std.num.min(10u64, length.to_u64()) { c.output.set(from + i, 0) }
+        }
+    }
+    c.count.sent += 1
+    if j.churn > 0 && c.count.sent % j.churn.to_u64() == 0 {
+        c.waiting = 0
+        c.again = true
+    }
+}
+
+/// Puts zeros where the bytes from `begin` on are padding.
+pub fn blank(padding: Vec<(u64, u64)>, begin: u64, mut bytes: [u8]) {
+    let end = begin + bytes.len()
+    // The first range that ends past `begin`.
+    let low: u64 = 0
+    let high = padding.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if padding[middle].1 <= begin { low = middle + 1 } else { high = middle }
+    }
+    while low < padding.len() && padding[low].0 < end {
+        for i in std.num.max(padding[low].0, begin)..std.num.min(padding[low].1, end) { bytes[i - begin] = 0 }
+        low += 1
+    }
+}
+
+priv fn Conn.send_hashes(mut c: Conn, j: Job, at: u64) {
+    let body = c.input.view_of()[at..at + 48].to_vec()
+    let words: [u32; 4] = [0; 4]
+    for i in 0u64..4 { words[i] = std.bytes.load_u32_be(body, 32 + i * 4) }
+    let hashes: Vec<btorrent.Sha256Hash> = []
+    for t in j.trees { if t.root.bytes[..].eq(body[..32]) { hashes = t.answer(words[0].to_u64(), words[1].to_u64(), words[2].to_u64(), words[3].to_u64()) } }
+    if hashes.is_empty() { c.count.refusals += 1 } else { c.count.hashes_sent += 1 }
+    c.output.push_u32_be(49 + (hashes.len() * 32).to_u32())
+    c.output.push_byte(if hashes.is_empty() { 23 } else { 22 })
+    c.output.push_bytes(body)
+    for h in hashes { c.output.push_bytes(h.bytes) }
+}
+
+/// The hashes a request asks for, then those that prove them. Empty when the tree has none such.
+pub fn HashTree.answer(t: HashTree, base: u64, index: u64, count: u64, proofs: u64) -> Vec<btorrent.Sha256Hash> {
+    let layers = btorrent.codec.merkle.levels(t.wide()).to_u64()
+    if count == 0 || count > 8192 || base >= layers { return [] }
+    let first = (1u64 << (layers - base)) - 1 + index
+    if first + count > t.nodes.len() { return [] }
+    let out: Vec<btorrent.Sha256Hash> = []
+    for i in first..first + count { out.push(t.nodes[i]) }
+    let own = btorrent.codec.merkle.levels(btorrent.codec.merkle.width(count)).to_u64()
+    let node = first
+    for i in 0..proofs {
+        node = (node - 1) / 2
+        if node == 0 { break }
+        if i >= own { out.push(t.nodes[if node % 2 == 1 { node + 1 } else { node - 1 }]) }
+    }
+    out
+}
+
+/// A downloader's side of a message.
+priv fn Conn.hear(mut c: Conn, j: Job, t: Tally, kind: u8, at: u64, size: u64, mut rng: std.rand.Rng) needs { std.sys.Stdio } {
+    let first = if size >= 4 { number(c.input, at) } else { 0 }
+    match kind {
+        0 => c.choked = true,
+        1 => c.choked = false,
+        4 => { let _ = try c.pieces.insert(if c.pieces.is_empty() { 0 } else { rng.below(c.pieces.len()) }, first) },
+        5 => {
+            for i in 0..j.pieces { if i.to_u64() / 8 < size && c.input.byte(at + i.to_u64() / 8) & (128u8 >> (i % 8).to_u8()) != 0 { c.pieces.push(i) } }
+            shuffle(mut c.pieces, mut rng)
+        },
+        7 => {
+            c.count.received += 1
+            c.waiting -= 1
+            if j.churn > 0 && c.count.received % j.churn.to_u64() == 0 {
+                c.waiting = 0
+                c.phase = .Over
+                return
+            }
+            let start = number(c.input, at + 4).to_u64()
+            if (start + size + 1) / BLOCK == j.piece_blocks.to_u64() { btorrent.wire.write_have(mut c.output, first) }
+        },
+        13 => if take(mut c.pieces, first) {
+            c.suggested.push(first)
+            let _ = t.suggested.fetch_add(1, .Relaxed)
+        },
+        14 => {
+            c.pieces = [p for p in 0..j.pieces]
+            shuffle(mut c.pieces, mut rng)
+        },
+        16 => {
+            let start = number(c.input, at + 4)
+            if c.piece == .Some(first) {
+                c.block = std.num.min(start / 16384, c.block)
+                if c.block == 0 {
+                    c.pieces.push(first)
+                    c.piece = .None
+                    c.piece_allowed = false
+                }
+            } else if c.pieces.is_empty() || c.pieces[c.pieces.len() - 1] != first { c.pieces.push(first) }
+            c.waiting -= 1
+            btorrent.tools.warn("REJECT: [ piece: $first start: $start length: ${number(c.input, at + 8)} ]\n")
+        },
+        17 => if take(mut c.pieces, first) { c.allowed.push(first) },
+        22 => {
+            c.count.hashes_received += 1
+            if j.mode == .HashStress && c.waiting > 0 { c.waiting -= 1 }
+        },
+        23 => {
+            c.count.refused += 1
+            btorrent.tools.warn("HASH_REJECT received (total=${c.count.refused}) -- indicates an issue in the hash-request logic\n")
+            if j.mode == .HashStress && c.waiting > 0 { c.waiting -= 1 }
+        },
+        _ => {},
+    }
+}
+
+priv fn take(mut from: Vec<u32>, piece: u32) -> bool {
+    for i in 0..from.len() {
+        if from[i] == piece {
+            let _ = from.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn shuffle(mut v: Vec<u32>, mut rng: std.rand.Rng) {
+    let i = v.len()
+    while i > 1 {
+        let k = rng.below(i)
+        i -= 1
+        let x = v[i]
+        v[i] = v[k]
+        v[k] = x
+    }
+}
+
+/// Asks for more, or finds that nothing is left. False when the connection is over.
+priv fn Conn.work(mut c: Conn, j: Job, t: Tally, mut rng: std.rand.Rng, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if j.mode == .HashStress {
+        if j.trees.is_empty() {
+            c.end(t, "HASH_STRESS: no v2 files in torrent", "", mut poller)
+            return false
+        }
+        while c.waiting < PIPELINE && c.ask_hashes(j, mut rng) {}
+        return true
+    }
+    let last = (j.last_piece + 16383) / 16384
+    let total = (j.pieces - 1).to_u64() * j.piece_blocks.to_u64() + last.to_u64()
+    if c.pieces.is_empty() && c.suggested.is_empty() && c.allowed.is_empty() && c.piece is .None && c.waiting == 0 && c.count.received >= total {
+        c.end(t, "COMPLETED DOWNLOAD", "", mut poller)
+        return false
+    }
+    while c.waiting < PIPELINE && c.ask(j, t, last) {}
+    true
+}
+
+/// Asks for the next block. False when there is none to ask for.
+priv fn Conn.ask(mut c: Conn, j: Job, t: Tally, last: u32) -> bool {
+    if c.choked && c.allowed.is_empty() && !c.piece_allowed { return false }
+    if c.piece is .None {
+        c.piece_allowed = false
+        if c.choked && !c.allowed.is_empty() {
+            c.piece = c.allowed.try_remove(0)
+            c.piece_allowed = true
+        } else if !c.suggested.is_empty() {
+            c.piece = c.suggested.try_remove(0)
+            let _ = t.took_suggestion.fetch_add(1, .Relaxed)
+        } else if !c.pieces.is_empty() {
+            c.piece = c.pieces.try_remove(0)
+        } else if !c.allowed.is_empty() {
+            c.piece = c.allowed.try_remove(0)
+            c.piece_allowed = true
+        }
+    }
+    let .Some(piece) = c.piece else { return false }
+    let ends = piece == j.pieces - 1
+    let blocks = if ends { last } else { j.piece_blocks }
+    let length = if ends && c.block == last - 1 { j.last_piece - (last - 1) * 16384 } else { 16384 }
+    btorrent.wire.write_request(mut c.output, btorrent.Request { piece, start: c.block * 16384, length })
+    c.waiting += 1
+    c.block += 1
+    if c.block == blocks {
+        c.block = 0
+        c.piece = .None
+        c.piece_allowed = false
+    }
+    true
+}
+
+/// Asks for the hashes of the blocks of some piece.
+priv fn Conn.ask_hashes(mut c: Conn, j: Job, mut rng: std.rand.Rng) -> bool {
+    let t = j.trees[rng.below(j.trees.len())]
+    let layers = btorrent.codec.merkle.levels(t.wide())
+    if layers == 0 { return false }
+    let piece = rng.below((t.blocks + t.piece_blocks - 1) / t.piece_blocks)
+    let first = piece * t.piece_blocks
+    c.output.push_u32_be(49)
+    c.output.push_byte(21)
+    c.output.push_bytes(t.root.bytes)
+    c.output.push_u32_be(0)
+    c.output.push_u32_be(first.to_u32())
+    c.output.push_u32_be(std.num.min(t.piece_blocks, t.blocks - first).to_u32())
+    c.output.push_u32_be(layers - 1)
+    c.waiting += 1
+    c.count.asked += 1
+    true
+}

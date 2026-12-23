@@ -20,7 +20,7 @@ priv fn Swarm.run(w: Swarm) -> Fetched needs { std.sys.Host, std.tasks.Tasks, bt
     let over = std.sync.Atomic.new(false)
     let got = Fetched { code: 255, out: "", err: "", files: [] }
     scope {
-        let seed = fork { seeding(torrent, w.port, door, over) }
+        let seed = fork { seeding(torrent, true, w.port, door, over) }
         defer seed.join_ok()
         defer over.store(true, .Release)
         while door.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
@@ -37,8 +37,9 @@ priv fn Swarm.run(w: Swarm) -> Fetched needs { std.sys.Host, std.tasks.Tasks, bt
     got
 }
 
-/// Serves the torrent until `over`. `door` gets the port, or 1 if there is no session.
-priv fn seeding(torrent: btorrent.AddTorrent, port: u16, door: std.sync.Atomic<u32>, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+/// Serves the torrent until `over`, once all of it is there if `whole`. `door` gets the port, or 1 if there
+/// is no session. With `rest`, it serves no longer than so many milliseconds.
+priv fn seeding(torrent: btorrent.AddTorrent, whole: bool, port: u16, door: std.sync.Atomic<u32>, over: std.sync.Atomic<bool>, rest: u64 = 0) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
     let served = try {
         // The program may not be ready for the seed's first tries.
         let settings = btorrent.Settings { min_reconnect_time: 1, max_failcount: 100, ..settings(.Here { port: 0 }, 0) }
@@ -49,14 +50,17 @@ priv fn seeding(torrent: btorrent.AddTorrent, port: u16, door: std.sync.Atomic<u
             defer work.join_ok()
             defer s.stop()
             let id = s.add(torrent.clone())?.torrent
-            while s.status(id)?.state != .Seeding || s.listen_port() == 0 { let _ = s.wait_alerts(20_000_000)? }
+            while !ready(s.status(id)?.state, whole) || s.listen_port() == 0 { let _ = s.wait_alerts(20_000_000)? }
             door.store(s.listen_port().to_u32(), .Release)
             if port != 0 { s.connect_peer(id, std.sys.SocketAddr.localhost(port))? }
-            while !over.load(.Acquire) { let _ = s.wait_alerts(20_000_000)? }
+            let end = std.sys.Clock.now() + rest * 1_000_000
+            while !over.load(.Acquire) && (rest == 0 || std.sys.Clock.now() < end) { let _ = s.wait_alerts(20_000_000)? }
         }
     }
     if served is .Err(_) { door.store(1, .Release) }
 }
+
+priv fn ready(state: btorrent.State, whole: bool) -> bool { state == .Seeding || (!whole && state == .Downloading) }
 
 priv fn Swarm.start(w: Swarm, args: Vec<str>) -> Fetched needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sys.Stdio.CaptureControl } {
     let code = match w.tool {
@@ -141,6 +145,75 @@ test "simple_client gets the files libtorrent's gets until return is pressed" {
             assert f.out == ""
             assert f.err == ""
             assert f.files == FILM.to_vec()
+        }
+    }
+}
+
+/// Runs connection_tester against a session that has the data of `torrent` in `folder`, or will have.
+/// With `rest`, the session ends after so many milliseconds, and else once the program is done.
+priv fn tested(command: str, torrent: str, folder: str, more: Vec<str>, whole: bool, rest: u64 = 0) -> str needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, btorrent.Fault } {
+    let t = btorrent.AddTorrent.from_torrent(std.sys.Fs.read(torrent)?, folder)?
+    t.flags.paused = false
+    t.flags.auto_managed = false
+    let door = std.sync.Atomic.new(0u32)
+    let over = std.sync.Atomic.new(false)
+    let args: Vec<str> = ["connection_tester", command.clone(), "-t", torrent.clone()]
+    for a in more { args.push(a.clone()) }
+    let out: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    scope {
+        let program = fork { testing(args, door, over, out) }
+        defer program.join_ok()
+        seeding(t, whole, 0, door, over, rest)
+    }
+    std.sync.Mutex.into_inner(move out)
+}
+
+/// The program's side. The session asks the system about its connections, and only one task may.
+priv fn testing(args: Vec<str>, door: std.sync.Atomic<u32>, over: std.sync.Atomic<bool>, out: std.sync.Mutex<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    while door.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    let all = args.clone()
+    all.push("-p")
+    all.push("${door.load(.Acquire)}")
+    provide { std.sys.Stdio.Capture, btorrent.device.Device.None } {
+        let code = btorrent.tools.connection_tester.run(all)
+        let said = "$code ${std.sys.Stdio.Capture.stdout_text() ?? "not text"}${std.sys.Stdio.Capture.stderr_text() ?? "not text"}"
+        out.with { mut o => { o = said.clone() } }
+    }
+    over.store(true, .Release)
+}
+
+/// The number after `mark`.
+priv fn count_of(out: str, mark: str) -> i32 {
+    let parts = std.text.split(out, mark)
+    if parts.len() < 2 { -1 } else { btorrent.tools.atoi(parts[1]) }
+}
+
+test "connection_tester loads a client both ways and asks it for hashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for version in ["1", "2", "h"] {
+            // What libtorrent's gen-data writes for the same torrents.
+            let files = ["f0944b4c2fa52e726910ec0ab0277d59671408fb", if version == "1" { "dca531ea7c4cc483783090810d3343d8912695f4" } else { "e42c125588d4464093d91ae54e478ef3ce231d7e" }]
+            let dir = std.r#test.TempDir.with_prefix("btorrent-tester")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let torrent = dir.join("t.torrent")?
+            let to = dir.join("got")?
+            let both_to = dir.join("both")?
+            provide { std.sys.Stdio.Capture } { assert btorrent.tools.connection_tester.run(["connection_tester", "gen-torrent", "-s", "3", "-n", "2", "-t", torrent.clone(), "-V", version.clone()]) == 0 }
+            let up = tested("upload", torrent, to, ["-c", "4"], false, 1500)?
+            assert up.starts_with("0 ") && count_of(up, "\ntotal sent: ") > 50 && up.contains("\nhash-rejects:  sent=0 received=0\n")
+            assert sha1(std.sys.Fs.read("$to/t/stress_test0")?) == files[0] && sha1(std.sys.Fs.read("$to/t/stress_test1")?) == files[1]
+            // A session refuses the blocks of a v2 torrent that are padding, which libtorrent sends, so
+            // a download of one never ends.
+            if version != "2" {
+                let down = tested("download", torrent, to, ["-c", "3"], true)?
+                assert down.split("COMPLETED DOWNLOAD:  ep: ").len() == 4 && count_of(down, "MB received: ") >= 9
+            }
+            let both = tested("dual", torrent, both_to, ["-c", "4", "-1"], false, 1500)?
+            assert both.starts_with("0 ") && sha1(std.sys.Fs.read("$both_to/t/stress_test1")?) == files[1]
+            if version == "1" { continue }
+            let flood = tested("hash-stress", torrent, to, ["-c", "3"], true, 300)?
+            // A session that checked its files knows no hashes of blocks and refuses. libtorrent gives them.
+            assert count_of(flood, "hash-requests: sent=") > 100 && flood.contains("HASH_REJECT received (total=100)")
         }
     }
 }
