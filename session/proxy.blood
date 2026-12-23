@@ -30,11 +30,7 @@ priv struct Hold {
     relay: btorrent.carrier.Relay
     /// The relay waits for the proxy's address.
     naming: bool = false
-    fd: i32 = -1
-    turn: u32 = 0
-    connecting: bool = false
-    out: std.bytes.Bytes = std.bytes.Bytes.new()
-    sent: u64 = 0
+    line: Stream = Stream.new()
     /// What the lanes were told last.
     told: Option<std.sys.SocketAddr> = .None
     /// It was open once, or failed once.
@@ -133,7 +129,7 @@ priv fn ProxyWay.open(mut w: ProxyWay, id: u32, address: std.sys.SocketAddr, now
 /// Lets go of every relay.
 pub fn ProxyWay.shut(mut w: ProxyWay, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll } {
     for i in 0..w.holds.len() {
-        w.hang_up(i, mut poller)
+        w.holds[i].line.hang_up(mut poller)
         if w.holds[i].told is .Some(_) { out.push(.Relay { address: w.holds[i].local, to: .None }) }
     }
     w.holds.clear()
@@ -221,14 +217,14 @@ priv fn ProxyWay.carry_out(mut w: ProxyWay, i: u64, move steps: Vec<btorrent.car
                     if w.until == 0 || now >= w.until { w.look(now, mut poller, mut out) }
                 } else { w.holds[i].relay.resolved(w.known, now, mut more) },
                 .Connect(to) => {
-                    w.hang_up(i, mut poller)
-                    if (try w.dial(i, to, mut poller)) is .Err(e) { w.holds[i].relay.failed(btorrent.Fault.system(e), now, mut more) }
+                    w.turn = (w.turn + 1) & 0x0fff_ffff
+                    let went = try w.holds[i].line.dial(to, w.holds[i].local.ip(), w.settings, relay_token(i, w.turn), mut poller)
+                    if went is .Err(e) { w.holds[i].relay.failed(btorrent.Fault.system(e), now, mut more) }
                 },
                 .Send(bytes) => {
-                    w.holds[i].out.push_bytes(bytes)
-                    if (try w.push(i, mut poller)) is .Err(e) { w.holds[i].relay.failed(btorrent.Fault.system(e), now, mut more) }
+                    if (try w.holds[i].line.say(bytes, mut poller)) is .Err(e) { w.holds[i].relay.failed(btorrent.Fault.system(e), now, mut more) }
                 },
-                .Close => w.hang_up(i, mut poller),
+                .Close => w.holds[i].line.hang_up(mut poller),
                 .Report { address, operation, fault } => {
                     w.holds[i].tried = true
                     out.push(.Post(.Socks5 { address: address ?? w.holds[i].local, operation, error: fault }))
@@ -245,103 +241,16 @@ priv fn ProxyWay.carry_out(mut w: ProxyWay, i: u64, move steps: Vec<btorrent.car
     out.push(.Relay { address: w.holds[i].local, to })
 }
 
-priv fn ProxyWay.dial(mut w: ProxyWay, i: u64, to: std.sys.SocketAddr, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } fails { std.sys.IoError } {
-    let raw = std.os.into_raw(std.sys.Net.socket(to.ip().family(), .Stream)?)
-    w.turn = (w.turn + 1) & 0x0fff_ffff
-    w.holds[i].fd = raw
-    w.holds[i].turn = w.turn
-    w.holds[i].connecting = true
-    let own = std.os.from_raw(raw)
-    let began: Result<(), std.sys.IoError> = try {
-        std.sys.Net.set_nonblocking(own, true)?
-        let from = w.holds[i].local.ip()
-        if from.family() == to.ip().family() && from != std.sys.SocketAddr.unspecified(0).ip() && from != std.sys.SocketAddr.unspecified_v6(0).ip() { std.sys.Net.bind(own, std.sys.SocketAddr.from_ip(from, 0))? }
-        // Nothing is said on it once the relay is open, so this is how the end of the proxy is noticed.
-        let _ = try btorrent.device.Device.keep_alive(own, 30, 1)
-        try { std.sys.Net.connect_fd(own, to)? } catch { e => if !(e.kind is .WouldBlock) && e != std.sys.io_of(std.os.EINPROGRESS, "") { fail e } }
-    }
-    let _ = std.os.into_raw(move own)
-    began?
-    std.sys.Poll.register(mut poller, raw, relay_token(i, w.turn), std.sys.Interest.of(.Writable))?
-}
-
-priv fn ProxyWay.hang_up(mut w: ProxyWay, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    if w.holds[i].fd >= 0 {
-        let _ = try { std.sys.Poll.deregister(mut poller, w.holds[i].fd)? } catch { _ => () }
-        std.sys.Net.close_quiet(std.os.from_raw(w.holds[i].fd))
-    }
-    w.holds[i].fd = -1
-    w.holds[i].connecting = false
-    w.holds[i].out.clear()
-    w.holds[i].sent = 0
-}
-
-/// Sends what waits. The few bytes of a SOCKS handshake always fit, so there is hardly ever a rest.
-priv fn ProxyWay.push(mut w: ProxyWay, i: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    if w.holds[i].fd < 0 || w.holds[i].connecting { return }
-    while w.holds[i].sent < w.holds[i].out.len() {
-        let own = std.os.from_raw(w.holds[i].fd)
-        let went: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(own, w.holds[i].out, w.holds[i].sent)? }
-        let _ = std.os.into_raw(move own)
-        match went {
-            .Ok(n) => { w.holds[i].sent += n },
-            .Err(e) => {
-                if e.kind is .WouldBlock { break }
-                fail e
-            },
-        }
-    }
-    let waits = w.holds[i].sent < w.holds[i].out.len()
-    if !waits {
-        w.holds[i].out.clear()
-        w.holds[i].sent = 0
-    }
-    let interest = std.sys.Interest.of(.Readable)
-    if waits { interest = interest.with(.Writable) }
-    std.sys.Poll.modify(mut poller, w.holds[i].fd, relay_token(i, w.holds[i].turn), interest)?
-}
-
 /// Takes an event whose token `is_relay`.
 pub fn ProxyWay.ready(mut w: ProxyWay, event: std.sys.PollEvent, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
     let i = event.token.raw & 0xffff_ffff
-    if i >= w.holds.len() || w.holds[i].fd < 0 || relay_token(i, w.holds[i].turn) != event.token { return }
+    if i >= w.holds.len() || !w.holds[i].line.owns(event.token) { return }
     let steps: Vec<btorrent.carrier.Step> = []
-    let failed: Option<btorrent.Fault> = try {
-        if w.holds[i].connecting {
-            let own = std.os.from_raw(w.holds[i].fd)
-            let done: Result<(), std.sys.IoError> = try { std.sys.Net.connect_finish(own)? }
-            let _ = std.os.into_raw(move own)
-            done?
-            w.holds[i].connecting = false
-            steps.push(.Send(w.holds[i].relay.connected()))
-        } else {
-            w.push(i, mut poller)?
-            if w.hear(i, now, mut steps) is .Some(f) { w.holds[i].relay.failed(f, now, mut steps) }
-        }
-        .None
-    } catch { e => .Some(btorrent.Fault.system(e)) }
-    if failed is .Some(f) { w.holds[i].relay.failed(f, now, mut steps) }
-    w.carry_out(i, move steps, now, mut poller, mut out)
-}
-
-/// Reads what the proxy says. Answers why the connection ended, if it did.
-priv fn ProxyWay.hear(mut w: ProxyWay, i: u64, now: u64, mut steps: Vec<btorrent.carrier.Step>) -> Option<btorrent.Fault> needs { std.sys.Net } {
-    let input = std.bytes.Bytes.new()
-    for _ in 0u32..16 {
-        input.clear()
-        let own = std.os.from_raw(w.holds[i].fd)
-        let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(own, mut input, 4096)? }
-        let _ = std.os.into_raw(move own)
-        match got {
-            .Ok(n) => {
-                if n == 0 { return .Some(btorrent.Fault { category: "asio.misc", code: 2, message: "End of file" }) }
-                w.holds[i].relay.received(input, now, mut steps)
-                if !steps.is_empty() { return .None }
-            },
-            .Err(e) => {
-                return if e.kind is .WouldBlock { .None } else { .Some(btorrent.Fault.system(e)) }
-            },
-        }
+    match move (try w.holds[i].line.ready(mut poller)) {
+        .Ok(.Connected) => steps.push(.Send(w.holds[i].relay.connected())),
+        .Ok(.Heard(b)) => w.holds[i].relay.received(b, now, mut steps),
+        .Ok(.Nothing) => {},
+        .Err(f) => w.holds[i].relay.failed(f, now, mut steps),
     }
-    .None
+    w.carry_out(i, move steps, now, mut poller, mut out)
 }

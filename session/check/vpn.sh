@@ -100,6 +100,10 @@ run 0.0.0.0:6881,[::]:6881 vpn0 10.9.9.9 200
 run vpn0:6881 vpn0 10.9.9.9 50
 run vpn0:6881 vpn0 '[fd09::9]' 200
 run 0.0.0.0:6881 10.2.0.2 10.9.9.9 200
+# The peers and trackers are at 10.9.9.8 then, and nothing may go there.
+run 0.0.0.0:6881 vpn0 10.9.9.8 50 10.9.9.9
+run 0.0.0.0:6881 vpn0 10.9.9.8 200 10.9.9.9
+run vpn0:6881 10.2.0.2 10.9.9.8 200 10.9.9.9
 echo "how packets looked:"; sort "$work/seen" | uniq -c
 # `peer_dscp` is 1 unless a program sets it, and marks what goes to peers over TCP and all of UDP.
 for way in "tcp v4" "udp v4" "tcp v6" "udp v6"; do [ "$(count vpn0 "$way dscp1")" != 0 ] || { echo "FAILED: no $way packet has the mark"; exit 1; }; done
