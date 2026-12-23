@@ -232,7 +232,8 @@ _readable(
 )
 _PEER_FLAGS = (
     ("interesting", "interesting"), ("choked", "choked"), ("remote_interested", "remote_interested"),
-    ("remote_choked", "remote_choked"), ("outgoing", "outgoing_connection"), ("handshaking", "handshake"), ("seed", "seed"),
+    ("remote_choked", "remote_choked"), ("extends", "supports_extensions"), ("outgoing", "outgoing_connection"),
+    ("handshaking", "handshake"), ("connecting", "connecting"), ("seed", "seed"),
     ("upload_only", "upload_only"), ("snubbed", "snubbed"), ("optimistic_unchoke", "optimistic_unchoke"),
     ("on_parole", "on_parole"), ("endgame", "endgame_mode"), ("holepunched", "holepunched"),
 )
@@ -255,6 +256,12 @@ def _peer(p):
         "num_hashfails": p.hash_failures, "download_queue_length": p.requests_out, "upload_queue_length": p.requests_in,
         "failcount": p.failures, "client": p.client, "rtt": p.round_trip_ms, "num_pieces": have, "progress": ppm / 1000000,
         "progress_ppm": ppm, "connection_type": 2 if p.transport in (2, 8) else 1,
+        "last_request": p.asked_ago // 10**9, "last_active": p.active_ago // 10**9, "download_queue_time": p.time_out // 10**9,
+        "queue_bytes": p.bytes_out, "request_timeout": -1 if p.late_in is None else p.late_in // 10**9,
+        "send_buffer_size": p.send_room, "used_send_buffer": p.unsent, "used_receive_buffer": p.unread,
+        "downloading_piece_index": p.arriving.piece if p.arriving else -1, "downloading_block_index": p.arriving.start // 16384 if p.arriving else -1,
+        "downloading_progress": p.arrived, "downloading_total": p.arriving.length if p.arriving else 0,
+        "download_rate_peak": p.download_peak, "upload_rate_peak": p.upload_peak,
     }
     return x
 

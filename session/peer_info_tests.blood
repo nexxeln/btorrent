@@ -1,0 +1,69 @@
+/// What a session says of its peers.
+namespace btorrent
+
+/// What the peers of a download saw of each other, while it ran.
+priv struct Seen { leech: Vec<PeerInfo>, seed: Vec<PeerInfo> }
+
+priv fn watch_download() -> Seen needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let file = std.path.join(from.path(), "big")
+    let whole = body(64 << 20, 7)
+    std.sys.Fs.write(file, whole)?
+    let made = NewTorrent.new([FileEntry { path: "big", size: whole.len(), offset: 0 }], CreateOptions { format: .V1, piece_length: 1 << 20 })?
+    for i in 0u32..made.layout.pieces() { made.set_piece(i, made.hash_piece(i, whole.view_of()[i.to_u64() << 20..(i.to_u64() + 1) << 20].to_vec()))? }
+    let p = AddTorrent.from_torrent(made.write()?, from.path())?
+    p.have_pieces = .Some(Bitfield.full(made.layout.pieces().to_u64()))
+    let seen = Seen { leech: [], seed: [] }
+    let (seed, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(quiet())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            p.have_pieces = .None
+            p.save_path = to.path()
+            p.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            let t = leech.add(p)?.torrent
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(5_000_000)?
+                let _ = leech.wait_alerts(5_000_000)?
+                for x in leech.peers(t)? { seen.leech.push(x.clone()) }
+                for x in seed.peers(there)? { seen.seed.push(x.clone()) }
+            }
+        }
+    }
+    seen
+}
+
+test "a session tells how each peer does while it downloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let seen = watch_download()?
+        let (l, s) = (seen.leech, seen.seed)
+        // Before the connection is made, then without a handshake, then with its extensions.
+        assert l.any({ x => x.connecting && x.handshaking && !x.extends })
+        assert l.any({ x => !x.connecting && x.extends && x.client == "btorrent/0.1.0" })
+        // The last report may be older than our loss of interest at the end.
+        let busy = [x.clone() for x in l if x.interesting && x.arriving is .Some(_)]
+        assert !busy.is_empty()
+        for x in busy {
+            assert !x.connecting && !x.handshaking && x.outgoing && x.seed
+            assert x.choked && !x.remote_choked && !x.remote_interested
+            assert x.requests_out > 0 && x.requests_target > 0 && x.bytes_out > 0 && x.time_out > 0 && x.late_in is .Some(_)
+            if x.arriving is .Some(b) { assert b.length == BLOCK && b.start % BLOCK == 0 && x.arrived < BLOCK }
+            assert s.any({ y => y.address == x.local && y.local == x.address })
+        }
+        assert s.any({ y => y.remote_interested && !y.choked && y.remote_choked && !y.interesting && y.requests_in > 0 && y.send_room > 0 })
+    }
+}
