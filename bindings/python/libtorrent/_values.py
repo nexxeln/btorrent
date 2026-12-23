@@ -1434,7 +1434,7 @@ def params_to_wire(p):
         "info_hash": [hashes._wire()] if known else [],
         "metainfo": [ti._to_wire()] if ti is not None and ti._wire is not None else [],
         "name": p._name, "save_path": p._save_path, "part_file_dir": p._part_file_dir, "storage": int(p._storage_mode),
-        "flags": flags_to_wire(p._flags), "trackers": trackers, "web_seeds": p._url_seeds,
+        "flags": flags_to_wire(p._flags), "trackers": trackers, "web_seeds": p._url_seeds, "http_seeds": p._http_seeds,
         "dht_nodes": [[h, port] for h, port in p._dht_nodes if 0 <= port < 65536],
         "peers": [list(e) for e in p._peers], "banned_peers": [list(e) for e in p._banned_peers],
         "file_priorities": [level(x) for x in p._file_priorities], "piece_priorities": [level(x) for x in p._piece_priorities],
@@ -1476,6 +1476,7 @@ def params_from(wire, resumed=False):
     p._tracker_tiers = [t.tier for t in trackers]
     p._trackerid = a.tracker_id or next((t.tracker_id for t in trackers if t.tracker_id), b"")
     p._url_seeds = seeds
+    p._http_seeds = a.http_seeds
     p._dht_nodes = nodes
     p._name, p._save_path, p._part_file_dir = a.name, a.save_path, a.part_file_dir
     p._storage_mode = named("storage_mode_t", a.storage)
@@ -1579,10 +1580,7 @@ def write_resume_data(params, /):
 def write_torrent_file_buf(atp, flags=0):
     x = _flags(flags)
     p = instance(add_torrent_params)(atp)
-    b = call("to_torrent", x & 1, 0 if x & 2 else 1, 1 if x & 4 else 0, params_to_wire(p))
-    if p._http_seeds and not x & 2:
-        b = _native.joined({**_native.spans(b), b"httpseeds": _native.encode(p._http_seeds)})
-    return b
+    return call("to_torrent", x & 1, 0 if x & 2 else 1, 1 if x & 4 else 0, params_to_wire(p))
 
 
 def write_torrent_file(atp, flags=0):

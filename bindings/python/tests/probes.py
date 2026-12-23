@@ -1168,6 +1168,25 @@ def crooked(folder):
     p.s.close()
 
 
+# What only our answers have, and libtorrent's instead. It forgets the scripts that serve pieces (BEP 17) when it
+# writes resume data. All else in these answers has to be the same.
+_LIST = '["list", "bytes:%s"]' % b"http://h/".hex()
+KEPT = {
+    "write_resume_data": (', ["bytes:%s", %s]' % (b"httpseeds".hex(), _LIST), ""),
+    "write_resume_data_buf": (b"9:httpseedsl9:http://h/e".hex(), ""),
+    "read_resume_data": ('"http_seeds": ["list", "http://h/"]', '"http_seeds": ["list"]'),
+}
+
+
+def without_kept(line):
+    """Our answer as it would be without those, and whether it had them."""
+    if line[0] not in KEPT:
+        return line, False
+    ours, theirs = KEPT[line[0]]
+    text = json.dumps(line)
+    return json.loads(text.replace(ours, theirs, 1)), ours in text
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) == 2 else ""
     if what not in ("record", "check", "names"):
@@ -1190,7 +1209,14 @@ def main():
         theirs = [json.loads(line) for line in f]
     with open(os.path.join(DATA, "differ.txt")) as f:
         known = {line.split()[0] for line in f if line.strip() and not line.startswith("#")}
-    ours = [json.loads(json.dumps(line)) for line in OUT]
+    ours, kept = [], set()
+    for line in OUT:
+        line, had = without_kept(json.loads(json.dumps(line)))
+        ours.append(line)
+        if had:
+            kept.add(line[0])
+    for name in sorted(set(KEPT) - kept):
+        print("FORGOTTEN by %s: the scripts that serve pieces" % name)
     same = 0
     wrong = set()
     pairs = difflib.SequenceMatcher(None, [a[0] + "(" + a[1] for a in theirs], [b[0] + "(" + b[1] for b in ours], False).get_opcodes()
@@ -1220,7 +1246,7 @@ def main():
     for name in sorted(known - wrong):
         print("SAME NOW %s, so take it out of differ.txt" % name)
     print("%d of %d answers are the same" % (same, len(theirs)))
-    return 1 if wrong - known else 0
+    return 1 if wrong - known or kept != set(KEPT) else 0
 
 
 if __name__ == "__main__":
