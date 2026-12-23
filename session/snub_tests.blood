@@ -1,0 +1,72 @@
+/// Peers that let us wait for blocks.
+namespace btorrent
+
+/// The requests in what a peer got, taken out of it. The handshake is gone already.
+priv fn take_requests(mut got: std.bytes.Bytes) -> Vec<Request> {
+    let out: Vec<Request> = []
+    while got.len() >= 4 {
+        let n = std.bytes.load_u32_be(got, 0).to_u64()
+        if got.len() < 4 + n { break }
+        if n == 13 && got.byte(4) == 6 { out.push(Request { piece: std.bytes.load_u32_be(got, 5), start: std.bytes.load_u32_be(got, 9), length: std.bytes.load_u32_be(got, 13) }) }
+        got.consume(4 + n)
+    }
+    out
+}
+
+/// Sends a block of the file in `session/testdata/scripted.torrent`.
+priv fn give_block(fd: std.os.Fd, r: Request) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_piece(mut out, r)
+    let from = r.piece.to_u64() * 32768 + r.start.to_u64()
+    for i in from..from + r.length.to_u64() { out.push_byte((i * 7 % 251).to_u8()) }
+    std.sys.Net.send(fd, out)?
+}
+
+/// How often the peer was called snubbed and forgiven within `time`.
+priv fn snubs(mut s: Session, time: u64) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let (on, off) = (0u64, 0u64)
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end {
+        for a in s.wait_alerts(2_000_000)? { match a.alert { .PeerSnubbed { .. } => { on += 1 }, .PeerUnsnubbed { .. } => { off += 1 }, _ => {} } }
+    }
+    (on, off)
+}
+
+test "a peer that lets us wait is snubbed, and forgiven at its second block" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-snub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+        let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+        let settings = direct()
+        settings.request_timeout = 2
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+            let (fd, _) = call_in(s.listen_port(), hash, 9, false)?
+            defer std.sys.Net.close_quiet(move fd)
+            let hello = std.bytes.Bytes.new()
+            btorrent.wire.write_have_all(mut hello)
+            btorrent.wire.write_unchoke(mut hello)
+            std.sys.Net.send(fd, hello)?
+            // libtorrent looks once a second, so it takes from two seconds to three.
+            assert snubs(mut s, 1_500_000_000)? == (0, 0)
+            assert snubs(mut s, 2_500_000_000)? == (1, 0)
+            let got = std.bytes.Bytes.new()
+            while (try { std.sys.Net.recv_upto(fd, mut got, 65536)? } catch { _ => 0 }) > 0 {}
+            got.consume(68)
+            let asked = take_requests(mut got)
+            assert asked.len() > 2
+            // The first block comes after the time for it is over. The one after it is on time again.
+            give_block(fd, asked[0])?
+            assert snubs(mut s, 300_000_000)? == (0, 0)
+            give_block(fd, asked[1])?
+            assert snubs(mut s, 300_000_000)? == (0, 1)
+        }
+    }
+}
