@@ -187,8 +187,9 @@ for name, how in CROWDS.items():
 
 def turnover(library, called, **settings):
     """Eight peers of a seed that knows five more, a while after its first round of `peer_turnover`. One of the five
-    is there if `called`, and waits to be connected to."""
-    with folder(BIG) as source, Node(library, **at(SEED), **TCP, connections_slack=0, peer_turnover=30, peer_turnover_interval=90, **settings) as a:
+    is there if `called`, and waits to be connected to. Nobody is tried twice: both libraries count a connection
+    that is still being made, so one made in the moment of the round would change it."""
+    with folder(BIG) as source, Node(library, **at(SEED), **TCP, connections_slack=0, peer_turnover=30, peer_turnover_interval=90, min_reconnect_time=1000, **settings) as a:
         waiting, start = Fake(BIG, SERVER, None), time.monotonic()
         a.do(hands.add, BIG.bytes, source)
         assert a.do(hands.seeding)
@@ -217,6 +218,15 @@ for name, how in ROUNDS.items():
     def compared(how=how):
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             return tell.differ(*pool.map(lambda x: turnover(x, **how), (THEIRS, OURS)))
+
+
+@check("connections_limit starts within the number of files that may be open, and 0 stands for all of them")
+def within_files():
+    def one(library, limits):
+        with Node(library) as a:
+            return ["%d: %d" % x for x in zip(limits, a.do(hands.capped, 200, limits))]
+
+    return tell.differ(*(one(x, [8000, 0, 500, -1]) + one(x, [0, 7]) + one(x, [100]) for x in (THEIRS, OURS)))
 
 
 @check("a peer that connects to a full session takes a place from the torrent with more of them")
