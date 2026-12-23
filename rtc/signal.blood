@@ -1,0 +1,176 @@
+/// WebTorrent: peers that are web browsers, reached over WebRTC data channels. Trackers spoken to over
+/// WebSockets carry the offers and answers by which two peers find each other.
+namespace btorrent.rtc
+
+/// Longer session descriptions are refused. Real ones take 1 to 2 KiB.
+pub const MAX_SDP: u64 = 65536
+
+/// A peer's invitation to connect, known by `id`, or on its way out ours, whose `peer` is not sent.
+@derive(Eq)
+pub struct Offer { pub id: [u8; 20], pub peer: btorrent.PeerId, pub sdp: str }
+
+/// The reply to the offer `offer`. `peer` is who made the answer when it comes in, and who made the
+/// offer when it goes out.
+@derive(Eq)
+pub struct Answer { pub offer: [u8; 20], pub peer: btorrent.PeerId, pub sdp: str }
+
+/// One message from a tracker.
+@derive(Eq)
+pub struct Reply {
+    pub hash: btorrent.Sha1Hash
+    pub offer: Option<Offer> = .None
+    pub answer: Option<Answer> = .None
+    /// What the tracker says to an announce.
+    pub announce: Option<btorrent.tracker.Answer> = .None
+}
+
+priv const EVENTS: [str; 4] = ["completed", "started", "stopped", "paused"]
+
+/// Bytes as text in which each byte is one character, which is how ids travel in JSON.
+priv fn latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for b in bytes { let _ = out.push_scalar(b.to_u32()) }
+    out.into_str_lossy()
+}
+
+/// The bytes `latin1` wrote, if there are 20.
+priv fn read_id(text: [u8]) -> Option<[u8; 20]> {
+    let out: [u8; 20] = [0; 20]
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len {
+        if n == 20 { return .None }
+        let b: u8 = text[at]
+        if b < 0x80 {
+            out[n] = b
+            at += 1
+        } else {
+            // Characters up to 255 take two bytes, the first of which is one of these.
+            if (b != 0xc2 && b != 0xc3) || at + 1 == text.len || text[at + 1] & 0xc0 != 0x80 { return .None }
+            out[n] = ((b & 3) << 6) | (text[at + 1] & 0x3f)
+            at += 2
+        }
+        n += 1
+    }
+    if n == 20 { .Some(out) } else { .None }
+}
+
+/// Appends the announce `r` as the message a tracker takes, with offers for it to hand to other peers.
+pub fn write_announce(mut out: std.bytes.Bytes, r: btorrent.tracker.Request, offers: Vec<Offer>) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", "announce")
+    w.field_str("info_hash", latin1(r.hash.bytes))
+    w.field_u64("uploaded", r.uploaded)
+    w.field_u64("downloaded", r.downloaded)
+    w.field_u64("left", r.left)
+    w.field_u64("corrupt", r.corrupt)
+    w.field_u64("numwant", r.want.to_u64())
+    w.field_str("key", std.text.fmt_hex_u64_upper(r.key.to_u64(), 8))
+    if r.event != .None {
+        let i: u64 = match r.event { .Completed | .None => 0, .Started => 1, .Stopped => 2, .Paused => 3 }
+        w.field_str("event", EVENTS[i])
+    }
+    w.field_str("peer_id", latin1(r.peer.bytes))
+    w.key("offers")
+    w.begin_array()
+    for o in offers {
+        w.begin_object()
+        w.field_str("offer_id", latin1(o.id))
+        write_description(mut w, "offer", o.sdp)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    out.push_bytes(w.view_of())
+}
+
+/// Appends our answer to an offer. `from` is our own id.
+pub fn write_answer(mut out: std.bytes.Bytes, hash: btorrent.Sha1Hash, from: btorrent.PeerId, answer: Answer) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", "announce")
+    w.field_str("info_hash", latin1(hash.bytes))
+    w.field_str("offer_id", latin1(answer.offer))
+    w.field_str("to_peer_id", latin1(answer.peer.bytes))
+    w.field_str("peer_id", latin1(from.bytes))
+    write_description(mut w, "answer", answer.sdp)
+    w.end_object()
+    out.push_bytes(w.view_of())
+}
+
+priv fn write_description(mut w: std.json.Writer, kind: str, sdp: str) {
+    w.key(kind)
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_str("sdp", sdp)
+    w.end_object()
+}
+
+priv fn invalid() -> btorrent.Fault { btorrent.Fault.of(.InvalidTrackerResponse) }
+
+/// Reads a tracker's message. Every way it can be wrong is `invalid_tracker_response`, as in
+/// libtorrent.
+pub fn read_reply(message: [u8]) -> Reply fails { btorrent.Fault } {
+    let whole = try { std.json.Value.parse_bytes(message)? } catch { _ => fail invalid() }
+    if !whole.is_object() { fail invalid() }
+    let reply = Reply { hash: btorrent.Sha1Hash { bytes: read_id_at(whole, "info_hash")? } }
+    if whole.get_view("offer") is .Some(o) {
+        let sdp: str = read_sdp(o)?
+        reply.offer = .Some(Offer { id: read_id_at(whole, "offer_id")?, peer: btorrent.PeerId { bytes: read_id_at(whole, "peer_id")? }, sdp })
+    }
+    if whole.get_view("answer") is .Some(a) {
+        let sdp: str = read_sdp(a)?
+        reply.answer = .Some(Answer { offer: read_id_at(whole, "offer_id")?, peer: btorrent.PeerId { bytes: read_id_at(whole, "peer_id")? }, sdp })
+    }
+    if whole.get_view("interval") is .Some(_) {
+        reply.announce = .Some(btorrent.tracker.Answer {
+            interval: read_number(whole, "interval")? ?? 0,
+            min_interval: read_number(whole, "min_interval")? ?? 60,
+            complete: read_number(whole, "complete")?,
+            incomplete: read_number(whole, "incomplete")?,
+            downloaded: read_number(whole, "downloaded")?,
+        })
+    }
+    reply
+}
+
+priv fn read_id_at(v: std.json.Value, key: str) -> [u8; 20] fails { btorrent.Fault } {
+    let .Some(found) = v.get_view(key) else { fail invalid() }
+    let .Some(text) = found.as_str_view() else { fail invalid() }
+    read_id(text) ?? fail invalid()
+}
+
+priv fn read_sdp(v: std.json.Value) -> str fails { btorrent.Fault } {
+    if !v.is_object() { fail invalid() }
+    let .Some(found) = v.get_view("sdp") else { fail invalid() }
+    let sdp: str = found.as_str() ?? fail invalid()
+    if sdp.len() > MAX_SDP { fail invalid() }
+    sdp
+}
+
+/// A count or a time. A negative one is a tracker's way to say it does not know.
+priv fn read_number(v: std.json.Value, key: str) -> Option<u32> fails { btorrent.Fault } {
+    let .Some(found) = v.get_view(key) else { return .None }
+    let n: i64 = found.as_i64() ?? fail invalid()
+    if n < 0 { .None } else { .Some(std.num.min<i64>(n, 2147483647).to_u32()) }
+}
+
+/// Reads an address and port as WebRTC writes them: `address:port`, with no brackets around an IPv6
+/// address.
+pub fn read_endpoint(text: str) -> std.sys.SocketAddr fails { btorrent.Fault } {
+    let bytes: [u8] = text
+    let colon: u64 = bytes.len
+    for i in 0..bytes.len { if bytes[i] == ':' { colon = i } }
+    if colon == bytes.len { fail btorrent.Fault.of(.ParseFailed) }
+    let port: u64 = 0
+    if colon + 1 == bytes.len || bytes.len - colon > 6 { fail btorrent.Fault.of(.ParseFailed) }
+    for c in bytes[colon + 1..bytes.len] {
+        if c < '0' || c > '9' { fail btorrent.Fault.of(.ParseFailed) }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    if port > 65535 { fail btorrent.Fault.of(.ParseFailed) }
+    try {
+        std.sys.SocketAddr.parse_ip(std.bytes.to_str(bytes[0..colon])?, port.to_u16())?
+    } catch { std.Malformed { .. } => fail btorrent.Fault { category: "system", code: std.os.EINVAL, message: "Invalid argument" } }
+}
