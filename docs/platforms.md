@@ -13,13 +13,13 @@ btorrent is made for Linux on x86-64. This is what has been shown on the others:
 
 **The tests on a Mac:** `session/check/macos.sh` runs them. On 23 December 2026, 2,498 of 2,499 passed on macOS 26.6.2 in one run of six minutes, 5 of them by saying what macOS can't do. The one that failed, "over a wide way uTP sends every packet once", looks at real time: it failed in each of the last three whole runs and passed all 8 times by itself. Which of its counts is off is not known. What can't work there says so in the script's last lines, with the reason: names that are not UTF-8, which the disk refuses, tests that build their own network on Linux, system calls that macOS lacks, and two tests of libtorrent that leave macOS out themselves. Nothing runs on real macOS or Windows by itself, so only a new run by hand would notice when that breaks.
 
-**The tests on Windows:** on 23 December 2026, 2,568 of 2,571 passed on Windows Server 2025, as an administrator, in one run. The three that failed:
+**The tests on Windows** ran twice on Windows Server 2025 on 23 December 2026, as an administrator: 2,568 and 2,569 of 2,571 passed. Two failed both times, and the third once:
 
 - "lanes have one task at rest, one each under load, and one again after" ends with four tasks. Why they stay isn't known.
 - "num_blocks_hashed counts every block that was hashed ..." finds 65 blocks of a hybrid torrent where 42 are expected. 23 of them were read back from the disk and hashed again.
-- "a UDP port that somebody takes at the last moment makes way for another" passed 10 of 10 times by itself. It was probably chance, since other tests take ports at the same time.
+- "a magnet link changes its state in libtorrent's order" ran out of its 60 seconds in one of the two runs. It passed 10 of 10 times by itself, and why it stopped isn't known.
 
-18 of those that passed say that they, or a part of them, can't run on Windows, each with its reason. Six need a Unix shell for the C library and the Python module. The Python module's own tests were run by hand instead, and 537 of 537 passed, with 24 left out. The C library has no such run on real Windows, only the C program that `session/check/platform.sh` runs in Wine. Others test what Windows doesn't have, such as a filter that picks a socket for a uTP packet, a port shared between lanes, a limit on unsent bytes, and a mark for files that can be run.
+18 of those that passed say that they, or a part of them, can't run on Windows, each with its reason. Six need a Unix shell for the C library and the Python module. The Python module's own tests were run by hand instead, and 537 of 537 passed, with 24 left out. The C program that `session/check/platform.sh` runs in Wine was run on Windows Server 2025 too, and printed the same as on libtorrent. Others test what Windows doesn't have, such as a filter that picks a socket for a uTP packet, a port shared between lanes, a limit on unsent bytes, and a mark for files that can be run.
 
 Compiling alone is not enough for Windows. Blood accepts a call to a C function that Windows does not have, and only linking finds it.
 
