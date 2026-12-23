@@ -275,8 +275,9 @@ _read_trackers = reader("Vec<TrackerStatus>")
 
 
 def _soon(at):
-    """When something is due on the session's clock, in seconds since 1970."""
-    return int(time.time() + (at - time.monotonic_ns()) / 1e9) if at else None
+    """When something is due on the session's clock, in seconds since 1970. libtorrent says
+    -2147483648 for never."""
+    return int(time.time() + (at - time.monotonic_ns()) / 1e9) if at else -(2**31)
 
 
 def _announce(a):
@@ -331,6 +332,9 @@ def _queue(pieces):
         ]
         out.append({"piece_index": p.piece, "blocks_in_piece": len(p.blocks), "blocks": blocks})
     return out
+
+
+_read_open = reader("Vec<OpenFile>")
 
 
 class open_file_state:
@@ -459,13 +463,10 @@ class torrent_handle:
         self._ask("add_web_seed", string(url))
 
     def remove_url_seed(self, url, /):
-        string(url)
-        self._ask("info_hash")
-        _unbuilt("remove a web seed")
+        self._ask("remove_web_seed", string(url))
 
     def url_seeds(self):
-        self._ask("info_hash")
-        _unbuilt("list a torrent's web seeds")
+        return [u.decode() for u in self._ask("web_seeds")]
 
     @depr
     def add_http_seed(self, url, /):
@@ -489,9 +490,7 @@ class torrent_handle:
         return ti
 
     def set_metadata(self, metadata, /):
-        string(metadata)
-        self._ask("info_hash")
-        _unbuilt("set a torrent's metadata")
+        self._ask("set_metadata", string(metadata))
 
     def pause(self, flags=0):
         _flags(flags)
@@ -501,8 +500,7 @@ class torrent_handle:
         self._ask("resume")
 
     def clear_error(self):
-        self._ask("info_hash")
-        _unbuilt("clear a torrent's error")
+        self._ask("clear_error")
 
     def queue_position(self):
         at = self._status().queue_position
@@ -525,13 +523,16 @@ class torrent_handle:
         self._move_in_queue()
 
     def add_piece(self, piece, data, flags, /):
-        index(piece), _flags(flags)
+        piece, flags = index(piece), _flags(flags)
         if isinstance(data, str):
             deprecated("add_piece with str is deprecated")
             data = data.encode()
-        raw(data)
+        data = raw(data)
         self._ask("info_hash")
-        _unbuilt("add a piece")
+        try:
+            self._ask("add_piece", piece, data, flags & 1)
+        except (RuntimeError, OverflowError):
+            pass  # libtorrent says nothing about a piece that does not fit the torrent
 
     def read_piece(self, piece, /):
         self._ask("read_piece", _piece(piece))
@@ -543,9 +544,7 @@ class torrent_handle:
 
     def set_piece_deadline(self, index, deadline, flags=0):
         piece, deadline = _piece(index), i32(deadline)
-        self._ask("set_piece_deadline", piece, max(deadline, 0) * 1000000)
-        if _flags(flags) & 1:
-            self._ask("read_piece", piece)
+        self._ask("set_piece_deadline", piece, max(deadline, 0) * 1000000, _flags(flags) & 1)
 
     def reset_piece_deadline(self, index):
         self._ask("clear_piece_deadline", _piece(index))
@@ -611,7 +610,12 @@ class torrent_handle:
     def file_status(self):
         if not self.is_valid():
             return []
-        _unbuilt("list a torrent's open files")
+        out = []
+        for f in _read_open(self._ask("file_status")):
+            x = open_file_state()
+            x._v = (f.file, datetime.datetime.fromtimestamp(time.time() + (f.last_use - time.monotonic_ns()) / 1e9), 2 if f.writable else 0)
+            out.append(x)
+        return out
 
     def save_resume_data(self, flags=0):
         x = _flags(flags)
@@ -681,8 +685,13 @@ class torrent_handle:
         n = i32(n)
         if n < 2 and n != -1:
             raise ValueError("max_uploads must be at least 2")
-        self._ask("info_hash")
-        _unbuilt("limit a torrent's uploads")
+        self._limit_peers(uploads=n)
+
+    def _limit_peers(self, **changed):
+        s = self._status()
+        now = {"uploads": s.uploads_limit, "connections": s.connections_limit}
+        now.update(changed)
+        self._ask("set_peer_limits", *(-1 if n is None else n for n in (now["uploads"], now["connections"])))
 
     def max_uploads(self):
         n = self._status().uploads_limit
@@ -692,8 +701,7 @@ class torrent_handle:
         n = i32(n)
         if n < 2 and n != -1:
             raise ValueError("max_connections must be at least 2")
-        self._ask("info_hash")
-        _unbuilt("limit a torrent's connections")
+        self._limit_peers(connections=n)
 
     def max_connections(self):
         n = self._status().connections_limit
@@ -1122,7 +1130,7 @@ class session:
         h = instance(torrent_handle)(handle)
         if h._core is not self._core:
             raise _bad_handle()
-        self._ask("remove", h._id, 1 if x & 1 else 0)
+        self._ask("remove", h._id, 2 if x & 1 else 1 if x & 2 else 0)
 
     def find_torrent(self, digest, /):
         if isinstance(digest, sha256_hash):
@@ -1325,32 +1333,33 @@ class session:
         _unbuilt("open the network sockets again")
 
     def set_peer_class_filter(self, filter, /):
-        instance(ip_filter)(filter)
-        _unbuilt("filter peer classes")
+        self._ask("set_class_filter", instance(ip_filter)(filter)._wire())
 
     def set_peer_class_type_filter(self, filter, /):
-        instance(peer_class_type_filter)(filter)
-        _unbuilt("filter peer classes")
+        f = instance(peer_class_type_filter)(filter)
+        self._ask("set_class_types", [x for pair in zip(f._mask, f._extra) for x in pair])
 
     def create_peer_class(self, name, /):
-        string(name)
-        _unbuilt("create a peer class")
+        return self._ask("create_class", string(name))
 
     def delete_peer_class(self, peer_class, /):
-        number(peer_class)
-        _unbuilt("delete a peer class")
+        self._ask("delete_class", u32(number(peer_class)))
 
     def get_peer_class(self, peer_class, /):
-        number(peer_class)
-        _unbuilt("read a peer class")
+        c = self._ask("class", u32(number(peer_class))) or [0, b"", 0, 0, 0, 0, 0]
+        return {
+            "ignore_unchoke_slots": bool(c[0]), "connection_limit_factor": c[2], "label": c[1].decode(), "upload_limit": c[3],
+            "download_limit": c[4], "upload_priority": c[5], "download_priority": c[6],
+        }
 
     def set_peer_class(self, peer_class, info, /):
-        number(peer_class)
+        c = self.get_peer_class(peer_class)
         for k, v in info.items():
             if k not in _CLASS:
                 raise KeyError("unknown name in peer_class_info: " + k)
-            _CLASS[k](v)
-        _unbuilt("change a peer class")
+            c[k] = _CLASS[k](v)
+        names = ("ignore_unchoke_slots", "label", "connection_limit_factor", "upload_limit", "download_limit", "upload_priority", "download_priority")
+        self._ask("set_class", u32(number(peer_class)), *(int(c[n]) if n == "ignore_unchoke_slots" else c[n] for n in names))
 
 
 _CLASS = {
@@ -1374,6 +1383,9 @@ def make_magnet_uri(x, /):
         if ti is not None:
             p = _values.params_of_info(ti)
         p._name = s.name
+        given = [t.tracker for t in _read_trackers(x._ask("trackers"))]
+        p._trackers, p._tracker_tiers = [t.url for t in given], [t.tier for t in given]
+        p._url_seeds = x._ask("web_seeds")
         return _values.magnet_of(p)
     if isinstance(x, torrent_info):
         return _values.magnet_of(_values.params_of_info(x))

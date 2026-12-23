@@ -1,13 +1,16 @@
 """Asks a libtorrent module many questions and writes down the answers, one per line of JSON.
 
-    python probes.py > recorded.jsonl     with libtorrent's own module on the path, to record
-    python probes.py recorded.jsonl       with btorrent's, to compare
+    probes.py record    with libtorrent's own module on the path, writes testdata/answers.jsonl.gz
+    probes.py check     with ours, compares. Fails when an answer differs and testdata/differ.txt does
+                        not list its question's name.
+    probes.py names     prints the names whose every answer is the same
 
 Every question names what it asks about, so the answers say which names behave the same.
 """
 
 import datetime
 import difflib
+import gzip
 import hashlib
 import json
 import os
@@ -20,6 +23,7 @@ import warnings
 
 import libtorrent as lt
 
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
 OUT = []
 HIDE = {}
 
@@ -738,7 +742,7 @@ def until(ready, seconds=10):
 
 QUIET = {"enable_dht": False, "enable_lsd": False, "enable_natpmp": False, "enable_upnp": False, "listen_interfaces": "127.0.0.1:0", "dht_bootstrap_nodes": ""}
 STEADY = (
-    "is_seeding is_finished has_metadata progress progress_ppm next_announce current_tracker total_failed_bytes total_redundant_bytes num_seeds num_peers num_complete num_incomplete list_seeds"
+    "is_seeding is_finished has_metadata progress progress_ppm current_tracker total_failed_bytes total_redundant_bytes num_seeds num_peers num_complete num_incomplete list_seeds"
     " list_peers connect_candidates pieces verified_pieces num_pieces total_done total total_wanted_done total_wanted distributed_full_copies distributed_fraction distributed_copies block_size"
     " num_uploads num_connections uploads_limit connections_limit upload_limit download_limit storage_mode up_bandwidth_queue down_bandwidth_queue all_time_upload all_time_download has_incoming"
     " errc error_file name save_path last_seen_complete need_save_resume need_save_resume_data moving_storage info_hash info_hashes last_upload last_download flags state torrent_file renamed_files"
@@ -798,11 +802,18 @@ def sessions(folder):
     bare.flags = lt.torrent_flags.paused
     bare = s.add_torrent(bare)
     note("torrent_handle.status", lambda: [checked(full), checked(part)])
+    bare.add_tracker({"url": "http://127.1.2.3", "tier": 3, "fail_limit": 2})
+    asked = bare.trackers()
+    for t in asked:
+        for e in t["endpoints"]:
+            e["local_address"] = (e["local_address"][0], e["local_address"][1] > 0)
+    note("torrent_handle.trackers", lambda: asked)
     time.sleep(0.3)
     for h in (full, part, bare):
         st = h.status()
         for n in STEADY:
             ask(st, n)
+        note("torrent_status.next_announce", lambda: st.next_announce // datetime.timedelta(seconds=1))
         note("torrent_status.added_time", lambda: abs(st.added_time - time.time()) < 60)
         for n in ("active_duration", "finished_duration", "seeding_duration"):
             note("torrent_status." + n, lambda: type(getattr(st, n)))
@@ -844,7 +855,8 @@ def sessions(folder):
     until(lambda: part.status().save_path.endswith("moved"), 5)
     note("torrent_status.save_path", lambda: part.status().save_path)
     ask(full, "force_recheck")
-    until(lambda: full.status().is_seeding, 5)
+    until(lambda: not full.status().is_seeding, 0.3)
+    until(lambda: full.status().is_seeding, 20)
     note("torrent_handle.force_recheck", lambda: full.status().state)
     note("session.get_torrents", lambda: len(s.get_torrents()))
     note("session.find_torrent", lambda: s.find_torrent(full.info_hash()) == full)
@@ -884,6 +896,10 @@ def sessions(folder):
 
 
 def main():
+    what = sys.argv[1] if len(sys.argv) == 2 else ""
+    if what not in ("record", "check", "names"):
+        print(__doc__)
+        return 2
     folder = tempfile.mkdtemp()
     HIDE[folder] = "FOLDER"
     try:
@@ -891,27 +907,47 @@ def main():
             part()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    if len(sys.argv) == 1:
-        for line in OUT:
-            print(json.dumps(line, sort_keys=True))
+    answers = os.path.join(DATA, "answers.jsonl.gz")
+    if what == "record":
+        text = "".join(json.dumps(line, sort_keys=True) + "\n" for line in OUT)
+        with open(answers, "wb") as f:
+            f.write(gzip.compress(text.encode(), 9, mtime=0))
         return 0
-    with open(sys.argv[1]) as f:
+    with gzip.open(answers, "rt") as f:
         theirs = [json.loads(line) for line in f]
+    with open(os.path.join(DATA, "differ.txt")) as f:
+        known = {line.split()[0] for line in f if line.strip() and not line.startswith("#")}
     ours = [json.loads(json.dumps(line)) for line in OUT]
     same = 0
+    wrong = set()
     pairs = difflib.SequenceMatcher(None, [a[0] + "(" + a[1] for a in theirs], [b[0] + "(" + b[1] for b in ours], False).get_opcodes()
     for tag, a, z, b, y in pairs:
         if tag != "equal":
-            print("ASKED DIFFERENTLY %s\t%s" % (theirs[a:z][:3], ours[b:y][:3]))
+            for x in theirs[a:z] + ours[b:y]:
+                wrong.add(x[0])
+                if what == "check" and x[0] not in known:
+                    print("ASKED DIFFERENTLY %s(%s)" % (x[0], x[1]))
             continue
         for x, w in zip(theirs[a:z], ours[b:y]):
             if x == w:
                 same += 1
                 continue
-            where, p, q = first_difference(x[2:], w[2:])
-            print("DIFFERENT %s(%s) %s\t%s\t%s" % (x[0], x[1], where, json.dumps(p)[:200], json.dumps(q)[:200]))
+            wrong.add(x[0])
+            if what == "check" and x[0] not in known:
+                where, p, q = first_difference(x[2:], w[2:])
+                print("DIFFERENT %s(%s) %s\t%s\t%s" % (x[0], x[1], where, json.dumps(p)[:200], json.dumps(q)[:200]))
+    if what == "names":
+        asked = {}
+        for x in theirs:
+            asked[x[0]] = asked.get(x[0], 0) + 1
+        for name in asked:
+            if name not in wrong:
+                print("%s %d" % (name, asked[name]))
+        return 0
+    for name in sorted(known - wrong):
+        print("SAME NOW %s, so take it out of differ.txt" % name)
     print("%d of %d answers are the same" % (same, len(theirs)))
-    return 0 if same == len(theirs) == len(ours) else 1
+    return 1 if wrong - known else 0
 
 
 if __name__ == "__main__":

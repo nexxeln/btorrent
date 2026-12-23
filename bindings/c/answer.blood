@@ -26,6 +26,8 @@ priv fn levels(mut r: Reader) -> Vec<btorrent.Priority> fails { Malformed } {
     out
 }
 
+priv fn a_class(mut r: Reader) -> btorrent.policy.ClassId fails { Malformed } { btorrent.policy.ClassId { number: r.number(0, 4294967295)?.to_u32() } }
+
 priv fn put_levels(mut w: btorrent.codec.Writer, list: Vec<btorrent.Priority>) {
     w.begin_list()
     for p in list { w.int(p.level.to_i64()) }
@@ -62,7 +64,7 @@ fn take_settings(mut r: Reader, mut s: btorrent.Settings) fails { Malformed } {
 }
 
 /// Answers one request to a session.
-fn answer(mut s: btorrent.Session, d: Desk, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+fn answer(mut s: btorrent.Session, d: Desk, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, btorrent.device.Device } {
     let r = Reader { data: request, at: 0 }
     try { done(reply(mut s, d, mut r)?) } catch {
         Malformed {} => malformed(),
@@ -70,7 +72,7 @@ fn answer(mut s: btorrent.Session, d: Desk, request: [u8]) -> Answer needs { std
     }
 }
 
-priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec.Writer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { Malformed, btorrent.Error } {
+priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec.Writer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, btorrent.device.Device } fails { Malformed, btorrent.Error } {
     let w = btorrent.codec.Writer.new()
     r.open()?
     let op = r.words()?
@@ -80,7 +82,9 @@ priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec
             let settings = s.settings()
             take_settings(mut r, mut settings)?
             d.room.store(std.num.max(settings.alert_queue_size, 0).to_u64(), .Release)
+            let moved = settings.listen_interfaces != s.settings().listen_interfaces
             s.apply(move settings)?
+            if moved { d.settle(mut s)? }
             true
         },
         "torrents" => {
@@ -102,6 +106,47 @@ priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec
             true
         },
         "listen_port" => { w.int(s.listen_port().to_i64()); true },
+        "set_class_filter" => { s.set_peer_class_filter(take_filter(mut r)?); true },
+        "set_class_types" => {
+            let f = btorrent.policy.ClassTypeFilter.new()
+            r.open()?
+            for t in [btorrent.Transport.Tcp, .Utp, .TcpSsl, .UtpSsl, .I2p] {
+                let keep = r.number(0, 4294967295)?.to_u32()
+                let put = r.number(0, 4294967295)?.to_u32()
+                for n in 0u32..32 {
+                    let id = btorrent.policy.ClassId { number: n }
+                    if keep >> n & 1 == 0 { f.disallow(t, id) }
+                    if put >> n & 1 == 1 { f.add(t, id) }
+                }
+            }
+            r.close()?
+            s.set_peer_class_type_filter(f)
+            true
+        },
+        "create_class" => { w.int(s.create_peer_class(r.words()?).number.to_i64()); true },
+        "delete_class" => { s.delete_peer_class(a_class(mut r)?); true },
+        "class" => {
+            w.begin_list()
+            if s.peer_class(a_class(mut r)?) is .Some(c) {
+                w.flag(c.ignore_unchoke_slots)
+                w.text(std.bytes.of_str(c.label))
+                for n in [c.connection_limit_factor, c.upload_limit, c.download_limit, c.upload_priority, c.download_priority] { w.int(n) }
+            }
+            w.end()
+            true
+        },
+        "set_class" => {
+            let id = a_class(mut r)?
+            let ignore = r.number(0, 1)? == 1
+            let c = btorrent.policy.PeerClass { label: r.words()?, ignore_unchoke_slots: ignore }
+            c.connection_limit_factor = r.number(-2147483648, 2147483647)?
+            c.upload_limit = r.number(-2147483648, 2147483647)?
+            c.download_limit = r.number(-2147483648, 2147483647)?
+            c.upload_priority = r.number(-2147483648, 2147483647)?
+            c.download_priority = r.number(-2147483648, 2147483647)?
+            let _ = s.set_peer_class(id, move c)
+            true
+        },
         "dht_nodes" => { w.int(s.dht_nodes().to_i64()); true },
         "restart_dht" => { s.restart_dht()?; true },
         "save_state" => { w.text(s.save_state()?); true },
@@ -123,7 +168,10 @@ priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec
     let id = btorrent.TorrentId { number: r.number(0, 4294967295)?.to_u32() }
     match op {
         "info_hash" => put_info_hash(mut w, s.info_hash(id)?),
-        "remove" => s.remove(id, r.number(0, 1)? == 1)?,
+        "remove" => {
+            let what = r.number(0, 2)?
+            if what == 1 { s.remove_with_part_file(id)? } else { s.remove(id, what == 2)? }
+        },
         "pause" => s.pause(id)?,
         "resume" => s.resume(id)?,
         "set_flags" => s.set_flags(id, take_torrent_flags(mut r)?)?,
@@ -151,11 +199,30 @@ priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec
             r.open()?
             while r.more() { trackers.push(take_tracker(mut r)?) }
             s.replace_trackers(id, trackers)?
+            d.turn(mut s)?
         },
         "announce_to_dht" => s.announce_to_dht(id)?,
         "connect_peer" => s.connect_peer(id, r.address()?)?,
+        "clear_error" => s.clear_error(id)?,
+        "set_metadata" => { let _ = s.set_metadata(id, r.bytes()?)? },
+        "add_piece" => {
+            let piece = r.number(0, 4294967295)?.to_u32()
+            let data = r.bytes()?
+            s.add_piece(id, piece, move data, r.number(0, 1)? == 1)?
+        },
+        "set_peer_limits" => {
+            let uploads = r.number(-1, 2147483647)?
+            let connections = r.number(-1, 2147483647)?
+            s.set_peer_limits(id, if uploads < 0 { .None } else { .Some(uploads.to_u32()) }, if connections < 0 { .None } else { .Some(connections.to_u32()) })?
+        },
+        "remove_web_seed" => s.remove_web_seed(id, r.words()?)?,
+        "web_seeds" => {
+            w.begin_list()
+            for u in s.web_seeds(id)? { w.text(std.bytes.of_str(u)) }
+            w.end()
+        },
         "add_web_seed" => s.add_web_seed(id, r.words()?)?,
-        "add_tracker" => s.add_tracker(id, take_tracker(mut r)?)?,
+        "add_tracker" => { s.add_tracker(id, take_tracker(mut r)?)?; d.turn(mut s)? },
         "set_limits" => {
             let down = r.number(0, std.i64.MAX)?.to_u64()
             s.set_limits(id, down, r.number(0, std.i64.MAX)?.to_u64())?
@@ -189,6 +256,11 @@ priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec
             for t in s.trackers(id)? { put_tracker_status(mut w, t) }
             w.end()
         },
+        "file_status" => {
+            w.begin_list()
+            for f in s.file_status(id)? { put_open_file(mut w, f) }
+            w.end()
+        },
         "read_piece" => s.read_piece(id, r.number(0, 4294967295)?.to_u32())?,
         "file_priorities" => put_levels(mut w, s.file_priorities(id)?),
         "set_file_priorities" => s.set_file_priorities(id, levels(mut r)?)?,
@@ -209,7 +281,8 @@ priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec
         },
         "set_piece_deadline" => {
             let piece = r.number(0, 4294967295)?.to_u32()
-            s.set_piece_deadline(id, piece, r.number(0, std.i64.MAX)?.to_u64())?
+            let within = r.number(0, std.i64.MAX)?.to_u64()
+            s.set_piece_deadline(id, piece, within, r.number(0, 1)? == 1)?
         },
         "clear_piece_deadline" => s.clear_piece_deadline(id, r.number(0, 4294967295)?.to_u32())?,
         "clear_piece_deadlines" => s.clear_piece_deadlines(id)?,
