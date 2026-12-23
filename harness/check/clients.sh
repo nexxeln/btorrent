@@ -77,8 +77,9 @@ one() {
   sleep 0.7
   local start=$(date +%s%N) ok=
   run $2 fetch 10.7.0.3 "$(source_of $3 $4)" to $5 > to.log 2>&1 &
-  # With nobody else there, Transmission takes 75 s to ask for anything, of libtorrent as of btorrent.
-  for _ in $(seq 1200); do if same to; then ok=1; break; fi; sleep 0.1; done
+  # With nobody else there, Transmission takes 75 s to ask for anything, and 140 s with a magnet link, of
+  # libtorrent as of btorrent.
+  for _ in $(seq 1800); do if same to; then ok=1; break; fi; sleep 0.1; done
   if [ $ok ]; then echo "ok   $name: $((($(date +%s%N) - start) / 1000000)) ms"; else
     echo "FAILED $name"; failed=1
     for l in from to; do echo "-- $l"; tail -n ${LINES_SHOWN:-8} $l.log | cut -c1-300; done
