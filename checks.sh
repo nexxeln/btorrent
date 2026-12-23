@@ -2,11 +2,11 @@
 # Runs the jobs of .github/workflows/check.yml on this machine, so that they need none of GitHub's minutes.
 #   checks.sh COMMIT RESULTS [JOB]...
 # COMMIT is a full hash or a branch. Each job gets a clean clone of it and runs the scripts it names in that
-# commit's workflow, all of them even when one fails. The first job runs beside the others, except for the one that
-# compares with libtorrent: that has the machine to itself, since it looks at when things happen. RESULTS is a
-# folder: results.tsv there gets a line for the commit, and COMMIT/ the whole log of each script that failed.
-# Exits 1 when a job failed. The workflow lists the Ubuntu packages. Without btrfs in the kernel it needs those of
-# disk/check/vm.sh too.
+# commit's workflow, all of them even when one fails. The first job and the one that compares with libtorrent have
+# the machine to themselves, since their tests look at the clock. The others run beside each other in between.
+# RESULTS is a folder: results.tsv there gets a line for the commit, and COMMIT/ the whole log of each script that
+# failed. Exits 1 when a job failed. The workflow lists the Ubuntu packages. Without btrfs in the kernel it needs
+# those of disk/check/vm.sh too.
 set -euo pipefail
 [ $# -ge 2 ] || { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; }
 from=$(git -C "$(dirname "$0")" remote get-url origin)
@@ -76,18 +76,18 @@ run_job() { # JOB
 }
 
 start=$(date -u +%FT%TZ)
-chosen=() beside=() alone=()
+chosen=() beside=() last=()
 for job in "${all[@]}"; do
   if [ $# = 0 ] || [[ " $* " == *" $job "* ]]; then chosen+=("$job"); fi
 done
-for job in "${chosen[@]:1}"; do
-  if [[ "$(steps "$job")" == *libtorrent.sh* ]]; then alone+=("$job"); else beside+=("$job"); fi
+for job in "${chosen[@]}"; do
+  if [ "$job" = "${all[0]}" ]; then (run_job "$job")
+  elif [[ "$(steps "$job")" == *libtorrent.sh* ]]; then last+=("$job")
+  else beside+=("$job"); fi
 done
-(run_job "${chosen[0]}") & first=$!
-# The first job's tests look at the clock, so the others only get the processors when it leaves them free.
-for job in ${beside[@]+"${beside[@]}"}; do (renice -n 19 $BASHPID >/dev/null; run_job "$job"); done
-wait $first
-for job in ${alone[@]+"${alone[@]}"}; do (run_job "$job"); done
+for job in ${beside[@]+"${beside[@]}"}; do (run_job "$job") & done
+wait
+for job in ${last[@]+"${last[@]}"}; do (run_job "$job"); done
 
 line= status=0
 for job in "${all[@]}"; do
