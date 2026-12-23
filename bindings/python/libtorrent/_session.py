@@ -31,6 +31,8 @@ from ._values import ip_filter
 from ._values import listed
 from ._values import named
 from ._values import number
+from ._values import path_of
+from ._values import path_text
 from ._values import raw
 from ._values import refuse
 from ._values import renamed_files
@@ -180,7 +182,7 @@ def _status(core, s):
         "down_bandwidth_queue": s.download_queue, "all_time_upload": s.all_time_upload,
         "all_time_download": s.all_time_download, "seed_rank": s.seed_rank, "has_incoming": s.has_incoming,
         "errc": error_from(s.error), "error_file": -1 if s.error_file is None else s.error_file, "name": s.name.decode(),
-        "save_path": s.save_path.decode(), "added_time": s.added_time, "completed_time": s.completed_time,
+        "save_path": path_text(s.save_path), "added_time": s.added_time, "completed_time": s.completed_time,
         "last_seen_complete": s.last_seen_complete, "queue_position": -1 if s.queue_position is None else s.queue_position,
         "need_save_resume": bool(_unsaved(s.needs_save)), "need_save_resume_data": _unsaved(s.needs_save),
         "moving_storage": s.moving_storage, "announcing_to_trackers": s.announcing_to_trackers,
@@ -462,15 +464,19 @@ class torrent_handle:
 
     @depr
     def add_http_seed(self, url, /):
-        string(url)
+        self._ask("add_http_seed", string(url))
 
     @depr
     def remove_http_seed(self, url, /):
-        string(url)
+        self._ask("remove_http_seed", string(url))
 
     @depr
     def http_seeds(self):
-        return []
+        try:
+            return [u.decode() for u in self._ask("http_seeds")]
+        except RuntimeError:
+            # libtorrent's call never looks at the torrent, so it does not fail for one that is gone.
+            return []
 
     def torrent_file(self):
         try:
@@ -692,7 +698,7 @@ class torrent_handle:
         return 0xFFFFFF if n is None else n
 
     def move_storage(self, path, flags=None):
-        path = string(path)
+        path = path_of(path)
         mode = 0 if flags is None else int(_values.member("move_flags_t")(flags))
         self._ask("move_storage", path, mode)
 
@@ -708,12 +714,12 @@ class torrent_handle:
         if isinstance(name, (bytes, bytearray)):
             deprecated("rename_file with a bytes path is deprecated")
             name = bytes(name)
-        file, name = index(file), string(name)
+        file, name = index(file), path_of(name)
         if file >= 0:
             self._ask("rename_file", file, name)
 
     def set_ssl_certificate(self, cert, private_key, dh_params, passphrase=""):
-        self._ask("set_ssl_certificate", *map(string, (cert, private_key, dh_params, passphrase)))
+        self._ask("set_ssl_certificate", *map(path_of, (cert, private_key, dh_params)), string(passphrase))
 
     def set_ssl_certificate_buffer(self, cert, private_key, dh_params):
         self._ask("set_ssl_certificate_buffer", *map(string, (cert, private_key, dh_params)))
@@ -1471,6 +1477,10 @@ def _moved(a):
     return [f.sent_data, f.sent_protocol, f.received_data, f.received_protocol, f.sent_headers, 0, 0, f.received_headers, 0, 0]
 
 
+def _place(name):
+    return lambda a: path_text(getattr(a._f, name))
+
+
 def _said(name):
     return lambda a: getattr(a._f, name).decode()
 
@@ -1550,7 +1560,7 @@ _words = lambda a: error_from(a._f.error).message()
 
 # How each thing an alert has is read from btorrent's alert.
 _READ = {
-    "torrent_alert": {"handle": lambda a: _of(a, a._f.torrent), "torrent_name": lambda a: a._name.decode()},
+    "torrent_alert": {"handle": lambda a: _of(a, a._f.torrent), "torrent_name": lambda a: path_text(a._name)},
     "peer_alert": {"endpoint": _plain("peer"), "ep": _plain("peer"), "pid": _digest("peer_id")},
     "tracker_alert": {
         "local_endpoint": lambda a: getattr(a._f, "local", ("0.0.0.0", 0)), "tracker_url": lambda a: getattr(a._f, "url", b"").decode(),
@@ -1587,11 +1597,11 @@ _READ = {
         "routing_table": lambda a: [{"num_nodes": x.nodes, "num_replacements": x.replacements} for x in a._f.buckets],
     },
     "external_ip_alert": {"external_address": _plain("address")},
-    "fastresume_rejected_alert": {"error": _fault(), "file_path": _said("path"), "op": _op},
-    "file_completed_alert": {"index": _plain("file")}, "file_error_alert": {"error": _fault(), "filename": _said("path")},
+    "fastresume_rejected_alert": {"error": _fault(), "file_path": _place("path"), "op": _op},
+    "file_completed_alert": {"index": _plain("file")}, "file_error_alert": {"error": _fault(), "filename": _place("path")},
     "file_prio_alert": {}, "file_progress_alert": {"files": _plain("bytes")},
     "file_rename_failed_alert": {"error": _fault(), "index": _plain("file")},
-    "file_renamed_alert": {"index": _plain("file"), "new_name": _said("new"), "old_name": _said("old")},
+    "file_renamed_alert": {"index": _plain("file"), "new_name": _place("new"), "old_name": _place("old")},
     "hash_failed_alert": {"piece_index": _plain("piece")}, "i2p_alert": {"error": _fault()},
     "incoming_connection_alert": {"endpoint": _plain("address"), "socket_type": _socket},
     "invalid_request_alert": {"request": lambda a: _values.request_from(a._f.request)},
@@ -1628,8 +1638,8 @@ _READ = {
     "state_changed_alert": {"prev_state": lambda a: _state(getattr(a._f, "from")), "state": lambda a: _state(a._f.to)},
     "state_update_alert": {"status": lambda a: [_status(a._core, s) for s in a._f.status]},
     "stats_alert": {"interval": _plain("interval"), "transferred": _moved},
-    "storage_moved_alert": {"old_path": _said("old"), "storage_path": _said("path")},
-    "storage_moved_failed_alert": {"error": _fault(), "file_path": _said("path"), "op": _op}, "torrent_checked_alert": {},
+    "storage_moved_alert": {"old_path": _place("old"), "storage_path": _place("path")},
+    "storage_moved_failed_alert": {"error": _fault(), "file_path": _place("path"), "op": _op}, "torrent_checked_alert": {},
     "torrent_conflict_alert": {"conflicting_torrent": lambda a: _of(a, a._f.other), "metadata": lambda a: _info_from(a._f.metainfo)},
     "torrent_delete_failed_alert": dict(_hashes, error=_fault()), "torrent_deleted_alert": _hashes, "torrent_removed_alert": _hashes,
     "torrent_error_alert": {"error": _fault()}, "torrent_finished_alert": {}, "torrent_log_alert": {"log_message": _said("message")},
@@ -1666,7 +1676,9 @@ def _alert_params(a):
             p = add_torrent_params()
             p._info_hashes = info_hash_from(a._f.info_hash)
             p._info_hash = p._info_hashes.get_best()
-            p._name = a._name
+            # A torrent without a name has its hash there.
+            h = p._info_hashes
+            p._name = b"" if a._name in (str(h.v1).encode(), str(h.v2).encode()) else a._name
             a._kept = p
     return a._kept
 

@@ -54,6 +54,17 @@ def string(x):
     refuse(x, "str")
 
 
+# Paths. As Python's own file functions do it, a byte that is not UTF-8 is one of U+DC80 to U+DCFF in text.
+
+
+def path_of(x):
+    return x.encode("utf-8", "surrogateescape") if isinstance(x, str) else string(x)
+
+
+def path_text(b):
+    return b.decode("utf-8", "surrogateescape")
+
+
 def view(x):
     if isinstance(x, str):
         return x.encode()
@@ -704,12 +715,12 @@ class file_storage:
             if not isinstance(entry, file_entry):
                 refuse(entry, "file_entry")
             deprecated("this overload of add_file() is deprecated")
-            self._add(string(entry.path), entry._size, 0, entry.mtime, string(entry.symlink_path))
+            self._add(path_of(entry.path), entry._size, 0, entry.mtime, path_of(entry.symlink_path))
             return
         if isinstance(path, (bytes, bytearray)) or isinstance(linkpath, (bytes, bytearray)):
             deprecated("add_file with bytes is deprecated")
-        path = bytes(path) if isinstance(path, bytearray) else string(path)
-        link = bytes(linkpath) if isinstance(linkpath, bytearray) else string(linkpath)
+        path = bytes(path) if isinstance(path, bytearray) else path_of(path)
+        link = bytes(linkpath) if isinstance(linkpath, bytearray) else path_of(linkpath)
         self._add(path, i64(size), _flags(flags), i64(mtime), link)
 
     def is_valid(self):
@@ -725,7 +736,10 @@ class file_storage:
         return _join(save, _join(self._name, inner) if f.rooted else inner)
 
     def file_path(self, idx, save_path=""):
-        return self._path(self._at(idx), string(save_path)).decode()
+        # A name that is not UTF-8 fails here, as a test of libtorrent's wants it. A save path need not be.
+        f = self._at(idx)
+        self._path(f).decode()
+        return path_text(self._path(f, path_of(save_path)))
 
     def file_name(self, i, /):
         return self._at(i).leaf.decode()
@@ -810,13 +824,13 @@ class file_storage:
     def set_name(self, name, /):
         if isinstance(name, (bytes, bytearray)):
             deprecated("set_name with bytes is deprecated")
-        self._name = bytes(name) if isinstance(name, bytearray) else string(name)
+        self._name = bytes(name) if isinstance(name, bytearray) else path_of(name)
 
     def rename_file(self, i, path, /):
         deprecated("rename_file() is deprecated")
         if isinstance(path, (bytes, bytearray)):
             deprecated("rename_file with bytes is deprecated")
-        self._rename(i, bytes(path) if isinstance(path, bytearray) else string(path))
+        self._rename(i, bytes(path) if isinstance(path, bytearray) else path_of(path))
 
     def _rename(self, i, path):
         self._place(self._at(i), path)
@@ -939,7 +953,7 @@ def file_entry_at(fs, i):
     f = fs._at(i)
     e = object.__new__(file_entry)
     e._fill()
-    e.path = fs._path(f).decode()
+    e.path = path_text(fs._path(f))
     e.symlink_path = fs.symlink(i)
     e.mtime = f.mtime
     e._size, e._offset, e._flag = f.size, f.offset, f.flags
@@ -966,25 +980,25 @@ class renamed_files:
         return f
 
     def file_path(self, fs, index, save_path=""):
-        return fs._path(self._file(fs, index), string(save_path)).decode()
+        return path_text(fs._path(self._file(fs, index), path_of(save_path)))
 
     def file_name(self, fs, index):
-        return _split(self._file(fs, index).leaf)[1].decode()
+        return path_text(_split(self._file(fs, index).leaf)[1])
 
     def file_absolute_path(self, fs, index):
         return self._file(fs, index).absolute
 
     def rename_file(self, fs, index, new_filename):
         instance(file_storage)(fs)
-        self._names[index_(index)] = string(new_filename)
+        self._names[index_(index)] = path_of(new_filename)
 
     def import_filenames(self, fs, filenames):
         instance(file_storage)(fs)
-        self._names.update((k, v) for k, v in mapped(index, string)(filenames).items() if 0 <= k < len(fs._files))
+        self._names.update((k, v) for k, v in mapped(index, path_of)(filenames).items() if 0 <= k < len(fs._files))
 
     def export_filenames(self, fs, /):
         instance(file_storage)(fs)
-        return {k: v.decode() for k, v in sorted(self._names.items())}
+        return {k: path_text(v) for k, v in sorted(self._names.items())}
 
 
 class filenames:
@@ -1138,7 +1152,7 @@ class torrent_info:
         self._hashes = info_hash_t(hashes._v1, hashes._v2)
         self._orig = file_storage()
         self._files = self._orig
-        self._trackers, self._seeds, self._nodes = [], [], []
+        self._trackers, self._seeds, self._scripts, self._nodes = [], [], [], []
         self._comment = self._creator = b""
         self._created = 0
         self._collections = []
@@ -1146,11 +1160,13 @@ class torrent_info:
     def _become(self, other):
         self.__dict__.update(other.__dict__)
         self._files = other._files._copy() if other._files is not other._orig else other._orig
-        for k in ("_trackers", "_seeds", "_nodes", "_collections"):
+        for k in ("_trackers", "_seeds", "_scripts", "_nodes", "_collections"):
             setattr(self, k, list(getattr(other, k)))
 
     def _read(self, b, limits):
-        self._from(call("read_torrent", limits, b)[1][0], b)
+        wire = call("read_torrent", limits, b)
+        self._from(wire[1][0], b)
+        self._scripts = list(wire[_ADD.index("http_seeds")])
 
     def _from(self, wire, source=None):
         meta = _read_metainfo(wire)
@@ -1203,7 +1219,8 @@ class torrent_info:
 
     @depr
     def add_http_seed(self, url, extern_auth="", extra_headers=[]):
-        string(url), string(extern_auth), listed(pair(string, string))(extra_headers)
+        string(extern_auth), listed(pair(string, string))(extra_headers)
+        self._scripts.append(string(url))
 
     def web_seeds(self):
         deprecated("web_seeds() is deprecated")
@@ -1287,7 +1304,7 @@ class torrent_info:
 
     @depr
     def rename_file(self, i, name, /):
-        self._own_files()._rename(i, string(name))
+        self._own_files()._rename(i, path_of(name))
 
     @depr
     def remap_files(self, fs, /):
@@ -1391,6 +1408,7 @@ _strings = (listed(string), _word_list, list)
 _numbers = (listed(index), list, list)
 _peers = (listed(endpoint), list, list)
 _text = (string, _words, bytes)
+_path = (path_of, path_text, bytes)
 _int = (i32, _keep, int)
 _long = (i64, _keep, int)
 
@@ -1398,7 +1416,7 @@ _long = (i64, _keep, int)
 _PARAMS = {
     "version": _int, "ti": None, "trackers": _strings, "tracker_tiers": (listed(i32), list, list),
     "dht_nodes": (listed(pair(string, i32)), lambda x: [(h.decode(), p) for h, p in x], list),
-    "name": _text, "save_path": _text, "part_file_dir": _text, "storage_mode": (member("storage_mode_t"), _keep, None),
+    "name": _text, "save_path": _path, "part_file_dir": _path, "storage_mode": (member("storage_mode_t"), _keep, None),
     "file_priorities": _numbers, "trackerid": _text, "flags": (flags, _keep, None),
     "max_uploads": _int, "max_connections": _int, "upload_limit": _int, "download_limit": _int,
     "total_uploaded": _long, "total_downloaded": _long, "active_time": _int, "finished_time": _int, "seeding_time": _int,
@@ -1409,7 +1427,7 @@ _PARAMS = {
     "unfinished_pieces": (mapped(index, _bits), lambda x: {k: list(v) for k, v in x.items()}, dict),
     "have_pieces": (_bits, list, list), "verified_pieces": (_bits, list, list), "piece_priorities": _numbers,
     "merkle_tree": (listed(instance(sha1_hash)), list, list),
-    "renamed_files": (mapped(index, string), lambda x: {k: v.decode() for k, v in x.items()}, dict),
+    "renamed_files": (mapped(index, path_of), lambda x: {k: path_text(v) for k, v in x.items()}, dict),
     "comment": _text, "created_by": _text, "creation_date": _long, "root_certificate": _text,
 }
 _FIRST = {
@@ -1486,7 +1504,7 @@ def params_to_wire(p):
         "info_hash": [hashes._wire()] if known else [],
         "metainfo": [ti._to_wire()] if ti is not None and ti._wire is not None else [],
         "name": p._name, "save_path": p._save_path, "part_file_dir": p._part_file_dir, "storage": int(p._storage_mode),
-        "flags": flags_to_wire(p._flags), "trackers": trackers, "web_seeds": p._url_seeds, "http_seeds": p._http_seeds,
+        "flags": flags_to_wire(p._flags), "trackers": trackers, "web_seeds": p._url_seeds, "http_seeds": p._http_seeds + (ti._scripts if ti is not None else []),
         "dht_nodes": [[h, port] for h, port in p._dht_nodes if 0 <= port < 65536],
         "peers": [list(e) for e in p._peers], "banned_peers": [list(e) for e in p._banned_peers],
         "file_priorities": [level(x) for x in p._file_priorities], "piece_priorities": [level(x) for x in p._piece_priorities],
@@ -1599,7 +1617,7 @@ def load_torrent_buffer(data, limits=None, /):
 
 
 def load_torrent_file(path, limits=None, /):
-    data = read_file(string(path))
+    data = read_file(path_of(path))
     limits = _NO_LIMITS if limits is None else limits_from(limits)
     if len(data) > limits[0]:
         raise _system_error("metadata too large", "libtorrent", 100)
@@ -1677,13 +1695,13 @@ def params_of_info(ti):
 
 class create_file_entry:
     def __init__(self, filename, size, flags=0, mtime=0, symlink=""):
-        self._v = (string(filename), i64(size), _flags(flags), i64(mtime), string(symlink))
+        self._v = (path_of(filename), i64(size), _flags(flags), i64(mtime), path_of(symlink))
 
-    filename = property(lambda self: self._v[0].decode())
+    filename = property(lambda self: path_text(self._v[0]))
     size = property(lambda self: self._v[1])
     flags = property(lambda self: self._v[2])
     mtime = property(lambda self: self._v[3])
-    symlink = property(lambda self: self._v[4].decode())
+    symlink = property(lambda self: path_text(self._v[4]))
 
     def _wire(self):
         path, size, flag, mtime, link = self._v
@@ -1731,7 +1749,7 @@ class create_torrent:
         self._info = None
         self._comment = self._creator = self._cert = b""
         self._created = int(time.time())
-        self._trackers, self._seeds, self._nodes, self._collections, self._similar = [], [], [], [], []
+        self._trackers, self._seeds, self._scripts, self._nodes, self._collections, self._similar = [], [], [], [], [], []
         self._private = False
         self._file_hashes = {}
 
@@ -1742,6 +1760,7 @@ class create_torrent:
         self._created = ti._created or self._created
         self._trackers = [(t._url, t._tier) for t in ti._trackers]
         self._seeds = [u for u, _, _ in ti._seeds]
+        self._scripts = list(ti._scripts)
         self._nodes = list(ti._nodes)
         self._private = ti.priv()
 
@@ -1769,6 +1788,8 @@ class create_torrent:
                 rest[b"created by"] = self._creator
             if self._created:
                 rest[b"creation date"] = self._created
+            if self._scripts:
+                rest[b"httpseeds"] = self._scripts
             if self._nodes:
                 rest[b"nodes"] = [list(n) for n in self._nodes]
             if self._seeds:
@@ -1777,7 +1798,7 @@ class create_torrent:
             return {k: top[k] for k in sorted(top)}, self._info
         trackers = [[u, max(0, min(t, 255)), b"", 0] for u, t in self._trackers]
         b = call(
-            "make_write", self._maker, trackers, self._seeds, [x for n in self._nodes for x in n], self._comment, self._creator,
+            "make_write", self._maker, trackers, self._seeds, self._scripts, [x for n in self._nodes for x in n], self._comment, self._creator,
             self._created, 1 if self._private else 0, self._collections, self._similar, self._cert,
         )
         top = decode(b)
@@ -1832,7 +1853,7 @@ class create_torrent:
 
     @depr
     def add_http_seed(self, url, /):
-        view(url)
+        self._scripts.append(view(url))
 
     def add_node(self, host, port, /):
         self._nodes.append((string(host), i32(port)))
@@ -1876,29 +1897,14 @@ def _twenty(b):
 
 def set_piece_hashes(t, path, callback=None, /):
     instance(create_torrent)(t)
-    folder = b"/" if t._absolute else string(path)
-    fd = -1
-    try:
-        folder.decode()
-    except UnicodeDecodeError:
-        # btorrent's paths are text, so this one goes by the number of its open folder.
-        try:
-            fd = os.open(folder, os.O_RDONLY)
-            folder = b"/proc/self/fd/%d" % fd
-        except OSError:
-            pass
-    try:
-        call("make_files", t._maker, folder)
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    call("make_files", t._maker, b"/" if t._absolute else path_of(path))
     if callback is not None:
         for i in range(t.num_pieces()):
             callback(i)
 
 
 def _listed(path, predicate, x):
-    top = os.path.abspath(string(path))
+    top = os.path.abspath(path_of(path))
     entries = []
 
     def one(full, name):
@@ -1906,7 +1912,7 @@ def _listed(path, predicate, x):
             s = os.lstat(full) if x & _LINKS else os.stat(full)
         except OSError:
             return
-        if predicate is not None and not predicate(full.decode()):
+        if predicate is not None and not predicate(path_text(full)):
             return
         import stat
 
