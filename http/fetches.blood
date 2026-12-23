@@ -15,13 +15,18 @@ priv const FETCH_ROUNDS: u32 = 8
 @derive(Copy, Eq, Show)
 pub struct FetchId { pub part: u32, pub number: u64 }
 
-pub struct Fetch {
-    pub id: FetchId
-    pub request: Request
-    /// The address of ours to connect from.
+/// How connections leave this machine. One that can't leave this way fails and never takes another.
+pub struct Way {
+    /// The address of ours to connect from. It reaches addresses of its own family only.
     pub from: Option<std.sys.IpAddr> = .None
     /// The network interface to stay on. Needs `btorrent.device.System`.
     pub interface: str = ""
+}
+
+pub struct Fetch {
+    pub id: FetchId
+    pub request: Request
+    pub way: Way = Way {}
     /// Use only host names that are known already.
     pub cached_only: bool = false
 }
@@ -63,8 +68,7 @@ priv struct Link {
     /// `None` for a connection of `carry`.
     client: Option<Client> = .None
     proxy: Proxy = Proxy {}
-    from: Option<std.sys.IpAddr> = .None
-    interface: str = ""
+    way: Way = Way {}
     cached_only: bool = false
     phase: LinkPhase = .Idle
     /// The name it waits for.
@@ -142,22 +146,22 @@ pub fn Fetches.next_deadline(f: Fetches) -> Option<u64> {
 /// Begins a fetch. It ends in one `Done` or `Refused`, now or later, unless it is cancelled.
 /// `screen` leaves out the addresses a fetch may not connect to.
 pub fn Fetches.start(mut f: Fetches, move fetch: Fetch, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
-    let Fetch { id, request, from, interface, cached_only } = move fetch
+    let Fetch { id, request, way, cached_only } = move fetch
     f.cancel(id, mut poller)
     let i = f.place(id)
     f.links[i].proxy = request.proxy.clone()
-    f.links[i].from = from
-    f.links[i].interface = move interface
+    f.links[i].way = move way
     f.links[i].cached_only = cached_only
     let steps: Vec<Step> = []
     f.links[i].client = .Some(Client.start(move request, now, mut steps))
     f.run(i, move steps, screen, now, mut poller, mut out)
 }
 
-/// Does one step for a caller with its own `Client`. The connection goes straight to the server.
-/// Forget the caller's connection with `cancel` after its `Done`.
-pub fn Fetches.carry(mut f: Fetches, id: FetchId, move step: Step, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+/// Does one step for a caller with its own `Client`. The connection goes straight to the server, so a
+/// step that asks for a proxy fails, and so does looking a name up when a proxy should do it. Forget the caller's connection with `cancel` after its `Done`.
+pub fn Fetches.carry(mut f: Fetches, id: FetchId, move step: Step, way: Way, screen: |FetchId, Vec<std.sys.IpAddr>| -> Vec<std.sys.IpAddr>, now: u64, mut poller: std.sys.Poller, mut out: Vec<Fetched>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
     let i = f.find(id) ?? f.place(id)
+    f.links[i].way = way.clone()
     let steps: Vec<Step> = [move step]
     f.run(i, move steps, screen, now, mut poller, mut out)
 }
@@ -304,7 +308,7 @@ priv fn Fetches.run(mut f: Fetches, i: u64, move steps: Vec<Step>, screen: |Fetc
     let heard: Vec<Heard> = []
     for s in move steps {
         match s {
-            .Resolve(host) => f.look_up(i, host, .Naming, now, mut heard, mut poller, mut out),
+            .Resolve(host) => if f.links[i].proxy.hides(host) { heard.push(.Resolved(.Err(no_way()))) } else { f.look_up(i, host, .Naming, now, mut heard, mut poller, mut out) },
             .Connect(dial) => {
                 f.hang_up(i, mut poller)
                 if dial.address is .Some(ip) && screen(id, [ip]).is_empty() {
@@ -359,7 +363,11 @@ priv fn Fetches.named(mut f: Fetches, i: u64, result: Result<Vec<std.sys.IpAddr>
     match result {
         .Ok(all) => {
             if all.is_empty() { heard.push(.Failed(host_not_found())) }
-            else { f.open(i, std.sys.SocketAddr.from_ip(all[0], f.links[i].proxy.port), mut poller, mut heard) }
+            else {
+                let best = all[0]
+                for ip in all { if f.links[i].way.reaches(ip) { best = ip; break } }
+                f.open(i, std.sys.SocketAddr.from_ip(best, f.links[i].proxy.port), mut poller, mut heard)
+            }
         },
         .Err(e) => heard.push(.Failed(e.clone())),
     }
@@ -376,6 +384,10 @@ priv fn Fetches.dial(mut f: Fetches, i: u64, dial: Dial, now: u64, mut heard: Ve
         return
     }
     if dial.tunnel {
+        if f.links[i].proxy.kind is .None {
+            heard.push(.Failed(no_way()))
+            return
+        }
         let host = f.links[i].proxy.host.clone()
         f.look_up(i, host, .NamingProxy, now, mut heard, mut poller, mut out)
         return
@@ -403,13 +415,17 @@ priv fn Fetches.open(mut f: Fetches, i: u64, to: std.sys.SocketAddr, mut poller:
     }
 }
 
-priv fn is_any(ip: std.sys.IpAddr) -> bool { match ip { .V4(a) => a == std.sys.Ipv4Addr.UNSPECIFIED, .V6(a) => a == std.sys.Ipv6Addr.UNSPECIFIED } }
+priv fn Way.reaches(w: Way, to: std.sys.IpAddr) -> bool { if w.from is .Some(ip) { ip.family() == to.family() } else { true } }
+
+/// The settings ask for a route that a connection can't take.
+priv fn no_way() -> btorrent.Fault { btorrent.Fault.system(std.sys.io_of(std.os.ENETUNREACH, "")) }
 
 /// Starts to connect without waiting.
 priv fn start_connect(fd: std.os.Fd, l: Link, to: std.sys.SocketAddr) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(fd, true)?
-    if !l.interface.is_empty() { btorrent.device.Device.bind_to(fd, l.interface)? }
-    if l.from is .Some(ip) && !is_any(ip) && ip.family() == to.ip().family() { std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(ip, 0))? }
+    if !l.way.reaches(to.ip()) { fail std.sys.io_of(std.os.EAFNOSUPPORT, "") }
+    if !l.way.interface.is_empty() { btorrent.device.Device.bind_to(fd, l.way.interface)? }
+    if l.way.from is .Some(ip) { std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(ip, 0))? }
     try { std.sys.Net.connect_fd(fd, to)? } catch { e => if !(e.kind is .WouldBlock) && e != std.sys.io_of(std.os.EINPROGRESS, "") { fail e } }
 }
 

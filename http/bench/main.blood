@@ -1,0 +1,107 @@
+/// Downloads a test torrent from web servers over plain HTTP, with one connection for each address:
+/// receive, SHA-1 and write, as a lane does. It measures `btorrent.http.WebSeed` without a session.
+namespace btorrent.http.bench
+
+priv const USAGE: str = "usage: webseed <torrent> <folder> <drop|hash|write> <request MiB> <url>..."
+priv const INPUT: u64 = 524288
+
+priv struct Failed { why: str }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 5 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        let sample = btorrent.harness.Sample.read(args[0])?
+        let .Some(work) = btorrent.harness.Work.parse(args[2]) else { fail Failed { why: USAGE } }
+        let request = (std.num.parse_u64(args[3]) ?? 16) << 20
+        let urls: Vec<str> = []
+        for i in 4..args.len() { urls.push(args[i].clone()) }
+        let ns = provide { std.tasks.PoolTasks } { fetch(sample, args[1], work, request, urls)? }
+        std.sys.Stdio.write_out("{\"client\":\"btorrent\",\"work\":\"${args[2]}\",\"connections\":${urls.len()},\"seconds\":${ns.to_f64() / 1e9},\"mb_per_s\":${sample.total * 1000 / ns}}\n")?
+        0
+    } catch {
+        Failed { why } => { std.sys.Stdio.eprintln(why); 1 },
+        btorrent.harness.BadSample { why } => { std.sys.Stdio.eprintln(why); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("failed on $path"); 1 },
+    }
+}
+
+priv fn fetch(sample: btorrent.harness.Sample, folder: str, work: btorrent.harness.Work, request: u64, urls: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, Failed } {
+    let layout = btorrent.FileLayout.new("data", sample.piece_length)
+    for f in sample.files { layout.push(btorrent.FileEntry { path: f.path.clone(), size: f.size, offset: 0 }) }
+    let files = btorrent.harness.open_parts(sample, folder)?
+    defer btorrent.harness.close_parts(move files)
+    let start = std.sys.Clock.now()
+    let failed: Option<str> = .None
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), Failed>>()
+        for i in 0..urls.len() { all.push_linear(fork { run(sample, layout, files, urls, i, work, request)? }) }
+        all.drain_with({ move t => if std.tasks.Task.join(move t) is .Err(e) { failed = .Some(e.why.clone()) } })
+    }
+    if failed is .Some(why) { fail Failed { why: why.clone() } }
+    std.sys.Clock.now() - start
+}
+
+priv fn run(sample: btorrent.harness.Sample, layout: btorrent.FileLayout, files: Vec<std.os.Fd>, urls: Vec<str>, i: u64, work: btorrent.harness.Work, request: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let count = sample.count().to_u64()
+    try { one(sample, layout, files, urls[i], (count * i / urls.len()).to_u32(), (count * (i + 1) / urls.len()).to_u32(), work, request)? } catch {
+        Failed { why } => fail Failed { why },
+        btorrent.Fault { message, .. } => fail Failed { why: message },
+        std.sys.IoError { kind, path } => fail Failed { why: "$kind $path" },
+    }
+}
+
+/// Fetches the pieces `next` to `end` over one connection, and keeps two requests on their way.
+priv fn one(sample: btorrent.harness.Sample, layout: btorrent.FileLayout, files: Vec<std.os.Fd>, url: str, first: u32, end: u32, work: btorrent.harness.Work, request: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed, btorrent.Fault } {
+    let next = first
+    let at = btorrent.http.Url.parse(url)?
+    let address = std.sys.SocketAddr.parse("${at.host}:${at.port_or_default()}") catch { _ => fail Failed { why: "not an address: ${at.host}" } }
+    let fd = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let seed = btorrent.http.WebSeed.new(btorrent.http.SeedSource { url: url.clone(), max_request: request }, layout)?
+    let out = std.bytes.Bytes.new()
+    let input = std.bytes.Bytes.with_capacity(INPUT)
+    let sha = std.crypto.Sha1.new()
+    let left: u64 = 0
+    while next < end || left > 0 {
+        while next < end && left < request {
+            let leases: Vec<btorrent.lane.Lease> = []
+            let size: u64 = 0
+            while next < end && size < request {
+                leases.push(btorrent.lane.Lease { piece: next, first: 0, count: layout.blocks(next) })
+                size += layout.piece_size(next).to_u64()
+                next += 1
+            }
+            left += size
+            seed.request(layout, leases, 0, mut out)
+        }
+        if !out.is_empty() { std.sys.Net.send(fd, out)?; out.clear() }
+        input.clear()
+        if std.sys.Net.recv_upto(fd, mut input, INPUT)? == 0 { fail Failed { why: "closed early" } }
+        let pos: u64 = 0
+        // Payload of one request has no other bytes in between, so blocks that touch are one run.
+        let run_from: u64 = 0
+        let run_to: u64 = 0
+        let run_at: u64 = 0
+        while seed.next(layout, input, mut pos)? is .Some(e) {
+            let .Payload { piece, start, from, to, done } = e else { continue }
+            left -= to - from
+            if work == .Drop { continue }
+            let at = piece.to_u64() * layout.piece_length.to_u64() + start.to_u64()
+            if run_from == run_to || from != run_to {
+                if work == .Write && run_to > run_from { sample.write(files, run_at, input.view_range(run_from, run_to))? }
+                run_from = from
+                run_at = at
+            }
+            run_to = to
+            sha.update(input.view_range(from, to))
+            if done && start.to_u64() + to - from == layout.piece_size(piece).to_u64() {
+                let got = sha.finish()
+                let want = piece.to_u64() * 20
+                if !sample.pieces.view_of()[want..want + 20].eq(got) { fail Failed { why: "piece $piece is wrong" } }
+                sha = std.crypto.Sha1.new()
+            }
+        }
+        if work == .Write && run_to > run_from { sample.write(files, run_at, input.view_range(run_from, run_to))? }
+    }
+}
