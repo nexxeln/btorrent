@@ -1,0 +1,647 @@
+/// What a program decides about its peers, beside a libtorrent plugin that decides the same. The recording is
+/// `testdata/hooks.txt`: each kind of message taken away or not, connections kept that would end, and the rest.
+namespace btorrent
+
+priv const HOOK_SIZE: u64 = 650_360
+
+/// The torrent of the recording and its hash. With `dir` its file is there.
+priv fn hook_torrent(dir: Option<str>) -> (AddTorrent, Sha1Hash) needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir ?? "/tmp/btorrent-hooks")?
+    if dir is .Some(d) {
+        std.sys.Fs.make_dir_all(d)?
+        let data: Vec<u8> = []
+        for i in 0..HOOK_SIZE { data.push((i * 7 % 251).to_u8()) }
+        std.sys.Fs.write(std.path.join(d, "data.bin"), data)?
+    }
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    (p, hash)
+}
+
+/// A whole block of that file, as a peer sends it.
+priv fn hook_block(mut out: std.bytes.Bytes, r: Request, wrong: bool) {
+    let data: Vec<u8> = []
+    for i in 0..r.length { data.push(((r.piece.to_u64() * 32768 + (r.start + i).to_u64()) * 7 % 251).to_u8()) }
+    if wrong { data[7] = data[7] ^ 1 }
+    btorrent.wire.write_piece(mut out, r)
+    out.push_bytes(data)
+}
+
+/// What a scripted peer has heard.
+struct Ear { held: Vec<Request>, input: std.bytes.Bytes, asked: Vec<Request>, seen: Vec<u8>, blocks: u32, rejects: u32, hello: Vec<u8>, closed: bool, shook: bool }
+
+fn Ear.new() -> Ear { Ear { held: [], input: std.bytes.Bytes.new(), asked: [], seen: [], blocks: 0, rejects: 0, hello: [], closed: false, shook: false } }
+
+fn Ear.catch_up(mut e: Ear, fd: std.os.Fd) needs { std.sys.Net } {
+    loop { match (try std.sys.Net.recv_upto(fd, mut e.input, 65536)) { .Ok(n) => if n == 0 {
+        e.closed = true
+        break
+    }, .Err(x) => {
+        if !(x.kind is .WouldBlock) { e.closed = true }
+        break
+    } } }
+    while e.input.len() >= 4 {
+        let n = if e.input.byte(0) == 19 { 64 } else { std.bytes.load_u32_be(e.input, 0).to_u64() }
+        if e.input.len() < 4 + n { return }
+        if n == 64 && e.input.byte(0) == 19 { e.shook = true } else if n > 0 {
+            let id = e.input.byte(4)
+            if !e.seen.contains(id) { e.seen.push(id) }
+            if id == 6 { e.asked.push(Request { piece: std.bytes.load_u32_be(e.input, 5), start: std.bytes.load_u32_be(e.input, 9), length: std.bytes.load_u32_be(e.input, 13) }) }
+            if id == 7 { e.blocks += 1 }
+            if id == 16 { e.rejects += 1 }
+            if id == 20 && n > 2 && e.input.byte(5) == 0 && e.hello.is_empty() { e.hello = e.input.view_range(6, 4 + n).to_vec() }
+        }
+        e.input.consume(4 + n)
+    }
+}
+
+fn Ear.has(e: Ear, id: u8) -> str { yes(e.seen.contains(id)) }
+
+priv fn yes(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// Runs the session for a while beside the peer. Drops the messages of `drop`, and lets the others count.
+priv fn hook_turn(mut s: Session, fd: std.os.Fd, mut ear: Ear, time: u64, drop: bool, mut said: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end && !ear.closed {
+        for a in s.wait_alerts(2_000_000)? {
+            if a.alert is .PeerDisconnected { error, .. } { said.push("closed ${error.code}") }
+            if a.alert is .PeerError { error, .. } { said.push("closed ${error.code}") }
+        }
+        for q in s.take_questions() {
+            if q.message is .Unknown(n) { said.push("on_unknown_message $n ${std.enc.hex_str(q.body)}") }
+            if q.kind == .Ask && ear.held.is_empty() { if q.message is .Request(r) { ear.held.push(r) } }
+            let _ = s.answer(q, !drop)
+        }
+        ear.catch_up(fd)
+    }
+}
+
+/// The bytes a peer sends in a scene: with its handshake, and once the session has answered.
+priv fn hook_script(kind: str) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let all = " choke unchoke have_all dont_have suggest allowed_fast reject piece ask ".contains(" $kind ")
+    if kind == "bitfield" { btorrent.wire.write_bitfield(mut a, Bitfield.full(20)) } else if all { btorrent.wire.write_have_all(mut a) } else { btorrent.wire.write_have_none(mut a) }
+    if kind == "dont_have" { btorrent.wire.write_extended(mut a, 0, "d1:md11:lt_donthavei7eee") }
+    if " choke have bitfield have_all have_none reject piece ask ".contains(" $kind ") { btorrent.wire.write_unchoke(mut a) }
+    if " not_interested request cancel ".contains(" $kind ") { btorrent.wire.write_interested(mut a) }
+    if kind == "suggest" { btorrent.wire.write_suggest(mut a, 5) }
+    match kind {
+        "choke" => btorrent.wire.write_choke(mut b),
+        "unchoke" => btorrent.wire.write_unchoke(mut b),
+        "suggest" => btorrent.wire.write_unchoke(mut b),
+        "interested" => btorrent.wire.write_interested(mut b),
+        "not_interested" => btorrent.wire.write_not_interested(mut b),
+        "have" => btorrent.wire.write_have(mut b, 3),
+        "dont_have" => btorrent.wire.write_extended(mut b, 7, [0, 0, 0, 3]),
+        "allowed_fast" => btorrent.wire.write_allowed_fast(mut b, 5),
+        "request" => btorrent.wire.write_request(mut b, Request { piece: 1, start: 0, length: 16384 }),
+        "cancel" => {
+            for i in 0u32..19 { btorrent.wire.write_request(mut b, Request { piece: i, start: 0, length: 16384 }) }
+            btorrent.wire.write_cancel(mut b, Request { piece: 18, start: 0, length: 16384 })
+        },
+        "ask" => {},
+        "unknown" => b.push_bytes(b"\0\0\0\x06\x32hello"),
+        _ => {},
+    }
+    (a, b)
+}
+
+priv fn hook_kind(name: str) -> btorrent.wire.MessageKind {
+    match name {
+        "choke" => .Choke, "unchoke" => .Unchoke, "interested" => .Interested, "not_interested" => .NotInterested, "have" => .Have, "bitfield" => .Bitfield
+        "have_all" => .HaveAll, "have_none" => .HaveNone, "dont_have" => .DontHave, "suggest" => .Suggest, "allowed_fast" => .AllowedFast, "reject" => .Reject
+        "piece" => .Piece, "request" => .Request, "cancel" => .Cancel, "ask" => .Ask, _ => .Unknown
+    }
+}
+
+/// What the session has done in a scene, as the recording says it.
+priv fn hook_line(s: Session, t: TorrentId, ear: Ear, kind: str, drop: bool) -> str fails { Error } {
+    let five = (kind == "suggest" || kind == "allowed_fast") && ear.asked.len() > 0 && ear.asked[0].piece == 5
+    let line = "$kind drop=${yes(drop)} interested=${ear.has(2)} not_interested=${ear.has(3)} asks=${ear.has(6)} first_five=${yes(five)} unchoke=${ear.has(1)} blocks=${ear.blocks} rejects=${ear.rejects} |"
+    let how = "gone"
+    for x in s.peers(t)? {
+        how = "interesting=${yes(x.interesting)} remote_interested=${yes(x.remote_interested)} remote_choked=${yes(x.remote_choked)} pieces=${x.pieces.count()} download=${x.total_download} upload=${x.total_upload}"
+        if kind == "ask" { how = "queue=${yes(x.requests_out > 0)} download=${x.total_download} waste=${s.status(t)?.total_redundant_bytes}" }
+    }
+    "$line $how"
+}
+
+/// Plays one scene, and says what the session did as the recording says it.
+priv fn hook_scene(dir: str, kind: str, drop: bool, theirs: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let seeds = kind == "request" || kind == "cancel"
+    let (p, hash) = hook_torrent(if seeds { .Some("$dir/$kind-$drop") } else { .None })?
+    if !seeds { p.save_path = "$dir/none-$kind-$drop" }
+    let settings = direct()
+    settings.allowed_fast_set_size = 0
+    if kind == "cancel" {
+        settings.send_buffer_low_watermark = 1000
+        settings.send_buffer_watermark = 1000
+    }
+    let said: Vec<str> = []
+    let ear = Ear.new()
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        let want: State = if seeds { .Seeding } else { .Downloading }
+        while s.listen_port() == 0 || s.status(t)?.state != want { let _ = s.wait_alerts(1_000_000)? }
+        s.ask_about(t, [hook_kind(kind)])?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let (first, then) = hook_script(kind)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100005 }, hash, PeerId { bytes: ['a'; 20] })
+        out.push_bytes(first)
+        std.sys.Net.send(fd, out)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        hook_turn(mut s, fd, mut ear, 400_000_000, drop, mut said)?
+        // These go on from what the session says first.
+        let turns = 0u32
+        while turns < 100 && !(if " choke reject piece ".contains(" $kind ") { ear.asked.len() > 0 } else if kind == "ask" { ear.held.len() > 0 } else if " not_interested request cancel ".contains(" $kind ") { ear.seen.contains(1) } else { true }) {
+            hook_turn(mut s, fd, mut ear, 100_000_000, drop, mut said)?
+            turns += 1
+        }
+        if (kind == "reject" || kind == "piece") && ear.asked.len() > 0 {
+            if kind == "piece" { hook_block(mut then, ear.asked[0], false) } else { btorrent.wire.write_reject(mut then, ear.asked[0]) }
+        }
+        // Whether or not it was asked, it sends the block.
+        if ear.held.len() > 0 { hook_block(mut then, ear.held[0], false) }
+        if !ear.closed && then.len() > 0 { std.sys.Net.send(fd, then)? }
+        // Long enough for a report of the lane.
+        hook_turn(mut s, fd, mut ear, 1_600_000_000, drop, mut said)?
+        let line = hook_line(s, t, ear, kind, drop)?
+        // On a busy machine its report comes later.
+        for _ in 0u32..40 {
+            if line == theirs { break }
+            hook_turn(mut s, fd, mut ear, 200_000_000, drop, mut said)?
+            line = hook_line(s, t, ear, kind, drop)?
+        }
+        said.push(line)
+    }
+    said
+}
+
+/// The lines of the recording that begin with this.
+priv fn hook_lines(start: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for l in std.sys.Fs.read("session/testdata/hooks.txt")?.into_str()?.split("\n") { if l.starts_with(start) { out.push(l.clone()) } }
+    out
+}
+
+/// What one scene has different from the recording.
+priv fn hook_differs(dir: str, kind: str, drop: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let theirs = hook_lines("$kind drop=${yes(drop)}")?
+    if theirs.len() != 1 { return ["$kind is not in the recording"] }
+    let ours = hook_scene(dir, kind, drop, theirs[0])?
+    // By chance one download in twenty begins with the piece that was suggested.
+    let lucky = kind == "suggest" && drop && ours.contains(theirs[0].replace("first_five=0", "first_five=1"))
+    let wrong: Vec<str> = []
+    if !ours.contains(theirs[0]) && !lucky { wrong.push("${theirs[0]} but ${std.text.join(ours, ", ")}") }
+    if kind == "unknown" && (!ours.contains("on_unknown_message 50 68656c6c6f") || ours.contains("closed 68") == drop) { wrong.push(std.text.join(ours, ", ")) }
+    wrong
+}
+
+/// Plays a scene in a task of its own, and says what went wrong.
+priv fn hook_task(dir: str, whats: Vec<str>, n: u64, on: bool, kept: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    let what = whats[n].clone()
+    try { if kept { hook_kept_differs(dir, what, on)? } else { hook_differs(dir, what, on)? } } catch {
+        btorrent.Error { message, .. } => [message.clone()],
+        btorrent.Fault { message, .. } => [message.clone()],
+        std.sys.IoError { path, .. } => ["$what failed on $path"],
+        std.Malformed { .. } => ["the recording is no text"],
+    }
+}
+
+/// Plays these scenes side by side, both ways, and says what is different.
+priv fn hook_all(whats: Vec<str>, kept: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-hooks")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base = dir.path().clone()
+    let out: Vec<str> = []
+    // A few at a time, so that a small machine keeps up.
+    for from in 0..(whats.len() + 5) / 6 {
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+            for n in from * 6..std.num.min(from * 6 + 6, whats.len()) {
+                for on in [false, true] { all.push_linear(fork { hook_task(base, whats, n, on, kept) }) }
+            }
+            for t in move all { for w in t.join_ok() { out.push(w.clone()) } }
+        }
+    }
+    for w in out { let _ = std.dbg(w.clone(), 0) }
+    out
+}
+
+test "a message that the program takes away has the effects it has in libtorrent, and one that it lets through all others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert hook_all(["choke", "unchoke", "interested", "not_interested", "have", "bitfield", "have_all", "have_none", "dont_have", "suggest", "allowed_fast", "reject", "piece", "request", "cancel", "unknown", "ask"], false)? == []
+    }
+}
+
+/// A handshake for this torrent from the peer whose id is all `name`, and what it sends with it.
+priv fn hook_hello(hash: Sha1Hash, name: u8, first: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100005 }, hash, PeerId { bytes: [name; 20] })
+    out.push_bytes(first)
+    out
+}
+
+/// A peer that nothing useful can come of, or that stays silent, and whether its connection lasts.
+priv fn hook_kept(dir: str, what: str, keep: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let seeds = what == "both-seed" || what == "choked"
+    let (p, hash) = hook_torrent(if seeds { .Some("$dir/$what-$keep") } else { .None })?
+    if !seeds { p.save_path = "$dir/none-$what-$keep" }
+    let settings = direct()
+    settings.allowed_fast_set_size = 0
+    if what == "choked" { settings.unchoke_slots_limit = 0 }
+    if what == "silent" { settings.peer_timeout = 3 }
+    if what == "unused" {
+        settings.inactivity_timeout = 2
+        settings.connections_limit = 6
+    }
+    let said: Vec<str> = []
+    let ear = Ear.new()
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        let want: State = if seeds { .Seeding } else { .Downloading }
+        while s.listen_port() == 0 || s.status(t)?.state != want { let _ = s.wait_alerts(1_000_000)? }
+        // The recording has no class of local peers either, which always get a slot.
+        s.set_peer_class_filter(everyone())
+        if keep { let _ = s.keep_despite(t, btorrent.wire.SPARABLE)? }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let first = std.bytes.Bytes.new()
+        if what == "both-seed" { btorrent.wire.write_have_all(mut first) } else { btorrent.wire.write_have_none(mut first) }
+        if what == "uninteresting" { btorrent.wire.write_extended(mut first, 0, "d1:mde11:upload_onlyi1ee") }
+        if what == "choked" { btorrent.wire.write_interested(mut first) }
+        std.sys.Net.send(fd, hook_hello(hash, 'a', first))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        if what == "choked" {
+            hook_turn(mut s, fd, mut ear, 3_000_000_000, false, mut said)?
+            let ask = std.bytes.Bytes.new()
+            btorrent.wire.write_request(mut ask, Request { piece: 1, start: 0, length: 16384 })
+            std.sys.Net.send(fd, ask)?
+        }
+        hook_turn(mut s, fd, mut ear, 9_000_000_000, false, mut said)?
+        // The alert may come after the end of the connection.
+        ear.closed = false
+        hook_turn(mut s, fd, mut ear, 100_000_000, false, mut said)?
+    }
+    if said.len() > 0 { said[0].clone() } else { "open" }
+}
+
+priv fn hook_kept_differs(dir: str, what: str, keep: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let ours = "keep=${yes(keep)} $what ${hook_kept(dir, what, keep)?}"
+    if hook_lines("$ours asked:")?.len() == 1 { [] } else { [ours] }
+}
+
+test "a connection ends for the reasons libtorrent asks a plugin about, and lasts when the program says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert hook_all(["both-seed", "uninteresting", "choked", "silent", "unused"], true)? == []
+    }
+}
+
+/// Two peers each send one block of piece 3. Says what the program hears of it, as a plugin hears it.
+priv fn hook_pair(wrong: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-pair")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let (p, hash) = hook_torrent(.None)?
+    p.save_path = dir.path().clone()
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    let said: Vec<str> = []
+    // Who sent a block of which piece.
+    let gave: Vec<(u32, u8)> = []
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        s.ask_about(t, [.Piece])?
+        let first = std.bytes.Bytes.new()
+        btorrent.wire.write_have_none(mut first)
+        btorrent.wire.write_have(mut first, 3)
+        btorrent.wire.write_unchoke(mut first)
+        let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move a)
+        std.sys.Net.send(a, hook_hello(hash, 'a', first))?
+        std.sys.Net.set_nonblocking(a, true)?
+        let (ea, eb) = (Ear.new(), Ear.new())
+        let end = std.sys.Clock.now() + PATIENCE
+        while ea.asked.is_empty() && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(2_000_000)?
+            ea.catch_up(a)
+        }
+        let b = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(b, hook_hello(hash, 'b', first))?
+        std.sys.Net.set_nonblocking(b, true)?
+        let sent: u32 = 0
+        let over = false
+        while !over && std.sys.Clock.now() < end {
+            for x in s.wait_alerts(2_000_000)? {
+                match x.alert {
+                    .BlockFinished { peer_id, piece, .. } => gave.push((piece, peer_id.bytes[0])),
+                    .PieceFinished { piece, .. } => {
+                        for g in gave { if g.0 == piece { said.push("on_piece_pass ${name_byte(g.1)} $piece") } }
+                        over = true
+                    },
+                    .HashFailed { piece, .. } => {
+                        for g in gave { if g.0 == piece { said.push("on_piece_failed ${name_byte(g.1)} $piece") } }
+                        over = true
+                    },
+                    _ => {},
+                }
+            }
+            for q in s.take_questions() {
+                if q.message is .Piece(r) { said.push("on_piece ${name_byte(q.peer_id.bytes[0])} ${r.piece} ${r.start} ${q.body.len()}") }
+                let _ = s.answer(q, true)
+            }
+            ea.catch_up(a)
+            eb.catch_up(b)
+            // The first peer gives the first half, and the second peer the other once that is here.
+            let out = std.bytes.Bytes.new()
+            if sent == 0 {
+                hook_block(mut out, Request { piece: 3, start: 0, length: 16384 }, false)
+                std.sys.Net.send(a, out)?
+                sent = 1
+            } else if sent == 1 && gave.len() == 1 && eb.asked.len() > 0 {
+                hook_block(mut out, Request { piece: 3, start: 16384, length: 16384 }, wrong)
+                std.sys.Net.send(b, out)?
+                sent = 2
+            }
+        }
+    }
+    said
+}
+
+priv fn name_byte(b: u8) -> str { if b == 'a' { "a" } else if b == 'b' { "b" } else { "?" } }
+
+test "the peers that sent a piece are known when it passes and when it fails, and no answer makes a wrong block pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let all = std.sys.Fs.read("session/testdata/hooks.txt")?.into_str()?
+        for wrong in [false, true] {
+            let title = if wrong { "two peers, one block wrong\n" } else { "two peers, all right\n" }
+            let ours = std.text.join(hook_pair(wrong)?, "\n")
+            assert ours.contains("on_piece b") && all.contains("$title$ours\n")
+        }
+    }
+}
+
+test "keys that the program adds to the handshake go out as those of a libtorrent plugin do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for mode in ["empty", "seed"] {
+            let (p, hash) = hook_torrent(if mode == "seed" { .Some(dir.path().clone()) } else { .None })?
+            if mode == "empty" { p.save_path = dir.join("none")? }
+            let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+            defer lanes.close()
+            let ear = Ear.new()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(p)?.torrent
+                let want: State = if mode == "seed" { .Seeding } else { .Downloading }
+                while s.listen_port() == 0 || s.status(t)?.state != want { let _ = s.wait_alerts(1_000_000)? }
+                let refused = s.add_to_handshake(t, "d1:mdee")? || s.add_to_handshake(t, "i1e")? || s.add_to_handshake(t, "d1:a")?
+                let took = s.add_to_handshake(t, "d6:a_listli1ee4:reqqi7e1:v4:mine7:x_extra2:hie")?
+                if took && !refused {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    let first = std.bytes.Bytes.new()
+                    btorrent.wire.write_have_none(mut first)
+                    std.sys.Net.send(fd, hook_hello(hash, 'a', first))?
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    let end = std.sys.Clock.now() + PATIENCE
+                    while ear.hello.is_empty() && std.sys.Clock.now() < end {
+                        let _ = s.wait_alerts(2_000_000)?
+                        ear.catch_up(fd)
+                    }
+                }
+            }
+            assert hook_lines("hello $mode ")? == ["hello $mode ${std.enc.hex_str(ear.hello)}"]
+        }
+    }
+}
+
+test "a session tells whether a peer has the metadata as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (p, hash) = hook_torrent(.None)?
+        let ours: Vec<str> = []
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let have = std.bytes.Bytes.new()
+            btorrent.wire.write_have(mut have, 3)
+            let lacks = std.bytes.Bytes.new()
+            btorrent.wire.write_extended(mut lacks, 0, "d1:md11:ut_metadatai2eee")
+            let step: u32 = 0
+            for b in [hook_hello(hash, 'a', []), lacks.clone(), have, lacks.clone()] {
+                step += 1
+                std.sys.Net.send(fd, b)?
+                run_for(mut s, 600_000_000)?
+                for x in s.peers(t)? { ours.push("metadata step=$step has=${yes(x.has_metadata)}") }
+            }
+        }
+        assert ours == hook_lines("metadata")?
+    }
+}
+
+test "a peer that names an unknown torrent is turned away as in libtorrent, or served once the program added it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-stranger")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for knows in [false, true] {
+            let (p, hash) = hook_torrent(.Some(dir.path().clone()))?
+            p.flags.paused = false
+            p.flags.auto_managed = false
+            let said: Vec<str> = []
+            let ear = Ear.new()
+            let torrents: u64 = 0
+            let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+                s.hear_strangers(true)
+                let first = std.bytes.Bytes.new()
+                btorrent.wire.write_have_none(mut first)
+                btorrent.wire.write_interested(mut first)
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, hook_hello(hash, 'a', first))?
+                std.sys.Net.set_nonblocking(fd, true)?
+                let end = std.sys.Clock.now() + PATIENCE
+                while !ear.closed && !ear.seen.contains(1) && std.sys.Clock.now() < end {
+                    for x in s.take_strangers() {
+                        said.push("on_unknown_torrent ${std.enc.hex_str(x.hash.bytes)}")
+                        if knows { let _ = s.add(p.clone())? }
+                        torrents = s.torrents().len()
+                        let _ = s.answer_stranger(x, knows)
+                    }
+                    for a in s.wait_alerts(2_000_000)? { if a.alert is .PeerDisconnected { error, torrent, .. } { said.push("peer_disconnected libtorrent:${error.code} of_torrent=${yes(torrent.number != 0)}") } }
+                    ear.catch_up(fd)
+                }
+                let late = std.sys.Clock.now() + 100_000_000
+                while !knows && std.sys.Clock.now() < late { for a in s.wait_alerts(2_000_000)? { if a.alert is .PeerDisconnected { error, torrent, .. } { said.push("peer_disconnected libtorrent:${error.code} of_torrent=${yes(torrent.number != 0)}") } } }
+            }
+            if knows {
+                assert torrents == 1 && ear.shook && ear.seen.contains(1) && !ear.closed && said == hook_lines("on_unknown_torrent")?[1..].to_vec()
+            } else {
+                assert torrents == 0 && !ear.shook && ear.closed
+                let theirs = std.sys.Fs.read("session/testdata/hooks.txt")?.into_str()?
+                assert theirs.contains("unknown torrent knows=0 closed shook=0 torrents=0\n${std.text.join(said, "\n")}\n")
+            }
+        }
+    }
+}
+
+test "a peer whose message the program never decides about holds up no other peer, no pause, no removal and no end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (p, hash) = hook_torrent(.None)?
+        let settings = direct()
+        settings.allow_multiple_connections_per_ip = true
+        let waited: u64 = 0
+        let (asked, silent, emptied, gone) = (false, false, false, false)
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+            s.ask_about(t, [.Unchoke])?
+            let first = std.bytes.Bytes.new()
+            btorrent.wire.write_have_all(mut first)
+            btorrent.wire.write_unchoke(mut first)
+            let at = std.sys.SocketAddr.localhost(s.listen_port())
+            let a = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move a)
+            std.sys.Net.send(a, hook_hello(hash, 'a', first))?
+            std.sys.Net.set_nonblocking(a, true)?
+            let b = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move b)
+            std.sys.Net.send(b, hook_hello(hash, 'b', first))?
+            std.sys.Net.set_nonblocking(b, true)?
+            let (ea, eb) = (Ear.new(), Ear.new())
+            let end = std.sys.Clock.now() + PATIENCE
+            while (eb.asked.is_empty() || waited == 0) && std.sys.Clock.now() < end {
+                let _ = s.wait_alerts(2_000_000)?
+                for q in s.take_questions() { if q.peer_id.bytes[0] == 'b' { let _ = s.answer(q, true) } else { waited += 1 } }
+                ea.catch_up(a)
+                eb.catch_up(b)
+            }
+            asked = eb.asked.len() > 0
+            // It goes on sending, and nothing of it is heard.
+            for _ in 0u32..50 { let _ = try std.sys.Net.send(a, first) }
+            run_for(mut s, 300_000_000)?
+            silent = ea.asked.is_empty() && s.take_questions().is_empty()
+            s.pause(t)?
+            while !s.peers(t)?.is_empty() && std.sys.Clock.now() < end { let _ = s.wait_alerts(2_000_000)? }
+            emptied = s.peers(t)?.is_empty()
+            s.remove(t, false)?
+            while !s.torrents().is_empty() && std.sys.Clock.now() < end { let _ = s.wait_alerts(2_000_000)? }
+            gone = s.torrents().is_empty()
+        }
+        assert waited == 1 && asked && silent && emptied && gone
+    }
+}
+
+test "at most 64 peers with unknown torrents wait for the program, and none longer than for a handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = direct()
+        settings.handshake_timeout = 2
+        settings.connections_limit = 200
+        settings.allow_multiple_connections_per_ip = true
+        let (told, turned, late): (u64, u64, bool) = (0, 0, true)
+        let left: u64 = 0
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+            s.hear_strangers(true)
+            let peers = Vec.new_linear<std.os.Fd>()
+            defer peers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+            for i in 0u8..80 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+                let _ = try std.sys.Net.send(fd, hook_hello(Sha1Hash { bytes: [i; 20] }, i, []))
+                peers.push_linear(move fd)
+            }
+            let heard: Vec<Stranger> = []
+            let begin = std.sys.Clock.now()
+            while turned < 80 && std.sys.Clock.now() < begin + PATIENCE {
+                for a in s.wait_alerts(2_000_000)? { if a.alert is .PeerDisconnected { .. } { turned += 1 } }
+                for x in s.take_strangers() { heard.push(x.clone()) }
+                if turned > 16 && std.sys.Clock.now() < begin + 1_000_000_000 { late = false }
+            }
+            told = heard.len()
+            for x in heard { if s.answer_stranger(x, false) { left += 1 } }
+        }
+        assert told == 64 && turned == 80 && late && left == 0
+    }
+}
+
+test "a program can keep one peer from being closed for one reason, and for no broken protocol" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (p, hash) = hook_torrent(.None)?
+        let settings = direct()
+        settings.peer_timeout = 2
+        let (before, after, other): (Option<bool>, Option<bool>, Option<bool>) = (.None, .None, .None)
+        let (took, refused, stays, ends) = (false, false, false, false)
+        let ear = Ear.new()
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+            let first = std.bytes.Bytes.new()
+            btorrent.wire.write_have_none(mut first)
+            let (fd, at) = call_in(s.listen_port(), hash, 'a', false)?
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = std.sys.Net.send(fd, first)?
+            let end = std.sys.Clock.now() + PATIENCE
+            while s.may_disconnect(t, at, .TimedOutInactivity)? is .None && std.sys.Clock.now() < end { let _ = s.wait_alerts(2_000_000)? }
+            before = s.may_disconnect(t, at, .TimedOutInactivity)?
+            took = s.keep_peer_despite(t, at, [.TimedOutInactivity])?
+            refused = !s.keep_peer_despite(t, at, [.InvalidMessage])? && !s.keep_despite(t, [.TorrentRemoved])?
+            after = s.may_disconnect(t, at, .TimedOutInactivity)?
+            other = s.may_disconnect(t, at, .UninterestingUploadPeer)?
+            let said: Vec<str> = []
+            hook_turn(mut s, fd, mut ear, 6_000_000_000, false, mut said)?
+            stays = !ear.closed
+            // A choke has no body.
+            let _ = std.sys.Net.send(fd, [0, 0, 0, 2, 0, 0])?
+            hook_turn(mut s, fd, mut ear, 5_000_000_000, false, mut said)?
+            ends = ear.closed
+        }
+        assert before == .Some(true) && took && refused && after == .Some(false) && other == .Some(true) && stays && ends
+    }
+}

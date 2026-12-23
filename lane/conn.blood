@@ -116,6 +116,9 @@ pub struct Conn {
     partial: std.bytes.Bytes
     /// At most one. Until the disk takes it, nothing more is read.
     stall: Vec<Stall>
+    /// At most one message that the program decides about, and whether it is all here. Then nothing more is read.
+    asked: Vec<Asked>
+    paused: bool
     /// A block to send that the disk could not give yet.
     unread: Option<btorrent.Request>
     /// Blocks kept since the last event that says so.
@@ -136,6 +139,9 @@ pub struct Conn {
     seed: Vec<Seed>
 }
 
+/// A message that waits for the program, its body, and the bytes that came after it.
+pub struct Asked { kind: btorrent.wire.MessageKind, message: btorrent.wire.Message, body: std.bytes.Bytes, rest: std.bytes.Bytes }
+
 pub struct Failure { fault: btorrent.Fault, operation: btorrent.Operation }
 
 priv fn protocol(move fault: btorrent.Fault) -> Failure { Failure { fault: move fault, operation: .Bittorrent } }
@@ -146,7 +152,7 @@ pub fn Conn.new(name: Peer, turn: u32, address: std.sys.SocketAddr, transport: b
         encrypt: false, v2: false, settled: outgoing, early: std.bytes.Bytes.new(), through: false, tunnel: [], seal: [], cipher: [], veil: .None, inside: 0, sealed: false, shaken: false
         p: btorrent.wire.Peer.new(outgoing, settings, now)
         out: std.bytes.Bytes.new(), sent: 0, coded: 0, room: LEAST_ROOM, held_back: 0, blocks_out: 0, interest: std.sys.Interest.empty()
-        arriving: .None, partial: std.bytes.Bytes.new(), stall: [], unread: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asks_down: false, asks_up: false, moved: Moved {}, busy: false, seed: []
+        arriving: .None, partial: std.bytes.Bytes.new(), stall: [], asked: [], paused: false, unread: .None, kept: [], snubbed: false, haves: [], down_left: .None, up_left: .None, asks_down: false, asks_up: false, moved: Moved {}, busy: false, seed: []
     }
 }
 
@@ -158,7 +164,7 @@ fn Conn.has_no_socket(c: Conn) -> bool { c.utp is .Some(_) || c.rtc is .Some(_) 
 pub fn Conn.queued(c: Conn) -> u64 { c.out.len() - c.sent }
 
 @inline
-pub fn Conn.may_read(c: Conn) -> bool { if c.stall.len() > 0 { false } else if c.down_left is .Some(n) { n > 0 } else { true } }
+pub fn Conn.may_read(c: Conn) -> bool { if c.stall.len() > 0 || c.paused { false } else if c.down_left is .Some(n) { n > 0 } else { true } }
 @inline
 pub fn Conn.may_send(c: Conn) -> bool { if c.up_left is .Some(n) { n > 0 } else { true } }
 
@@ -206,6 +212,10 @@ pub fn Conn.settle(mut c: Conn, mut desk: btorrent.wire.Desk, mut events: Vec<Ev
         for lease in desk.returned { events.push(.Returned { peer: c.name, lease }) }
         desk.returned.clear()
     }
+    if desk.held.len() > 0 {
+        for r in desk.held { events.push(.Asked { peer: c.name, kind: .Ask, message: .Request(r), body: [] }) }
+        desk.held.clear()
+    }
     if c.p.hunger() is .Some(h) {
         c.report(mut events)
         events.push(.Hungry { peer: c.name, queued: h.queued, want: h.want, rate: h.rate, round_trip: h.round_trip })
@@ -241,52 +251,111 @@ priv fn overflows(queued: u64, n: u64, most: u64) -> bool { queued + n > most &&
 
 /// Takes a peer's bytes apart and acts on every message in them. Fails when the connection has to close.
 pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    if c.paused {
+        c.asked[0].rest.push_bytes(input)
+        return
+    }
     let at: u64 = 0
     loop {
         let next = try { c.p.next(t, input, mut at, b.now, mut c.out, mut b.desk)? } catch { f => fail protocol(f) }
         let e = match next { .Some(e) => e, .None => break }
-        match e {
-            .Payload { start, from, to, done, .. } => {
-                c.moved.payload_down += (to - from).to_u64()
-                if c.arriving is .None { continue }
-                if c.arriving is .Some(a) && a.away {
-                    c.gather(a, input, start, from, to, done, mut b)
-                    continue
-                }
-                let .Some(content) = home.files() else { continue }
-                if c.arrive(content, start, input[from..to], done, mut b) is .Err(x) {
-                    if !x.is_busy() { fail c.spoil(home, x, mut b) }
-                    c.stall.push(Stall { start, bytes: input[from..to].to_vec(), done, rest: input[at..].to_vec() })
-                    return
-                }
-            },
-            .Block { request, asked } => c.begin(request, asked, home, mut b),
-            .Choked => b.events.push(.Choked { peer: c.name, on: true }),
-            .Unchoked => b.events.push(.Choked { peer: c.name, on: false }),
-            .Interested => b.events.push(.PeerInterested { peer: c.name, on: true }),
-            .NotInterested => b.events.push(.PeerInterested { peer: c.name, on: false }),
-            .Has(piece) => if t.ready { c.haves.push(piece) },
-            .Pieces => c.tell_pieces(t, mut b.events),
-            .Lost(piece) => {
-                c.tell_haves(mut b.events)
-                b.events.push(.PeerLost { peer: c.name, piece })
-            },
-            .AllowedFast(piece) => b.events.push(.AllowedFast { peer: c.name, piece }),
-            .Suggested(piece) => b.events.push(.Suggested { peer: c.name, piece }),
-            .Requested(request) => if t.settings.tell_requests { b.events.push(.Requested { peer: c.name, request }) },
-            .BadRequest { request, interested, super_seeding, end } => b.events.push(.BadRequest { peer: c.name, request, interested, super_seeding, end }),
-            .Hello => b.events.push(.Hello { peer: c.name, extensions: c.p.extensions.clone() }),
-            .UploadOnly(on) => b.events.push(.UploadOnly { peer: c.name, on }),
-            .Extended(extension) => b.events.push(.Extended { peer: c.name, extension, body: c.p.body(input).to_vec() }),
-            .Own(index) => b.events.push(.Own { peer: c.name, index, body: c.p.body(input).to_vec() }),
-            .Port(port) => b.events.push(.DhtPort { peer: c.name, port }),
-            .HashRequest(request) => b.events.push(.HashRequest { peer: c.name, request }),
-            .Hashes(request) => b.events.push(.Hashes { peer: c.name, request, body: c.p.body(input).to_vec() }),
-            .HashReject(request) => b.events.push(.HashReject { peer: c.name, request }),
-            .Unknown(_) => {},
+        if e is .Asked { kind, message } {
+            let whole = kind != .Piece
+            c.asked.push(Asked { kind, message, body: std.bytes.Bytes.from_vec(if whole { c.p.body(input).to_vec() } else { [] }), rest: std.bytes.Bytes.new() })
+            if whole {
+                c.wait(input[at..], mut b.events)
+                return
+            }
+            continue
+        }
+        if c.asked.len() > 0 && e is .Payload { from, to, done, .. } {
+            c.asked[0].body.push_bytes(input[from..to])
+            if done {
+                c.wait(input[at..], mut b.events)
+                return
+            }
+            continue
+        }
+        if c.act(e, input, home, t, mut b)? {
+            c.stall[0].rest = input[at..].to_vec()
+            return
         }
     }
     c.tell_haves(mut b.events)
+}
+
+/// Hands the message in `asked` to the program and keeps what came after it.
+priv fn Conn.wait(mut c: Conn, rest: [u8], mut events: Vec<Event>) {
+    c.paused = true
+    c.asked[0].rest.push_bytes(rest)
+    c.report(mut events)
+    c.tell_haves(mut events)
+    events.push(.Asked { peer: c.name, kind: c.asked[0].kind, message: c.asked[0].message, body: c.asked[0].body.view_of().to_vec() })
+}
+
+/// Goes on with a message the program decided about, and then with what came after it.
+pub fn Conn.decide(mut c: Conn, counts: bool, home: Home, t: btorrent.wire.Swarm, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    if !c.paused { return }
+    let .Some(a) = c.asked.try_pop() else { return }
+    c.paused = false
+    let input = a.body.view_of().to_vec()
+    let (first, second) = try { c.p.decided(t, a.message, a.body.clone(), counts, b.now, mut c.out, mut b.desk)? } catch { f => fail protocol(f) }
+    // A block counts as payload even so. Otherwise `act` counts it.
+    if !counts && a.kind == .Piece { c.moved.payload_down += input.len() }
+    for e in [first, second] {
+        if e is .Some(e) && c.act(e, input, home, t, mut b)? {
+            c.stall[0].rest = a.rest.view_of().to_vec()
+            return
+        }
+    }
+    c.take(a.rest, home, t, mut b)?
+}
+
+/// Acts on one event of a peer. True when the disk was too busy for the bytes of a block. They are in `stall`
+/// then, and what comes after them has to go there too.
+@inline
+priv fn Conn.act(mut c: Conn, e: btorrent.wire.PeerEvent, input: [u8], home: Home, t: btorrent.wire.Swarm, mut b: Bench) -> bool needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    match e {
+        .Payload { start, from, to, done, .. } => {
+            c.moved.payload_down += (to - from).to_u64()
+            if c.arriving is .None { return false }
+            if c.arriving is .Some(a) && a.away {
+                c.gather(a, input, start, from, to, done, mut b)
+                return false
+            }
+            let .Some(content) = home.files() else { return false }
+            if c.arrive(content, start, input[from..to], done, mut b) is .Err(x) {
+                if !x.is_busy() { fail c.spoil(home, x, mut b) }
+                c.stall.push(Stall { start, bytes: input[from..to].to_vec(), done, rest: [] })
+                return true
+            }
+        },
+        .Block { request, asked } => c.begin(request, asked, home, mut b),
+        .Choked => b.events.push(.Choked { peer: c.name, on: true }),
+        .Unchoked => b.events.push(.Choked { peer: c.name, on: false }),
+        .Interested => b.events.push(.PeerInterested { peer: c.name, on: true }),
+        .NotInterested => b.events.push(.PeerInterested { peer: c.name, on: false }),
+        .Has(piece) => if t.ready { c.haves.push(piece) },
+        .Pieces => c.tell_pieces(t, mut b.events),
+        .Lost(piece) => {
+            c.tell_haves(mut b.events)
+            b.events.push(.PeerLost { peer: c.name, piece })
+        },
+        .AllowedFast(piece) => b.events.push(.AllowedFast { peer: c.name, piece }),
+        .Suggested(piece) => b.events.push(.Suggested { peer: c.name, piece }),
+        .Requested(request) => if t.settings.tell_requests { b.events.push(.Requested { peer: c.name, request }) },
+        .BadRequest { request, interested, super_seeding, end } => b.events.push(.BadRequest { peer: c.name, request, interested, super_seeding, end }),
+        .Hello => b.events.push(.Hello { peer: c.name, extensions: c.p.extensions.clone() }),
+        .UploadOnly(on) => b.events.push(.UploadOnly { peer: c.name, on }),
+        .Extended(extension) => b.events.push(.Extended { peer: c.name, extension, body: c.p.body(input).to_vec() }),
+        .Own(index) => b.events.push(.Own { peer: c.name, index, body: c.p.body(input).to_vec() }),
+        .Port(port) => b.events.push(.DhtPort { peer: c.name, port }),
+        .HashRequest(request) => b.events.push(.HashRequest { peer: c.name, request }),
+        .Hashes(request) => b.events.push(.Hashes { peer: c.name, request, body: c.p.body(input).to_vec() }),
+        .HashReject(request) => b.events.push(.HashReject { peer: c.name, request }),
+        .Asked { .. } => {},
+    }
+    false
 }
 
 /// Gives up the piece that is arriving, because the disk would not take or give its bytes. Answers why
@@ -324,7 +393,7 @@ pub fn Conn.resume(mut c: Conn, home: Home, t: btorrent.wire.Swarm, mut b: Bench
 
 /// What bytes from the peer and to it wait for.
 priv fn Conn.waits(c: Conn) -> (btorrent.Waiting, btorrent.Waiting) {
-    let reading: btorrent.Waiting = if c.stall.len() > 0 { .Disk } else if !c.may_read() { .Limiter } else { .Network }
+    let reading: btorrent.Waiting = if c.stall.len() > 0 { .Disk } else if c.paused { .Nothing } else if !c.may_read() { .Limiter } else { .Network }
     let writing: btorrent.Waiting = if c.unread is .Some(_) { .Disk } else if c.queued() == 0 { .Nothing } else if !c.may_send() { .Limiter } else { .Network }
     (reading, writing)
 }
@@ -490,6 +559,8 @@ pub fn Conn.abandon(mut c: Conn, home: Home) {
     c.arriving = .None
     c.partial.clear()
     c.stall.clear()
+    c.asked.clear()
+    c.paused = false
     c.unread = .None
 }
 

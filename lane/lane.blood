@@ -281,7 +281,7 @@ fn Lane.tick(mut l: Lane, mut held: Vec<Held>, homes: Homes, mut poller: std.sys
             }
             // Its own timeouts start once it is connected, and as in libtorrent TLS is part of that.
             if l.conns[slot].phase is .Connecting | .Tunneling || (l.conns[slot].phase == .Veiling && l.conns[slot].p.outgoing) {
-                if l.b.now - l.conns[slot].opened > l.conns[slot].patience && !l.fall_back(slot, btorrent.Fault.of(.TimedOut), held, mut poller) { l.close(slot, btorrent.Fault.of(.TimedOut), .Connect, held, mut poller) }
+                if l.b.now - l.conns[slot].opened > l.conns[slot].patience && !l.conns[slot].p.is_spared(held.view_linear()[i].swarm, .TimedOut) && !l.fall_back(slot, btorrent.Fault.of(.TimedOut), held, mut poller) { l.close(slot, btorrent.Fault.of(.TimedOut), .Connect, held, mut poller) }
                 continue
             }
             let load = btorrent.wire.Load { queued: l.conns[slot].queued(), reading: l.conns[slot].may_read(), crowded: held.view_linear()[i].swarm.crowded }
@@ -350,6 +350,37 @@ priv fn Lane.again(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.s
         l.push(slot, held, mut poller)
     }
     if l.stalled.is_empty() && l.b.owed.is_empty() && l.errands.late.is_empty_linear() { l.pause = SOON }
+}
+
+/// The program wants to decide about other messages from now on. When it wants none, those that wait count.
+priv fn Lane.ask_about(mut l: Lane, i: u64, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let none = held.view_linear()[i].swarm.asks == 0
+    for slot in 0..l.conns.len() {
+        if !l.conns[slot].live || l.conns[slot].torrent != .Some(held.view_linear()[i].torrent) { continue }
+        l.conns[slot].p.follow(held.view_linear()[i].swarm)
+        if none && l.conns[slot].paused { l.decide(slot, true, held, homes, mut poller) }
+    }
+}
+
+/// The program decided about a message of this peer.
+priv fn Lane.decide(mut l: Lane, slot: u64, counts: bool, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let .Some(i) = find(held.view_linear(), l.conns[slot].torrent) else { return }
+    l.mark(slot)
+    let h = held.view_linear()[i]
+    l.b.hands = false
+    let failed: Option<Failure> = h.home.with({ home =>
+        try {
+            l.conns[slot].decide(counts, home, h.swarm, mut l.b)?
+            .None
+        } catch { f => .Some(f) }
+    })
+    if failed is .Some(f) {
+        l.close(slot, f.fault, f.operation, held, mut poller)
+        return
+    }
+    l.conns[slot].settle(mut l.b.desk, mut l.b.events)
+    if l.conns[slot].stall.len() > 0 { l.stall(slot) } else { l.drink(slot, held, homes, mut poller) }
+    l.push(slot, held, mut poller)
 }
 
 priv fn settle_owed(home: Home, o: Owed, mut b: Bench) needs { std.sys.Fs, btorrent.device.Device } {
@@ -429,8 +460,10 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
         .Attach { torrent, done } => l.attach(torrent, done, mut held, homes, mut poller),
         .Shape { torrent, profile } => {
             let .Some(i) = find(held.view_linear(), .Some(torrent)) else { return true }
+            let asks = held.view_linear()[i].swarm.asks
             let before = (held.view_linear()[i].swarm.upload_only, held.view_linear()[i].swarm.lacks_hashes)
             profile.show(mut held[i].swarm)
+            if asks != profile.asks { l.ask_about(i, held, homes, mut poller) }
             if before != (profile.upload_only, profile.lacks_hashes) { for slot in 0..l.conns.len() { if l.conns[slot].torrent == .Some(torrent) { l.turn(slot, i, held, mut poller) } } }
         },
         .Detach { torrent, why } => {
@@ -522,11 +555,15 @@ fn Lane.obey(mut l: Lane, c: Command, mut poller: std.sys.Poller, mut held: Vec<
         .Cancel { peer, .. } => l.say(peer, c, held, mut poller),
         .Unlease { peer } => l.say(peer, c, held, mut poller),
         .Interested { peer, .. } => l.say(peer, c, held, mut poller),
+        .Useless { peer, .. } => l.say(peer, c, held, mut poller),
+        .AskNow { peer, .. } => l.say(peer, c, held, mut poller),
         .Choke { peer, .. } => l.say(peer, c, held, mut poller),
         .Suggest { peer, .. } => l.say(peer, c, held, mut poller),
         .SuperSeed { peer, .. } => l.say(peer, c, held, mut poller),
         .Extend { peer, .. } => l.say(peer, c, held, mut poller),
         .AskHashes { peer, .. } => l.say(peer, c, held, mut poller),
+        .Decide { peer, counts } => if l.open_slot(peer) is .Some(slot) { l.decide(slot, counts, held, homes, mut poller) },
+        .Spare { peer, set } => if l.slots.lookup(peer) is .Some(slot) { l.conns[slot].p.spare(set) },
         .Send { peer, .. } => l.say(peer, c, held, mut poller),
     }
     true
@@ -556,6 +593,13 @@ priv fn Lane.say(mut l: Lane, peer: Peer, c: Command, held: Vec<Held>, mut polle
         .Wake { .. } => l.conns[slot].p.wake(),
         .Cancel { lease, .. } => l.conns[slot].p.cancel(t, lease, now, mut l.conns[slot].out, mut l.b.desk),
         .Unlease { .. } => l.conns[slot].p.return_leases(mut l.b.desk),
+        .AskNow { request, .. } => l.conns[slot].p.ask_now(request, mut l.conns[slot].out),
+        .Useless { pieces, .. } => {
+            if (try l.conns[slot].p.useless(t, pieces)) is .Err(f) {
+                l.close(slot, f, .Bittorrent, held, mut poller)
+                return
+            }
+        },
         .Interested { on, .. } => {
             let failed: Option<btorrent.Fault> = try {
                 l.conns[slot].p.interest(t, on, now, mut l.conns[slot].out, mut l.b.desk)?
