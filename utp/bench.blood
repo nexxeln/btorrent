@@ -1,0 +1,161 @@
+/// Moves bytes over uTP between two processes and says how fast: `receive PORT` and `send IP:PORT SECONDS`.
+/// Both ends spin instead of waiting. `docs/utp.md` has the numbers.
+namespace btorrent.utp.bench
+
+priv struct Link {
+    fd: std.os.Fd
+    sockets: btorrent.utp.Sockets
+    out: btorrent.utp.Output
+    buffer: Vec<u8>
+    waiting: u64
+    calls_in: u64
+    calls_out: u64
+}
+
+priv fn open(port: u16) -> Link needs { std.sys.Net, btorrent.device.Device, std.sys.Random } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(.unspecified(port))?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = try btorrent.device.Device.buffers(fd, 4 << 20, 4 << 20)
+    let _ = btorrent.device.Device.coalesce(fd, true)
+    let seed: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut seed, (try std.sys.Random.bytes(16)).ok() ?? [])
+    Link { fd: move fd, sockets: btorrent.utp.Sockets.new(btorrent.utp.Options {}, seed), out: btorrent.utp.Output.new(), buffer: Vec.filled(65535, 0), waiting: 0, calls_in: 0, calls_out: 0 }
+}
+
+priv fn shut(move l: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reads what waits, at most `most` calls.
+priv fn read(mut l: Link, most: u64, now: u64) needs { btorrent.device.Device } {
+    for _ in 0..most {
+        let tried = try btorrent.device.Device.receive_segments(l.fd, mut l.buffer)
+        let .Ok(got) = tried else { break }
+        l.calls_in += 1
+        let at: u64 = 0
+        let segment = std.num.max(1u64, got.segment.to_u64())
+        while at < got.len {
+            let end = std.num.min(at + segment, got.len)
+            let _ = l.sockets.packet(got.from, l.buffer[at..end], now, mut l.out)
+            at = end
+        }
+    }
+}
+
+/// Sends the packets from where it stopped.
+priv fn write(mut l: Link, now: u64) needs { btorrent.device.Device } {
+    while l.waiting < l.out.packets.runs.len() {
+        let r = l.out.packets.runs[l.waiting]
+        let went = try btorrent.device.Device.send_segments(l.fd, r.to, l.out.packets.bytes.view_range(r.start, r.start + r.len), r.segment.to_u32())
+        match went {
+            .Ok(_n) => (),
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                l.sockets.refused(r.to, l.out.packets.datagram(r, 0).to_vec(), e, now, mut l.out)
+            },
+        }
+        l.calls_out += 1
+        l.waiting += 1
+    }
+    l.out.packets.clear()
+    l.waiting = 0
+}
+
+priv fn rate(bytes: u64, ns: u64) -> str {
+    let mb = bytes * 1000 / std.num.max(1u64, ns)
+    "$mb MB/s"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    try {
+        provide { btorrent.device.System } {
+            if args.len() == 2 && args[0] == "receive" { return receive(std.num.parse_u64(args[1])?.to_u16())? }
+            if args.len() == 3 && args[0] == "send" { return send(std.sys.SocketAddr.parse(args[1])?, std.num.parse_u64(args[2])?)? }
+        }
+        2
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("failed $path"); 1 },
+        _ => 2,
+    }
+}
+
+priv fn receive(port: u16) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError } {
+    let l = open(port)?
+    defer shut(move l)
+    let total: u64 = 0
+    let first: u64 = 0
+    let done = false
+    let into = std.bytes.Bytes.new()
+    while !done || l.sockets.len() > 0 {
+        let now = std.sys.Clock.now()
+        read(mut l, 16, now)
+        let events = std.mem.replace(mut l.out.events, [])
+        for e in events {
+            match e {
+                .Readable { socket } => {
+                    into.clear()
+                    total += l.sockets.receive(socket, mut into)
+                    if first == 0 { first = now }
+                },
+                .Ended { socket } => {
+                    std.sys.Stdio.eprintln("received $total bytes, ${rate(total, now - first)}, ${l.calls_in} calls in, ${l.calls_out} out")
+                    l.sockets.close(socket, 0, now, mut l.out)
+                    done = true
+                },
+                .Failed { socket, .. } => {
+                    std.sys.Stdio.eprintln("failed after $total bytes, ${rate(total, now - first)}")
+                    l.sockets.close(socket, 0, now, mut l.out)
+                    done = true
+                },
+                _ => (),
+            }
+        }
+        l.sockets.flush(now, mut l.out)
+        write(mut l, now)
+        if l.sockets.next_deadline() is .Some(d) && d <= now { l.sockets.tick(now, mut l.out) }
+    }
+    0
+}
+
+priv fn send(to: std.sys.SocketAddr, seconds: u64) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError } {
+    let l = open(0)?
+    defer shut(move l)
+    let chunk: Vec<u8> = Vec.filled(256 * 1024, 7)
+    let start = std.sys.Clock.now()
+    let id = l.sockets.connect(to, start, mut l.out)
+    let ready = false
+    let open = true
+    let sent: u64 = 0
+    while l.sockets.len() > 0 {
+        let now = std.sys.Clock.now()
+        read(mut l, 16, now)
+        let events = std.mem.replace(mut l.out.events, [])
+        for e in events {
+            match e {
+                .Connected { .. } | .Writable { .. } => { ready = true },
+                .Failed { .. } => { std.sys.Stdio.eprintln("failed"); return 1 },
+                _ => (),
+            }
+        }
+        if ready && open {
+            let took = l.sockets.send(id, chunk, now, mut l.out)
+            sent += took
+            if took < chunk.len() { ready = false }
+            if now - start > seconds * 1_000_000_000 {
+                if l.sockets.status(id) is .Some(s) { std.sys.Stdio.eprintln("window ${s.window}, round trip ${s.round_trip} us, delay ${s.send_delay} us, datagram ${s.datagram}") }
+                let c = btorrent.Counters.new()
+                l.sockets.count(mut c)
+                std.sys.Stdio.eprintln("packets out ${c.get(.UtpPacketsOut)}, in ${c.get(.UtpPacketsIn)}, lost ${c.get(.UtpPacketLoss)}, resent ${c.get(.UtpPacketResend)}, timeouts ${c.get(.UtpTimeout)}, ${l.calls_out} calls out, ${l.calls_in} in")
+                l.sockets.close(id, 0, now, mut l.out)
+                open = false
+            }
+        }
+        l.sockets.flush(now, mut l.out)
+        write(mut l, now)
+        if l.sockets.next_deadline() is .Some(d) && d <= now { l.sockets.tick(now, mut l.out) }
+    }
+    std.sys.Stdio.eprintln("sent $sent bytes")
+    0
+}
