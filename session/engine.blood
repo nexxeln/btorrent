@@ -15,11 +15,10 @@ enum Wipe { Nothing, PartFile, Files }
 /// deleted, and nothing is said for `quiet`.
 struct Leaving { torrent: TorrentId, name: str, hash: InfoHash, lanes: u32, removed: bool, delete: Wipe, quiet: bool }
 
-/// Counts the time a torrent runs, and notes when it got whole.
-priv fn Session.age(mut s: Session, i: u64, passed: u64) needs { std.sys.Clock } {
+/// Counts the time a torrent runs.
+priv fn Session.age(mut s: Session, i: u64, passed: u64) {
     let state = s.torrents[i].state
     let finished = state == .Finished || state == .Seeding
-    if finished && s.torrents[i].times.completed == 0 { s.torrents[i].times.completed = std.sys.Clock.wall().ns / 1_000_000_000 }
     if s.torrents[i].flags.paused { return }
     s.torrents[i].times.active += passed
     if finished { s.torrents[i].times.finished += passed }
@@ -152,7 +151,7 @@ priv fn take_port(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fail
 }
 
 /// Readies the torrent's files, or goes on at once when there is nothing to look at.
-fn Session.start(mut s: Session, i: u64) needs { std.sys.Fs } {
+fn Session.start(mut s: Session, i: u64) needs { std.sys.Clock, std.sys.Fs } {
     if s.torrents[i].home && !s.torrents[i].recheck {
         s.begin(i)
         return
@@ -169,7 +168,7 @@ fn Session.start(mut s: Session, i: u64) needs { std.sys.Fs } {
 }
 
 /// Gives the torrent to the lanes.
-fn Session.begin(mut s: Session, i: u64) needs { std.sys.Fs } {
+fn Session.begin(mut s: Session, i: u64) needs { std.sys.Clock, std.sys.Fs } {
     let torrent = s.torrents[i].id
     s.fabric.with({ f => f.reset(torrent, s.torrents[i].done) })
     if (try s.picker_for(s.torrents[i], s.pickers[i].deadlines())) is .Ok(p) { s.pickers[i] = move p }
@@ -182,7 +181,19 @@ fn Session.begin(mut s: Session, i: u64) needs { std.sys.Fs } {
     if state == .CheckingResumeData || state == .CheckingFiles {
         s.settle(i)
         s.alerts.post(.TorrentChecked { torrent })
+        if s.torrents[i].flags.stop_when_ready { s.stop_ready(i) }
     }
+}
+
+/// Stops a torrent that was only to be made ready. It happens in the turn that made it ready, before
+/// any tracker or peer hears of it.
+fn Session.stop_ready(mut s: Session, i: u64) needs { std.sys.Fs } {
+    s.torrents[i].flags.stop_when_ready = false
+    s.torrents[i].flags.auto_managed = false
+    if s.torrents[i].flags.paused { return }
+    s.torrents[i].flags.paused = true
+    s.torrents[i].unsaved.state = true
+    if !s.detach(i, false) { s.alerts.post(.TorrentPaused { torrent: s.torrents[i].id }) }
 }
 
 /// A picker for the torrent as it is now. Blocks of unfinished pieces are asked for again, because the
@@ -238,6 +249,7 @@ fn Session.fail_torrent(mut s: Session, i: u64, fault: Fault, file: Option<Error
     if file is .Some(.File(f)) && s.torrents[i].metainfo is .Some(m) && f.to_u64() < m.layout.files.len() { path = .Some(m.layout.files[f.to_u64()].path.clone()) }
     s.torrents[i].fault = .Some(fault.clone())
     s.torrents[i].fault_file = file
+    if !s.torrents[i].flags.paused { s.torrents[i].unsaved.state = true }
     s.torrents[i].flags.paused = true
     s.alerts.post(.TorrentError { torrent: s.torrents[i].id, path, error: fault.clone() })
     if !s.detach(i, false) {
@@ -305,7 +317,7 @@ fn Session.let_go(mut s: Session, torrent: TorrentId) needs { std.sys.Fs } {
     }
 }
 
-fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sys.Fs } {
+fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sys.Clock, std.sys.Fs } {
     match e {
         .Listening { address, transport } => {
             s.listening(address, transport)
@@ -440,8 +452,16 @@ fn Session.heed(mut s: Session, e: btorrent.lane.Event, now: u64) needs { std.sy
             s.links.list[k].recent.payload_down += payload_down
             s.links.list[k].recent.payload_up += payload_up
             if s.torrent_of(k) is .Some(i) {
+                s.torrents[i].down += down
+                s.torrents[i].up += up
                 s.torrents[i].payload_down += payload_down
                 s.torrents[i].payload_up += payload_up
+                s.torrents[i].recent.down += down
+                s.torrents[i].recent.up += up
+                s.torrents[i].recent.payload_down += payload_down
+                s.torrents[i].recent.payload_up += payload_up
+                if payload_down + payload_up > 0 { s.torrents[i].unsaved.counters = true }
+                if payload_up > 0 { s.torrents[i].origin.last_upload = std.sys.Clock.wall().ns / 1_000_000_000 }
             }
         },
         .Proven { torrent, piece } => if s.spot(torrent) is .Some(i) { s.proven(i, piece) },
@@ -593,11 +613,12 @@ fn Session.unchoke(mut s: Session) {
     }
 }
 
-fn Session.passed(mut s: Session, i: u64, piece: u32, now: u64) {
+fn Session.passed(mut s: Session, i: u64, piece: u32, now: u64) needs { std.sys.Clock } {
     let torrent = s.torrents[i].id
     if s.torrents[i].done.has(piece.to_u64()) { return }
     s.torrents[i].done.insert(piece.to_u64())
     s.torrents[i].unsaved.progress = true
+    s.torrents[i].origin.last_download = std.sys.Clock.wall().ns / 1_000_000_000
     s.pickers[i].passed(piece, now)
     s.read_awaited(i, piece)
     s.acquit(i, piece)
@@ -660,22 +681,28 @@ fn Session.tick(mut s: Session, now: u64) needs { std.sys.Clock } {
     s.ticked = now
     for i in 0..s.torrents.len() {
         s.age(i, passed)
+        s.torrents[i].rate = smooth_all(s.torrents[i].rate, s.torrents[i].recent, passed)
+        s.torrents[i].recent = btorrent.session.Traffic {}
         s.ask_metadata(i, now)
         s.ask_hashes(i, now)
         s.set_order(i)
         s.pickers[i].count(mut s.counters)
     }
     for k in mut s.links.list {
-        k.rate = btorrent.session.Traffic {
-            down: smooth(k.rate.down, k.recent.down, passed), up: smooth(k.rate.up, k.recent.up, passed),
-            payload_down: smooth(k.rate.payload_down, k.recent.payload_down, passed), payload_up: smooth(k.rate.payload_up, k.recent.payload_up, passed),
-        }
+        k.rate = smooth_all(k.rate, k.recent, passed)
         k.recent = btorrent.session.Traffic {}
     }
     s.end_game(now)
 }
 
 /// Bytes per second, moving half of the way to the newest measurement.
+priv fn smooth_all(rate: btorrent.session.Traffic, recent: btorrent.session.Traffic, time: u64) -> btorrent.session.Traffic {
+    btorrent.session.Traffic {
+        down: smooth(rate.down, recent.down, time), up: smooth(rate.up, recent.up, time)
+        payload_down: smooth(rate.payload_down, recent.payload_down, time), payload_up: smooth(rate.payload_up, recent.payload_up, time)
+    }
+}
+
 priv fn smooth(rate: u64, bytes: u64, time: u64) -> u64 { (rate + bytes * 1_000_000_000 / time) / 2 }
 
 fn Session.full_status(s: Session, i: u64) -> TorrentStatus {
@@ -688,14 +715,17 @@ fn Session.full_status(s: Session, i: u64) -> TorrentStatus {
         out.peers += 1
         if k.pieces.len() > 0 && k.pieces.is_full() { out.seeds += 1 }
         if !k.remote_choked { out.uploads += 1 }
-        out.download_rate += k.rate.down
-        out.upload_rate += k.rate.up
-        out.payload_download_rate += k.rate.payload_down
-        out.payload_upload_rate += k.rate.payload_up
     }
     out.known_peers = s.torrents[i].peers.len().to_u32()
     out.known_seeds = s.torrents[i].peers.seeds().to_u32()
     out.connect_candidates = s.torrents[i].peers.candidates().to_u32()
+    out.distributed_copies = s.pickers[i].distributed_copies(s.torrents[i].done)
+    let t = s.torrents[i]
+    out.seed_rank = btorrent.policy.seed_rank(btorrent.policy.Seeding {
+        finished: t.state == .Finished || t.state == .Seeding, seed: t.state == .Seeding, paused: t.flags.paused, active: out.active_seconds, finished_for: out.finished_seconds
+        uploaded: out.all_time_upload, downloaded: out.all_time_download, size: out.total, complete: out.scrape_complete, incomplete: out.scrape_incomplete
+        known_seeds: t.peers.seeds(), known_peers: t.peers.len()
+    }, s.config.settings).to_i32()
     out
 }
 
