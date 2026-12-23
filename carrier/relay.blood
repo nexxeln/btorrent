@@ -1,0 +1,175 @@
+/// The UDP side of a SOCKS 5 proxy, kept open and opened again when it breaks. One for each UDP
+/// socket. It does no IO: it asks for each step and is told what happened.
+namespace btorrent.carrier
+
+/// What the owner of the sockets has to do for a `Relay` or a `Bridge`, in order.
+pub enum Step {
+    /// Look a host up and call `resolved`.
+    Resolve(str)
+    /// Drop the connection there is, if any. Open this one, then call `connected` or `failed`.
+    Connect(std.sys.SocketAddr)
+    Send(std.bytes.Bytes)
+    /// Drop the connection. Nothing more comes from it.
+    Close
+    /// Post the alert, `Socks5` from a `Relay` and `I2p` from a `Bridge`. `address` is `None` before
+    /// there is one, and then a `Socks5` alert carries the UDP socket's own.
+    Report { address: Option<std.sys.SocketAddr>, operation: btorrent.Operation, fault: btorrent.Fault }
+    /// A `Bridge` came up.
+    Up
+    /// What a `Bridge` found for a name: a destination, or why there is none.
+    Named { name: str, destination: str, fault: Option<btorrent.Fault> }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+priv enum RelayPhase { Waiting, Resolving, Connecting, Asking, Open, Stopped }
+
+pub struct Relay {
+    priv proxy: btorrent.http.Proxy
+    priv from: Option<std.sys.SocketAddr>
+    priv phase: RelayPhase
+    priv server: Option<std.sys.SocketAddr>
+    /// One while there is a connection.
+    priv socks: Vec<Socks>
+    priv relay: Option<std.sys.SocketAddr>
+    priv failures: u64 = 0
+    /// When to give up on connecting, or to try again.
+    priv deadline: u64 = 0
+}
+
+/// Opens the relay for the UDP socket bound to `local`, if the proxy is SOCKS 5. Bind the
+/// connection to `local`'s address too, and turn keep-alive on: 30 seconds idle, then every second.
+pub fn Relay.start(s: btorrent.Settings, local: std.sys.SocketAddr, mut out: Vec<Step>) -> Option<Relay> {
+    if !(s.proxy_type is .Socks5 | .Socks5Password) { return .None }
+    let r = Relay {
+        proxy: btorrent.http.Proxy.of(s), from: if s.socks5_udp_send_local_ep { .Some(local) } else { .None }, phase: .Resolving, server: .None, socks: [], relay: .None,
+    }
+    out.push(.Resolve(r.proxy.host.clone()))
+    .Some(r)
+}
+
+/// Where to send packets wrapped with `wrap_udp`, while the relay is open. Until then nothing may be
+/// sent, or it would leave past the proxy.
+pub fn Relay.target(r: Relay) -> Option<std.sys.SocketAddr> { if r.phase == .Open { r.relay } else { .None } }
+
+/// When `tick` has to be called.
+pub fn Relay.next_deadline(r: Relay) -> Option<u64> { if r.phase is .Waiting | .Connecting { .Some(r.deadline) } else { .None } }
+
+/// The proxy's addresses. Leave out those the UDP socket's interface cannot reach.
+pub fn Relay.resolved(mut r: Relay, addresses: [std.sys.IpAddr], now: u64, mut out: Vec<Step>) {
+    if r.phase != .Resolving { return }
+    if addresses.len() == 0 {
+        r.again(.HostnameLookup, system(std.os.EHOSTUNREACH), now, mut out)
+        return
+    }
+    let a = std.sys.SocketAddr.from_ip(addresses[0], r.proxy.port)
+    r.server = .Some(a)
+    r.phase = .Connecting
+    r.deadline = now + 10 * SECOND
+    out.push(.Connect(a))
+}
+
+pub fn Relay.connected(mut r: Relay) -> std.bytes.Bytes {
+    let hello = std.bytes.Bytes.new()
+    if r.phase == .Connecting {
+        r.phase = .Asking
+        r.socks = [Socks.associate(r.proxy, r.from, mut hello)]
+    }
+    hello
+}
+
+/// The lookup or the connection failed, or the connection closed.
+pub fn Relay.failed(mut r: Relay, fault: btorrent.Fault, now: u64, mut out: Vec<Step>) {
+    let operation: btorrent.Operation = match r.phase {
+        .Waiting | .Stopped => return,
+        .Resolving => .HostnameLookup,
+        .Connecting => .Connect,
+        .Asking => .Handshake,
+        .Open => .SockRead,
+    }
+    r.again(operation, fault, now, mut out)
+}
+
+pub fn Relay.received(mut r: Relay, bytes: [u8], now: u64, mut out: Vec<Step>) {
+    // The connection only stands for the relay. Nothing is said on it once it is open.
+    if r.phase != .Asking { return }
+    let reply = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let went = try r.socks[0].feed(bytes, mut reply, mut plain)
+    if reply.len() > 0 { out.push(.Send(move reply)) }
+    match went {
+        .Ok(.Done) => {
+            let server = r.server ?? std.sys.SocketAddr.unspecified(0)
+            // A name, or no address, means the proxy itself.
+            let to = match r.socks[0].bound() {
+                .Some(.Address(a)) => if is_unspecified(a.ip()) { std.sys.SocketAddr.from_ip(server.ip(), a.port()) } else { a },
+                .Some(.Name { port, .. }) => std.sys.SocketAddr.from_ip(server.ip(), port),
+                .None => server,
+            }
+            r.relay = .Some(to)
+            r.phase = .Open
+            r.failures = 0
+        },
+        .Ok(_) => {},
+        .Err(f) => {
+            // A wrong user name or a proxy of another kind stays wrong until the settings change.
+            if f.category == "socks" && f.code <= 5 {
+                out.push(.Report { address: r.server, operation: .Handshake, fault: f.clone() })
+                out.push(.Close)
+                r.phase = .Stopped
+            } else {
+                r.again(.Handshake, f, now, mut out)
+            }
+        },
+    }
+}
+
+pub fn Relay.tick(mut r: Relay, now: u64, mut out: Vec<Step>) {
+    if now < r.deadline { return }
+    if r.phase == .Connecting { r.again(.Connect, btorrent.Fault.of(.TimedOut), now, mut out) }
+    else if r.phase == .Waiting {
+        r.phase = .Resolving
+        out.push(.Resolve(r.proxy.host.clone()))
+    }
+}
+
+/// Reports what went wrong and waits before the next try, longer after each failure in a row.
+priv fn Relay.again(mut r: Relay, operation: btorrent.Operation, fault: btorrent.Fault, now: u64, mut out: Vec<Step>) {
+    if r.phase != .Open { r.failures += 1 }
+    out.push(.Report { address: if operation == .HostnameLookup { .None } else { r.server }, operation, fault: fault.clone() })
+    out.push(.Close)
+    r.phase = .Waiting
+    r.socks = []
+    r.relay = .None
+    if r.failures > 200 { r.failures = 200 }
+    let more = r.failures * r.failures / 2
+    r.deadline = now + (5 + if more > 120 { 120 } else { more }) * SECOND
+}
+
+priv fn is_unspecified(ip: std.sys.IpAddr) -> bool { ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || ip == .V6(std.sys.Ipv6Addr.UNSPECIFIED) }
+
+/// Where a packet may go.
+@derive(Copy, Eq, Show)
+pub enum UdpRoute {
+    /// Straight to its address.
+    Direct
+    /// Wrapped, to the relay at this address.
+    Relayed(std.sys.SocketAddr)
+    /// Nowhere: it should go through a proxy that is not ready or cannot carry UDP. libtorrent's
+    /// error for it is permission denied.
+    Refused
+}
+
+pub fn UdpRoute.out(s: btorrent.Settings, t: Traffic, relay: Option<std.sys.SocketAddr>) -> UdpRoute {
+    if !proxied(s, t) { return .Direct }
+    if s.proxy_type is .Socks5 | .Socks5Password && relay is .Some(a) { .Relayed(a) } else { .Refused }
+}
+
+/// Whether a packet that arrived from `from` came in a way the settings allow, and how to read it:
+/// as it is, or with `unwrap_udp`. ICMP errors never come through a proxy, so drop them when there
+/// is one.
+pub fn UdpRoute.into(s: btorrent.Settings, from: std.sys.SocketAddr, relay: Option<std.sys.SocketAddr>) -> UdpRoute {
+    if relay is .Some(a) { return if a == from { .Relayed(a) } else { .Refused } }
+    if s.proxy_type != .None && s.proxy_peer_connections && s.proxy_tracker_connections { .Refused } else { .Direct }
+}
