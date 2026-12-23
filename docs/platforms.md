@@ -31,5 +31,9 @@ Compiling alone is not enough for Windows. Blood accepts a call to a C function 
 - **Folders are found by their path,** not by an open handle. Links are refused as on Linux, but a program that swaps a folder for a link at the right moment is not noticed.
 - **Names are changed on Windows as libtorrent changes them:** the characters Windows bars become `_`, and dots and spaces at the end go away. A torrent made on Linux can therefore have other file names there. With `ascii_names`, a name that would end in a dot ends in `_`.
 - **`NUL`, `COM1.txt` and the like are files on Windows too,** never devices.
+- **Windows writes the traffic class** of `peer_dscp` into IPv4 packets only where an administrator lets programs set it, and into IPv6 packets never.
+- **`send_not_sent_low_watermark` does nothing on Windows,** which has no such limit. libtorrent sets none there either.
+- **A refused connection is known after two seconds on Windows.** It tries again by itself before it says so.
+- **`no_atime_storage` works on Linux only,** as in libtorrent.
 - **Links that a torrent contains are left out on Windows,** as in libtorrent.
 - **macOS may keep a program out of the local network.** On one Mac, sending to a multicast group failed with "No route to host" for a normal user and worked as root. It looks like the system's permission for the local network, which an app has to ask its user for. Without it, local discovery and UPnP find nobody.

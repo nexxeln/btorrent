@@ -21,7 +21,7 @@ A torrent's files: opening, writing, reading, checking, moving, renaming and del
 - Up to `file_pool_size` files are open, over all torrents. The one used longest ago closes first.
 - A file that nobody used for `close_file_interval` seconds closes, if that is set.
 - Up to 32 folders stay open for a second or two, so that the next file in one needs no walk from the save folder.
-- A file gets its full size when it is first written. With `StorageMode.Allocate` it also gets its space before that, from the system or, where the system can't, by writing zeros. On Windows `enable_set_file_valid_data` skips the zeros. The program needs the right to manage volumes for it, and until a piece is written, whoever reads the file sees what lay on the disk before.
+- A file gets its full size when it is first written. With `StorageMode.Allocate` it also gets its space before that, from the system or, where the system can't, by writing zeros. On Windows the system reserves it, but fills everything before a block with zeros when that block is written, so the first write near the end of a large file takes long. `enable_set_file_valid_data` skips those zeros. The program needs the right to manage volumes for it, and until a piece is written, whoever reads the file sees what lay on the disk before.
 - Pieces that reach into a skipped file go to `.<info hash>.parts`, in libtorrent's format. A test reads a part file that libtorrent wrote.
 
 ## Checking
@@ -141,4 +141,4 @@ To measure again: `blood build btorrent.disk.bench.main -o dbench`, then `dbench
 ## What is not known
 
 - How fast it is on a real disk, on macOS and on Windows. The tests pass there as [platforms](platforms.md) says, but the speeds here are from Linux.
-- What a full or failing disk does on Windows. Those tests use a simulated disk with Linux's paths.
+- What a disk that fills up during a download does on real Windows. Those tests pass there, but on a simulated disk. Only full allocation of a file larger than the disk was tried on a real one.
