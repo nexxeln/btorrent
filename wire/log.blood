@@ -1,0 +1,238 @@
+/// What peers say to each other, in libtorrent's words, for the `peer_log` alerts. It reads along with the
+/// bytes of one direction, so nothing else has to know whether anyone listens.
+namespace btorrent.wire
+
+/// One message, as libtorrent logs it.
+@derive(Eq, Show)
+pub struct Line { pub incoming: bool, pub event: str, pub text: str }
+
+/// The longest message that is kept to be told. Of a longer one only its kind is.
+priv const MOST_KEPT: u64 = 262144
+
+/// Follows the bytes of one direction, from the start of any message on.
+pub struct Tail {
+    pub incoming: bool
+    priv held: std.bytes.Bytes
+    /// Bytes to pass over.
+    priv skip: u64
+    /// What to say once the bytes that are passed over have come.
+    priv later: Vec<Line>
+    /// Whether this side has named peers yet. The first time it names all it knows.
+    priv named: bool
+}
+
+pub fn Tail.new(incoming: bool) -> Tail { Tail { incoming, held: std.bytes.Bytes.new(), skip: 0, later: [], named: false } }
+
+/// Passes over bytes that are told otherwise.
+pub fn Tail.pass(mut t: Tail, n: u64) { t.skip += n }
+
+/// Takes the next bytes and adds a line for each message that is whole. `pieces` is
+/// how many the torrent has, or 0. `extension` knows the numbers this direction gives to extension messages.
+pub fn Tail.feed(mut t: Tail, bytes: [u8], pieces: u32, extension: |u8| -> Option<Extension>, mut out: Vec<Line>) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if t.skip > 0 {
+            let n = std.num.min(t.skip, bytes.len() - at)
+            t.skip -= n
+            at += n
+            if t.skip == 0 { t.say_later(mut out) }
+            continue
+        }
+        let need = t.need()
+        if t.held.len() < need {
+            let n = std.num.min(need - t.held.len(), bytes.len() - at)
+            t.held.push_bytes(bytes[at..at + n])
+            at += n
+        }
+        if t.held.len() < t.need() { continue }
+        t.tell(pieces, extension, mut out)
+        t.held.clear()
+    }
+}
+
+/// How many bytes to hold before the message can be told, as far as those held say.
+priv fn Tail.need(t: Tail) -> u64 {
+    if t.held.len() < 4 { return 4 }
+    let size = std.bytes.load_u32_be(t.held, 0).to_u64()
+    if size == 0 { return 4 }
+    if t.held.len() < 5 { return 5 }
+    let id = t.held.byte(4)
+    if id == 7 { return 4 + std.num.min(size, 9) }
+    if id == 22 { return 4 + std.num.min(size, 49) }
+    4 + if size <= MOST_KEPT { size } else { std.num.min(size, 2) }
+}
+
+priv fn bits(b: [u8]) -> str {
+    let out = ""
+    for x in b { for i in 0u32..8 { out.push(if x.to_u32() >> (7 - i) & 1 != 0 { "1" } else { "0" }) } }
+    out
+}
+
+priv fn Tail.say_later(mut t: Tail, mut out: Vec<Line>) {
+    for l in t.later { out.push(l.clone()) }
+    t.later.clear()
+}
+
+priv fn Tail.tell(mut t: Tail, pieces: u32, extension: |u8| -> Option<Extension>, mut out: Vec<Line>) {
+    let h = t.held.view_of()
+    let incoming = t.incoming
+    let size = std.bytes.load_u32_be(h, 0).to_u64()
+    if size == 0 {
+        out.push(Line { incoming, event: "KEEPALIVE", text: "" })
+        return
+    }
+    t.skip = size + 4 - h.len()
+    let body = h[5..]
+    let (event, text) = describe(h[4], body, size, pieces, incoming, extension)
+    if event == "PEX_DIFF" && !t.named {
+        t.named = true
+        event = "PEX_FULL"
+        text = text[text.find("added") ?? 0..].clone()
+    }
+    // libtorrent tells of these before it looks inside.
+    if incoming && (event == "PEX" || event == "UT_METADATA") { t.later.push(Line { incoming, event: "EXTENSION_MESSAGE", text: "msg: ${body[0]} size: $size" }) }
+    if incoming && event == "HOLEPUNCH" { t.later.push(Line { incoming, event: "HOLEPUNCH", text: "" }) }
+    if event != "HOLEPUNCH" || text != "" { t.later.push(Line { incoming, event, text }) }
+    if incoming && (h[4] == 13 || h[4] == 17) {
+        let i = number_at(body, 0)
+        let why = if i > 2147483647 { "${signed_at(body, 0)}" } else if pieces > 0 && i >= pieces { "$i s: $pieces" } else { "" }
+        if why != "" { t.later.push(Line { incoming, event: if h[4] == 13 { "INVALID_SUGGEST" } else { "INVALID_ALLOWED_FAST" }, text: why }) }
+    }
+    if t.skip == 0 { t.say_later(mut out) }
+}
+
+priv fn reserved(f: Features) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(f.bits)
+    bits(b)
+}
+
+/// What both handshakes said, in the order they went.
+pub fn Peer.greetings(p: Peer, t: Swarm) -> Vec<Line> {
+    let f = p.features
+    let names = "${if f.dht() { "DHT " } else { "" }}${if f.fast() { "FAST " } else { "" }}${if f.v2() { "v2 " } else { "" }}${if f.extended() { "extension " } else { "" }}"
+    let theirs = [Line { incoming: true, event: "HANDSHAKE", text: "BitTorrent protocol" }, Line { incoming: true, event: "EXTENSIONS", text: "${reserved(f)} ext: $names" }]
+    // An outgoing connection names the torrent by its v1 hash if it has one. The peer may answer with the other.
+    let name = if p.outgoing && t.hash.v1() is .Some(v1) { v1 } else { p.hash }
+    let hybrid = t.hash.v1() == .Some(name) && t.hash.v2().is_some()
+    let ours = [Line { incoming: false, event: "EXTENSIONS", text: reserved(Features.ours(hybrid)) }, Line { incoming: false, event: "HANDSHAKE", text: "ih: ${name.hex()}" }]
+    let out: Vec<Line> = []
+    for l in if p.outgoing { ours.clone() } else { theirs.clone() } { out.push(l.clone()) }
+    for l in if p.outgoing { theirs } else { ours } { out.push(l.clone()) }
+    out.push(Line { incoming: true, event: "HANDSHAKE", text: "connection ready" })
+    out
+}
+
+priv fn hex_number(n: u32) -> str {
+    let out = ""
+    let some = false
+    for i in 0u32..8 {
+        let d = n >> (28 - 4 * i) & 15
+        if d == 0 && !some && i < 7 { continue }
+        some = true
+        out.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1])
+    }
+    out
+}
+
+priv fn number_at(b: [u8], at: u64) -> u32 { if b.len() >= at + 4 { std.bytes.load_u32_be(b, at) } else { 0 } }
+
+/// Pieces are signed numbers to libtorrent.
+priv fn signed_at(b: [u8], at: u64) -> i32 { if b.len() >= at + 4 { std.bytes.load_i32_be(b, at) } else { 0 } }
+
+priv fn block_text(b: [u8]) -> str { "piece: ${signed_at(b, 0)} s: ${hex_number(number_at(b, 4))} l: ${hex_number(number_at(b, 8))}" }
+
+/// The event and text of a message. `body` follows the message's number.
+priv fn describe(id: u8, body: [u8], size: u64, pieces: u32, incoming: bool, extension: |u8| -> Option<Extension>) -> (str, str) {
+    match id {
+        0 => ("CHOKE", ""),
+        1 => ("UNCHOKE", ""),
+        2 => ("INTERESTED", ""),
+        3 => ("NOT_INTERESTED", ""),
+        4 => ("HAVE", "piece: ${signed_at(body, 0)}"),
+        5 => {
+            let all = bits(body)
+            ("BITFIELD", if pieces > 0 && pieces.to_u64() < all.len() { all[..pieces.to_u64()].clone() } else { all })
+        },
+        6 => ("REQUEST", block_text(body)),
+        7 => ("PIECE", "piece: ${signed_at(body, 0)} s: ${hex_number(number_at(body, 4))} l: ${hex_number((size - std.num.min(size, 9)).to_u32())}"),
+        8 => ("CANCEL", if incoming { block_text(body) } else { "piece: ${signed_at(body, 0)} s: ${number_at(body, 4)} l: ${number_at(body, 8)} b: ${number_at(body, 4) / btorrent.BLOCK}" }),
+        9 => {
+            let port = if body.len() >= 2 { std.bytes.load_u16_be(body, 0) } else { 0 }
+            ("DHT_PORT", if incoming { "p: $port" } else { "$port" })
+        },
+        13 => ("SUGGEST_PIECE", "piece: ${signed_at(body, 0)}"),
+        14 => ("HAVE_ALL", ""),
+        15 => ("HAVE_NONE", ""),
+        16 => ("REJECT", if incoming { block_text(body) } else { "piece: ${signed_at(body, 0)} | s: ${number_at(body, 4)} | l: ${number_at(body, 8)}" }),
+        17 => ("ALLOWED_FAST", "${signed_at(body, 0)}"),
+        20 => describe_extended(body, size, incoming, extension),
+        21 => ("HASH_REQUEST", hash_text(body)),
+        22 => ("HASHES", hash_text(body)),
+        23 => ("HASH_REJECT", hash_text(body)),
+        _ => ("UNKNOWN_MESSAGE", "msg: $id size: $size"),
+    }
+}
+
+priv fn hash_text(b: [u8]) -> str {
+    let .Some(r) = HashRequest.read(b) else { return "" }
+    "root: ${r.root.hex()} base: ${r.base} idx: ${r.index} cnt: ${r.count} proofs: ${r.proof_layers}"
+}
+
+priv fn describe_extended(body: [u8], size: u64, incoming: bool, extension: |u8| -> Option<Extension>) -> (str, str) {
+    if body.is_empty() { return ("EXTENSION_MESSAGE", "size: $size") }
+    let rest = body[1..]
+    if body[0] == 0 {
+        let (n, broken) = btorrent.codec.Node.parse_partly(rest, btorrent.codec.Limits {})
+        if broken is .Some(_) || n.root().kind() != .Some(.Dict) { return ("EXTENSION_MESSAGE", "invalid extended handshake") }
+        return ("EXTENDED_HANDSHAKE", n.root().show(true))
+    }
+    let .Some(e) = extension(body[0]) else { return ("EXTENSION_MESSAGE", "msg: ${body[0]} size: $size") }
+    let right = match e { .UploadOnly => 1u64, .ShareMode => 1, .DontHave => 4, _ => rest.len() }
+    if rest.len() != right {
+        return (match e { .UploadOnly => "UPLOAD_ONLY", .ShareMode => "SHARE_MODE", _ => "DONT_HAVE" }, "ERROR: unexpected packet size: $size")
+    }
+    match e {
+        .UploadOnly => {
+            let on = !rest.is_empty() && rest[0] != 0
+            ("UPLOAD_ONLY", if incoming { if on { "true" } else { "false" } } else { if on { "1" } else { "0" } })
+        },
+        .ShareMode => ("SHARE_MODE", if !rest.is_empty() && rest[0] != 0 { "true" } else { "false" }),
+        .DontHave => ("DONT_HAVE", "piece: ${signed_at(rest, 0)}"),
+        .Holepunch => ("HOLEPUNCH", holepunch_text(rest, incoming)),
+        .Metadata => {
+            let (d, _) = btorrent.codec.Node.parse_partly(rest, btorrent.codec.Limits {})
+            if incoming && size > 17 * 1024 { return ("UT_METADATA", "packet too big ${size - 2}") }
+            if incoming && d.root().kind() != .Some(.Dict) { return ("UT_METADATA", "not a dictionary") }
+            if incoming && (d.get_int(b"msg_type").is_none() || d.get_int(b"piece").is_none()) { return ("UT_METADATA", "missing or invalid keys") }
+            let (kind, piece) = (d.get_int(b"msg_type") ?? -1, d.get_int(b"piece") ?? -1)
+            let name = match kind { 0 => "request", 1 => "data", 2 => "dont-have", _ => "" }
+            ("UT_METADATA", if incoming { "type: $kind piece: $piece" } else { "type: $kind ($name) piece: $piece" })
+        },
+        .Pex => {
+            let (d, _) = btorrent.codec.Node.parse_partly(rest, btorrent.codec.Limits {})
+            let text = "dropped: ${entries(d, b"dropped", 6) + entries(d, b"dropped6", 18)} added: ${entries(d, b"added", 6) + entries(d, b"added6", 18)}"
+            if incoming { ("PEX", text) } else { ("PEX_DIFF", "$text msg_size: ${rest.len()}") }
+        },
+    }
+}
+
+priv fn entries(d: btorrent.codec.Doc, key: [u8], step: u64) -> u64 { if d.get_text(key) is .Some(t) { t.len() / step } else { 0 } }
+
+priv fn holepunch_text(b: [u8], incoming: bool) -> str {
+    let .Some(m) = Holepunch.read(b) else {
+        let size: u64 = if b.len() < 2 { return "" } else if b[1] == 0 { 6 } else { 18 }
+        if b[1] > 1 { return "msg: ${match b[0] { 0 => "rendezvous", 1 => "connect", 2 => "failed", _ => "unknown message type" }} to: unknown address type" }
+        if b[0] < 3 || b.len() < 2 + size { return "" }
+        let .Some(to) = read_endpoint(b[2..2 + size]) else { return "" }
+        return "msg: unknown message type (${b[0]}) to: ${to.ip()}"
+    }
+    let (name, to, error) = match m {
+        .Rendezvous(a) => ("rendezvous", a, 0u32),
+        .Connect(a) => ("connect", a, 0u32),
+        .Failed { to, error } => ("failed", to, error.number()),
+    }
+    let why = match error { 1 => "no such peer", 2 => "not connected", 3 => "no support", 4 => "no self", _ => "" }
+    if incoming && error > 0 { return "msg:failed ERROR: $error msg: ${if why == "" { "unknown message id" } else { why }}" }
+    if incoming { "msg: $name to: ${to.ip()}" } else { "msg: $name to: ${to.ip()} ERROR: $why" }
+}

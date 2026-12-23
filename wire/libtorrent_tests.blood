@@ -1,7 +1,7 @@
 /// Holds `Peer` against what libtorrent 2.1.2 itself answered. `wire/testdata/peer.txt` records a real
 /// session talking to scripted peers: `>` is what the peer sent, `<` what came back, `x` the error the
 /// connection ended with, `w` the error and seconds of a silent wait, `c` the counters that moved,
-/// `i` what `get_peer_info` said at the end and `s` the seconds until a peer that sent nothing was snubbed.
+/// `i` what `get_peer_info` said at the end, `l` the messages in its log and `s` the seconds until a peer that sent nothing was snubbed.
 /// `78*5` is five bytes of 0x78, and `@10*3` is 10 17 1e: each byte 7 more than the last, modulo 251.
 namespace btorrent.wire
 
@@ -66,6 +66,10 @@ priv struct Replay {
     named: u64
     /// Blocks that came.
     came: u32
+    /// What the log says of it.
+    lines: Vec<Line>
+    theirs: Tail
+    ours: Tail
 }
 
 priv fn Replay.new(head: str, ours: btorrent.PeerId, info: [u8]) -> Replay fails { btorrent.Fault } {
@@ -115,7 +119,7 @@ priv fn Replay.new(head: str, ours: btorrent.PeerId, info: [u8]) -> Replay fails
     Replay {
         name: words[1].clone(), p: Peer.new(false, t.settings, now), t, desk: Desk.new(), out: std.bytes.Bytes.new(), now, said: now
         began: false, ended: .None, info: if mode == "magnet" { [] } else { info.to_vec() }, fetcher: Metadata.new(hash, s.max_metadata_size.to_u32()), most_named: s.max_pex_peers.to_u64(), named: 0
-        exchange: Pex.new(), asked: [], crowded, other: .None, came: 0
+        exchange: Pex.new(), asked: [], crowded, other: .None, came: 0, lines: [], theirs: Tail.new(true), ours: Tail.new(false)
     }
 }
 
@@ -137,9 +141,11 @@ priv fn Replay.hear(mut r: Replay, input: [u8]) fails { btorrent.Fault } {
             .Done => {
                 r.p.begin(r.t, .Some(from.ip()), r.now, mut r.out, mut r.desk)?
                 r.began = true
+                r.lines = r.p.greetings(r.t)
             },
         }
     }
+    r.log(true, input[at..])
     while r.p.next(r.t, input, mut at, r.now, mut r.out, mut r.desk)? is .Some(e) {
         match e {
             .Hello => if !r.t.ready {
@@ -182,6 +188,18 @@ priv fn Replay.hear(mut r: Replay, input: [u8]) fails { btorrent.Fault } {
     }
     assert at == input.len()
     r.p.serve_metadata(r.info, 0, r.now, mut r.out, mut r.desk)
+}
+
+/// Reads along for the log.
+priv fn Replay.log(mut r: Replay, incoming: bool, bytes: [u8]) {
+    let lines: Vec<Line> = []
+    let tail = std.mem.replace(mut r.theirs, Tail.new(true))
+    if incoming { tail.feed(bytes, r.t.pieces, { n => r.t.hello.named(n) }, mut lines) }
+    r.theirs = move tail
+    let other = std.mem.replace(mut r.ours, Tail.new(false))
+    if !incoming { other.feed(bytes, r.t.pieces, { n => r.p.extensions.named(n) }, mut lines) }
+    r.ours = move other
+    for x in lines { r.lines.push(x.clone()) }
 }
 
 priv fn Replay.ask_metadata(mut r: Replay) {
@@ -268,6 +286,7 @@ priv fn Replay.answers(mut r: Replay, want: [u8]) -> bool fails { btorrent.Fault
         let rest = r.out.view_of()[size..].to_vec()
         r.out.clear()
         r.out.push_bytes(rest)
+        if want[at] != 19 { r.log(false, want[at..at + size]) }
         at += size
     }
     r.out.is_empty()
@@ -309,6 +328,50 @@ priv fn Replay.miscounts(r: Replay, line: str) -> str {
         if off != 0 { out.push(" $n ${ours[i]} not ${theirs[i]}") }
     }
     out
+}
+
+/// The first line of the log that differs from libtorrent's, whose lines are `log`.
+priv fn Replay.mislogs(r: Replay, log: Vec<str>) -> str {
+    // Ours says nothing before both handshakes are through.
+    if !r.began { return "" }
+    for incoming in [true, false] {
+        let mark = if incoming { "l <== " } else { "l ==> " }
+        let theirs: Vec<str> = []
+        for l in log { if l.starts_with(mark) && !l.contains("SUPPRESSED") { theirs.push(plain(l[6..].clone())) } }
+        let ours: Vec<str> = []
+        for l in r.lines { if l.incoming == incoming { ours.push(plain("${l.event} [ ${l.text} ]")) } }
+        // Another peer talks in these two as well.
+        let two = r.name == "introduces" || r.name == "pex"
+        let i: u64 = 0
+        for a in ours {
+            if a.contains("invalid extended handshake") { continue }
+            while i < theirs.len() && theirs[i] != a && (two || unsaid(theirs[i], incoming)) { i += 1 }
+            // Ours tells of the message that breaks the protocol too.
+            if i == theirs.len() && incoming && r.ended.is_some() { break }
+            if i == theirs.len() || theirs[i] != a { return " ours: $a, theirs: ${if i < theirs.len() { theirs[i].clone() } else { "nothing" }}" }
+            i += 1
+        }
+        // The recorder hung up before it had read the last of what libtorrent logged.
+        while i < theirs.len() && unsaid(theirs[i], incoming) { i += 1 }
+        if incoming && !two && i < theirs.len() { return " ours: nothing, theirs: ${theirs[i]}" }
+    }
+    ""
+}
+
+/// Whether libtorrent may log this without a message: that a peer which starts with something else has
+/// nothing, that a choke takes back the requests, and `upload_only` to a peer that can't read it.
+priv fn unsaid(line: str, incoming: bool) -> bool {
+    if incoming { line == "HAVE_NONE [  ]" || line.starts_with("REJECT") } else { line.starts_with("UPLOAD_ONLY") }
+}
+
+/// A line without what the bytes of a message do not say.
+priv fn plain(line: str) -> str {
+    let end = line.len()
+    for w in [" ds: ", " num_peers: "] { if (try line.find(w)) is .Ok(i) { end = std.num.min(end, i) } }
+    let start: u64 = 0
+    // libtorrent names the file and ours its root.
+    if line.starts_with("HASH") && (try line.find("base:")) is .Ok(i) { start = i }
+    if end < line.len() { "${line[start..end]} ]" } else { line[start..].clone() }
 }
 
 /// Where our account of the peer differs from libtorrent's.
@@ -367,6 +430,7 @@ priv fn play(scenario: str, infos: [Vec<u8>]) -> str fails { std.Malformed, btor
         i += 1
         if l == "" { continue }
         let words = l.split(" ")
+        if words[0] == "l" { continue }
         if words[0] == ">" {
             if r.ended.is_some() { continue }
             r.now += 4 * TENTH
@@ -421,7 +485,8 @@ priv fn play(scenario: str, infos: [Vec<u8>]) -> str fails { std.Malformed, btor
             if took > real + 13 || real > took + 13 { return "line $i: after $took tenths, not $real" }
         }
     }
-    ""
+    let wrong = r.mislogs(lines)
+    if wrong != "" { "log$wrong" } else { "" }
 }
 
 test "a connection answers byte for byte as libtorrent does" {
@@ -432,7 +497,7 @@ test "a connection answers byte for byte as libtorrent does" {
             let words = p.split(" ")
             infos.push(unhex(words[2])?)
         }
-        // Two answers differ on purpose.
+        // Three answers differ on purpose.
         let differ: Vec<str> = []
         let n: u64 = 0
         for p in parts[2..] {
@@ -443,12 +508,12 @@ test "a connection answers byte for byte as libtorrent does" {
         }
         assert n == 111
         assert differ == [
+            // Theirs asks a peer that did not say the size for the same block twice more. Ours asks once.
+            "metadata-over-the-limit line 6: "
             // libtorrent unchokes a peer for asking and serves it. The session unchokes later here.
             "request-before-interest line 4: 0000000d10000000020000000500000010"
             // libtorrent waits for the rest of a block message that is already whole, forever.
             "broken-piece line 4: ended Option.Some { value: 44 }"
-            // Theirs asks a peer that did not say the size for the same block twice more. Ours asks once.
-            "metadata-over-the-limit line 6: "
         ]
     }
 }
