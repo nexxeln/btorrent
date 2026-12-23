@@ -1,0 +1,230 @@
+/// STUN messages (RFC 8489): how a peer learns its public address, and how two peers check that a path
+/// between them works.
+namespace btorrent.rtc
+
+priv const STUN_COOKIE: u32 = 0x2112a442
+priv const STUN_HEADER: u64 = 20
+
+priv const ATTR_USERNAME: u16 = 0x0006
+priv const ATTR_INTEGRITY: u16 = 0x0008
+priv const ATTR_ERROR: u16 = 0x0009
+priv const ATTR_UNKNOWN: u16 = 0x000a
+priv const ATTR_PRIORITY: u16 = 0x0024
+priv const ATTR_USE_CANDIDATE: u16 = 0x0025
+priv const ATTR_XOR_ADDRESS: u16 = 0x0020
+priv const ATTR_FINGERPRINT: u16 = 0x8028
+priv const ATTR_CONTROLLED: u16 = 0x8029
+priv const ATTR_CONTROLLING: u16 = 0x802a
+
+/// What a Binding message is.
+@derive(Copy, Eq, Show)
+pub enum StunKind { Request, Indication, Success, Failure }
+
+/// The role a peer claims in a check, with the number that settles it when both claim the same.
+@derive(Copy, Eq, Show)
+pub enum Claim { None, Controlling(u64), Controlled(u64) }
+
+/// A Binding message, taken apart but not yet proved to come from anybody: see `proves`.
+@derive(Eq, Show)
+pub struct Stun {
+    pub kind: StunKind
+    pub id: [u8; 12]
+    pub user: str = ""
+    /// The sender's address as the receiver of the request saw it.
+    pub mapped: Option<std.sys.SocketAddr> = .None
+    pub priority: u32 = 0
+    pub claim: Claim = .None
+    /// The controlling peer picked this path.
+    pub nominated: bool = false
+    /// The number of an error, 0 for none.
+    pub error: u16 = 0
+    /// An attribute the message says must be understood, and this side does not. 0 for none.
+    pub unknown: u16 = 0
+    /// Where MESSAGE-INTEGRITY begins, 0 for a message without it.
+    priv signed: u64 = 0
+}
+
+/// Whether a packet that arrived on a WebRTC socket is STUN and not DTLS (RFC 7983).
+pub fn is_stun(packet: [u8]) -> bool { packet.len >= STUN_HEADER && packet[0] < 4 && std.bytes.load_u32_be(packet, 4) == STUN_COOKIE }
+
+/// Takes a message apart. `None` for anything that is not a whole Binding message, or whose
+/// fingerprint is wrong.
+pub fn Stun.read(packet: [u8]) -> Option<Stun> {
+    if !is_stun(packet) || packet.len % 4 != 0 { return .None }
+    if std.bytes.load_u16_be(packet, 2).to_u64() != packet.len - STUN_HEADER { return .None }
+    let kind: StunKind = match std.bytes.load_u16_be(packet, 0) {
+        0x0001 => .Request
+        0x0011 => .Indication
+        0x0101 => .Success
+        0x0111 => .Failure
+        _ => return .None
+    }
+    let id: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut id, packet[8..20])
+    let m = Stun { kind, id }
+    let at: u64 = STUN_HEADER
+    while at < packet.len {
+        // The length is a multiple of 4, so 4 bytes are left at least.
+        let code: u16 = std.bytes.load_u16_be(packet, at)
+        let len: u64 = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        let from: u64 = at + 4
+        let next: u64 = from + (len + 3) / 4 * 4
+        if next > packet.len { return .None }
+        let body: [u8] = packet[from..from + len]
+        if code == ATTR_FINGERPRINT {
+            if len != 4 || next != packet.len { return .None }
+            if std.bytes.load_u32_be(body, 0) != fingerprint_of(packet[0..at]) { return .None }
+            return .Some(m)
+        }
+        // Nothing after the signature is covered by it, except the fingerprint.
+        if m.signed == 0 { read_attribute(mut m, code, body, at)? }
+        at = next
+    }
+    .Some(m)
+}
+
+priv fn read_attribute(mut m: Stun, code: u16, body: [u8], at: u64) -> Option<()> {
+    match code {
+        ATTR_INTEGRITY => {
+            if body.len != 20 { return .None }
+            m.signed = at
+        }
+        ATTR_USERNAME => { m.user = try { std.bytes.to_str(body)? } catch { std.Malformed { .. } => return .None } }
+        ATTR_XOR_ADDRESS => { m.mapped = .Some(read_xor_address(body, m.id)?) }
+        ATTR_PRIORITY => {
+            if body.len != 4 { return .None }
+            m.priority = std.bytes.load_u32_be(body, 0)
+        }
+        ATTR_USE_CANDIDATE => { m.nominated = true }
+        ATTR_CONTROLLED | ATTR_CONTROLLING => {
+            if body.len != 8 { return .None }
+            let n: u64 = std.bytes.load_u64_be(body, 0)
+            m.claim = if code == ATTR_CONTROLLED { .Controlled(n) } else { .Controlling(n) }
+        }
+        ATTR_ERROR => {
+            if body.len < 4 || body[2] < 3 || body[2] > 6 || body[3] > 99 { return .None }
+            m.error = body[2].to_u16() * 100 + body[3].to_u16()
+        }
+        // Below 0x8000, an attribute has to be understood (§14).
+        _ => if code < 0x8000 && code != 0x0001 && m.unknown == 0 { m.unknown = code }
+    }
+    .Some(())
+}
+
+priv fn read_xor_address(body: [u8], id: [u8; 12]) -> Option<std.sys.SocketAddr> {
+    if body.len < 8 { return .None }
+    let port: u16 = std.bytes.load_u16_be(body, 2) ^ 0x2112
+    let mask: [u8; 16] = xor_mask(id)
+    if body[1] == 1 && body.len == 8 {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(body, 4) ^ STUN_COOKIE }, port))
+    }
+    if body[1] != 2 || body.len != 20 { return .None }
+    let ip: [u8; 16] = [0; 16]
+    for i in 0u64..16 { ip[i] = body[4 + i] ^ mask[i] }
+    .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(ip, 0), lo: std.bytes.load_u64_be(ip, 8) }, port))
+}
+
+priv fn xor_mask(id: [u8; 12]) -> [u8; 16] {
+    let mask: [u8; 16] = [0x21, 0x12, 0xa4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..12 { mask[4 + i] = id[i] }
+    mask
+}
+
+priv fn fingerprint_of(before: [u8]) -> u32 { std.hash.crc32(before) ^ 0x5354554e }
+
+/// Whether the message was signed with `password`, by somebody who knows it.
+pub fn Stun.proves(m: Stun, packet: [u8], password: str) -> bool {
+    if m.signed == 0 || m.signed + 24 > packet.len { return false }
+    // The signature covers a header whose length ends with the signature itself.
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(packet[0..m.signed])
+    head.put_u16_be(2, (m.signed + 24 - STUN_HEADER).to_u16())
+    let want: [u8; 20] = [0; 20]
+    std.crypto.hmac_sha1_into(password, head, mut want)
+    std.crypto.ct_eq(want, packet[m.signed + 4..m.signed + 24])
+}
+
+/// Appends a message. It is signed with `password` unless that is empty, which is how public STUN
+/// servers are asked.
+pub fn Stun.write(m: Stun, password: str, mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.with_capacity(160)
+    let code: u16 = match m.kind { .Request => 0x0001, .Indication => 0x0011, .Success => 0x0101, .Failure => 0x0111 }
+    b.push_u16_be(code)
+    b.push_u16_be(0)
+    b.push_u32_be(STUN_COOKIE)
+    b.push_bytes(m.id)
+    if m.error != 0 {
+        b.push_u16_be(ATTR_ERROR)
+        b.push_u16_be(4)
+        b.push_bytes([0, 0, (m.error / 100).to_u8(), (m.error % 100).to_u8()])
+    }
+    if m.unknown != 0 {
+        b.push_u16_be(ATTR_UNKNOWN)
+        b.push_u16_be(2)
+        b.push_u16_be(m.unknown)
+        b.push_u16_be(0)
+    }
+    if !m.user.is_empty() {
+        b.push_u16_be(ATTR_USERNAME)
+        b.push_u16_be(m.user.len().to_u16())
+        b.push_str(m.user)
+        while b.len() % 4 != 0 { b.push_byte(0) }
+    }
+    if m.mapped is .Some(a) { write_xor_address(a, m.id, mut b) }
+    if m.priority != 0 {
+        b.push_u16_be(ATTR_PRIORITY)
+        b.push_u16_be(4)
+        b.push_u32_be(m.priority)
+    }
+    match m.claim {
+        .None => {}
+        .Controlling(n) => {
+            b.push_u16_be(ATTR_CONTROLLING)
+            b.push_u16_be(8)
+            b.push_u64_be(n)
+        }
+        .Controlled(n) => {
+            b.push_u16_be(ATTR_CONTROLLED)
+            b.push_u16_be(8)
+            b.push_u64_be(n)
+        }
+    }
+    if m.nominated {
+        b.push_u16_be(ATTR_USE_CANDIDATE)
+        b.push_u16_be(0)
+    }
+    if !password.is_empty() {
+        b.put_u16_be(2, (b.len() + 24 - STUN_HEADER).to_u16())
+        let mac: [u8; 20] = [0; 20]
+        std.crypto.hmac_sha1_into(password, b, mut mac)
+        b.push_u16_be(ATTR_INTEGRITY)
+        b.push_u16_be(20)
+        b.push_bytes(mac)
+    }
+    b.put_u16_be(2, (b.len() + 8 - STUN_HEADER).to_u16())
+    let print: u32 = fingerprint_of(b)
+    b.push_u16_be(ATTR_FINGERPRINT)
+    b.push_u16_be(4)
+    b.push_u32_be(print)
+    out.push_bytes(b)
+}
+
+priv fn write_xor_address(a: std.sys.SocketAddr, id: [u8; 12], mut b: std.bytes.Bytes) {
+    b.push_u16_be(ATTR_XOR_ADDRESS)
+    match a.ip() {
+        std.sys.IpAddr.V4(ip) => {
+            b.push_u16_be(8)
+            b.push_u16_be(1)
+            b.push_u16_be(a.port() ^ 0x2112)
+            b.push_u32_be(ip.addr ^ STUN_COOKIE)
+        }
+        std.sys.IpAddr.V6(ip) => {
+            let mask: [u8; 16] = xor_mask(id)
+            b.push_u16_be(20)
+            b.push_u16_be(2)
+            b.push_u16_be(a.port() ^ 0x2112)
+            b.push_u64_be(ip.hi ^ std.bytes.load_u64_be(mask, 0))
+            b.push_u64_be(ip.lo ^ std.bytes.load_u64_be(mask, 8))
+        }
+    }
+}

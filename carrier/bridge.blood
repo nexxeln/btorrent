@@ -1,0 +1,159 @@
+namespace btorrent.carrier
+
+/// The session's own connection to I2P's SAM bridge: it makes our destination and looks names up.
+/// One for each session with `i2p_hostname` set. Like `Relay` it asks for each step.
+pub struct Bridge {
+    priv host: str
+    priv port: u16
+    priv options: str
+    priv id: str
+    priv local: str = ""
+    priv phase: BridgePhase = .Resolving
+    priv held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The first is being asked for while the phase is `Naming`.
+    priv names: std.VecDeque<str> = std.VecDeque.new()
+    priv delay: u64 = 1
+    priv deadline: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum BridgePhase {
+    /// Until the next try.
+    Waiting
+    Resolving
+    Connecting
+    Hello
+    Creating
+    /// Asks for our own destination.
+    Ourselves
+    Naming
+    Idle
+}
+
+/// Most names that wait for an answer.
+priv const MOST_NAMES: u64 = 1000
+
+/// Connects to the bridge the settings name, or `None` when they name none. `random` makes the
+/// session's id, which has to be new. Start again when an `i2p_` setting changes.
+pub fn Bridge.start(s: btorrent.Settings, random: [u8; 20], mut out: Vec<Step>) -> Option<Bridge> {
+    if s.i2p_hostname.len() == 0 { return .None }
+    let options = "inbound.quantity=${s.i2p_inbound_quantity} outbound.quantity=${s.i2p_outbound_quantity} inbound.length=${s.i2p_inbound_length} outbound.length=${s.i2p_outbound_length} inbound.lengthVariance=${s.i2p_inbound_length_variance} outbound.lengthVariance=${s.i2p_outbound_length_variance}"
+    out.push(.Resolve(s.i2p_hostname.clone()))
+    .Some(Bridge { host: s.i2p_hostname.clone(), port: s.i2p_port.to_u16(), options, id: std.enc.hex_str(random) })
+}
+
+/// Peers and trackers can be reached, and `Sam.accept` works.
+pub fn Bridge.is_up(b: Bridge) -> bool { b.phase is .Naming | .Idle }
+/// For `Sam.connect` and `Sam.accept`.
+pub fn Bridge.id(b: Bridge) -> str { b.id.clone() }
+/// Our own destination, empty while it is not known. Trackers want it with `.i2p` after it.
+pub fn Bridge.local(b: Bridge) -> str { b.local.clone() }
+pub fn Bridge.next_deadline(b: Bridge) -> Option<u64> { if b.phase == .Waiting { .Some(b.deadline) } else { .None } }
+
+pub fn Bridge.resolved(mut b: Bridge, addresses: [std.sys.IpAddr], now: u64, mut out: Vec<Step>) {
+    if b.phase != .Resolving { return }
+    if addresses.len() == 0 {
+        b.again(system(std.os.EHOSTUNREACH), now, mut out)
+        return
+    }
+    b.phase = .Connecting
+    out.push(.Connect(std.sys.SocketAddr.from_ip(addresses[0], b.port)))
+}
+
+pub fn Bridge.connected(mut b: Bridge) -> std.bytes.Bytes {
+    let hello = std.bytes.Bytes.new()
+    if b.phase == .Connecting {
+        b.phase = .Hello
+        hello.push_bytes(SAM_HELLO)
+    }
+    hello
+}
+
+/// The lookup or the connection failed, or the connection closed.
+pub fn Bridge.failed(mut b: Bridge, fault: btorrent.Fault, now: u64, mut out: Vec<Step>) { if b.phase != .Waiting { b.again(fault, now, mut out) } }
+
+pub fn Bridge.tick(mut b: Bridge, now: u64, mut out: Vec<Step>) {
+    if b.phase != .Waiting || now < b.deadline { return }
+    b.phase = .Resolving
+    // The bridge may still hold the old session, and refuses its id.
+    b.id = std.enc.hex_str(std.crypto.sha1(b.id))
+    out.push(.Resolve(b.host.clone()))
+}
+
+/// Looks up a name ending in `.i2p`. The answer comes as `Named`, also after the bridge was away.
+pub fn Bridge.look_up(mut b: Bridge, name: str, mut out: Vec<Step>) {
+    if !is_word(name) || name.len() > 512 || b.names.len() >= MOST_NAMES {
+        out.push(.Named { name: name.clone(), destination: "", fault: .Some(I2pError.InvalidKey.fault()) })
+        return
+    }
+    b.names.push_back(name.clone())
+    if b.phase == .Idle { b.ask(mut out) }
+}
+
+priv fn Bridge.say(line: str, mut out: Vec<Step>) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(line)
+    out.push(.Send(move bytes))
+}
+
+priv fn Bridge.ask(mut b: Bridge, mut out: Vec<Step>) {
+    b.phase = .Idle
+    if b.names.front() is .Some(name) {
+        b.phase = .Naming
+        Bridge.say("NAMING LOOKUP NAME=$name\n", mut out)
+    }
+}
+
+pub fn Bridge.received(mut b: Bridge, bytes: [u8], now: u64, mut out: Vec<Step>) {
+    if b.phase is .Waiting | .Resolving | .Connecting { return }
+    b.held.push_bytes(bytes)
+    try {
+        while take_line(mut b.held)? is .Some(line) { b.line(line, mut out)? }
+    } catch { btorrent.Fault { category, code, message } => b.again(btorrent.Fault { category, code, message }, now, mut out) }
+}
+
+priv fn Bridge.line(mut b: Bridge, line: str, mut out: Vec<Step>) fails { btorrent.Fault } {
+    match b.phase {
+        .Hello => {
+            let _ = read_reply(line, "HELLO", "REPLY")?
+            b.phase = .Creating
+            Bridge.say("SESSION CREATE STYLE=STREAM ID=${b.id} DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=4,0 ${b.options}\n", mut out)
+        },
+        .Creating => {
+            let _ = read_reply(line, "SESSION", "STATUS")?
+            b.phase = .Ourselves
+            Bridge.say("NAMING LOOKUP NAME=ME\n", mut out)
+        },
+        .Ourselves => {
+            let r = read_reply(line, "NAMING", "REPLY")?
+            b.local = r.value
+            b.delay = 1
+            out.push(.Up)
+            b.ask(mut out)
+        },
+        .Naming => {
+            // An answer that is not one to our question ends the connection; a name that is not
+            // found does not.
+            let answer = try read_reply(line, "NAMING", "REPLY")
+            if answer is .Err(f) && f == I2pError.ParseFailed.fault() { fail f.clone() }
+            let name = b.names.pop_front() ?? ""
+            match answer {
+                .Ok(r) => out.push(.Named { name, destination: r.value, fault: .None }),
+                .Err(f) => out.push(.Named { name, destination: "", fault: .Some(f.clone()) }),
+            }
+            b.ask(mut out)
+        },
+        _ => {},
+    }
+}
+
+/// Reports what went wrong and tries again after 1 second, then 2, up to 5 minutes.
+priv fn Bridge.again(mut b: Bridge, fault: btorrent.Fault, now: u64, mut out: Vec<Step>) {
+    out.push(.Report { address: .None, operation: .Connect, fault: fault.clone() })
+    out.push(.Close)
+    b.phase = .Waiting
+    b.held = std.bytes.Bytes.new()
+    b.local = ""
+    b.deadline = now + b.delay * SECOND
+    b.delay = if b.delay * 2 > 300 { 300 } else { b.delay * 2 }
+}

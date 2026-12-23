@@ -1,0 +1,221 @@
+namespace btorrent
+
+priv fn at(a: std.sys.IpAddr, port: u32) -> std.sys.SocketAddr {
+    match a { .V4(ip) => .V4 { ip, port: port.to_u16() }, .V6(ip) => .V6 { ip, port: port.to_u16() } }
+}
+priv fn ip(s: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(s)? }
+
+/// Settings that all differ from their defaults, where the kind allows it.
+priv fn odd_settings() -> Settings {
+    let s = Settings {}
+    let i: i64 = 0
+    for n in Settings.names() {
+        i += 1
+        match n.kind {
+            .Text => { let _ = s.set_text(n.name, "${i}__") }
+            .Flag => { let _ = s.set_flag(n.name, s.flag(n.name) != .Some(true)) }
+            .Number => if !s.set_number(n.name, 1000000 + i) { let _ = s.set_number(n.name, 0) }
+        }
+    }
+    s
+}
+
+/// Whether every setting has the same value in both.
+priv fn same_settings(a: Settings, b: Settings) -> bool {
+    for n in Settings.names() {
+        if a.text(n.name) != b.text(n.name) || a.flag(n.name) != b.flag(n.name) || a.number(n.name) != b.number(n.name) { return false }
+    }
+    true
+}
+
+test "session state survives being written and read" {
+    let s = SessionState.new()
+    s.settings = odd_settings()
+    s.dht.ids.push((ip("1.2.3.4")?, Sha1Hash { bytes: [7; 20] }))
+    s.dht.ids.push((ip("1234:abcd:ef01::1")?, Sha1Hash { bytes: [9; 20] }))
+    for i in 0..50u32 {
+        s.dht.nodes.push(at(.V4(std.sys.Ipv4Addr { addr: 0x01020300 + i }), 1000 + i))
+        s.dht.nodes.push(at(ip("2001:db8::${i + 1}")?, 2000 + i))
+    }
+    for i in 0..100u32 {
+        let name = "$i"
+        let b: [u8] = name
+        s.extensions.push((b.to_vec(), b.to_vec()))
+    }
+    assert s.filter.add_rule(ip("fe80::")?, ip("fe81::")?, 1) && s.filter.add_rule(ip("127.0.0.1")?, ip("127.255.255.255")?, 1)
+    let b = s.write(StateParts {})
+    let t = SessionState.read(b, StateParts {})?
+    assert same_settings(t.settings, s.settings) && !same_settings(t.settings, Settings {})
+    assert t.dht.ids == s.dht.ids && t.dht.nodes.len() == 100
+    for n in s.dht.nodes { assert t.dht.nodes.contains(n) }
+    assert t.extensions.len() == 100
+    for e in s.extensions { assert t.extensions.contains(e) }
+    for (a, flags) in [("fe7f::1", 0u32), ("fe80::1", 1), ("fe81::1", 0), ("127.0.0.0", 0), ("127.0.0.1", 1), ("127.255.0.1", 1), ("128.0.0.0", 0)] {
+        assert t.filter.access(ip(a)?) == flags
+    }
+    assert t.write(StateParts {}) == b
+}
+
+test "only the parts asked for are written and read" {
+    let s = SessionState.new()
+    s.settings.peer_fingerprint = "AAA"
+    s.extensions.push((b"x".to_vec(), b"y".to_vec()))
+    assert s.filter.add_rule(ip("1.0.0.0")?, ip("1.0.0.9")?, 1)
+    assert s.write(StateParts { dht: false, filter: false, extensions: false }) == b"d8:settingsd16:peer_fingerprint3:AAAee"
+    assert s.write(StateParts { dht: false, filter: false, settings: false }) == b"d10:extensionsd1:x1:yee"
+    let b = s.write(StateParts {})
+    let t = SessionState.read(b, StateParts { settings: false, filter: false })?
+    assert t.settings.peer_fingerprint == Settings {}.peer_fingerprint && t.filter.is_empty() && t.extensions.len() == 1
+    let u = SessionState.read(b, StateParts { extensions: false })?
+    assert u.settings.peer_fingerprint == "AAA" && !u.filter.is_empty() && u.extensions.is_empty()
+}
+
+test "a second session has the settings the first one saved, whatever became of them there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let given = Settings {
+            alert_mask: -1, enable_dht: false, listen_interfaces: "127.0.0.1:0", user_agent: "test", peer_fingerprint: "AAA", tracker_receive_timeout: 1234, file_pool_size: 543
+            urlseed_wait_retry: 74, initial_picker_threshold: 351, close_redundant_connections: false, auto_scrape_interval: 235, auto_scrape_min_interval: 62, dht_max_peers_reply: 70
+        }
+        let state: Vec<u8> = []
+        {
+            let (s, lanes) = start(Config { settings: given.clone(), lanes: 1 })?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                assert s.settings().peer_fingerprint == "AAA"
+                state = s.save_state()?
+                let later = s.settings()
+                later.peer_fingerprint = "foobar"
+                s.apply(later)?
+                assert s.settings().peer_fingerprint == "foobar"
+            }
+        }
+        // What was never changed is not in it.
+        let text = btorrent.codec.repair(state)
+        assert !text.contains("optimistic_disk_retry") && text.contains("14:file_pool_size")
+        let (s, lanes) = start(Config { settings: SessionState.read(state, StateParts {})?.settings, state, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let now = s.settings()
+            assert now.user_agent == "test" && now.peer_fingerprint == "AAA" && now.tracker_receive_timeout == 1234 && now.file_pool_size == 543 && now.urlseed_wait_retry == 74
+            assert now.initial_picker_threshold == 351 && !now.close_redundant_connections && now.auto_scrape_interval == 235 && now.auto_scrape_min_interval == 62 && now.dht_max_peers_reply == 70
+        }
+    }
+}
+
+test "a state keeps defaults for what it does not mention, and skips what nobody knows" {
+    let plain = Settings {}
+    let s = SessionState.read(b"d8:settingsd9:a_settingi5e21:dht_max_peers_repliesi7e10:enable_dhti0e10:enable_lsd3:yes9:listen_ifl1:ae17:tracker_race_dela1:x10:user_agent3:abcee", StateParts {})?
+    assert s.settings.user_agent == "abc" && !s.settings.enable_dht && s.settings.enable_lsd == plain.enable_lsd
+    assert s.settings.tracker_race_delay == plain.tracker_race_delay && s.filter.is_empty()
+    let none = SessionState.read(b"d8:settingsi3e10:extensionsle10:ip_filter44:abcd9:dht state1:xe", StateParts {})?
+    assert same_settings(none.settings, plain)
+    assert (try SessionState.read(b"", StateParts {})).ok().is_none()
+    assert same_settings(SessionState.read(b"le", StateParts {})?.settings, plain)
+}
+
+test "numbers too large for a setting are cut to the largest" {
+    let s = SessionState.read(b"d8:settingsd17:connections_limiti99999999999e12:peer_timeouti-99999999999eee", StateParts {})?
+    assert s.settings.connections_limit == 2147483647 && s.settings.peer_timeout == -2147483648
+}
+
+test "settings of the DHT are read from where old versions kept them" {
+    let s = SessionState.read(b"d3:dhtd13:max_dht_itemsi42e9:read_onlyi1e16:search_branchingi9ee8:settingsd20:dht_search_branchingi7eee", StateParts {})?
+    assert s.settings.dht_max_dht_items == 42 && s.settings.dht_read_only && s.settings.dht_search_branching == 7
+}
+
+test "the proxy is read from where old versions kept it" {
+    let s = SessionState.read(b"d5:proxyd8:hostname5:proxy8:password2:pw4:porti1080e15:proxy_hostnamesi0e22:proxy_peer_connectionsi0e4:typei3e8:username2:mee8:settingsd10:proxy_porti7eee", StateParts {})?
+    let p = s.settings
+    assert (p.proxy_hostname.clone(), p.proxy_username.clone(), p.proxy_password.clone()) == ("proxy", "me", "pw")
+    assert p.proxy_port == 1080 && p.proxy_type == .Socks5Password && !p.proxy_hostnames && !p.proxy_peer_connections
+    assert SessionState.read(b"d5:proxyd4:porti1080eee", StateParts { settings: false })?.settings.proxy_port == Settings {}.proxy_port
+}
+
+test "damaged session state is read or refused" (seed: u64) {
+    let s = SessionState.new()
+    s.settings = odd_settings()
+    s.dht.ids.push((ip("1.2.3.4")?, Sha1Hash { bytes: [7; 20] }))
+    s.dht.nodes.push(at(ip("1.2.3.4")?, 5))
+    s.extensions.push((b"x".to_vec(), b"y".to_vec()))
+    assert s.filter.add_rule(ip("fe80::")?, ip("fe81::")?, 1) && s.filter.add_rule(ip("127.0.0.1")?, ip("127.255.255.255")?, 1)
+    let whole = s.write(StateParts {})
+    let state = seed
+    for _ in 0..60 {
+        let b = whole.clone()
+        for _ in 0..4 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let bytes = b"0123456789ildeed:-/.\xff\0"
+            b[(state >> 20) % b.len()] = bytes[(state >> 50) % bytes.len()]
+        }
+        if (try SessionState.read(b, StateParts {})).ok() is .Some(t) {
+            // What was read once stays as it is.
+            let again = t.write(StateParts {})
+            assert SessionState.read(again, StateParts {})?.write(StateParts {}) == again
+        }
+    }
+}
+
+test "a text setting takes its default back" {
+    let s = Settings {}
+    let was = s.text("user_agent")
+    assert s.set_text("user_agent", "foobar") && s.text("user_agent") == .Some("foobar")
+    s.user_agent = Settings.default().user_agent
+    assert s.text("user_agent") == was && was == .Some("btorrent/0.1.0")
+}
+
+test "settings that libtorrent retired are taken from old state and change nothing" {
+    let plain = Settings {}
+    let s = Settings {}
+    for name in ["dont_flush_write_cache", "guided_read_cache", "ignore_resume_timestamps", "lazy_bitfields", "support_merkle_torrents", "use_read_cache", "use_write_cache", "volatile_read_cache"] {
+        for on in [true, false] { assert s.set_flag(name, on) && same_settings(s, plain) }
+        assert s.flag(name).is_none() && !s.set_number(name, 1)
+    }
+    for name in ["read_cache_line_size", "write_cache_line_size"] {
+        for n in [0i64, 1, 1000000] { assert s.set_number(name, n) && same_settings(s, plain) }
+        assert s.number(name).is_none() && !s.set_flag(name, true)
+    }
+}
+
+test "every setting of older versions takes values of its kind, has none to give back and changes nothing" {
+    let (s, plain) = (Settings {}, Settings {})
+    for name in RETIRED_FLAGS { for on in [true, false] { assert s.set_flag(name, on) && s.flag(name).is_none() && !s.set_number(name, 1) && same_settings(s, plain) } }
+    for name in RETIRED_NUMBERS { for n in [0i64, 1, 1_000_000] { assert s.set_number(name, n) && s.number(name).is_none() && !s.set_flag(name, true) && same_settings(s, plain) } }
+    for name in RETIRED_TEXTS { assert s.set_text(name, "x") && s.text(name).is_none() && !s.set_number(name, 1) && same_settings(s, plain) }
+}
+
+test "only settings that differ from their defaults are saved, in libtorrent's form" {
+    let only = StateParts { dht: false, filter: false, extensions: false }
+    let s = SessionState.new()
+    assert s.write(only) == b"d8:settingsdee"
+    s.settings.max_out_request_queue = 1337
+    assert s.write(only) == b"d8:settingsd21:max_out_request_queuei1337eee"
+    s.settings.peer_fingerprint = "abc"
+    s.settings.send_redundant_have = false
+    let b = s.write(only)
+    assert b == b"d8:settingsd21:max_out_request_queuei1337e16:peer_fingerprint3:abc19:send_redundant_havei0eee"
+    let t = SessionState.read(b, only)?.settings
+    assert t.peer_fingerprint == "abc" && t.max_out_request_queue == 1337 && !t.send_redundant_have
+    t.peer_fingerprint = Settings {}.peer_fingerprint
+    t.max_out_request_queue = 500
+    t.send_redundant_have = true
+    assert same_settings(t, Settings {})
+}
+
+test "limits of older versions keep their values and are saved like the others" {
+    let s = SessionState.new()
+    for n in Settings.old_names() {
+        assert if n.kind == .Flag { s.settings.flag(n.name) == .Some(true) && s.settings.set_flag(n.name, false) } else { s.settings.number(n.name) == .Some(0) && s.settings.set_number(n.name, 7) }
+        assert Settings.names().all({ x => x.name != n.name })
+    }
+    let b = s.write(StateParts { dht: false, filter: false, extensions: false })
+    assert b == b"d8:settingsd30:ignore_limits_on_local_networki0e25:local_download_rate_limiti7e23:local_upload_rate_limiti7e14:rate_limit_utpi0eee"
+    let t = SessionState.read(b, StateParts {})?.settings
+    assert !t.ignore_limits_on_local_network && !t.rate_limit_utp && t.local_download_rate_limit == 7 && t.local_upload_rate_limit == 7
+    assert t.reset("rate_limit_utp") && t.rate_limit_utp
+}

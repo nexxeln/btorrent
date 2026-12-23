@@ -1,0 +1,287 @@
+/// Replays random scripts that libtorrent 2.1.2's own limiter, peer list and choker ran, and expects
+/// the same decisions. docs/policy.md says how they were recorded.
+namespace btorrent.policy
+
+priv fn load(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.from_utf8(std.sys.Fs.read("policy/replays/$name.txt")?)?
+}
+
+priv fn int(w: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(w)? }
+
+/// Answers the first difference, or nothing. limited is false to leave all limits out.
+priv fn replay_limiter(trace: str, limited: bool) -> str fails { std.Malformed, std.Overflow } {
+    let b = Bandwidth.new(0)
+    let now: u64 = 0
+    let line: u64 = 0
+    let grants: Vec<Grant> = []
+    for l in std.text.split(trace, "\n") {
+        line += 1
+        if l.len == 0 { continue }
+        let w = std.text.split(l, " ")
+        match w[0] {
+            "new" => {
+                b = Bandwidth.new(0)
+                now = 0
+            },
+            "l" => { if limited { b.set_limit(int(w[1])?.to_u32(), int(w[2])?.to_i64()) } },
+            "a" => {
+                let channels: Vec<u32> = []
+                for i in 5..w.len() { channels.push(int(w[i])?.to_u32()) }
+                let got = b.ask(btorrent.lane.Peer { number: int(w[1])?.to_u32() }, int(w[2])?, int(w[3])?.to_u8(), channels)
+                if got != int(w[4])? { return "line $line: may move $got, not ${w[4]}" }
+            },
+            "o" => { let _ = b.spend(int(w[2])?, [int(w[1])?.to_u32()]) },
+            "x" => b.forget(btorrent.lane.Peer { number: int(w[1])?.to_u32() }),
+            _ => {
+                now += int(w[1])? * 1_000_000
+                grants.clear()
+                b.tick(now, mut grants)
+                grants.sort_by_key(|g| g.peer.number)
+                let got = "t ${w[1]} ${b.bytes_waiting()}"
+                for g in grants { got = "$got ${g.peer.number}=${g.bytes}" }
+                if got != l { return "line $line: $got, not $l" }
+            },
+        }
+    }
+    ""
+}
+
+/// The rules a replay keeps at their defaults, to show that it depends on them.
+@derive(Copy, Eq)
+priv enum Leave { Nothing, Sharing, Most, Failures, Retry }
+
+priv fn replay_peers(trace: str, leave: Leave) -> str fails { std.Malformed, std.Overflow } {
+    let us = Ourselves { v4: v4("81.2.3.4"), v6: v6("2001:db8::4"), near_v4: v4("192.168.1.7"), near_v6: v6("fd00::7"), port: 6881 }
+    let l = PeerList.new(1, 0)
+    let rules = Rules { us }
+    let gone: Vec<Known> = []
+    let next: u32 = 0
+    let line: u64 = 0
+    for text in std.text.split(trace, "\n") {
+        line += 1
+        if text.len == 0 { continue }
+        let w = std.text.split(text, " ")
+        if w[0] == "new" {
+            let s = btorrent.Settings {}
+            if leave != Leave.Sharing { s.allow_multiple_connections_per_ip = w[1] == "1" }
+            if leave != Leave.Most { s.max_peerlist_size = int(w[2])?.to_i64() }
+            if leave != Leave.Failures { s.max_failcount = int(w[3])?.to_i64() }
+            if leave != Leave.Retry { s.min_reconnect_time = int(w[4])?.to_i64() }
+            rules = Rules.of(s, false, us)
+            l = PeerList.new(1, 0)
+            continue
+        }
+        if w[0] == "d" {
+            rules.finished = w[1] == "1"
+            continue
+        }
+        if w[0] == "#" {
+            let got = "# ${l.len()} ${l.candidates()} ${l.seeds()}"
+            if got != text { return "line $line: $got, not $text" }
+            continue
+        }
+        if w[0] == "a" {
+            let bits = int(w[3])?
+            let source = btorrent.PeerSource { tracker: bits & 1 != 0, dht: bits & 2 != 0, pex: bits & 4 != 0, lsd: bits & 8 != 0 }
+            let got = l.add(sock(w[1], int(w[2])?.to_u16()), source, Hints { seed: w[4] == "1" }, rules, mut gone)
+            if got.is_some() != (w[5] == "1") { return "line $line: $text" }
+            continue
+        }
+        if w[0] == "n" {
+            let now = (int(w[1])? - 1) * SECOND
+            let got = "-"
+            if l.next(rules, now, mut gone) is .Some(p) {
+                if l.get(p) is .Some(e) {
+                    got = if e.address is .Ip(a) { "${a.ip()} ${a.port()}" } else { "?" }
+                    next += 1
+                    let link = Link { peer: btorrent.lane.Peer { number: next }, remote: e.address.clone(), local: at("81.2.3.4", 1), outgoing: true }
+                    if l.linked(p, link, now).is_none() { return "line $line: not linked" }
+                }
+            }
+            let want = if w.len() > 3 { "${w[2]} ${w[3]}" } else { "-" }
+            if got != want { return "line $line: connected to $got, not $want" }
+            continue
+        }
+        let first: u64 = if w[0] == "e" { 2 } else { 1 }
+        let p = if l.lookup(at(w[first], int(w[first + 1])?.to_u16()), true) is .Some(p) { p } else { return "line $line: ${w[first]} is not there" }
+        let on = w.len() > first + 2 && w[first + 2] == "1"
+        match w[0] {
+            "e" => {
+                let e = l.get(p)
+                let peer = if e is .Some(x) { x.link ?? btorrent.lane.Peer { number: 0 } } else { btorrent.lane.Peer { number: 0 } }
+                l.closed(p, peer, Ended { failed: on }, rules, (int(w[1])? - 1) * SECOND, mut gone)
+            },
+            "s" => l.set_seed(p, on),
+            "u" => l.set_upload_only(p, on),
+            "b" => l.ban(p),
+            _ => l.failed(p),
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq)
+priv enum LeaveChoke { Nothing, Slots, Seeding, Quota, Algorithm, Threshold }
+
+priv fn replay_choker(trace: str, leave: LeaveChoke) -> str fails { std.Malformed, std.Overflow } {
+    let s = btorrent.Settings {}
+    let peers: Vec<Chokable> = []
+    let now = T0 + 15 * SECOND
+    let line: u64 = 0
+    for text in std.text.split(trace, "\n") {
+        line += 1
+        if text.len == 0 { continue }
+        let w = std.text.split(text, " ")
+        if w[0] == "c" {
+            s = btorrent.Settings {}
+            peers.clear()
+            if leave != LeaveChoke.Slots { s.unchoke_slots_limit = int(w[1])?.to_i64() }
+            if leave != LeaveChoke.Seeding { s.seed_choking_algorithm = btorrent.SeedChokingAlgorithm.from_int(int(w[2])?.to_i64()) ?? s.seed_choking_algorithm }
+            if leave != LeaveChoke.Quota { s.seeding_piece_quota = int(w[3])?.to_i64() }
+            if leave != LeaveChoke.Algorithm && w[4] == "1" { s.choking_algorithm = .RateBased }
+            if leave != LeaveChoke.Threshold { s.rate_choker_initial_threshold = int(w[5])?.to_i64() }
+            continue
+        }
+        if w[0] == "p" {
+            peers.push(Chokable {
+                peer: btorrent.lane.Peer { number: peers.len().to_u32() }, torrent: 0, interested: true, priority: int(w[1])?.to_u8(), choked: w[2] == "1",
+                down: int(w[3])?, up: int(w[4])?, up_since_unchoked: int(w[5])?, up_total: int(w[6])?, pieces: int(w[7])?.to_u32(), unchoked_at: now - int(w[8])? * 1_000_000,
+            })
+            continue
+        }
+        let c = Choker.new(T0)
+        let out: Vec<Verdict> = []
+        let torrents: Vec<Uploading> = [Uploading { piece_length: 65536, total_size: 65536 * 64 }]
+        if !choke(mut c, peers, torrents, s, now, mut out) { return "line $line: no round" }
+        for v in out {
+            peers[v.peer.number].choked = v.choked
+            peers[v.peer.number].optimistic = v.optimistic
+        }
+        let got = "= ${c.slots()}"
+        for p in peers { if !p.choked && !p.optimistic { got = "$got ${p.peer.number}" } }
+        if got != text { return "line $line: $got, not $text" }
+    }
+    ""
+}
+
+priv fn kind(n: u64) -> btorrent.Transport { match n { 0 => .Tcp, 1 => .Utp, 2 => .TcpSsl, 3 => .UtpSsl, 4 => .I2p, _ => .Rtc } }
+
+priv fn replay_classes(trace: str) -> str fails { std.Malformed, std.Overflow } {
+    let c = PeerClasses { slots: [], free: [], filter: IpFilter.new(), types: ClassTypeFilter.new(), up: Bandwidth.new(0), down: Bandwidth.new(0) }
+    let line: u64 = 0
+    for text in std.text.split(trace, "\n") {
+        line += 1
+        if text.len == 0 { continue }
+        let w = std.text.split(text, " ")
+        if w[0] == "new" {
+            let got = c.create(w[1]).number
+            if "$got" != w[2] { return "line $line: class $got" }
+            continue
+        }
+        let id = ClassId { number: int(w[1])?.to_u32() }
+        if w[0] == "hold" { c.hold(id) }
+        if w[0] == "drop" { c.release(id) }
+        if w[0] == "set" {
+            let n: Vec<i64> = []
+            for i in 3..w.len() { n.push(std.num.parse_i64(w[i])?) }
+            let _ = c.set(id, PeerClass { label: w[2].clone(), ignore_unchoke_slots: n[0] == 1, connection_limit_factor: n[1], upload_limit: n[2], download_limit: n[3], upload_priority: n[4], download_priority: n[5] })
+        }
+        if w[0] == "get" {
+            let got = if c.get(id) is .Some(k) {
+                let ignores: u64 = if k.ignore_unchoke_slots { 1 } else { 0 }
+                "get ${id.number} ${k.label} $ignores ${k.connection_limit_factor} ${k.upload_limit} ${k.download_limit} ${k.upload_priority} ${k.download_priority}"
+            } else { "get ${id.number} -" }
+            if got != text { return "line $line: $got, not $text" }
+        }
+        if w[0] == "add" { c.types.add(kind(int(w[2])?), id) }
+        if w[0] == "remove" { c.types.remove(kind(int(w[2])?), id) }
+        if w[0] == "allow" { c.types.allow(kind(int(w[2])?), id) }
+        if w[0] == "disallow" { c.types.disallow(kind(int(w[2])?), id) }
+        if w[0] == "apply" {
+            let got = c.types.apply(kind(int(w[2])?), int(w[1])?.to_u32())
+            if "$got" != w[3] { return "line $line: $got" }
+        }
+    }
+    ""
+}
+
+test "classes keep, bound and give out what libtorrent's do" {
+    provide { std.sys.Host } {
+        let bad = replay_classes(load("classes")?)?
+        if bad != "" { let _ = dbg(bad.clone()) }
+        assert bad == ""
+    }
+}
+
+test "transports and the first classes have libtorrent's numbers" {
+    let kinds: [btorrent.Transport; 6] = [.Tcp, .Utp, .TcpSsl, .UtpSsl, .I2p, .Rtc]
+    for i in 0..6u64 { assert socket_kind(kinds[i]) == i }
+    let c = PeerClasses.new(0)
+    let names: [(ClassId, str); 3] = [(GLOBAL_CLASS, "global"), (TCP_CLASS, "tcp"), (LOCAL_CLASS, "local")]
+    for i in 0..3u64 {
+        assert names[i].0.number.to_u64() == i
+        assert label(c, names[i].0) == names[i].1
+    }
+}
+
+test "the limiter gives what libtorrent's gives" {
+    provide { std.sys.Host } {
+        let trace = load("bandwidth")?
+        let bad = replay_limiter(trace, true)?
+        if bad != "" { let _ = dbg(bad.clone()) }
+        assert bad == ""
+        assert replay_limiter(trace, false)? != ""
+    }
+}
+
+test "the peer list picks, keeps and drops whom libtorrent's does" {
+    provide { std.sys.Host } {
+        let bad = replay_peers(load("peers")?, .Nothing)?
+        if bad != "" { let _ = dbg(bad.clone()) }
+        assert bad == ""
+    }
+}
+
+test "slots go to whom libtorrent's choker gives them" {
+    provide { std.sys.Host } {
+        let bad = replay_choker(load("choke")?, .Nothing)?
+        if bad != "" { let _ = dbg(bad.clone()) }
+        assert bad == ""
+    }
+}
+
+test "allow_multiple_connections_per_ip does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_peers(load("peers")?, .Sharing)? != "" }
+}
+
+test "max_peerlist_size does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_peers(load("peers")?, .Most)? != "" }
+}
+
+test "max_failcount does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_peers(load("peers")?, .Failures)? != "" }
+}
+
+test "min_reconnect_time does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_peers(load("peers")?, .Retry)? != "" }
+}
+
+test "unchoke_slots_limit does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_choker(load("choke")?, .Slots)? != "" }
+}
+
+test "seed_choking_algorithm does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_choker(load("choke")?, .Seeding)? != "" }
+}
+
+test "seeding_piece_quota does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_choker(load("choke")?, .Quota)? != "" }
+}
+
+test "choking_algorithm does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_choker(load("choke")?, .Algorithm)? != "" }
+}
+
+test "rate_choker_initial_threshold does what it does in libtorrent" {
+    provide { std.sys.Host } { assert replay_choker(load("choke")?, .Threshold)? != "" }
+}

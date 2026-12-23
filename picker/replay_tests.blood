@@ -1,0 +1,347 @@
+/// Replays what libtorrent's own piece picker did in random swarms, and compares every choice.
+/// The traces in `picker/testdata` come from libtorrent 2.1.2. docs/picker.md says how to make them.
+namespace btorrent.picker
+
+/// The words of a line, read one by one.
+priv struct Line { words: Vec<str>, at: u64 }
+
+priv fn Line.word(mut l: Line) -> str {
+    l.at += 1
+    if l.at <= l.words.len() { l.words[l.at - 1].clone() } else { "" }
+}
+
+priv fn Line.next(mut l: Line) -> u32 { (std.num.parse_u64(l.word()) ?? 4294967295).to_u32() }
+
+/// What a chosen run of blocks looked like: how many, and the priority, peers and state of its piece.
+@derive(Copy, Eq, Show)
+priv struct Sort { count: u32, priority: u32, peers: u32, started: u32, open: u32 }
+
+priv fn how_from(bits: u32) -> How {
+    How { rarest: bits & 1 != 0, reverse: bits & 2 != 0, parole: bits & 4 != 0, partials: bits & 8 != 0, sequential: bits & 16 != 0, align: bits & 64 != 0, extents: bits & 128 != 0 }
+}
+
+priv fn moved_by(l: Loops) -> u32 {
+    let out: u32 = 0
+    let all = [l.partial, l.suggest, l.sequential, l.reverse_rare, l.rare, l.rand_start, l.rand, l.busy]
+    for i in 0u32..8 { if all[i.to_u64()] > 0 { out |= 1u32 << i } }
+    out
+}
+
+/// The rank of a piece, as `Pieces` orders them. Seeds do not count towards it.
+priv fn Sort.rank(s: Sort, seeds: u32) -> u32 { rank(Spot { place: 0, peers: (s.peers - seeds).to_u16(), state: if s.started == 1 { PARTIAL } else { OPEN }, priority: s.priority.to_u8() }, seeds) }
+
+priv fn best_of(all: Vec<Sort>, reverse: bool, seeds: u32) -> u32 {
+    let out = all[0].rank(seeds)
+    for s in all { out = if reverse { std.num.max(out, s.rank(seeds)) } else { std.num.min(out, s.rank(seeds)) } }
+    out
+}
+
+/// Whether two choices are the same as far as neither picker chose at random. Pieces of one rank come
+/// in random order, and those that are started can have different numbers of blocks left.
+priv fn agree(ours: Vec<Sort>, theirs: Vec<Sort>, how: How, run: u32, why: u32, seeds: u32) -> bool {
+    let partials = why & Why.PRIORITIZE_PARTIALS != 0
+    // Which of two started pieces comes first decides whether a run falls back on others.
+    if run > 0 && partials { return true }
+    if run > 0 {
+        // A run starts before the piece it was chosen for, so only the best of its pieces says which.
+        let plain: u32 = Why.PREFER_CONTIGUOUS | (if how.reverse { Why.REVERSE_RAREST_FIRST } else { Why.RAREST_FIRST })
+        return why != plain || best_of(ours, how.reverse, seeds) == best_of(theirs, how.reverse, seeds)
+    }
+    for i in 0..std.num.min(ours.len(), theirs.len()) {
+        let a = ours[i]
+        let b = theirs[i]
+        if a == b { continue }
+        // The last block, which another peer was asked for, is chosen at random.
+        if a.open == 0 && b.open == 0 { return true }
+        // Among started pieces priority does not count, so it can tell two of a kind apart.
+        if partials && a.started == 1 && b.started == 1 && how.rarest && a.peers == b.peers && a.open == b.open { continue }
+        if !how.rarest && !how.sequential { return !partials || a.started == 0 && b.started == 0 }
+        // With affinity libtorrent can give the same block twice. We never do.
+        if b.count > b.open { return how.extents }
+        if a.rank(seeds) != b.rank(seeds) { return false }
+        if a.started == 1 && a.open != b.open { return !partials && (!how.sequential || a.priority == 7) }
+    }
+    true
+}
+
+/// Whether the peer has a piece of the highest priority that ranks behind one of lower priority.
+priv fn Pieces.has_late_top(p: Pieces, have: [u64]) -> bool {
+    let first: u32 = NONE
+    let last: u32 = 0
+    for i in 0..p.len() {
+        let r = rank(p.spots[i], p.seeds)
+        if r == HERE { continue }
+        if p.spots[i].priority < 7 { first = std.num.min(first, r) } else if has_bit(have, i) { last = std.num.max(last, r) }
+    }
+    last >= first
+}
+
+priv fn trace(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded("picker/testdata/$name", 10_000_000)?.into_vec().into_str()?
+}
+
+/// Answers how many picks were compared, how many were let pass because we differ on purpose, the reasons and
+/// loops that came up, and a line for each that differs.
+priv fn replay(text: str) -> (u64, u64, u32, u32, Vec<str>) fails { btorrent.Fault } {
+    let p = Pieces.new(65536, 65536, 1)?
+    let have: Vec<Vec<u64>> = []
+    let picks: u64 = 0
+    let late: u64 = 0
+    let reasons: u32 = 0
+    let loops_seen: u32 = 0
+    let regrown = false
+    let wrong: Vec<str> = []
+    let round: u64 = 0
+    let number: u64 = 0
+    for row in text.split("\n") {
+        number += 1
+        let l = Line { words: row.split(" "), at: 0 }
+        match l.word() {
+            "N" => {
+                round += 1
+                let pieces = l.next()
+                let size = l.next() * 16384
+                p = Pieces.new(pieces.to_u64() * size.to_u64(), size, round)?
+                have = []
+                regrown = false
+            },
+            "J" => {
+                let who = l.next().to_u64()
+                let hex = l.word()
+                let w: Vec<u64> = Vec.filled(words_for(p.len()), 0)
+                for i in 0..hex.len() {
+                    let c = hex.byte(i)
+                    let v = (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u32()
+                    for j in 0u32..4 { if v & (8u32 >> j) != 0 { set_bit(mut w, i.to_u32() * 4 + j) } }
+                }
+                while have.len() <= who { have.push([]) }
+                p.peer_joined(w)
+                have[who] = move w
+            },
+            "L" => p.peer_left(have[l.next().to_u64()]),
+            "H" => {
+                let who = l.next().to_u64()
+                let piece = l.next()
+                set_bit(mut have[who], piece)
+                p.peer_has(piece)
+            },
+            "P" => {
+                let piece = l.next()
+                let level = l.next().to_u8()
+                if level > 0 && p.priority(piece).level == 0 && !p.has(piece) && (piece < p.first || piece >= p.end) { regrown = true }
+                let _ = p.set_priority(piece, btorrent.Priority { level })
+            },
+            "W" => {
+                let who = l.next()
+                let b = Block { piece: l.next(), block: l.next() }
+                assert p.write(b, who)
+            },
+            "F" => {
+                let who = l.next()
+                let b = Block { piece: l.next(), block: l.next() }
+                p.finish(b, who)
+            },
+            "A" => {
+                let who = l.next()
+                let b = Block { piece: l.next(), block: l.next() }
+                p.abort(b, who)
+            },
+            "X" => p.flushed(l.next()),
+            "R" => p.restore(l.next(), []),
+            "K" => {
+                let who = l.next()
+                let options = l.next()
+                let how = how_from(options)
+                let run = l.next()
+                let want = l.next()
+                let peers = l.next()
+                let suggested: Vec<u32> = []
+                for _ in 0..l.next() { suggested.push(l.next()) }
+                let _ = l.word()
+                let flags = l.next()
+                let moved = l.next()
+                let total = l.next()
+                let theirs: Vec<Sort> = []
+                for _ in 0..l.next() { theirs.push(Sort { count: l.next(), priority: l.next(), peers: l.next(), started: l.next(), open: l.next() }) }
+                let out: Vec<btorrent.lane.Lease> = []
+                let loops = Loops {}
+                let why = p.pick_runs(have[who.to_u64()], mut out, want, run, who, how, suggested, peers, mut loops)
+                let ours: Vec<Sort> = []
+                let n: u32 = 0
+                let last: u32 = NONE
+                for r in out {
+                    n += r.count
+                    let g = p.progress(r.piece)
+                    let started = p.is_started(r.piece)
+                    if r.piece == last { ours[ours.len() - 1].count += r.count; continue }
+                    last = r.piece
+                    ours.push(Sort { count: r.count, priority: p.priority(r.piece).level.to_u32(), peers: p.availability(r.piece), started: if started { 1 } else { 0 }, open: p.blocks_in(r.piece) - g.finished - g.writing - g.requested })
+                }
+                picks += 1
+                reasons |= flags
+                loops_seen |= moved
+                // So is whether a random run has to fall back on pieces that others work on.
+                let sure: u32 = if how.rarest || how.sequential || run == 0 { 131071 } else { 131071 - Why.BACKUP1 }
+                // How far a random start is from the next piece to ask for is chance.
+                let known: u32 = if how.rarest || how.sequential { 255 } else if run == 0 { 223 } else { 159 }
+                // A peer with nothing that is wanted is not searched at all.
+                if n == 0 && total == 0 { continue }
+                // In sequential mode libtorrent never asks for a piece of the highest priority that is more
+                // common than one of lower priority. We do. Nor does its range grow again for a skipped piece
+                // outside it that is wanted after all, which it then asks for by rarity.
+                if how.sequential && (regrown || p.has_late_top(have[who.to_u64()])) {
+                    late += 1
+                } else if why.bits & sure != flags & sure || moved_by(loops) & known != moved & known || n != total && run == 0 || !agree(ours, theirs, how, run, flags, p.seeds) {
+                    wrong.push("line $number run $run want $want options $options: why ${why.text()}| ${Why { bits: flags }.text()} moved ${moved_by(loops)} $moved total $n $total ours $ours theirs $theirs")
+                }
+                for _ in 0..l.next() {
+                    let b = Block { piece: l.next(), block: l.next() }
+                    assert p.request(b, who, how)
+                }
+            },
+            _ => {},
+        }
+    }
+    p.check()
+    (picks, late, reasons, loops_seen, move wrong)
+}
+
+test "every choice in a random swarm is one libtorrent makes" {
+    provide { std.sys.Host } {
+        let (picks, late, reasons, loops, wrong) = replay(trace("picks.trace")?)?
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        assert picks > 5000 && late * 50 < picks && wrong.len() == 0
+        // Every reason but deadlines, reversed and second backup, which libtorrent's picker never gives.
+        assert reasons == 131071 - Why.TIME_CRITICAL - Why.REVERSE_PIECES - Why.BACKUP2
+        // Every loop but the sequential one, which libtorrent 2.1.2 never counts.
+        assert loops == 251
+    }
+}
+
+/// Replays downloads that real libtorrent made from two seeds, one for each set of settings. Our picker gets
+/// the same requests and arrivals, and at each pick has to give the reasons that libtorrent logged and
+/// ask for as many blocks. Answers how many picks it compared, the reasons in each download, and a line
+/// for each pick that differs.
+priv fn replay_sessions(text: str) -> (u64, u64, Vec<u32>, Vec<u32>, Vec<str>) fails { btorrent.Fault } {
+    let p = Picker.new(65536, 65536, 1)?
+    let picks: u64 = 0
+    let reasons: Vec<u32> = []
+    let wrong: Vec<str> = []
+    let number: u64 = 0
+    // What our picker asked for in the last pick, and what libtorrent asked for since.
+    let ours: Option<u32> = .None
+    let theirs: u32 = 0
+    // Blocks that libtorrent asked a second peer for, in each download.
+    let again: Vec<u32> = []
+    // The piece that our picker took first, and what the peer had suggested.
+    let first: Option<u32> = .None
+    let suggested: Vec<u32> = []
+    let compared: u64 = 0
+    // Peers that suggested a piece twice. libtorrent holds it twice, and we do not.
+    let twice: Vec<u32> = []
+    for row in text.split("\n") {
+        number += 1
+        let l = Line { words: row.split(" "), at: 0 }
+        let word = l.word()
+        if word != "D" {
+            if ours is .Some(n) { if n != theirs { wrong.push("before line $number: we ask for $n, libtorrent for $theirs") } }
+            ours = .None
+            first = .None
+            theirs = 0
+        }
+        match word {
+            "N" => {
+                let pieces = l.next()
+                let size = l.next() * 16384
+                p = Picker.new(pieces.to_u64() * size.to_u64(), size, number)?
+                let s = btorrent.Settings { whole_pieces_threshold: 0 }
+                s.initial_picker_threshold = l.next().to_i64()
+                s.piece_extent_affinity = l.next() == 1
+                s.prioritize_partial_pieces = l.next() == 1
+                s.strict_end_game_mode = l.next() == 1
+                let sequential = l.next() == 1
+                s.max_suggest_pieces = l.next().to_i64()
+                p.rules = Rules.of(s, sequential)
+                for i in 0u32..2 { let _ = p.peer_joined(btorrent.lane.Peer { number: i }, btorrent.Bitfield.full(pieces.to_u64())) }
+                reasons.push(0)
+                again.push(0)
+                twice.clear()
+            },
+            "B" => {
+                let peer = btorrent.lane.Peer { number: l.next() }
+                let few = btorrent.Bitfield.new(p.pieces.len().to_u64())
+                for i in 0..l.next() { few.insert(i.to_u64()) }
+                p.peer_left(peer)
+                let _ = p.peer_joined(peer, few)
+            },
+            "G" => {
+                let peer = btorrent.lane.Peer { number: l.next() }
+                let piece = l.next()
+                let held = l.next()
+                let .Some(m) = p.find(peer) else { continue }
+                if p.members[m].suggested.contains(piece) { twice.push(peer.number) }
+                p.peer_suggests(peer, piece)
+                if !twice.contains(peer.number) && p.members[m].suggested.len() != held.to_u64() { wrong.push("line $number: we hold ${p.members[m].suggested.len()} suggestions, libtorrent $held") }
+            },
+            "K" => {
+                let peer = btorrent.lane.Peer { number: l.next() }
+                let want = l.next()
+                let queued = l.next()
+                let flags = l.next()
+                let q = p.clone()
+                let out: Vec<btorrent.lane.Lease> = []
+                let why = q.lease(peer, PeerView {}, want, number, mut out)
+                picks += 1
+                reasons[reasons.len() - 1] |= flags
+                if why.bits != flags { wrong.push("line $number, want $want: ${why.text()}| ${Why { bits: flags }.text()}") }
+                let n: u32 = 0
+                for x in out { n += x.count }
+                // libtorrent counts a block it took back until the peer answers.
+                if p.asked(peer) == queued { ours = .Some(n) }
+                if p.find(peer) is .Some(m) { suggested = p.members[m].suggested.clone() }
+                if flags & Why.SUGGESTED_PIECES != 0 && out.len() > 0 { first = .Some(out[0].piece) }
+            },
+            "D" => {
+                let peer = btorrent.lane.Peer { number: l.next() }
+                let .Some(m) = p.find(peer) else { continue }
+                let b = Block { piece: l.next(), block: l.next() }
+                if p.pieces.requests(b) > 0 { again[again.len() - 1] += 1 }
+                if !p.hand(m, b, p.how(PeerView {})) { wrong.push("line $number: refused") }
+                if first is .Some(x) { if theirs == 0 && (suggested.contains(x) || suggested.contains(b.piece)) {
+                    compared += 1
+                    if x != b.piece { wrong.push("line $number: of the suggested pieces we take $x first, libtorrent ${b.piece}") }
+                } }
+                theirs += 1
+            },
+            "W" => {
+                let peer = btorrent.lane.Peer { number: l.next() }
+                p.arrived(peer, btorrent.lane.Lease { piece: l.next(), first: l.next(), count: 1 })
+                let none: Vec<(btorrent.lane.Peer, btorrent.lane.Lease)> = []
+                p.take_cancels(mut none)
+            },
+            "P" => p.passed(l.next(), number),
+            _ => {},
+        }
+    }
+    p.check()
+    (picks, compared, move reasons, move again, move wrong)
+}
+
+test "each picker setting changes the choice as it does in a real libtorrent download" {
+    provide { std.sys.Host } {
+        let (picks, suggested, reasons, again, wrong) = replay_sessions(trace("settings.trace")?)?
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        assert picks > 1000 && suggested > 20 && wrong.len() == 0
+        // The downloads, in order: as usual, a threshold of 0, one of 30, affinity, partial pieces first,
+        // not strict, sequential, 3 suggestions, 16 suggestions, and a peer with few pieces, strict and not.
+        assert reasons.len() == 11
+        for i in 0u64..11 {
+            assert (reasons[i] & Why.EXTENT_AFFINITY != 0) == (i == 3)
+            assert (reasons[i] & Why.RANDOM_PIECES != 0) == (i != 1 && i != 6)
+            assert (reasons[i] & Why.RAREST_FIRST_PARTIALS != 0) == (i == 4)
+            assert (reasons[i] & Why.SEQUENTIAL_PIECES != 0) == (i == 6)
+            assert (reasons[i] & Why.SUGGESTED_PIECES != 0) == (i == 7 || i == 8)
+        }
+        assert again[9] == 0 && again[10] > 0
+    }
+}

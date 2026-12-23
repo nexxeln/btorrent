@@ -1,0 +1,302 @@
+/// libtorrent's tests of its HTTP connection over TLS (`run_suite("https", ..)` in
+/// test/test_http_connection.cpp), over real sockets: straight to the server and through a proxy that
+/// stands at the same port and becomes the server once it has opened the tunnel.
+namespace btorrent.http
+
+/// A root made for these tests, a certificate it signed for 127.0.0.1 and localhost, and that one's
+/// Ed25519 key.
+priv const HTTPS_ROOT: str = "3082019130820137a003020102021429395e225317027396651fa0f82dd9e6953baaa2300a06082a8648ce3d040302301d311b301906035504030c1262746f7272656e74207465737420726f6f743020170d3236313232333038333431355a180f32313236313132393038333431355a301d311b301906035504030c1262746f7272656e74207465737420726f6f743059301306072a8648ce3d020106082a8648ce3d030107034200045b56547ae3b6ba75e0f3f167fef838cc3e5e2d6c959f4c00ba6470c45fb8f8ccf19a705e2b286f6c662bfa9cfec584b606460ed581cfb16fce070cfb80c99b37a3533051301d0603551d0e04160414fe556c64c88beff30fcd209b941c1aff25e7b553301f0603551d23041830168014fe556c64c88beff30fcd209b941c1aff25e7b553300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020348003045022100da90a57a36b575194eac07bab45c7ebb7488c56d4aa7ab55c8af208d9b45621e02206af8ad344043acf6b40055a76d4740da786774c87e14db4b9fc44a1de90404d6"
+priv const HTTPS_LEAF: str = "3082019130820138a003020102021449ce1416702090d84208a1b59af88aa2b8237ae0300a06082a8648ce3d040302301d311b301906035504030c1262746f7272656e74207465737420726f6f743020170d3236313232333038333431355a180f32313236313132393038333431355a301f311d301b06035504030c1462746f7272656e74207465737420736572766572302a300506032b657003210030f808b0ecd8a9004e0a422db9c4883a0a68a7f2b55c89080adc07d9b274b2d5a38180307e301a0603551d110413301187047f00000182096c6f63616c686f7374300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e04160414c598cc3e77cf150e48e8441155d3243d0304f288301f0603551d23041830168014fe556c64c88beff30fcd209b941c1aff25e7b553300a06082a8648ce3d0403020347003044022073deb21850a75e1f6cde786c2e885a59a256784676b0c20949b47a63dda529ab02203462e6a841f11b83daff87a8155479b5eed41bf1f20903840fee660979b5db5e"
+priv const HTTPS_KEY: str = "56f280ce4120d9d5ce682001cbdf8848b1df8d133863132e76e5410de9099fb6"
+
+/// What the server was told: the target of each tunnel, and the first line of each request.
+priv struct Told { tunnels: Vec<str> = [], requests: Vec<str> = [], wrong: Vec<str> = [] }
+
+/// What one address came to.
+priv struct Came { status: u32 = 0, size: u64 = 0, same: bool = false, fault: Option<btorrent.Fault> = .None, told: Told }
+
+/// Reads more. False when nothing more comes.
+priv fn https_hear(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch { _ => 0 }
+    n > 0
+}
+
+/// Sends what is in `tx`, and empties it. False when that failed.
+priv fn https_say(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if tx.is_empty() { return true }
+    let went = try std.sys.Net.send(fd, tx)
+    tx.clear()
+    went is .Ok(_)
+}
+
+/// Reads until there are `n` bytes, and takes them.
+priv fn https_take(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    while rx.len() < n { if !https_hear(fd, mut rx) { return .None } }
+    let out = rx.view_range(0, n).to_vec()
+    rx.consume(n)
+    .Some(out)
+}
+
+/// The proxy's part. `None` when no tunnel came of it, which the client has been told.
+priv fn https_tunnel(fd: std.os.Fd, kind: btorrent.ProxyType, mut rx: std.bytes.Bytes, told: std.sync.Mutex<Told>) -> Option<()> needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    if kind is .Http | .HttpPassword {
+        while !ends_head(rx) { if !https_hear(fd, mut rx) { return .None } }
+        let head = std.text.from_utf8_lossy(rx)
+        rx.clear()
+        let target = head.split(" ")[1].clone()
+        told.with({ mut t => t.tunnels.push(target.clone()) })
+        if !head.starts_with("CONNECT $target HTTP/1.") || !head.contains("Host: $target\r\n") { told.with({ mut t => t.wrong.push("asked: $head") }) }
+        if head.contains("Proxy-Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n") != (kind == .HttpPassword) { told.with({ mut t => t.wrong.push("password: $head") }) }
+        let known = !target.starts_with("non-existent")
+        tx.push_str(if known { "HTTP/1.1 200 Connection established\r\n\r\n" } else { "HTTP/1.1 503 Service Unavailable\r\n\r\n" })
+        return if https_say(fd, mut tx) && known { .Some(()) } else { .None }
+    }
+    let hello = https_take(fd, mut rx, 2) ?? return .None
+    let ways = https_take(fd, mut rx, hello[1].to_u64()) ?? return .None
+    let method: u8 = if kind is .Socks5Password { 2 } else { 0 }
+    if hello[0] != 5 || !ways.contains(method) { told.with({ mut t => t.wrong.push("greeting") }) }
+    tx.push_bytes([5, method])
+    if !https_say(fd, mut tx) { return .None }
+    if method == 2 {
+        let who = https_take(fd, mut rx, 19) ?? return .None
+        if who != b"\x01\x08testuser\x08testpass" { told.with({ mut t => t.wrong.push("password") }) }
+        tx.push_bytes([1, 0])
+        if !https_say(fd, mut tx) { return .None }
+    }
+    let ask = https_take(fd, mut rx, 5) ?? return .None
+    let host = ""
+    if ask[3] == 3 { host = std.text.from_utf8_lossy(https_take(fd, mut rx, ask[4].to_u64()) ?? return .None) }
+    else {
+        let rest = https_take(fd, mut rx, 3) ?? return .None
+        host = "${ask[4]}.${rest[0]}.${rest[1]}.${rest[2]}"
+    }
+    let port = https_take(fd, mut rx, 2) ?? return .None
+    told.with({ mut t => t.tunnels.push("$host:${std.bytes.load_u16_be(port, 0)}") })
+    let known = !host.starts_with("non-existent")
+    // Host unreachable (RFC 1928 §6).
+    tx.push_bytes([5, if known { 0 } else { 4 }, 0, 1, 0, 0, 0, 0, 0, 0])
+    if https_say(fd, mut tx) && known { .Some(()) } else { .None }
+}
+
+/// One connection, from the proxy's greeting to the end.
+priv fn https_caller(move fd: std.os.Fd, site: tls.TlsServer, kind: btorrent.ProxyType, port: u16, told: std.sync.Mutex<Told>) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(_) { return }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    if !(kind is .None) && https_tunnel(fd, kind, mut rx, told) is .None { return }
+    let opened: Option<tls.Session> = loop (hs: tls.ServerHandshake = site.handshake([7; 32])) {
+        let went = try hs.step(mut rx, mut tx)
+        let sent = https_say(fd, mut tx)
+        match move went {
+            .Ok(.Established { session, .. }) => break .Some(move session),
+            .Ok(.NeedMore { hs: next }) => {
+                if !sent || !https_hear(fd, mut rx) {
+                    let _ = next.abort()
+                    break .None
+                }
+                continue(next)
+            },
+            .Err(_) => break .None,
+        }
+    }
+    let .Some(session) = move opened else { return }
+    let got = std.bytes.Bytes.new()
+    loop {
+        if ends_head(got) {
+            let request = std.text.from_utf8_lossy(got)
+            got.clear()
+            told.with({ mut t => t.requests.push(request.split("\r\n")[0].clone()) })
+            let page = serve(request) ?? std.bytes.Bytes.new()
+            // Another origin than the one asked, at the same server.
+            if request.contains("GET /redirect_auth_external ") {
+                page.clear()
+                page.push_str("HTTP/1.1 301 Moved Permanently\r\nLocation: https://localhost:$port/password_protected\r\nContent-Length: 0\r\n\r\n")
+            }
+            tx.reserve(tls.sealed_len(page.len()))
+            if session.seal(page, mut tx) is .Err(_) || !https_say(fd, mut tx) { break }
+            // Without a size, the end of the connection is the end of the page.
+            if !std.text.from_utf8_lossy(page).contains("\r\nContent-Length: ") {
+                session.close_notify_in_place(mut tx)
+                let _ = https_say(fd, mut tx)
+                break
+            }
+            continue
+        }
+        let what = try session.open(mut rx, mut got, mut tx)
+        if !https_say(fd, mut tx) { break }
+        match what {
+            .Ok(.NeedMore) => if !https_hear(fd, mut rx) { break },
+            .Ok(.Data) | .Ok(.Handled) => {},
+            .Ok(.PeerClosed) | .Err(_) => break,
+        }
+    }
+    session.abort()
+}
+
+/// Answers one connection after another until `over`.
+priv fn https_site(door: std.os.Fd, kind: btorrent.ProxyType, port: u16, over: std.sync.Atomic<bool>, told: std.sync.Mutex<Told>) needs { std.sys.Net } fails { tls.ServerConfigError } {
+    let own = tls.ServerIdentity { chain: [std.text.from_hex(HTTPS_LEAF) ?? []], key: tls.ServerKey.ed25519(tls.array32(std.text.from_hex(HTTPS_KEY) ?? [])), names: ["localhost"] }
+    let site = tls.TlsServer.from_config(tls.ServerConfig { identities: [own], fallback: .Some(0) })?
+    defer site.close()
+    let pause = std.sync.WaitFlag.new()
+    while !over.load(.Acquire) {
+        match move (try std.sys.Net.accept_nonblocking(door)) {
+            .Err(_) => { let _ = pause.wait_timeout(500_000) },
+            .Ok(fd) => https_caller(move fd, site, kind, port, told),
+        }
+    }
+}
+
+/// Fetches one address, and looks names up as this machine would without a network.
+priv fn https_get(mut f: Fetches, mut poller: std.sys.Poller, move request: Request) -> Option<Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    let out: Vec<Fetched> = []
+    let events: Vec<std.sys.PollEvent> = []
+    f.start(Fetch { id: FETCH_A, request: move request }, everyone, std.sys.Clock.now(), mut poller, mut out)
+    let end = std.sys.Clock.now() + 25 * SECOND_NS
+    while std.sys.Clock.now() < end {
+        let news = std.mem.take(mut out)
+        for x in move news {
+            match x {
+                .Done { response, .. } => return .Some(response),
+                .LookUp(host) => f.found(host, lookup(host), everyone, std.sys.Clock.now(), mut poller, mut out),
+                _ => {},
+            }
+        }
+        if !out.is_empty() { continue }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000))? }
+        for e in events { if is_fetch(e.token) { f.ready(e, everyone, std.sys.Clock.now(), mut poller, mut out) } }
+        f.tick(everyone, std.sys.Clock.now(), mut poller, mut out)
+    }
+    .None
+}
+
+/// Fetches each path or address in turn, `(address, password)`, and says what each came to.
+priv fn https_fetch(proxy: Proxy, addresses: Vec<(str, str)>, trusted: bool, checks: bool) -> Vec<Came> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let port = std.sys.Net.local_port(door)?
+    let roots = tls.TrustStore.new()
+    if trusted { let _: Option<()> = try roots.insert_der(std.text.from_hex(HTTPS_ROOT) ?? []) }
+    let poller = std.sys.Poll.open()?
+    let f = Fetches.new([3; 32], move roots, 1200 * SECOND_NS)
+    f.set_checks(checks)
+    let over = std.sync.Atomic.new(false)
+    let told = std.sync.Mutex.new(Told {})
+    let all: Vec<Came> = []
+    scope {
+        let site = fork { let _: Option<()> = try https_site(door, proxy.kind, port, over, told) }
+        defer site.join_ok()
+        defer over.store(true, .Release)
+        for (address, auth) in addresses {
+            let through = proxy.clone()
+            through.port = port
+            let url = if address.starts_with("https://") { address.replace("PORT", "$port") } else { "https://127.0.0.1:$port$address" }
+            let r = https_get(mut f, mut poller, Request { url, auth: auth.clone(), proxy: through, user_agent: "test/user-agent", timeout: 20 * SECOND_NS })
+            let came = Came { told: told.with({ mut t => std.mem.replace<Told>(mut t, Told {}) }) }
+            for i in 0..came.told.tunnels.len() { came.told.tunnels[i] = came.told.tunnels[i].replace("$port", "PORT") }
+            if r is .Some(x) {
+                came.status = x.head.status
+                came.size = x.body.len()
+                came.same = x.body == test_file(3216)
+                came.fault = x.failure()
+            }
+            all.push(came)
+        }
+    }
+    f.close(mut poller)
+    let _ = std.sync.Mutex.into_inner(move told)
+    std.sys.Poll.close(mut poller)?
+    all
+}
+
+/// `run_suite` for HTTPS. Answers what went otherwise than in libtorrent.
+priv fn https_suite(kind: btorrent.ProxyType, send_host: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError } {
+    let known = "testuser:testpass"
+    let long = std.bytes.Bytes.new()
+    long.push_byte('/')
+    for i in 0u64..6000 { long.push_byte((i % 26).to_u8() + 'a') }
+    // Path, password, size, whether the bytes are the file's, status, and connections.
+    let cases: Vec<(str, str, u64, u32, u64)> = [
+        ("/relative/redirect", "", 3216, 200, 2)
+        ("/redirect", "", 3216, 200, 2)
+        ("/infinite_redirect", "", 0, 301, 6)
+        ("/test_file", "", 3216, 200, 1)
+        ("/test_file.gz", "", 3216, 200, 1)
+        ("/non-existing-file", "", 0, 404, 1)
+        ("/password_protected", known.clone(), 3216, 200, 1)
+        ("/redirect_auth", known.clone(), 3216, 200, 2)
+        (long.into_str_lossy(), "", 0, 404, 1)
+        ("https://non-existent-domain.se/non-existing-file", "", 0, 0, 0)
+    ]
+    if kind is .None { cases.push(("/redirect_auth_external", known.clone(), 0, 401, 2)) }
+    let proxy = Proxy { kind, host: "127.0.0.1", user: "testuser", password: "testpass", send_host }
+    let came = https_fetch(proxy, [(c.0.clone(), c.1.clone()) for c in cases], true, true)?
+    let wrong: Vec<str> = []
+    for i in 0..cases.len() {
+        let (path, _, size, status, connections) = cases[i]
+        let c = came[i].clone()
+        let refused = path.starts_with("https://")
+        let tunnels: u64 = if kind is .None { 0 } else if refused { 1 } else { connections }
+        let good = c.size == size && c.same == (size > 0) && c.status == status && c.told.requests.len() == connections && c.told.tunnels.len() == tunnels && c.told.wrong.is_empty() && (status == 301 || c.fault.is_some() == refused)
+        let target = if refused { "non-existent-domain.se:443" } else { "127.0.0.1:PORT" }
+        if !good || c.told.tunnels.any({ t => t != target }) {
+            wrong.push("${path[0..std.num.min<u64>(path.len(), 30)]}: ${c.status}, ${c.size} bytes, ${c.told.requests.len()} requests, tunnels ${c.told.tunnels}, ${c.told.wrong}, ${c.fault}")
+        }
+    }
+    wrong
+}
+
+test "HTTPS: files, redirects and passwords straight from the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } { assert "${https_suite(.None, false)?}" == "[]" }
+}
+
+test "HTTPS: files, redirects and passwords through an HTTP proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } { assert "${https_suite(.Http, false)?}" == "[]" }
+}
+
+test "HTTPS: files, redirects and passwords through an HTTP proxy that asks for one itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } { assert "${https_suite(.HttpPassword, false)?}" == "[]" }
+}
+
+test "HTTPS: files, redirects and passwords through a SOCKS 5 proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } { assert "${https_suite(.Socks5, false)?}" == "[]" }
+}
+
+test "HTTPS: files, redirects and passwords through a SOCKS 5 proxy that asks for one itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } { assert "${https_suite(.Socks5Password, false)?}" == "[]" }
+}
+
+test "HTTPS: a tunnel is asked for by address or by name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        assert "${https_suite(.Http, true)?}" == "[]"
+        for send_host in [false, true] {
+            let proxy = Proxy { kind: .Http, host: "127.0.0.1", hostnames: false, send_host }
+            let came = https_fetch(proxy, [("https://localhost:PORT/test_file", "")], true, true)?
+            assert came[0].same && came[0].told.wrong.is_empty()
+            assert came[0].told.tunnels == [if send_host { "localhost:PORT" } else { "127.0.0.1:PORT" }]
+        }
+    }
+}
+
+test "HTTPS: behind a proxy too, the server has to prove itself before it is asked anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for kind in [btorrent.ProxyType.None, .Http, .Socks5] {
+            let came = https_fetch(Proxy { kind, host: "127.0.0.1" }, [("/test_file", "")], false, true)?
+            let .Some(fault) = came[0].fault.clone() else { assert false; return }
+            assert fault.category == "asio.ssl" && fault.code == 167772294 && came[0].told.requests.is_empty()
+        }
+    }
+}
+
+test "HTTPS: with validate_https_trackers off any certificate will do, behind a proxy too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for kind in [btorrent.ProxyType.None, .Http, .Socks5] {
+            // The certificate is for 127.0.0.1 and localhost, and nobody knows its root.
+            let came = https_fetch(Proxy { kind, host: "127.0.0.1" }, [("/test_file", "")], false, false)?
+            assert came[0].same && came[0].status == 200 && came[0].fault is .None
+        }
+    }
+}

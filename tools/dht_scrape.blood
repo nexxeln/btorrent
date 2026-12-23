@@ -1,0 +1,144 @@
+/// Asks the nodes of the DHT which torrents they know, and saves the metadata of each one it can get in
+/// the folder `torrents`, until Ctrl+C.
+namespace btorrent.tools.dht_scrape
+
+/// How often to look for Ctrl+C.
+priv const PAUSE: u64 = 200_000_000
+priv const HOUR: u64 = 3_600_000_000_000
+priv const MANY: i64 = 10000
+
+pub fn run(args: Vec<str>, reach: btorrent.tools.Reach = .Everyone) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    if args.len() != 1 {
+        btorrent.tools.warn("USAGE: dht-sample\n")
+        return 1
+    }
+    let known = try { saved()? } catch { e => {
+        btorrent.tools.warn("terminate called after throwing an instance of 'std::filesystem::__cxx11::filesystem_error'\n  what():  filesystem error: directory iterator cannot open directory: ${btorrent.Fault.system(e).message} [torrents]\n")
+        return 134
+    } }
+    btorrent.tools.say("know about ${known.len()} torrents\n")
+    try {
+        let ctrl_c = btorrent.tools.CtrlC.open()?
+        defer ctrl_c.close()
+        let state = btorrent.tools.dht_state.load(true)?
+        let mask = btorrent.tools.ERRORS | btorrent.tools.STORAGE | btorrent.tools.STATUS | btorrent.tools.DHT | btorrent.tools.DHT_LOG | btorrent.tools.DHT_OPERATION
+        let config = btorrent.tools.dht_state.config(state, reach, mask)
+        config.settings.enable_lsd = false
+        config.settings.active_limit = MANY
+        config.settings.active_dht_limit = MANY
+        config.settings.active_downloads = MANY
+        config.settings.dht_announce_interval = 120
+        config.settings.alert_queue_size = MANY
+        let (s, lanes) = btorrent.start(config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            scrape(mut s, known, ctrl_c)?
+            btorrent.tools.dht_state.save(s)
+        }
+        0
+    } catch {
+        btorrent.Fault { category, code, message } => {
+            btorrent.tools.warn(btorrent.tools.uncaught(btorrent.Fault { category, code, message }))
+            134
+        },
+        btorrent.Error { message, .. } => {
+            btorrent.tools.warn("$message\n")
+            1
+        },
+    }
+}
+
+/// The torrents whose files are there already, by the first 20 bytes of the hash in the file's name.
+priv fn saved() -> std.Set<btorrent.Sha1Hash> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let known: std.Set<btorrent.Sha1Hash> = std.Set.new()
+    for e in std.sys.Fs.list("torrents")? {
+        let name = if (try e.name.rfind(".")) is .Ok(dot) { e.name[..dot].clone() } else { e.name.clone() }
+        if name.len() != 40 && name.len() != 64 && name.len() != 105 { continue }
+        let bytes = try { std.enc.hex_decode_vec(name[..40])? } catch { _ => continue }
+        if btorrent.Sha1Hash.read(bytes) is .Some(h) { let _ = known.insert(h) }
+    }
+    known
+}
+
+/// Has the session find the metadata of a torrent, unless it was seen before.
+priv fn seek(mut s: btorrent.Session, mut known: std.Set<btorrent.Sha1Hash>, h: btorrent.Sha1Hash) needs { std.sys.Clock } fails { btorrent.Error } {
+    if !known.insert(h) { return }
+    let flags = btorrent.TorrentFlags { upload_mode: true, apply_ip_filter: false, paused: false, auto_managed: false, update_subscribe: false, need_save_resume: false }
+    let _ = s.add(btorrent.AddTorrent { info_hash: .Some(.V1(h)), save_path: "./non-existant-path", file_priorities: Vec.filled(1000, btorrent.Priority.SKIP), flags })?
+}
+
+priv fn scrape(mut s: btorrent.Session, move known: std.Set<btorrent.Sha1Hash>, ctrl_c: btorrent.tools.CtrlC) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let census = btorrent.tools.dht_state.Census.new(std.sys.Clock.now())
+    let prune_at = std.sys.Clock.now() + 6 * HOUR
+    while !ctrl_c.pressed() {
+        let alerts = s.wait_alerts(PAUSE)?
+        let now = std.sys.Clock.now()
+        for p in alerts {
+            match p.alert {
+                .DhtSampleInfohashes { samples, nodes, interval, .. } => {
+                    btorrent.tools.say("DHT sample response: ${samples.len()}\n")
+                    for h in samples { seek(mut s, mut known, h)? }
+                    census.met(nodes, interval, now)
+                    btorrent.tools.say("${p.message()}\n")
+                },
+                .DhtPkt { address, .. } => census.saw(address, now),
+                .DhtAnnounce { info_hash, .. } => {
+                    seek(mut s, mut known, info_hash)?
+                    btorrent.tools.say("${p.message()}\n")
+                },
+                .MetadataReceived { torrent, .. } => {
+                    s.save_resume_data(torrent, .Always, true)?
+                    btorrent.tools.say("${p.message()}\n")
+                },
+                .SaveResumeData { torrent, data, .. } => {
+                    let path = "torrents/${name_of(s.info_hash(torrent)?)}.torrent"
+                    let _ = try btorrent.tools.store(path, data)
+                    s.remove(torrent, false)?
+                    btorrent.tools.say("saved torrent: $path\n")
+                },
+                // There are too many of these to print.
+                .DhtLog { .. } | .DhtGetPeersReply { .. } | .DhtGetPeers { .. } | .DhtOutgoingGetPeers { .. } | .DhtLiveNodes { .. } | .DhtImmutableItem { .. }
+                | .DhtMutableItem { .. } | .DhtPut { .. } | .DhtReply { .. } | .DhtDirectResponse { .. } | .AddTorrent { .. } | .TorrentFinished { .. } | .TorrentChecked { .. } | .StateChanged { .. } => {},
+                _ => btorrent.tools.say("${p.message()}\n"),
+            }
+        }
+        census.ask(mut s, now)?
+        if now > prune_at {
+            prune_at = now + 6 * HOUR
+            give_up(mut s)?
+        }
+    }
+}
+
+/// The hashes of a torrent as its file is named.
+priv fn name_of(h: btorrent.InfoHash) -> str {
+    let v1 = if h.v1() is .Some(a) { a.hex() } else { "" }
+    let v2 = if h.v2() is .Some(b) { b.hex() } else { "" }
+    "$v1${if v1 == "" || v2 == "" { "" } else { "-" }}$v2"
+}
+
+/// Removes torrents whose metadata did not come in twelve hours.
+priv fn give_up(mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let today = std.sys.Clock.wall().ns / 1_000_000_000
+    for id in s.torrents() {
+        if today - s.status(id)?.added_time <= 43200 { continue }
+        let h = s.info_hash(id)?
+        s.remove(id, false)?
+        btorrent.tools.say("failed to receive metadata: [${(h.v1() ?? btorrent.Sha1Hash.zero()).hex()},${(h.v2() ?? btorrent.Sha256Hash.zero()).hex()}]\n")
+    }
+}
+
+test "a torrent's file is named after its hashes" {
+    let one = btorrent.Sha1Hash { bytes: [1; 20] }
+    let two = btorrent.Sha256Hash { bytes: [2; 32] }
+    let a = std.text.repeat("01", 20)
+    let b = std.text.repeat("02", 32)
+    assert name_of(.V1(one)) == a
+    assert name_of(.V2(two)) == b
+    assert name_of(.Hybrid { v1: one, v2: two }) == "$a-$b"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, btorrent.device.System } { run(btorrent.tools.arguments()) } }

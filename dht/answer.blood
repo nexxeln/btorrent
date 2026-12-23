@@ -1,0 +1,397 @@
+/// Answering the queries of other nodes.
+namespace btorrent.dht
+
+/// How much of the answer an error keeps: nothing but the error, the asker's address too, or also
+/// our id and the asker's port. `Held` when the caller answers, and `Shelved` when it waits for the caller's store.
+@derive(Copy, Eq)
+priv enum Stage { Bare, Seen, Known, Held, Shelved }
+
+/// The parts of an answer that queries differ in.
+@derive(Copy)
+priv struct Reply {
+    /// Which families to list nodes of, near `target`.
+    v4: bool
+    v6: bool
+    target: Id
+    token: Option<u32>
+}
+
+/// Answers one query, or says what is wrong with it. `again` when it comes back from `Event.Storing`.
+priv fn answer<S: Storage>(mut c: Core, mut store: S, at: u64, from: Endpoint, m: btorrent.codec.Node, data: [u8], now: u64, again: bool, mut out: Output) {
+    let start = out.bytes.len()
+    let tid = m.get_text("t") ?? []
+    let stage = Stage.Bare
+    match try_answer(mut c, mut store, at, from, m, now, again, mut stage, mut out) {
+        .None => {
+            if stage == .Held {
+                out.events.push(.Query { socket: c.parts[at].socket, address: from.socket(), message: data.to_vec() })
+                return
+            }
+            if stage == .Shelved {
+                out.events.push(.Storing { socket: c.parts[at].socket, address: from.socket(), message: data.to_vec() })
+                return
+            }
+        },
+        .Some(why) => {
+            out.bytes.truncate(start)
+            out.bytes.push_str("d1:eli")
+            out.bytes.push_i64(why.code)
+            out.bytes.push_byte('e')
+            put_text(mut out.bytes, why.text)
+            out.bytes.push_byte('e')
+            if stage != .Bare { put_seen(mut out, from) }
+            if stage == .Known {
+                out.bytes.push_str("1:rd")
+                put_our_id(c, at, mut out)
+                put_port(mut out, from)
+                out.bytes.push_byte('e')
+            }
+            finish_answer(mut c, at, from, start, tid, "e", mut out)
+            return
+        },
+    }
+    finish_answer(mut c, at, from, start, tid, "r", mut out)
+}
+
+priv fn finish_answer(mut c: Core, at: u64, from: Endpoint, start: u64, tid: [u8], kind: str, mut out: Output) {
+    out.bytes.push_str("1:t")
+    put_text(mut out.bytes, tid)
+    let _ = send(mut c, at, from, start, kind, mut out)
+}
+
+/// Tells the asker the address we see it at, BEP 42.
+priv fn put_seen(mut out: Output, from: Endpoint) {
+    out.bytes.push_str("2:ip")
+    out.bytes.push_u64(endpoint_size(from.v6))
+    out.bytes.push_byte(':')
+    from.push(mut out.bytes)
+}
+
+priv fn put_port(mut out: Output, from: Endpoint) {
+    out.bytes.push_str("1:p")
+    put_int(mut out.bytes, from.port.to_i64())
+}
+
+/// The answer up to the first entry of its body.
+priv fn open_answer(mut out: Output, from: Endpoint) {
+    out.bytes.push_byte('d')
+    put_seen(mut out, from)
+    out.bytes.push_str("1:rd")
+}
+
+/// Which nodes the asker wants, BEP 32. Without a list it gets those of its own family.
+priv fn wanted(c: Core, at: u64, args: btorrent.codec.Node, target: Id, token: Option<u32>) -> Reply {
+    let r = Reply { v4: false, v6: false, target, token }
+    let .Some(list) = args.get_list("want") else {
+        r.v4 = !c.parts[at].v6
+        r.v6 = c.parts[at].v6
+        return r
+    }
+    let item = list.first()
+    while item is .Some(n) {
+        if n.text() is .Some(t) {
+            if std.slice.eq(t, b"n4") { r.v4 = true }
+            if std.slice.eq(t, b"n6") { r.v6 = true }
+        }
+        item = n.after()
+    }
+    r
+}
+
+priv fn put_nodes(mut c: Core, r: Reply, mut out: Output) {
+    for v6 in [false, true] {
+        if !(if v6 { r.v6 } else { r.v4 }) { continue }
+        let .Some(at) = part_for(c, v6) else { continue }
+        c.near.clear()
+        c.parts[at].table.nearest(r.target, BUCKET_SIZE, false, mut c.near)
+        put_text(mut out.bytes, nodes_key(v6))
+        out.bytes.push_u64(c.near.len() * node_size(v6))
+        out.bytes.push_byte(':')
+        for e in c.near {
+            e.id.push(mut out.bytes)
+            e.endpoint.push(mut out.bytes)
+        }
+    }
+}
+
+priv fn put_token(mut out: Output, token: Option<u32>) {
+    if token is .Some(t) {
+        out.bytes.push_str("5:token4:")
+        out.bytes.push_u32_be(t)
+    }
+}
+
+/// An answer with nothing but nodes in it.
+priv fn answer_nodes(mut c: Core, at: u64, from: Endpoint, r: Reply, mut out: Output) {
+    open_answer(mut out, from)
+    put_our_id(c, at, mut out)
+    put_nodes(mut c, r, mut out)
+    put_port(mut out, from)
+    out.bytes.push_byte('e')
+}
+
+priv fn answer_plain(c: Core, at: u64, from: Endpoint, mut out: Output) {
+    open_answer(mut out, from)
+    put_our_id(c, at, mut out)
+    put_port(mut out, from)
+    out.bytes.push_byte('e')
+}
+
+/// Writes the answer, or gives the reason there is none.
+priv fn try_answer<S: Storage>(mut c: Core, mut store: S, at: u64, from: Endpoint, m: btorrent.codec.Node, now: u64, again: bool, mut stage: Stage, mut out: Output) -> Option<Refusal> {
+    let .Some(query) = m.get_text("q") else { return .Some(missing("q")) }
+    let .Some(args) = m.get_dict("a") else { return .Some(missing("a")) }
+    let id = match read_id(args, "id") {
+        .Ok(x) => x,
+        .Err(why) => return .Some(why),
+    }
+    stage = .Seen
+    if c.options.enforce_ids && !verify_id(id, from.ip()) { return .Some(Refusal.new("invalid node ID")) }
+    if !again && !flag(m, "ro") { c.parts[at].table.heard_about(id, from, c.options, c.filter, now, mut out) }
+    stage = .Known
+    if !again {
+        if hooked(c.hooks, query) {
+            stage = .Held
+            return .None
+        }
+        if c.outside.on && needs_store(query) {
+            stage = .Shelved
+            return .None
+        }
+    }
+
+    if std.slice.eq(query, b"ping") {
+        count(mut c, .DhtPingIn)
+        answer_plain(c, at, from, mut out)
+        return .None
+    }
+    if std.slice.eq(query, b"get_peers") { return answer_get_peers(mut c, store, at, from, args, mut out) }
+    if std.slice.eq(query, b"find_node") {
+        let target = match read_id(args, "target") {
+            .Ok(x) => x,
+            .Err(why) => {
+                count(mut c, .DhtInvalidFindNode)
+                return .Some(why)
+            },
+        }
+        count(mut c, .DhtFindNodeIn)
+        answer_nodes(mut c, at, from, wanted(c, at, args, target, .None), mut out)
+        return .None
+    }
+    if std.slice.eq(query, b"announce_peer") {
+        let why = take_announce(mut c, mut store, at, from, id, args, now, mut out)
+        if why is .Some(_) { count(mut c, .DhtInvalidAnnounce) } else { answer_plain(c, at, from, mut out) }
+        return why
+    }
+    if std.slice.eq(query, b"put") {
+        let why = take_put(mut c, mut store, at, from, args, now)
+        if why is .Some(_) {
+            count(mut c, .DhtInvalidPut)
+        } else {
+            let _ = c.parts[at].table.seen(id, from, RTT_UNKNOWN, c.options, c.filter, now, mut out)
+            answer_plain(c, at, from, mut out)
+        }
+        return why
+    }
+    if std.slice.eq(query, b"get") { return answer_get(mut c, store, at, from, args, mut out) }
+    if std.slice.eq(query, b"sample_infohashes") {
+        let target = match read_id(args, "target") {
+            .Ok(x) => x,
+            .Err(why) => {
+                count(mut c, .DhtInvalidSampleInfohashes)
+                return .Some(why)
+            },
+        }
+        count(mut c, .DhtSampleInfohashesIn)
+        let samples: Vec<Id> = []
+        store.sample(c.options, c.random.word(), now, mut samples)
+        open_answer(mut out, from)
+        put_our_id(c, at, mut out)
+        out.bytes.push_str("8:interval")
+        put_int(mut out.bytes, c.options.sample_interval.to_i64())
+        put_nodes(mut c, wanted(c, at, args, target, .None), mut out)
+        out.bytes.push_str("3:num")
+        put_int(mut out.bytes, store.counts().torrents.to_i64())
+        put_port(mut out, from)
+        out.bytes.push_str("7:samples")
+        out.bytes.push_u64(samples.len() * 20)
+        out.bytes.push_byte(':')
+        for x in samples { x.push(mut out.bytes) }
+        out.bytes.push_byte('e')
+        return .None
+    }
+    // A query we do not know that names a target can still be sent closer to it.
+    let near = match maybe_text(args, "target", 20) {
+        .Some(t) => t,
+        .None => match maybe_text(args, "info_hash", 20) {
+            .Some(t) => t,
+            .None => return .Some(Refusal.new("unknown message")),
+        },
+    }
+    answer_nodes(mut c, at, from, wanted(c, at, args, Id.at(near, 0), .None), mut out)
+    .None
+}
+
+priv fn needs_store(query: [u8]) -> bool { ["get_peers", "announce_peer", "get", "put", "sample_infohashes"].any({ x => std.slice.eq(std.bytes.of_str(x), query) }) }
+
+priv fn read_id(d: btorrent.codec.Node, name: str) -> Result<Id, Refusal> { try { .Ok(need_id(d, name)?) } catch { Refusal { code, text } => .Err(Refusal { code, text }) } }
+
+priv fn answer_get_peers<S: Storage>(mut c: Core, store: S, at: u64, from: Endpoint, args: btorrent.codec.Node, mut out: Output) -> Option<Refusal> {
+    let hash = match read_id(args, "info_hash") {
+        .Ok(x) => x,
+        .Err(why) => {
+            count(mut c, .DhtInvalidGetPeers)
+            return .Some(why)
+        },
+    }
+    count(mut c, .DhtGetPeersIn)
+    out.events.push(.Asked { hash: hash.hash() })
+    let a = PeersAnswer.new()
+    std.mem.swap(mut a, mut c.answer)
+    let q = PeersQuery { hash, from: from.ip(), no_seeds: flag(args, "noseed"), scrape: flag(args, "scrape") }
+    store.peers(q, c.options, c.random.word(), mut a)
+    open_answer(mut out, from)
+    if a.scraped {
+        out.bytes.push_str("4:BFpe")
+        put_text(mut out.bytes, a.downloaders)
+        out.bytes.push_str("4:BFsd")
+        put_text(mut out.bytes, a.seeds)
+    }
+    put_our_id(c, at, mut out)
+    if a.name.len() > 0 {
+        out.bytes.push_str("1:n")
+        put_text(mut out.bytes, a.name)
+    }
+    // Without a token the announce goes to our neighbours, which spreads a full torrent wider.
+    let token: Option<u32> = if a.full { .None } else { .Some(write_token(c, 0, from.ip(), hash)) }
+    let r = wanted(c, at, args, hash, token)
+    put_nodes(mut c, r, mut out)
+    put_port(mut out, from)
+    put_token(mut out, r.token)
+    if a.found {
+        out.bytes.push_str("6:valuesl")
+        for p in a.peers {
+            out.bytes.push_u64(endpoint_size(p.v6))
+            out.bytes.push_byte(':')
+            p.push(mut out.bytes)
+        }
+        out.bytes.push_byte('e')
+        if out.log { say(mut out, "node", "values: ${a.peers.len()}") }
+    }
+    out.bytes.push_byte('e')
+    std.mem.swap(mut a, mut c.answer)
+    .None
+}
+
+priv fn take_announce<S: Storage>(mut c: Core, mut store: S, at: u64, from: Endpoint, id: Id, args: btorrent.codec.Node, now: u64, mut out: Output) -> Option<Refusal> {
+    let hash = match read_id(args, "info_hash") {
+        .Ok(x) => x,
+        .Err(why) => return .Some(why),
+    }
+    let .Some(given) = args.get_int("port") else { return .Some(missing("port")) }
+    let .Some(token) = args.get_text("token") else { return .Some(missing("token")) }
+    let port = if flag(args, "implied_port") { from.port.to_i64() } else { given }
+    if port < 0 || port > 65535 { return .Some(Refusal.new("invalid port")) }
+    let peer = from.ip().with_port(port.to_u16())
+    out.events.push(.Announced { hash: hash.hash(), peer: peer.socket() })
+    if !token_fits(c, token, from.ip(), hash) { return .Some(Refusal.new("invalid token")) }
+    count(mut c, .DhtAnnouncePeerIn)
+    // The token went to this address, so it is not forged.
+    let _ = c.parts[at].table.seen(id, from, RTT_UNKNOWN, c.options, c.filter, now, mut out)
+    store.announce(hash, peer, args.get_text("n") ?? [], flag(args, "seed"), c.options, now)
+    .None
+}
+
+priv fn take_put<S: Storage>(mut c: Core, mut store: S, at: u64, from: Endpoint, args: btorrent.codec.Node, now: u64) -> Option<Refusal> {
+    let .Some(token) = args.get_text("token") else { return .Some(missing("token")) }
+    let .Some(v) = args.get("v") else { return .Some(missing("v")) }
+    if args.flaw() is .Some(f) { return .Some(Refusal.new(f.message())) }
+    count(mut c, .DhtPutIn)
+    let value = v.raw()
+    if value.len() > MAX_VALUE { return .Some(Refusal { code: 205, text: "message too big" }) }
+    let salt = args.get_text("salt") ?? []
+    if salt.len() > MAX_SALT { return .Some(Refusal { code: 207, text: "salt too big" }) }
+    let key = maybe_text(args, "k", 32)
+    let target = if key is .Some(k) { key_target(key_at(k), salt) } else { value_target(value) }
+    if !token_fits(c, token, from.ip(), target) { return .Some(Refusal.new("invalid token")) }
+
+    let sequence = args.get_int("seq")
+    let signature = maybe_text(args, "sig", 64)
+    let .Some(k) = key else {
+        store.put_immutable(target, value, from.ip(), c.options, now)
+        return .None
+    }
+    let .Some(q) = sequence else {
+        store.put_immutable(target, value, from.ip(), c.options, now)
+        return .None
+    }
+    let .Some(g) = signature else {
+        store.put_immutable(target, value, from.ip(), c.options, now)
+        return .None
+    }
+    if q < 0 { return .Some(Refusal.new("invalid (negative) sequence number")) }
+    let sig = signature_at(g)
+    if !verify_item(key_at(k), sig, value, salt, q) { return .Some(Refusal { code: 206, text: "invalid signature" }) }
+    if store.mutable(target) is .Some(have) {
+        // The writer may say which version it means to replace, so that two writers do not clash.
+        if args.get_int("cas") is .Some(want) { if have.sequence != want { return .Some(Refusal { code: 301, text: "CAS mismatch" }) } }
+        if have.sequence > q { return .Some(Refusal { code: 302, text: "old sequence number" }) }
+    }
+    let item = StoredItem { target, value: value.to_vec(), sequence: q, key: key_at(k), signature: sig, salt: salt.to_vec(), from: [0; 128], announcers: 0, last_seen: now }
+    store.put_mutable(move item, from.ip(), c.options, now)
+    .None
+}
+
+priv fn answer_get<S: Storage>(mut c: Core, store: S, at: u64, from: Endpoint, args: btorrent.codec.Node, mut out: Output) -> Option<Refusal> {
+    let target = match read_id(args, "target") {
+        .Ok(x) => x,
+        .Err(why) => {
+            count(mut c, .DhtInvalidGet)
+            return .Some(why)
+        },
+    }
+    count(mut c, .DhtGetIn)
+    let r = wanted(c, at, args, target, .Some(write_token(c, 0, from.ip(), target)))
+    let above = args.get_int("seq")
+    open_answer(mut out, from)
+    put_our_id(c, at, mut out)
+    // An asker that names a version is after a mutable value, and wants it only if ours is newer.
+    if above is .None {
+        if store.immutable(target) is .Some(item) {
+            put_nodes(mut c, r, mut out)
+            put_port(mut out, from)
+            put_token(mut out, r.token)
+            out.bytes.push_str("1:v")
+            out.bytes.push_bytes(item.value)
+            out.bytes.push_byte('e')
+            return .None
+        }
+    }
+    if store.mutable(target) is .Some(item) {
+        let whole = if above is .Some(q) { q >= 0 && q < item.sequence } else { true }
+        if whole {
+            out.bytes.push_str("1:k")
+            put_text(mut out.bytes, item.key)
+        }
+        put_nodes(mut c, r, mut out)
+        put_port(mut out, from)
+        out.bytes.push_str("3:seq")
+        put_int(mut out.bytes, item.sequence)
+        if whole {
+            out.bytes.push_str("3:sig")
+            put_text(mut out.bytes, item.signature)
+        }
+        put_token(mut out, r.token)
+        if whole {
+            out.bytes.push_str("1:v")
+            out.bytes.push_bytes(item.value)
+        }
+        out.bytes.push_byte('e')
+        return .None
+    }
+    put_nodes(mut c, r, mut out)
+    put_port(mut out, from)
+    put_token(mut out, r.token)
+    out.bytes.push_byte('e')
+    .None
+}

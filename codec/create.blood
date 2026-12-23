@@ -1,0 +1,562 @@
+/// Making torrents.
+namespace btorrent
+
+const MAX_NEW_PIECE: u32 = 134217728
+
+/// Which piece hashes a new torrent gets.
+@derive(Copy, Eq, Show)
+pub enum TorrentFormat {
+    /// For every client: those that know v2 and those that do not.
+    Hybrid
+    V1
+    V2
+}
+
+/// How files are lined up with pieces.
+@derive(Copy, Eq, Show)
+pub enum Padding {
+    /// Files stay in the order given, one right after the other. Only a v1 torrent can have this.
+    None
+    /// Files are sorted, and each is filled up to a whole piece.
+    Full
+    /// Like `Full` without filler after the last file, as older versions of libtorrent did it.
+    NotLast
+}
+
+@derive(Copy)
+pub struct CreateOptions {
+    pub format: TorrentFormat = .Hybrid
+    /// Bytes in a piece, or 0 to choose by the size of the torrent.
+    pub piece_length: u32 = 0
+    /// For a v1 torrent. The others are always padded, and take `None` as `Full`.
+    pub padding: Padding = .None
+    /// Keep the time each file was changed.
+    pub times: bool = false
+    /// Keep symbolic links as links. Without this they are files like any other.
+    pub links: bool = false
+    /// Let a v1 torrent have pieces that are no multiple of 16 KiB.
+    pub odd_pieces: bool = false
+}
+
+/// The hashes of one piece of a new torrent.
+@derive(Copy, Eq)
+pub struct PieceHashes { pub v1: Option<Sha1Hash>, pub v2: Option<Sha256Hash> }
+
+/// A torrent in the making. Fill in what it should say, give it the hashes of its pieces, and write it.
+pub struct NewTorrent {
+    /// The files as the torrent will have them, in order and with padding. A link that is not kept is
+    /// still marked here, and is written as a plain file.
+    pub layout: FileLayout
+    options: CreateOptions
+    /// Whether the files are in a folder.
+    folder: bool
+    v1: Vec<Sha1Hash>
+    /// The piece hashes of each file.
+    v2: Vec<Vec<Sha256Hash>>
+    /// The SHA-1 hash of each whole file, zero for one without. Empty when no file has one.
+    sums: Vec<Sha1Hash>
+    pub trackers: Vec<Tracker>
+    pub web_seeds: Vec<str>
+    /// Scripts on web servers that serve pieces (BEP 17).
+    pub http_seeds: Vec<str> = []
+    pub dht_nodes: Vec<(str, u16)>
+    pub comment: str
+    pub created_by: str
+    /// Seconds since 1970, or 0 to leave it out.
+    pub created: i64
+    pub private: bool
+    pub collections: Vec<str>
+    pub similar: Vec<Sha1Hash>
+    pub ssl_cert: str
+}
+
+/// The piece length that suits a torrent of `total` bytes: 16 KiB for a small one, and twice as much
+/// for every four times its size.
+pub fn piece_length_for(total: u64) -> u32 {
+    let sizes: [u64; 10] = [2684355, 10737418, 42949673, 171798692, 687194767, 2748779069, 10995116278, 43980465111, 175921860444, 703687441777]
+    let length: u32 = 16384
+    for s in sizes { if s < total { length *= 2 } }
+    length
+}
+
+/// The order of paths by their parts, which is the order of names in a v2 torrent: `a/x` comes
+/// before `a.b`, although `.` is before `/`.
+priv fn order(a: str, b: str) -> std.Ordering {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] == y[i] { continue }
+        if x[i] == '/' { return .Less }
+        if y[i] == '/' { return .Greater }
+        return if x[i] < y[i] { .Less } else { .Greater }
+    }
+    if x.len() < y.len() { .Less } else if x.len() > y.len() { .Greater } else { .Equal }
+}
+
+/// Sorts files and puts filler between them, so that each starts on a piece.
+///
+/// `as_text` sorts paths as plain text, which is what libtorrent does. In a v1 torrent that keeps the
+/// info hash the same as there. A hybrid torrent needs the order of its v2 names, or clients refuse it.
+pub fn canonical(files: Vec<FileEntry>, piece_length: u32, last: bool, as_text: bool) -> FileLayout {
+    let sorted: Vec<FileEntry> = []
+    for f in files { if !f.pad { sorted.push(f.clone()) } }
+    if as_text { sorted.sort_by { a, b => a.path.cmp(b.path) } } else { sorted.sort_by { a, b => order(a.path, b.path) } }
+    let name = if sorted.len() > 0 { top(sorted[0].path) } else { "" }
+    let out = FileLayout.new(name, piece_length)
+    for f in sorted {
+        let size = f.size
+        if !last { fill_up(mut out, size) }
+        out.push(f.clone())
+        // Filler after a lone file would keep it from being a hybrid torrent of a single file.
+        if last && files.len() > 1 { fill_up(mut out, size) }
+    }
+    out
+}
+
+/// Adds filler up to the next piece, unless the file beside it is empty.
+priv fn fill_up(mut l: FileLayout, size: u64) {
+    let over = l.total % l.piece_length.to_u64()
+    if over == 0 || size == 0 { return }
+    let gap = l.piece_length.to_u64() - over
+    l.push(FileEntry { path: "${l.name}/.pad/$gap", size: gap, offset: 0, pad: true })
+}
+
+/// The first part of a path.
+priv fn top(path: str) -> str {
+    let (first, _) = codec.split(path, '/')
+    codec.repair(first)
+}
+
+/// Whether every part of a path can be a name.
+priv fn is_sound(path: str) -> bool {
+    for part in path.split("/") { if part.len() == 0 || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Starts a torrent of `files`. Paths have `/` between parts and begin with the name of the
+/// torrent's folder, the same for all. A single file may stand without a folder. The path of a link's target
+/// begins with the folder as well.
+pub fn NewTorrent.new(files: Vec<FileEntry>, options: CreateOptions) -> NewTorrent fails { Fault } {
+    if files.len() == 0 { fail Fault.of(.NoFilesInTorrent) }
+    let list: Vec<FileEntry> = []
+    let total: u64 = 0
+    let name = top(files[0].path)
+    for f in files {
+        if !is_sound(f.path) || top(f.path) != name { fail Fault.of(.TorrentInvalidName) }
+        if files.len() > 1 && f.path == name { fail Fault.of(.TorrentInvalidName) }
+        let entry = f.clone()
+        entry.root = .None
+        if !options.times { entry.modified = 0 }
+        if options.links && entry.symlink is .Some(to) {
+            if !is_sound(to) || (f.path != name && !to.starts_with("$name/")) { fail Fault.of(.TorrentInvalidName) }
+            entry.size = 0
+        }
+        if entry.size >= MAX_FILE || total + entry.size >= MAX_TOTAL { fail Fault.of(.TorrentInvalidLength) }
+        total += entry.size
+        list.push(move entry)
+    }
+    if total == 0 { fail Fault.of(.TorrentInvalidLength) }
+
+    let length = if options.piece_length == 0 { piece_length_for(total) } else { options.piece_length }
+    let even = length & (length - 1) == 0
+    if options.format == .V1 {
+        if length % BLOCK != 0 && !even && !options.odd_pieces { fail Fault.of(.InvalidPieceSize) }
+    } else {
+        if length < BLOCK { length = BLOCK } else if !even { fail Fault.of(.InvalidPieceSize) }
+    }
+    if length > MAX_NEW_PIECE { fail Fault.of(.InvalidPieceSize) }
+
+    let layout = FileLayout.new(name, length)
+    if options.format != .V1 || options.padding != .None {
+        layout = canonical(list, length, options.padding != .NotLast, options.format == .V1)
+    } else {
+        for f in list { layout.push(f.clone()) }
+    }
+    if layout.total >= MAX_TOTAL { fail Fault.of(.TorrentInvalidLength) }
+    if (layout.total + length.to_u64() - 1) / length.to_u64() > MAX_PIECES { fail Fault.of(.TooManyPiecesInTorrent) }
+    NewTorrent {
+        layout: move layout, options, folder: files.len() > 1 || files[0].path != name, v1: [], v2: [], sums: [],
+        trackers: [], web_seeds: [], dht_nodes: [], comment: "", created_by: "", created: 0,
+        private: false, collections: [], similar: [], ssl_cert: "",
+    }
+}
+
+/// Whether links stay links.
+pub fn NewTorrent.keeps_links(t: NewTorrent) -> bool { t.options.links }
+
+/// Hashes one piece from parts of it. [[NewTorrent.hasher]] makes one.
+pub struct PieceHasher {
+    priv v1: bool
+    priv sha1: std.crypto.Sha1
+    /// The v2 hashes of the blocks so far.
+    priv blocks: Vec<Sha256Hash>
+    /// Bytes still to come that belong to the piece's file. What follows is filler, which a file's hash
+    /// tree leaves out.
+    priv left: u64
+    /// Blocks the piece's tree is wide, or 0 without v2 hashes.
+    priv wide: u64
+}
+
+/// Hashes piece `piece`. Pieces can be hashed in any order and at the same time.
+pub fn NewTorrent.hasher(t: NewTorrent, piece: u32) -> PieceHasher {
+    let h = PieceHasher { v1: t.options.format != .V2, sha1: std.crypto.Sha1.new(), blocks: [], left: 0, wide: 0 }
+    if t.options.format == .V1 { return h }
+    let length = t.layout.piece_length.to_u64()
+    let at = piece.to_u64() * length
+    let .Some(file) = t.layout.file_at(at) else { return h }
+    let f = t.layout.files[file.to_u64()]
+    if f.pad { return h }
+    h.left = f.offset + f.size - at
+    if h.left > length { h.left = length }
+    // The tree of a file smaller than a piece is only as wide as the file.
+    h.wide = if f.size < length { codec.merkle.width(parts(f.size, BLOCK.to_u64())) } else { length / BLOCK.to_u64() }
+    h
+}
+
+/// Takes the next bytes of the piece, filler included. Every part but the last must be a multiple of
+/// 16 KiB.
+pub fn PieceHasher.add(mut h: PieceHasher, data: [u8]) {
+    if h.v1 { h.sha1.update(data) }
+    let n = if h.left < data.len() { h.left } else { data.len() }
+    let at: u64 = 0
+    while at < n {
+        let end = if at + BLOCK.to_u64() < n { at + BLOCK.to_u64() } else { n }
+        h.blocks.push(Sha256Hash { bytes: std.crypto.sha256(data[at..end]) })
+        at = end
+    }
+    h.left -= n
+}
+
+pub fn PieceHasher.finish(mut h: PieceHasher) -> PieceHashes {
+    PieceHashes {
+        v1: if h.v1 { .Some(Sha1Hash { bytes: h.sha1.finish() }) } else { .None },
+        v2: if h.wide > 0 { .Some(codec.merkle.root(h.blocks, h.wide, Sha256Hash.zero())) } else { .None },
+    }
+}
+
+/// Hashes the bytes of piece `piece`, which are all of it, filler included.
+pub fn NewTorrent.hash_piece(t: NewTorrent, piece: u32, data: [u8]) -> PieceHashes {
+    let h = t.hasher(piece)
+    h.add(data)
+    h.finish()
+}
+
+/// Takes the hashes of piece `piece`.
+pub fn NewTorrent.set_piece(mut t: NewTorrent, piece: u32, h: PieceHashes) fails { Fault } {
+    if h.v1 is .Some(a) { t.set_v1(piece, a)? }
+    if h.v2 is .Some(b) {
+        let at = piece.to_u64() * t.layout.piece_length.to_u64()
+        let .Some(file) = t.layout.file_at(at) else { fail Fault.of(.InvalidPieceIndex) }
+        t.set_v2(file, ((at - t.layout.files[file.to_u64()].offset) / t.layout.piece_length.to_u64()).to_u32(), b)?
+    }
+}
+
+/// Sets the SHA-1 hash of a piece.
+pub fn NewTorrent.set_v1(mut t: NewTorrent, piece: u32, h: Sha1Hash) fails { Fault } {
+    if t.options.format == .V2 { fail Fault.of(.InvalidHashEntry) }
+    if piece >= t.layout.pieces() { fail Fault.of(.InvalidPieceIndex) }
+    if t.v1.len() == 0 { t.v1 = Vec.filled(t.layout.pieces().to_u64(), Sha1Hash.zero()) }
+    t.v1[piece.to_u64()] = h
+}
+
+/// Sets the root of the hash tree of a piece, counted from the start of its file.
+pub fn NewTorrent.set_v2(mut t: NewTorrent, file: u32, piece: u32, h: Sha256Hash) fails { Fault } {
+    if t.options.format == .V1 { fail Fault.of(.InvalidHashEntry) }
+    if file.to_u64() >= t.layout.files.len() || t.layout.files[file.to_u64()].pad { fail Fault.of(.InvalidHashEntry) }
+    let pieces = parts(t.layout.files[file.to_u64()].size, t.layout.piece_length.to_u64())
+    if piece.to_u64() >= pieces { fail Fault.of(.InvalidPieceIndex) }
+    if t.v2.len() == 0 { for _ in 0..t.layout.files.len() { t.v2.push([]) } }
+    if t.v2[file.to_u64()].len() == 0 { t.v2[file.to_u64()] = Vec.filled(pieces, Sha256Hash.zero()) }
+    t.v2[file.to_u64()][piece.to_u64()] = h
+}
+
+/// Notes the SHA-1 hash of a whole file, which some file sharing programs look files up by. BitTorrent
+/// does not use it, and only the v1 list of files has room for it.
+pub fn NewTorrent.set_file_hash(mut t: NewTorrent, file: u32, h: Sha1Hash) fails { Fault } {
+    if file.to_u64() >= t.layout.files.len() { fail Fault.of(.InvalidHashEntry) }
+    if t.sums.len() == 0 { t.sums = Vec.filled(t.layout.files.len(), Sha1Hash.zero()) }
+    t.sums[file.to_u64()] = h
+}
+
+priv fn NewTorrent.put_sum(t: NewTorrent, mut w: codec.Writer, file: u64) {
+    if file < t.sums.len() && t.sums[file] != Sha1Hash.zero() { w.key_text("sha1", t.sums[file].bytes) }
+}
+
+priv fn NewTorrent.has_v1(t: NewTorrent) -> bool {
+    t.v1.len() > 0 && !t.v1.contains(Sha1Hash.zero())
+}
+
+priv fn NewTorrent.has_v2(t: NewTorrent) -> bool {
+    if t.v2.len() == 0 { return false }
+    for i in 0..t.layout.files.len() {
+        let f = t.layout.files[i]
+        if f.pad || f.size == 0 { continue }
+        if t.v2[i].len() == 0 || t.v2[i].contains(Sha256Hash.zero()) { return false }
+    }
+    true
+}
+
+/// The torrent file. A torrent that got only one kind of hash is of that kind.
+pub fn NewTorrent.write(t: NewTorrent) -> Vec<u8> fails { Fault } {
+    // Filler alone is no torrent, and arranging the files takes it out.
+    if t.layout.total == 0 { fail Fault.of(.TorrentMissingFileTree) }
+    let v1 = t.has_v1()
+    let v2 = t.has_v2()
+    if !v1 && !v2 { fail Fault.of(.InvalidHashEntry) }
+    let files = t.layout.files
+    let roots: Vec<Sha256Hash> = Vec.filled(files.len(), Sha256Hash.zero())
+    if v2 {
+        let filler = codec.merkle.pad((t.layout.piece_length / BLOCK).trailing_zeros())
+        for i in 0..files.len() {
+            if t.v2[i].len() > 0 { roots[i] = codec.merkle.root(t.v2[i], codec.merkle.width(t.v2[i].len()), filler) }
+        }
+    }
+    let w = codec.Writer.with_capacity(1024 + t.v1.len() * 20 + files.len() * 128)
+    let trackers = t.tiers()
+    w.begin_dict()
+    if trackers.len() > 0 { w.key_text("announce", trackers[0].url) }
+    if trackers.len() > 1 {
+        w.key("announce-list")
+        put_trackers(mut w, trackers)
+    }
+    if t.comment.len() > 0 { w.key_text("comment", t.comment) }
+    if t.created_by.len() > 0 { w.key_text("created by", t.created_by) }
+    if t.created != 0 { w.key_int("creation date", t.created) }
+    put_http_seeds(mut w, t.http_seeds)
+    w.key("info")
+    t.put_info(mut w, v1, v2, roots)?
+    if t.dht_nodes.len() > 0 { put_nodes(mut w, t.dht_nodes) }
+    if v2 {
+        w.key("piece layers")
+        put_layers(mut w, roots, t.v2)
+    }
+    if t.web_seeds.len() == 1 { w.key_text("url-list", t.web_seeds[0]) }
+    if t.web_seeds.len() > 1 {
+        w.key("url-list")
+        w.begin_list()
+        for s in t.web_seeds { w.text(s) }
+        w.end()
+    }
+    w.end()
+    w.into_vec()
+}
+
+/// The trackers, each once and lowest tier first, with no number left out.
+priv fn NewTorrent.tiers(t: NewTorrent) -> Vec<Tracker> {
+    let out: Vec<Tracker> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for x in t.trackers { if x.url.len() > 0 && seen.insert(x.url.clone()) { out.push(x.clone()) } }
+    out.sort_by_key { x => x.tier }
+    let tier: u8 = 0
+    let last: u8 = if out.len() > 0 { out[0].tier } else { 0 }
+    for i in 0..out.len() {
+        if out[i].tier != last {
+            last = out[i].tier
+            tier += 1
+        }
+        out[i].tier = tier
+    }
+    out
+}
+
+/// The hashes of the pieces of every file that has more than one, in the order of their roots.
+priv fn put_layers(mut w: codec.Writer, roots: Vec<Sha256Hash>, layers: Vec<Vec<Sha256Hash>>) {
+    let order: Vec<(Sha256Hash, u64)> = []
+    for i in 0..layers.len() { if layers[i].len() > 1 { order.push((roots[i], i)) } }
+    order.sort()
+    w.begin_dict()
+    for i in 0..order.len() {
+        // Files with the same root have the same content and share an entry.
+        if i > 0 && order[i].0 == order[i - 1].0 { continue }
+        w.key(order[i].0.bytes)
+        put_hashes(mut w, layers[order[i].1])
+    }
+    w.end()
+}
+
+priv fn put_http_seeds(mut w: codec.Writer, list: Vec<str>) {
+    if list.is_empty() { return }
+    w.key("httpseeds")
+    w.begin_list()
+    for s in list { w.text(s) }
+    w.end()
+}
+
+priv fn put_nodes(mut w: codec.Writer, nodes: Vec<(str, u16)>) {
+    w.key("nodes")
+    w.begin_list()
+    for n in nodes {
+        w.begin_list()
+        w.text(n.0)
+        w.int(n.1.to_i64())
+        w.end()
+    }
+    w.end()
+}
+
+priv fn NewTorrent.put_info(t: NewTorrent, mut w: codec.Writer, v1: bool, v2: bool, roots: Vec<Sha256Hash>) fails { Fault } {
+    let first = t.layout.files[0]
+    let alone = v1 && !t.folder
+    w.begin_dict()
+    if alone { t.put_marks(mut w, first) }
+    if t.collections.len() > 0 {
+        w.key("collections")
+        w.begin_list()
+        for c in t.collections { w.text(c) }
+        w.end()
+    }
+    if v2 { t.put_tree(mut w, roots)? }
+    if v1 && t.folder {
+        w.key("files")
+        w.begin_list()
+        for i in 0..t.layout.files.len() {
+            let f = t.layout.files[i]
+            w.begin_dict()
+            t.put_marks(mut w, f)
+            w.key_int("length", f.size.to_i64())
+            if f.modified != 0 { w.key_int("mtime", f.modified) }
+            w.key("path")
+            t.put_path(mut w, f.path)
+            t.put_sum(mut w, i)
+            if t.link_of(f) is .Some(to) {
+                w.key("symlink path")
+                t.put_path(mut w, to)
+            }
+            w.end()
+        }
+        w.end()
+    }
+    if alone { w.key_int("length", first.size.to_i64()) }
+    if v2 { w.key_int("meta version", 2) }
+    if alone && first.modified != 0 { w.key_int("mtime", first.modified) }
+    w.key_text("name", t.layout.name)
+    w.key_int("piece length", t.layout.piece_length.to_i64())
+    if v1 {
+        let all = std.bytes.Bytes.with_capacity(t.v1.len() * 20)
+        for h in t.v1 { all.push_bytes(h.bytes) }
+        w.key_text("pieces", all.view_of())
+    }
+    if t.private { w.key_int("private", 1) }
+    if alone { t.put_sum(mut w, 0) }
+    if t.similar.len() > 0 {
+        w.key("similar")
+        w.begin_list()
+        for h in t.similar { w.text(h.bytes) }
+        w.end()
+    }
+    if t.ssl_cert.len() > 0 { w.key_text("ssl-cert", t.ssl_cert) }
+    w.end()
+}
+
+/// Where a link that stays one points.
+priv fn NewTorrent.link_of(t: NewTorrent, f: FileEntry) -> Option<str> { if t.options.links { f.symlink.clone() } else { .None } }
+
+/// Writes what is special about a file. For a link that is not kept that is nothing, which libtorrent
+/// writes as well, so the info hash is the same.
+priv fn NewTorrent.put_marks(t: NewTorrent, mut w: codec.Writer, f: FileEntry) {
+    let marks = ""
+    if f.pad { marks.push("p") }
+    if f.hidden { marks.push("h") }
+    if f.executable { marks.push("x") }
+    if t.link_of(f).is_some() { marks.push("l") }
+    if marks.len() > 0 || f.symlink.is_some() { w.key_text("attr", marks) }
+}
+
+/// Writes a path as a list of its parts, without the torrent's folder.
+priv fn NewTorrent.put_path(t: NewTorrent, mut w: codec.Writer, path: str) {
+    let skip = if t.folder { t.layout.name.len() + 1 } else { 0 }
+    let rest = std.bytes.of_str(path)[skip..]
+    w.begin_list()
+    while rest.len() > 0 {
+        let (part, more) = codec.split(rest, '/')
+        w.text(part)
+        rest = more
+    }
+    w.end()
+}
+
+/// Writes the files as folders inside each other. Fails when a file has the path of another file or
+/// of a folder.
+priv fn NewTorrent.put_tree(t: NewTorrent, mut w: codec.Writer, roots: Vec<Sha256Hash>) fails { Fault } {
+    w.key("file tree")
+    w.begin_dict()
+    let skip = if t.folder { t.layout.name.len() + 1 } else { 0 }
+    let last: Option<u64> = .None
+    // How many folders are open.
+    let open: u64 = 0
+    for i in 0..t.layout.files.len() {
+        let f = t.layout.files[i]
+        if f.pad { continue }
+        let whole = std.bytes.of_str(f.path)
+        let path = whole[skip..]
+        let before = std.bytes.of_str(if last is .Some(k) { t.layout.files[k].path } else { "" })
+        let cut = if last.is_some() { skip } else { 0 }
+        let last_path = before[cut..]
+        // The files are sorted, so whatever a path collides with is right before it.
+        if last_path.len() > 0 && std.bytes.starts_with(path, last_path) && (path.len() == last_path.len() || path[last_path.len()] == '/') { fail Fault.of(.TorrentInconsistentFiles) }
+        let same: u64 = 0
+        let from: u64 = 0
+        let j: u64 = 0
+        while j < path.len() && j < last_path.len() && path[j] == last_path[j] {
+            if path[j] == '/' {
+                same += 1
+                from = j + 1
+            }
+            j += 1
+        }
+        while open > same {
+            w.end()
+            open -= 1
+        }
+        let rest = path[from..]
+        while rest.len() > 0 {
+            let (part, more) = codec.split(rest, '/')
+            w.key(part)
+            w.begin_dict()
+            if more.len() > 0 { open += 1 }
+            rest = more
+        }
+        w.key("")
+        w.begin_dict()
+        t.put_marks(mut w, f)
+        if t.link_of(f).is_none() { w.key_int("length", f.size.to_i64()) }
+        if f.modified != 0 { w.key_int("mtime", f.modified) }
+        if t.link_of(f) is .Some(to) {
+            w.key("symlink path")
+            t.put_path(mut w, to)
+        } else if f.size > 0 {
+            w.key_text("pieces root", roots[i].bytes)
+        }
+        w.end()
+        w.end()
+        last = .Some(i)
+    }
+    while open > 0 {
+        w.end()
+        open -= 1
+    }
+    w.end()
+}
+
+/// Makes a torrent file in one go. `read` fills its buffer with the bytes at an offset of a file, named
+/// by its number in `NewTorrent.layout`. It is never asked for filler or links.
+pub fn create(files: Vec<FileEntry>, options: CreateOptions, read: |u32, u64, mut [u8]| -> () fails E) -> NewTorrent fails { Fault, E } {
+    let t = NewTorrent.new(files, options)?
+    let data: Vec<u8> = Vec.filled(t.layout.piece_length.to_u64(), 0)
+    for piece in 0..t.layout.pieces() {
+        let size = t.layout.piece_size(piece).to_u64()
+        let at: u64 = 0
+        for s in t.layout.slices(piece.to_u64() * t.layout.piece_length.to_u64(), size) {
+            if t.layout.files[s.file.to_u64()].pad {
+                for i in at..at + s.size { data[i] = 0 }
+            } else {
+                read(s.file, s.offset, mut data[at..at + s.size])?
+            }
+            at += s.size
+        }
+        let h = t.hash_piece(piece, data.view_of()[..size])
+        t.set_piece(piece, h)?
+    }
+    t
+}

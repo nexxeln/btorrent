@@ -1,0 +1,236 @@
+/// The alerts that tell in words what goes on.
+namespace btorrent
+
+/// A peer connects, says a little and hangs up. Answers the peer log's lines, and the other alerts' names.
+priv fn overhear(mask: i64) -> (Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let hash = Sha1Hash { bytes: [1; 20] }
+    let settings = direct()
+    settings.alert_mask = mask
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    let (lines, names): (Vec<str>, Vec<str>) = ([], [])
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let _ = s.add(AddTorrent { info_hash: .Some(.V1(hash)), save_path: "/tmp" })?
+        while s.listen_port() == 0 {
+            for a in s.wait_alerts(2_000_000)? { if a.alert is .Log { message } { if message.contains("listening on: 127.0.0.1 TCP") { names.push("log") } } }
+        }
+        let (fd, at) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_have_all(mut out)
+        btorrent.wire.write_unchoke(mut out)
+        let _ = std.sys.Net.send(fd, out)?
+        let end = std.sys.Clock.now() + 3_000_000_000
+        let (open, done) = (true, false)
+        while !done && std.sys.Clock.now() < end {
+            for a in s.wait_alerts(2_000_000)? { match a.alert {
+                .PeerLog { peer, event, kind, message, .. } => {
+                    if peer != at { lines.push("of $peer") }
+                    let mark = match kind { .IncomingMessage => "<==", .OutgoingMessage => "==>", .Incoming => "<<<", .Outgoing => ">>>", .Info => "***" }
+                    lines.push("$mark $event [ $message ]")
+                },
+                .IncomingConnection { address, .. } => if address == at { names.push("incoming_connection") },
+                .PeerConnect { peer, outgoing, .. } => if peer == at && !outgoing { names.push("peer_connect") },
+                .PeerDisconnected { .. } => done = true,
+                _ => {},
+            } }
+            if open && (lines.any({ l => l.contains("UNCHOKE") }) || mask & 32768 == 0) {
+                std.sys.Net.shutdown_write(fd)?
+                open = false
+            }
+        }
+    }
+    (lines, names)
+}
+
+test "a session tells what a peer and it say to each other, when asked to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (lines, names) = overhear(-1)?
+        assert names == ["log", "incoming_connection", "peer_connect"]
+        assert lines[0].starts_with("<<< CONNECTION [ ep: 127.0.0.1:")
+        assert lines[1..] == [
+            "<== HANDSHAKE [ BitTorrent protocol ]"
+            "<== EXTENSIONS [ 0000000000000000000000000000000000000000000100000000000000000100 ext: FAST extension  ]"
+            "==> EXTENSIONS [ 0000000000000000000000000000000000000000000100000000000000000101 ]"
+            "==> HANDSHAKE [ ih: 0101010101010101010101010101010101010101 ]"
+            "<== HANDSHAKE [ connection ready ]"
+            "<== EXTENDED_HANDSHAKE [ { 'm': { 'ut_pex': 1 } } ]"
+            "<== HAVE_ALL [  ]"
+            "<== UNCHOKE [  ]"
+            "==> EXTENDED_HANDSHAKE [ { 'complete_ago': -1, 'm': { 'lt_donthave': 7, 'share_mode': 8, 'upload_only': 3, 'ut_holepunch': 4, 'ut_metadata': 2, 'ut_pex': 1 }, 'reqq': 2000, 'v': 'btorrent/0.1.0', 'yourip': '7f000001' } ]"
+            "*** CONNECTION_CLOSED [ op: 11 ERROR: (asio.misc:2) End of file ]"
+        ]
+        let (none, others) = overhear(-1 ^ 32768 ^ 8192)?
+        assert none.is_empty() && others == ["incoming_connection", "peer_connect"]
+    }
+}
+
+/// What a seed says of requests: one from a peer that never said it is interested and gets it all the same, one it takes, and one
+/// for a piece that does not exist. The last word is on who is listed.
+priv fn ask_badly() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    let said: Vec<str> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let (fd, at) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let (input, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        btorrent.wire.write_request(mut out, Request { piece: 0, start: 0, length: BLOCK })
+        let _ = std.sys.Net.send(fd, out)?
+        let end = std.sys.Clock.now() + PATIENCE
+        // A seed unchokes whoever is interested, and that request made it so.
+        while !got_message(fd, mut input, 1) && std.sys.Clock.now() < end { note_requests(mut s, at, mut said)? }
+        out.clear()
+        btorrent.wire.write_request(mut out, Request { piece: 1, start: BLOCK, length: 100 })
+        btorrent.wire.write_request(mut out, Request { piece: 69, start: 0, length: BLOCK })
+        let _ = std.sys.Net.send(fd, out)?
+        while said.len() < 4 && std.sys.Clock.now() < end { note_requests(mut s, at, mut said)? }
+        s.post_peers(t)?
+        while said.len() < 5 && std.sys.Clock.now() < end { note_requests(mut s, at, mut said)? }
+    }
+    said
+}
+
+priv fn note_requests(mut s: Session, at: std.sys.SocketAddr, mut said: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    for a in s.wait_alerts(2_000_000)? { match a.alert {
+        .InvalidRequest { peer, peer_id, request, have, interested, withheld, .. } => if peer == at && peer_id.bytes[0] == 9 { said.push("invalid ${request.piece} $have $interested $withheld") },
+        .IncomingRequest { peer, request, .. } => if peer == at { said.push("taken ${request.piece} ${request.start} ${request.length}") },
+        .PeerInfo { peers, .. } => said.push("${peers.len()} ${peers.all({ x => x.address == at })}"),
+        _ => {},
+    } }
+}
+
+test "a seed tells which requests came and which were wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert ask_badly()? == ["invalid 0 true false false", "taken 0 0 16384", "taken 1 16384 100", "invalid 69 false true false", "1 true"]
+    }
+}
+
+/// The alerts a session posts for a peer that sends `bytes` and hangs up if `leaves`, with their fields and
+/// the first byte of the peer's id.
+priv fn ending(hash: Sha1Hash, bytes: [u8], leaves: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let out: Vec<str> = []
+    let settings = direct()
+    settings.in_enc_policy = .Disabled
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(hash)), save_path: "/tmp" })?.torrent
+        while s.listen_port() == 0 { let _ = s.wait_alerts(2_000_000)? }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        if bytes.len() > 0 { std.sys.Net.send(fd, bytes)? }
+        if leaves { std.sys.Net.shutdown_write(fd)? }
+        let end = std.sys.Clock.now() + PATIENCE
+        let over = false
+        while !over && std.sys.Clock.now() < end {
+            for a in s.wait_alerts(2_000_000)? { match a.alert {
+                .IncomingConnection { address, .. } => if address == at { out.push("incoming_connection") },
+                .PeerConnect { torrent, peer, peer_id, .. } => if peer == at { out.push("peer_connect ${torrent == t} ${peer_id.bytes[0]}") },
+                .PeerDisconnected { torrent, peer, peer_id, operation, error, reason, .. } => {
+                    if peer == at { out.push("peer_disconnected ${torrent == t} ${error.category}:${error.code} ${operation.number()} $reason ${peer_id.bytes[0]}") }
+                    over = true
+                },
+                .PeerError { torrent, peer, peer_id, operation, error } => {
+                    if peer == at { out.push("peer_error ${torrent == t} ${error.category}:${error.code} ${operation.number()} ${peer_id.bytes[0]}") }
+                    over = true
+                },
+                _ => {},
+            } }
+        }
+    }
+    out
+}
+
+// What libtorrent 2.1.2 posted for the same eight peers.
+test "a session tells how each connection ends, as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ours = Sha1Hash { bytes: [1; 20] }
+        let (nobody, somebody) = (0u8, 97u8)
+        let none: Vec<u8> = []
+        let gone = "asio.misc:2 11 0"
+        for (hash, first, then, leaves, last) in [
+            (1u8, 0u64, none.clone(), true, "peer_disconnected false $gone $nobody")
+            (1, 30, none.clone(), true, "peer_disconnected false $gone $nobody")
+            (122, 68, none.clone(), false, "peer_disconnected false libtorrent:39 1 0 $nobody")
+            (1, 0, Vec.filled(68, 'q'), true, "peer_disconnected false libtorrent:77 1 0 $nobody")
+            (1, 68, b"\x00\x00\x00\x01\x0e".to_vec(), true, "peer_disconnected true $gone $somebody")
+            (1, 48, none.clone(), true, "peer_disconnected true $gone $nobody")
+            (1, 68, b"\x00\x00\x00\x01\x0e\x00\x00\x00\x02\x00x".to_vec(), false, "peer_error true libtorrent:53 1 $somebody")
+            (1, 68, b"\x7f\xff\xff\xff".to_vec(), false, "peer_error true libtorrent:81 1 $somebody")
+        ] {
+            let sent = std.bytes.Bytes.new()
+            btorrent.wire.write_handshake(mut sent, btorrent.wire.Features { bits: 0x100005 }, Sha1Hash { bytes: [hash; 20] }, PeerId { bytes: ['a'; 20] })
+            sent.truncate(first)
+            sent.push_bytes(then)
+            let want: Vec<str> = ["incoming_connection"]
+            if !last.contains(" false ") { want.push("peer_connect true $nobody") }
+            want.push(last.clone())
+            assert ending(ours, sent, leaves)? == want
+        }
+    }
+}
+
+/// What a torrent says of itself, from being added until its files were checked once more.
+priv fn diary(mask: i64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    p.trackers = [Tracker { url: "http://127.0.0.1:1/a", tier: 0 }]
+    let settings = direct()
+    settings.alert_mask = mask
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    let said: Vec<str> = []
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        let end = std.sys.Clock.now() + PATIENCE
+        let seeds = 0u32
+        while (seeds < 2 || !said.any({ l => l.starts_with("==>") })) && std.sys.Clock.now() < end {
+            for a in s.wait_alerts(2_000_000)? {
+                if a.alert is .TorrentLog { torrent, message } && torrent == t { said.push(message.clone()) }
+            }
+            if seeds == 0 && s.status(t)?.state == .Seeding {
+                seeds = 1
+                let flags = s.status(t)?.flags
+                flags.upload_mode = true
+                s.set_flags(t, flags)?
+                s.connect_peer(t, std.sys.SocketAddr.localhost(2))?
+                s.recheck(t)?
+            } else if seeds == 1 && s.status(t)?.state == .Seeding { seeds = 2 }
+            if mask & 16384 == 0 && seeds == 2 { break }
+        }
+        for a in s.wait_alerts(2_000_000)? { if a.alert is .TorrentLog { message, .. } { said.push(message.clone()) } }
+    }
+    said
+}
+
+test "a torrent tells what it does, when asked to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let said = diary(-1)?
+        assert said[0].starts_with("creating torrent: t flags: apply-ip-filter ")
+        let missing: Vec<str> = []
+        for part in ["fastresume data accepted", "==> TRACKER REQUEST \"http://127.0.0.1:1/a\" event: started", "*** set-upload-mode: 1", "add_peer() [ 127.0.0.1:2 ] peers: 1", "*** FORCE RECHECK"] { if !said.any({ l => l == part }) { missing.push(part.clone()) } }
+        assert missing == []
+        assert diary(-1 ^ 16384)?.is_empty()
+    }
+}

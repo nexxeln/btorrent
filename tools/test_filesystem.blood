@@ -1,0 +1,143 @@
+/// Checks that btorrent works with the file system of the folder it runs in: a torrent of a few files is
+/// made, written, read, checked, renamed, moved and deleted there. test_filesystems runs it on one file
+/// system after another, where libtorrent's runs a test program of its own.
+namespace btorrent.tools.test_filesystem
+
+priv const PIECE: u32 = 65536
+priv const MOST: u64 = 30_000_000_000
+
+priv struct Part { path: str, size: u64 }
+
+/// An empty file, one smaller than a block, one in folders and one with other letters.
+priv fn parts() -> Vec<Part> {
+    [Part { path: "films/empty", size: 0 }, Part { path: "films/one byte", size: 1 }, Part { path: "films/a/b/c/deep.bin", size: 700_001 }, Part { path: "films/Größe ✓.bin", size: 300_000 }]
+}
+
+/// What a step was for, when it did not go well.
+priv struct Broken { step: str, why: str }
+
+pub fn run(reach: btorrent.tools.Reach = .Here { port: 0 }) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    for name in ["source", "copy", "moved"] { btorrent.tools.clear(name) }
+    let code: u8 = try {
+        exercise(reach)?
+        0
+    } catch {
+        Broken { step, why } => {
+            btorrent.tools.say("$step ... FAILED: $why\n")
+            1
+        },
+        btorrent.Error { message, .. } => {
+            btorrent.tools.say("FAILED: $message\n")
+            1
+        },
+    }
+    for name in ["source", "copy", "moved"] { btorrent.tools.clear(name) }
+    code
+}
+
+priv fn passed(step: str) needs { std.sys.Stdio } { btorrent.tools.say("$step ... ok\n") }
+
+priv fn content(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let x: u64 = 1
+    for _ in 0..size {
+        x = x * 1103515245 % 2147483648 + 12345
+        out.push((x >> 16 & 255).to_u8())
+    }
+    out
+}
+
+priv fn exercise(reach: btorrent.tools.Reach) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { Broken, btorrent.Error } {
+    let entries: Vec<btorrent.FileEntry> = []
+    let all: Vec<u8> = []
+    for p in parts() {
+        let bytes = content(p.size)
+        for b in bytes { all.push(b) }
+        entries.push(btorrent.FileEntry { path: p.path.clone(), size: p.size, offset: 0 })
+        try {
+            std.sys.Fs.make_dir_all("source/${p.path[..(std.text.rfind(p.path, "/") ?? 0)]}")?
+            btorrent.tools.store("source/${p.path}", bytes)?
+        } catch { e => fail Broken { step: "write the files", why: btorrent.Fault.system(e).message } }
+    }
+    let torrent = try {
+        let t = btorrent.NewTorrent.new(entries, btorrent.CreateOptions { format: .V1, piece_length: PIECE })?
+        t.hash_files("source", 1, btorrent.CreateProgress.new())?
+        t.write()?
+    } catch {
+        btorrent.Fault { message, .. } => fail Broken { step: "make the torrent", why: message.clone() },
+        btorrent.Error { message, .. } => fail Broken { step: "make the torrent", why: message.clone() },
+    }
+    passed("make a torrent")
+    let mask = btorrent.tools.ERRORS | btorrent.tools.STORAGE | btorrent.tools.STATUS
+    let settings = btorrent.tools.settings(reach, mask)
+    let (s, lanes) = btorrent.start(btorrent.Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let params = try { btorrent.AddTorrent.from_torrent(torrent, "copy")? } catch { btorrent.Fault { message, .. } => fail Broken { step: "make the torrent", why: message.clone() } }
+        params.flags.paused = false
+        params.flags.auto_managed = false
+        let id = s.add(params)?.torrent
+        let _ = wait(mut s, "start", { a => a is .TorrentChecked { .. } })?
+        let count = (all.len() + PIECE.to_u64() - 1) / PIECE.to_u64()
+        for n in 0..count {
+            let from = n * PIECE.to_u64()
+            s.add_piece(id, n.to_u32(), all[from..std.num.min(from + PIECE.to_u64(), all.len())].to_vec())?
+        }
+        let _ = wait(mut s, "write", { a => a is .TorrentFinished { .. } })?
+        s.flush_cache(id)?
+        let _ = wait(mut s, "write", { a => a is .CacheFlushed { .. } })?
+        same("write", "copy", parts())?
+        passed("write")
+        s.read_piece(id, 3)?
+        let p = wait(mut s, "read", { a => a is .ReadPiece { .. } })?
+        if !(p is .ReadPiece { data, .. } && data == all[3 * PIECE.to_u64()..4 * PIECE.to_u64()].to_vec()) { fail Broken { step: "read", why: "the piece is not what was written" } }
+        passed("read")
+        s.recheck(id)?
+        let _ = wait(mut s, "check", { a => a is .TorrentChecked { .. } })?
+        if s.status(id)?.state != .Seeding { fail Broken { step: "check", why: "pieces are missing" } }
+        passed("check")
+        s.rename_file(id, 2, "films/other/name.bin")?
+        let _ = wait(mut s, "rename", { a => a is .FileRenamed { .. } })?
+        let now = parts()
+        now[2].path = "films/other/name.bin"
+        same("rename", "copy", now)?
+        passed("rename")
+        s.move_storage(id, "moved", .Replace)?
+        let _ = wait(mut s, "move", { a => a is .StorageMoved { .. } })?
+        same("move", "moved", now)?
+        passed("move")
+        s.remove(id, true)?
+        let _ = wait(mut s, "delete", { a => a is .TorrentDeleted { .. } })?
+        for f in now {
+            if (try std.sys.Fs.exists("moved/${f.path}")) is .Ok(true) { fail Broken { step: "delete", why: "${f.path} is still there" } }
+        }
+        passed("delete")
+    }
+}
+
+/// Waits for an alert. Any that tells of an error ends the step.
+priv fn wait(mut s: btorrent.Session, step: str, wanted: |btorrent.Alert| -> bool) -> btorrent.Alert needs { std.sys.Host, btorrent.device.Device } fails { Broken, btorrent.Error } {
+    let end = std.sys.Clock.now() + MOST
+    while std.sys.Clock.now() < end {
+        let found: Option<btorrent.Alert> = .None
+        for p in s.wait_alerts(100_000_000)? {
+            if p.alert is .FileError { .. } | .TorrentError { .. } | .StorageMovedFailed { .. } | .FileRenameFailed { .. } | .TorrentDeleteFailed { .. } { fail Broken { step: step.clone(), why: p.message() } }
+            if wanted(p.alert) { found = .Some(p.alert.clone()) }
+        }
+        if found is .Some(a) { return a.clone() }
+    }
+    fail Broken { step: step.clone(), why: "it took too long" }
+}
+
+/// Whether the files in `folder` are whole.
+priv fn same(step: str, folder: str, files: Vec<Part>) needs { std.sys.Fs } fails { Broken } {
+    for f in files {
+        let there = try { std.sys.Fs.read("$folder/${f.path}")? } catch { e => fail Broken { step: step.clone(), why: "${f.path}: ${btorrent.Fault.system(e).message}" } }
+        if there != content(f.size) { fail Broken { step: step.clone(), why: "${f.path} is not what was written" } }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, btorrent.device.System } { run() } }

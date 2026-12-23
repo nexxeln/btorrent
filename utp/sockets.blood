@@ -1,0 +1,388 @@
+/// uTP (BEP 29): reliable streams over UDP that make way for other traffic.
+///
+/// `Sockets` holds every connection of one UDP socket and does no IO. For each batch of datagrams:
+///
+/// 1. Give each to `packet`.
+/// 2. Handle `out.events`: `receive` what arrived and `send` what there is to say.
+/// 3. Call `flush`. Acks that no data carried go out here, once for the whole batch.
+/// 4. Send `out.packets`, then clear both parts of `out`. If more had to wait, `next_deadline` says so.
+///
+/// All of this happens at one `now`, in nanoseconds on a clock that never goes back.
+namespace btorrent.utp
+
+/// A connection. An old one never names a newer connection.
+@derive(Copy, Eq, Show)
+pub struct Id { pub slot: u32, pub generation: u32 }
+
+@derive(Copy, Eq)
+priv struct Key { place: u64, high: u64, low: u64 }
+
+impl std.SipHash for Key {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let h = key.hash13_le(x.place, 8)
+        if x.high == 0 && x.low == 0 { h } else { key.hash13_le(key.hash13_le(h ^ x.high, 8) ^ x.low, 8) }
+    }
+}
+
+priv fn Key.of(a: std.sys.SocketAddr, id: u16) -> Key {
+    match a {
+        .V4 { ip, port } => Key { place: (ip.bits().to_u64() << 32) | (port.to_u64() << 16) | id.to_u64(), high: 0, low: 0 },
+        .V6 { ip, port, .. } => {
+            let b = ip.octets()
+            Key { place: (port.to_u64() << 16) | id.to_u64(), high: std.bytes.load_u64_be(b, 0), low: std.bytes.load_u64_be(b, 8) }
+        },
+    }
+}
+
+/// How a connection is doing.
+@derive(Copy, Eq, Show)
+pub struct Status {
+    pub state: State
+    pub remote: std.sys.SocketAddr
+    /// Whether the peer connected to us.
+    pub incoming: bool
+    /// The mean round trip and the delay in the queues each way, in microseconds.
+    pub round_trip: u64
+    pub send_delay: u32
+    pub receive_delay: u32
+    /// The congestion window, and what is out and not acked, in bytes.
+    pub window: u64
+    pub in_flight: u64
+    /// The largest datagram known to get through.
+    pub datagram: u32
+    /// Bytes that `receive` has.
+    pub ready: u64
+    /// Why the peer said it closes, 0 for no reason.
+    pub close_reason: u16
+}
+
+pub struct Sockets {
+    priv slots: Vec<Socket>
+    priv free: Vec<u32>
+    priv open: u64
+    priv ids: std.SecureMap<Key, u32>
+    /// The socket of the last packet, which is most often that of the next.
+    priv last: u32
+    priv shared: Shared
+    priv told: [i64; 18]
+    /// No socket has anything to do before this.
+    priv deadline: u64
+    priv ticked: u64
+    priv key: std.crypto.SipKey
+    priv draws: u64
+}
+
+/// `random` makes connection ids and sequence numbers hard to guess.
+pub fn Sockets.new(move options: Options, random: [u8; 16]) -> Sockets {
+    let key = std.crypto.SipKey.from_bytes(random)
+    Sockets {
+        slots: [],
+        free: [],
+        open: 0,
+        ids: std.SecureMap.with_key(key),
+        last: 0,
+        shared: Shared { options: move options, counts: [0; 18], dirty: [], spare: [], size_limits: [std.u16.MAX; 3], size_limit_at: 0 },
+        told: [0; 18],
+        deadline: std.u64.MAX,
+        ticked: 0,
+        key,
+        draws: 0,
+    }
+}
+
+/// Takes new options. They hold for sockets that are open too.
+pub fn Sockets.set_options(mut u: Sockets, move options: Options) { u.shared.options = move options }
+
+/// How many connections there are, with those that are still closing.
+pub fn Sockets.len(u: Sockets) -> u64 { u.open }
+
+priv fn Sockets.random(mut u: Sockets) -> u16 {
+    u.draws += 1
+    u.key.hash13_le(u.draws, 8).to_u16()
+}
+
+@inline
+priv fn Sockets.find(u: Sockets, id: Id) -> Option<u64> {
+    let i = id.slot.to_u64()
+    if i < u.slots.len() && u.slots[i].id.generation == id.generation && u.slots[i].owned { .Some(i) } else { .None }
+}
+
+@inline
+priv fn Sockets.lookup(u: Sockets, from: std.sys.SocketAddr, id: u16) -> Option<u32> {
+    let last = u.last.to_u64()
+    if last < u.slots.len() && u.slots[last].receive_id == id && u.slots[last].remote == from && !(u.slots[last].state is .Idle) { return .Some(u.last) }
+    u.ids.get_cloned(Key.of(from, id))
+}
+
+priv fn Sockets.add(mut u: Sockets, remote: std.sys.SocketAddr, receive_id: u16, send_id: u16, now: u64) -> u64 {
+    let limit = u.shared.size_limit(remote)
+    let slot: u32 = (try u.free.pop()).ok() ?? u.slots.len().to_u32()
+    let i = slot.to_u64()
+    if i < u.slots.len() {
+        let generation = u.slots[i].id.generation
+        u.slots[i] = Socket.new(Id { slot, generation }, remote, receive_id, send_id, limit, now, u.shared.options)
+    } else {
+        u.slots.push(Socket.new(Id { slot, generation: 1 }, remote, receive_id, send_id, limit, now, u.shared.options))
+    }
+    u.ids.insert(Key.of(remote, receive_id), slot)
+    u.open += 1
+    u.shared.counts[STATES] += 1
+    i
+}
+
+priv fn Sockets.drop(mut u: Sockets, i: u64) {
+    let s = u.slots[i].id
+    let _ = u.ids.remove(Key.of(u.slots[i].remote, u.slots[i].receive_id))
+    u.shared.counts[STATES + u.slots[i].state.index()] -= 1
+    let old = Socket.new(Id { slot: s.slot, generation: s.generation.wrapping_add(1) }, std.sys.SocketAddr.unspecified(0), 0, 0, MTU_FLOOR, 0, u.shared.options)
+    old.owned = false
+    u.slots[i] = move old
+    u.free.push(s.slot)
+    u.open -= 1
+}
+
+@inline
+priv fn Sockets.note(mut u: Sockets, i: u64) { u.deadline = std.num.min(u.deadline, u.slots[i].due()) }
+
+/// Which of `lanes` sockets on one port a datagram is for, or `None` when it is not uTP.
+pub fn lane_of(bytes: [u8], lanes: u32) -> Option<u32> {
+    if !is_utp(bytes) || lanes == 0 { return .None }
+    let id = std.bytes.load_u16_be(bytes, 2)
+    // The peer connects under the id before the one its other packets carry.
+    .Some((if bytes[0] >> 4 == 4 { plus(id, 1) } else { id }).to_u32() % lanes)
+}
+
+/// Starts a connection. `Connected` or `Failed` follows.
+pub fn Sockets.connect(mut u: Sockets, to: std.sys.SocketAddr, now: u64, mut out: Output) -> Id {
+    let lanes = std.num.clamp(u.shared.options.lanes, 1, 65_536)
+    let lane = u.shared.options.lane % lanes
+    let id = minus(u.random(), 1).to_u32()
+    id = id - id % lanes + lane
+    while id > 65_535 || u.ids.contains(Key.of(to, id.to_u16())) { id = if id + lanes > 65_535 { lane } else { id + lanes } }
+    let i = u.add(to, id.to_u16(), plus(id.to_u16(), 1), now)
+    let first = u.random()
+    u.slots[i].syn(mut u.shared, first, now, mut out)
+    u.note(i)
+    u.slots[i].id
+}
+
+/// Takes a datagram. Answers false when it is not uTP, so that another protocol on the port can have it.
+pub fn Sockets.packet(mut u: Sockets, from: std.sys.SocketAddr, bytes: [u8], now: u64, mut out: Output) -> bool {
+    if !is_utp(bytes) { return false }
+    let id = std.bytes.load_u16_be(bytes, 2)
+    let header = Header.read(bytes)
+    if u.lookup(from, id) is .Some(slot) {
+        let .Some(h) = header else {
+            u.shared.count(PACKETS_IN)
+            u.shared.count(INVALID_IN)
+            return false
+        }
+        let i = slot.to_u64()
+        u.last = slot
+        let known = u.slots[i].receive(mut u.shared, h, bytes, 0, now, mut out)
+        u.note(i)
+        return known
+    }
+    let .Some(h) = header else { return false }
+    if !(h.kind is .Syn) || !u.shared.options.incoming { return false }
+    if u.lookup(from, plus(id, 1)) is .Some(slot) {
+        // Our answer to this SYN was lost, or the SYN came twice.
+        let i = slot.to_u64()
+        u.shared.count(PACKETS_IN)
+        if u.slots[i].incoming && u.slots[i].state is .Connected && !u.slots[i].confirmed && u.slots[i].ack == h.seq && u.slots[i].sent.held == 0 {
+            u.slots[i].ack_due = true
+            u.slots[i].mark(mut u.shared)
+        } else {
+            u.shared.count(INVALID_IN)
+        }
+        return true
+    }
+    // More than this looks like a flood of SYNs.
+    if u.open > u.shared.options.max_sockets { return false }
+    let i = u.add(from, plus(id, 1), id, now)
+    let first = u.random()
+    u.slots[i].incoming = true
+    let _ = u.slots[i].receive(mut u.shared, h, bytes, first, now, mut out)
+    u.last = u.slots[i].id.slot
+    u.note(i)
+    out.events.push(.Incoming { socket: u.slots[i].id, from })
+    true
+}
+
+/// Ends a batch: acks what no packet has acked yet, and goes on where output had to wait.
+pub fn Sockets.flush(mut u: Sockets, now: u64, mut out: Output) {
+    if u.shared.dirty.len() == 0 { return }
+    let dirty = std.mem.replace(mut u.shared.dirty, [])
+    for slot in dirty {
+        let i = slot.to_u64()
+        u.slots[i].in_dirty = false
+        u.slots[i].unread = u.slots[i].ready.len()
+        let stalled = u.slots[i].stalled
+        u.slots[i].stalled = false
+        if u.slots[i].ack_due { let _ = u.slots[i].send(mut u.shared, true, false, now, mut out) }
+        if stalled { u.slots[i].pump(mut u.shared, now, mut out) }
+        u.slots[i].finish(mut u.shared, now, mut out)
+        u.note(i)
+        // The next tick frees its place. Until then, late packets of the peer end here.
+        if u.slots[i].state is .Abandoned | .Gone { u.deadline = 0 }
+    }
+    if u.shared.dirty.len() == 0 {
+        dirty.clear()
+        u.shared.dirty = move dirty
+    }
+}
+
+/// Writes to a connection. Answers how many bytes it took. `Writable` follows once it takes more, if it
+/// did not take them all.
+pub fn Sockets.send(mut u: Sockets, id: Id, bytes: [u8], now: u64, mut out: Output) -> u64 {
+    let .Some(i) = u.find(id) else { return 0 }
+    if !(u.slots[i].state is .Connected) || u.slots[i].finished {
+        u.slots[i].wants_room = true
+        return 0
+    }
+    let n = std.num.min(bytes.len(), u.slots[i].space(u.shared))
+    if n > 0 {
+        u.slots[i].stream.push(bytes[0..n])
+        u.slots[i].unsent += n
+    }
+    if n < bytes.len() { u.slots[i].wants_room = true }
+    u.slots[i].pump(mut u.shared, now, mut out)
+    u.note(i)
+    n
+}
+
+/// How many bytes `send` would take now.
+pub fn Sockets.space(u: Sockets, id: Id) -> u64 {
+    let .Some(i) = u.find(id) else { return 0 }
+    if u.slots[i].state is .Connected { u.slots[i].space(u.shared) } else { 0 }
+}
+
+/// Moves everything that arrived in order to the end of `into`. An empty `into` trades places with the
+/// socket's own buffer, so nothing is copied.
+pub fn Sockets.receive(mut u: Sockets, id: Id, mut into: std.bytes.Bytes) -> u64 { u.receive_upto(id, mut into, std.u64.MAX) }
+
+/// The same for the first `most` bytes. No `Readable` tells of those that stay, so call again for them.
+pub fn Sockets.receive_upto(mut u: Sockets, id: Id, mut into: std.bytes.Bytes, most: u64) -> u64 {
+    let .Some(i) = u.find(id) else { return 0 }
+    let n = std.num.min(u.slots[i].ready.len(), most)
+    let rest = u.slots[i].ready.len() - n
+    if rest > 0 {
+        into.push_bytes(u.slots[i].ready.view_range(0, n))
+    } else if into.len() == 0 {
+        std.mem.swap(mut into, mut u.slots[i].ready)
+    } else {
+        into.push_bytes(u.slots[i].ready)
+    }
+    if rest > 0 { u.slots[i].ready.consume(n) } else { u.slots[i].ready.clear() }
+    u.slots[i].unread = rest
+    u.slots[i].readable_told = rest > 0
+    // The peer stopped because we said there was no room. Tell it that there is.
+    if u.slots[i].state is .Connected && u.slots[i].advertised < u.shared.options.receive_window / 4 && u.slots[i].room(u.shared) > u.shared.options.receive_window / 2 {
+        u.slots[i].ack_due = true
+        u.slots[i].mark(mut u.shared)
+    }
+    n
+}
+
+/// Lets go of a connection. The peer still gets every byte `send` took, then the end of the stream and
+/// `reason`, a close reason of libtorrent's or 0. The `Id` means nothing afterwards.
+pub fn Sockets.close(mut u: Sockets, id: Id, reason: u16, now: u64, mut out: Output) {
+    let .Some(i) = u.find(id) else { return }
+    u.slots[i].owned = false
+    u.slots[i].reason = reason
+    u.slots[i].dropped += u.slots[i].ready.len()
+    u.slots[i].ready = std.bytes.Bytes.new()
+    u.slots[i].unread = 0
+    u.slots[i].finished = true
+    if u.slots[i].state is .Connected {
+        u.slots[i].finish(mut u.shared, now, mut out)
+        u.note(i)
+    } else if !(u.slots[i].state is .Closing) {
+        u.slots[i].become(mut u.shared, .Gone)
+        u.slots[i].mark(mut u.shared)
+    }
+}
+
+/// Fails every connection, for a UDP socket that is gone.
+pub fn Sockets.abort(mut u: Sockets, mut out: Output) {
+    for i in 0..u.slots.len() {
+        if u.slots[i].remote.port() != 0 { u.slots[i].fail(mut u.shared, .Other { code: std.os.ECONNABORTED }, mut out) }
+    }
+}
+
+/// Tells about a datagram the system would not send. Not for `WouldBlock`: keep `out` and try again.
+pub fn Sockets.refused(mut u: Sockets, to: std.sys.SocketAddr, datagram: [u8], error: std.sys.IoError, now: u64, mut out: Output) {
+    let .Some(h) = Header.read(datagram) else { return }
+    let id = if h.kind is .Syn { h.connection } else { plus(h.connection, 1) }
+    let found = u.lookup(to, id)
+    if found.is_none() { found = u.lookup(to, minus(h.connection, 1)) }
+    let .Some(slot) = found else { return }
+    let i = slot.to_u64()
+    let too_large = error.kind is .Other { code } && code == std.os.EMSGSIZE
+    if !too_large {
+        u.slots[i].fail(mut u.shared, error.kind, mut out)
+        return
+    }
+    if u.slots[i].probe == 0 || h.seq != u.slots[i].probe { return }
+    u.slots[i].mtu_ceiling = std.num.min(u.slots[i].mtu_ceiling, datagram.len().to_u16() - 1)
+    u.slots[i].search_mtu()
+    // Send it again as an ordinary packet, which the network may cut in pieces.
+    out.packets.begin(to, datagram.len(), false)
+    out.packets.bytes.push_bytes(datagram)
+}
+
+/// When `tick`, or `flush` after waiting output went out, has something to do.
+pub fn Sockets.next_deadline(u: Sockets) -> Option<u64> {
+    if u.shared.dirty.len() > 0 { return .Some(0) }
+    if u.open == 0 || u.deadline == std.u64.MAX { return .None }
+    .Some(std.num.max(u.deadline + 1, u.ticked + 20 * MS))
+}
+
+/// Sends again what got no answer in time, and gives up on peers that never answer.
+pub fn Sockets.tick(mut u: Sockets, now: u64, mut out: Output) {
+    if u.open > 0 && now > u.deadline {
+        u.ticked = now
+        u.deadline = std.u64.MAX
+        for i in 0..u.slots.len() {
+            if u.slots[i].state is .Abandoned | .Gone {
+                if !u.slots[i].in_dirty { u.drop(i) }
+                continue
+            }
+            u.slots[i].tick(mut u.shared, now, mut out)
+            if !u.slots[i].over() && !(u.slots[i].state is .Idle) { u.note(i) }
+        }
+    }
+    u.flush(now, mut out)
+}
+
+pub fn Sockets.status(u: Sockets, id: Id) -> Option<Status> {
+    let .Some(i) = u.find(id) else { return .None }
+    let round_trip = u.slots[i].round_trip.mean()
+    .Some(Status {
+        state: u.slots[i].state,
+        remote: u.slots[i].remote,
+        incoming: u.slots[i].incoming,
+        round_trip: std.num.max(0i32, round_trip).to_u64() * 1000,
+        send_delay: u.slots[i].send_delay,
+        receive_delay: u.slots[i].receive_delay,
+        window: (u.slots[i].window >> 16).to_u64(),
+        in_flight: u.slots[i].in_flight.to_u64(),
+        datagram: u.slots[i].mtu_floor.to_u32(),
+        ready: u.slots[i].ready.len(),
+        close_reason: u.slots[i].peer_reason,
+    })
+}
+
+/// Adds what changed since the last call to the session's counters.
+pub fn Sockets.count(mut u: Sockets, mut into: btorrent.Counters) {
+    let metrics: [btorrent.Metric; 18] = [
+        .UtpPacketLoss, .UtpTimeout, .UtpPacketsIn, .UtpPacketsOut, .UtpFastRetransmit, .UtpPacketResend,
+        .UtpSamplesAboveTarget, .UtpSamplesBelowTarget, .UtpPayloadPktsIn, .UtpPayloadPktsOut, .UtpInvalidPktsIn, .UtpRedundantPktsIn,
+        .NumUtpIdle, .NumUtpSynSent, .NumUtpConnected, .NumUtpFinSent, .NumUtpCloseWait, .NumUtpDeleted,
+    ]
+    for i in 0u64..18 {
+        let change = u.shared.counts[i] - u.told[i]
+        if change != 0 { into.add(metrics[i], change) }
+        u.told[i] = u.shared.counts[i]
+    }
+}

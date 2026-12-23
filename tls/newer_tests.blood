@@ -1,0 +1,371 @@
+/// The client of a web server and Blood's own TLS 1.3 client, against a server of TLS 1.3 that does one
+/// thing wrong, or in an unusual but allowed way. Both have to end alike.
+namespace btorrent.tls
+
+/// Changes the body of a message, and its length.
+priv fn n_message(kind: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(kind)
+    out.push_u24_be(body.len.to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn n_ext(code: u16, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(code)
+    out.push_u16_be(body.len.to_u16())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn n_exts(all: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(all.len().to_u16())
+    out.push_bytes(all)
+    out.into_vec()
+}
+
+priv struct Evil { hs: Handshake, leaf: Vec<u8> }
+
+/// ServerHello as `t` has it.
+priv fn n_hello(hs: Handshake, t: str, random: [u8; 32], retry: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(if t == "legacy version 1.1" { 0x0302 } else { TLS12 })
+    body.push_bytes(random)
+    let session: Vec<u8> = hs.session.clone()
+    if t == "other session" { session[0] = session[0] ^ 1 }
+    if t == "no session" { session = [] }
+    body.push_byte(session.len().to_u8())
+    body.push_bytes(session)
+    body.push_u16_be(match t { "suite of 1.2" => 0xc02b, "unknown suite" => 0x1304, _ => hs.suite.code() })
+    body.push_byte(if t == "compresses" { 1 } else { 0 })
+    let exts: Vec<u8> = []
+    let named: Vec<u8> = match t { "version 1.2 named" => [3, 3], "draft version" => [0x7f, 28], "long version" => [3, 4, 0], _ => [3, 4] }
+    if t != "no versions" { exts.push_bytes(n_ext(EXT_VERSIONS, named)) }
+    let share = std.bytes.Bytes.new()
+    if retry {
+        share.push_u16_be(match t { "retry for the same" => 29, "retry for none offered" => 25, _ => 23 })
+    } else {
+        push_share_entry(hs.seed, hs.group, mut share)
+        if t == "low order share" { for i in 4..share.len() { share.set(i, 0) } }
+        if t == "short share" { share.truncate(share.len() - 1); share.set(3, 31) }
+        if t == "share of another curve" { share.set(1, 23) }
+        if t == "share leftover" { share.push_byte(0) }
+    }
+    if t != "no share" && t != "retry for nothing" { exts.push_bytes(n_ext(EXT_KEY_SHARE, share)) }
+    if t == "share twice" { exts.push_bytes(n_ext(EXT_KEY_SHARE, share)) }
+    if t == "psk" { exts.push_bytes(n_ext(41, [0, 0])) }
+    if t == "hello extension" { exts.push_bytes(n_ext(0xff01, [0])) }
+    if t == "cookie in hello" { exts.push_bytes(n_ext(EXT_COOKIE, [0, 1, 7])) }
+    if t == "retry with cookie" { exts.push_bytes(n_ext(EXT_COOKIE, [0, 1, 7])) }
+    body.push_bytes(n_exts(exts))
+    if t == "hello leftover" { body.push_byte(0) }
+    n_message(SERVER_HELLO, body)
+}
+
+/// Everything the server says to a hello, up to its Finished.
+priv fn n_flight(mut e: Evil, t: str, mut hello: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Broken } {
+    let len: u64 = std.bytes.load_u16_be(hello.view_of(), 3).to_u64()
+    let msg: Vec<u8> = hello.view_range(5, 5 + len).to_vec()
+    hello.clear()
+    let _ = take_client_hello(mut e.hs, msg, Cut { at: 4, end: msg.len() }, mut out)?
+    out.clear()
+    if t == "change before hello" { tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut out) }
+    if t == "warning before hello" { tls.push_plain_record(.Alert, TLS12, [1, 112], mut out) }
+    if t == "data before hello" { tls.push_plain_record(.ApplicationData, TLS12, [1, 112], mut out) }
+    if t.starts_with("retry") && !e.hs.retried {
+        e.hs.retried = true
+        fold_first_hello(mut e.hs)
+        let again: Vec<u8> = n_hello(e.hs, t, RETRY, true)
+        e.hs.messages.push_bytes(again)
+        if t == "retry and more" { again.push_bytes([1, 0]) }
+        tls.push_plain_record(.Handshake, TLS12, again, mut out)
+        e.hs.group = .Secp256r1
+        return
+    }
+    if t == "retry twice" {
+        tls.push_plain_record(.Handshake, TLS12, n_hello(e.hs, t, RETRY, true), mut out)
+        return
+    }
+    let random: [u8; 32] = [0x5a; 32]
+    if t == "marker" { let _ = std.slice.copy_bytes(mut random[24..31], b"DOWNGRD"); random[31] = 1 }
+    let first: Vec<u8> = n_hello(e.hs, t, random, false)
+    e.hs.messages.push_bytes(first)
+    if t == "more behind hello" { first.push_bytes([8, 0]) }
+    if t == "hello in two" {
+        tls.push_plain_record(.Handshake, TLS12, first[0..9], mut out)
+        tls.push_plain_record(.Handshake, TLS12, first[9..first.len()], mut out)
+    } else if t == "change inside hello" || t == "warning inside hello" {
+        tls.push_plain_record(.Handshake, TLS12, first[0..9], mut out)
+        if t == "change inside hello" { tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut out) } else { tls.push_plain_record(.Alert, TLS12, [1, 112], mut out) }
+        tls.push_plain_record(.Handshake, TLS12, first[9..first.len()], mut out)
+    } else { tls.push_plain_record(.Handshake, TLS12, first, mut out) }
+    let change: Vec<u8> = if t == "odd change" { [2] } else if t == "long change" { [1, 1] } else { [1] }
+    if t != "no change" { tls.push_plain_record(.ChangeCipherSpec, TLS12, change, mut out) }
+    if t == "many changes" { for _ in 0..40u64 { tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut out) } }
+    if t == "extensions in the clear" { tls.push_plain_record(.Handshake, TLS12, [ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0], mut out) }
+    if t == "alert in the clear" { tls.push_plain_record(.Alert, TLS12, [2, 40], mut out) }
+    let theirs: Vec<u8> = e.hs.share.clone()
+    handshake_secrets(mut e.hs, theirs)?
+    install(mut e.hs.write, e.hs.suite, e.hs.secrets.server)
+    install(mut e.hs.read, e.hs.suite, e.hs.secrets.client)
+    e.hs.sealing = true
+    e.hs.protected = true
+    if t == "wrong keys" { install(mut e.hs.write, e.hs.suite, e.hs.secrets.client) }
+    let some: Vec<u8> = match t {
+        "protocol never offered" => n_ext(EXT_ALPN, [0, 3, 2, 104, 50])
+        "offered: chosen" => n_ext(EXT_ALPN, [0, 9, 8, 104, 116, 116, 112, 47, 49, 46, 49])
+        "offered: another chosen" => n_ext(EXT_ALPN, [0, 3, 2, 104, 50])
+        "offered: two chosen" => n_ext(EXT_ALPN, [0, 12, 8, 104, 116, 116, 112, 47, 49, 46, 49, 2, 104, 50])
+        "offered: empty choice" => n_ext(EXT_ALPN, [0, 0])
+        "early data" => n_ext(42, "")
+        "unknown encrypted extension" => n_ext(0x1234, "")
+        "name answered" => n_ext(0, "")
+        "name answered with bytes" => n_ext(0, [1])
+        "groups told" => n_ext(10, [0, 2, 0, 29])
+        "groups torn" => n_ext(10, [0, 3, 0, 29])
+        "key share again" => n_ext(EXT_KEY_SHARE, [0, 29])
+        "groups twice" => { let two: Vec<u8> = n_ext(10, [0, 2, 0, 29]); two.push_bytes(n_ext(10, [0, 2, 0, 29])); two }
+        _ => []
+    }
+    if t != "no extensions message" { push_messages(mut e.hs, n_message(ENCRYPTED_EXTENSIONS, n_exts(some)), TLS12, mut out) }
+    if t == "ticket too early" { push_messages(mut e.hs, n_message(SESSION_TICKET, [0u8; 20]), TLS12, mut out) }
+    if t.starts_with("asks") {
+        let schemes: Vec<u8> = n_ext(EXT_SCHEMES, [0, 2, 4, 3])
+        let body: Vec<u8> = if t == "asks with a context" { [1, 9] } else { [0] }
+        let list: Vec<u8> = if t == "asks without schemes" { [] } else { schemes.clone() }
+        if t == "asks twice the same" { list.push_bytes(schemes) }
+        if t == "asks with a key share" { list.push_bytes(n_ext(EXT_KEY_SHARE, [0, 29])) }
+        if t == "asks with something new" { list.push_bytes(n_ext(0x1234, [1])) }
+        body.push_bytes(n_exts(list))
+        push_messages(mut e.hs, n_message(CERTIFICATE_REQUEST, body), TLS12, mut out)
+        if t == "asks and asks" { push_messages(mut e.hs, n_message(CERTIFICATE_REQUEST, body), TLS12, mut out) }
+    }
+    let list = std.bytes.Bytes.new()
+    let n: u64 = match t { "no certificates" => 0, "11 certificates" => 11, "40 certificates" => 40, _ => 1 }
+    for _ in 0..n {
+        list.push_u24_be(e.leaf.len().to_u32())
+        list.push_bytes(e.leaf)
+        list.push_bytes(n_exts(match t { "certificate with a stapled answer" => n_ext(5, [1, 0, 0, 1, 7]), "certificate with timestamps" => n_ext(18, [0, 0]), "certificate with something new" => n_ext(0x1234, [1]), _ => [] }))
+    }
+    let cert = std.bytes.Bytes.new()
+    if t == "certificate with a context" { cert.push_bytes([1, 9]) } else { cert.push_byte(0) }
+    cert.push_u24_be(list.len().to_u32())
+    cert.push_bytes(list)
+    if t == "certificate leftover" { cert.push_byte(0) }
+    if t != "no certificate message" { push_messages(mut e.hs, n_message(CERTIFICATE, cert), TLS12, mut out) }
+    if t == "change inside certificate flight" { tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut out) }
+    let verify = std.bytes.Bytes.new()
+    push_verify(e.hs, if t == "proof of a client" { .Client } else { .Server }, mut verify)?
+    match t {
+        "proof bent" => { let at: u64 = verify.len() - 1; verify.set(at, verify.byte(at) ^ 1) }
+        "proof under PKCS 1" => { verify.set(4, 4); verify.set(5, 1) }
+        "proof under SHA-1" => { verify.set(4, 2); verify.set(5, 3) }
+        "proof under PSS" => { verify.set(4, 8); verify.set(5, 4) }
+        "proof under P-384" => { verify.set(4, 5); verify.set(5, 3) }
+        _ => ()
+    }
+    if t != "no proof" { push_messages(mut e.hs, verify, TLS12, mut out) }
+    if t == "proof twice" { push_messages(mut e.hs, verify, TLS12, mut out) }
+    match t {
+        "finished bent" | "finished short" | "finished and more" | "finished in the clear" => {
+            let mac: [u8; 48] = finished_of(e.hs.suite.hash(), e.hs.secrets.server, e.hs.messages)
+            if t == "finished bent" { mac[0] = mac[0] ^ 1 }
+            let done: Vec<u8> = n_message(FINISHED, mac[0..if t == "finished short" { 31 } else { e.hs.suite.hash().len() }])
+            if t == "finished in the clear" { tls.push_plain_record(.Handshake, TLS12, done, mut out) } else {
+                e.hs.messages.push_bytes(done)
+                if t == "finished and more" { done.push_bytes([4, 0]) }
+                e.hs.write.seal(.Handshake, done, mut out)
+            }
+        }
+        "finished of the client" => push_finished(mut e.hs, e.hs.secrets.client, mut out)
+        "data before finished" => { e.hs.write.seal(.ApplicationData, "early", mut out); push_finished(mut e.hs, e.hs.secrets.server, mut out) }
+        "empty record before finished" => { e.hs.write.seal(.ApplicationData, "", mut out); push_finished(mut e.hs, e.hs.secrets.server, mut out) }
+        "goodbye before finished" => e.hs.write.seal(.Alert, [1, 0], mut out)
+        "finished record bent" => { push_finished(mut e.hs, e.hs.secrets.server, mut out); let at: u64 = out.len() - 1; out.set(at, out.byte(at) ^ 1) }
+        _ => push_finished(mut e.hs, e.hs.secrets.server, mut out)
+    }
+    data_secrets(mut e.hs)
+    install(mut e.hs.write, e.hs.suite, e.hs.secrets.server_data)
+}
+
+/// What the server says once the client is up.
+priv fn n_after(mut w: tls.HalfConn, suite: tls.CipherSuite, secret: [u8; 48], t: str, mut out: std.bytes.Bytes) {
+    let update: Vec<u8> = [KEY_UPDATE, 0, 0, 1, 1]
+    match t {
+        "after: ticket" => { let good: Vec<u8> = n_message(SESSION_TICKET, [0, 0, 0, 9, 0, 0, 0, 1, 1, 5, 0, 1, 7, 0, 0]); w.seal(.Handshake, good, mut out) }
+        "after: torn ticket" => w.seal(.Handshake, n_message(SESSION_TICKET, [0, 0, 0, 9]), mut out)
+        "after: new keys" => { w.seal(.Handshake, update, mut out); install(mut w, suite, expand(suite.hash(), secret, "traffic upd", "")) }
+        "after: new keys that are not" => w.seal(.Handshake, update, mut out)
+        "after: new keys asked with 2" => w.seal(.Handshake, [KEY_UPDATE, 0, 0, 1, 2], mut out)
+        "after: new keys and more" => w.seal(.Handshake, [KEY_UPDATE, 0, 0, 1, 0, 4, 0], mut out)
+        "after: long new keys" => w.seal(.Handshake, [KEY_UPDATE, 0, 0, 2, 0, 0], mut out)
+        "after: hello request" => w.seal(.Handshake, [0, 0, 0, 0], mut out)
+        "after: asks for a certificate" => w.seal(.Handshake, n_message(CERTIFICATE_REQUEST, [1, 9, 0, 0]), mut out)
+        "after: data inside a message" => { w.seal(.Handshake, [SESSION_TICKET, 0], mut out) }
+        "after: change" => tls.push_plain_record(.ChangeCipherSpec, TLS12, [1], mut out)
+        "after: clear data" => tls.push_plain_record(.ApplicationData, TLS12, [0u8; 40], mut out)
+        "after: clear alert" => tls.push_plain_record(.Alert, TLS12, [1, 0], mut out)
+        "after: warning" => w.seal(.Alert, [1, 41], mut out)
+        "after: canceled" => w.seal(.Alert, [1, 90], mut out)
+        "after: fatal canceled" => w.seal(.Alert, [2, 90], mut out)
+        "after: alert of level 3" => w.seal(.Alert, [3, 0], mut out)
+        "after: long alert" => w.seal(.Alert, [1, 0, 0], mut out)
+        "after: goodbye" => w.seal(.Alert, [1, 0], mut out)
+        "after: empty records" => { for _ in 0..40u64 { w.seal(.ApplicationData, "", mut out) } }
+        "after: many tickets" => { for _ in 0..40u64 { w.seal(.Handshake, n_message(SESSION_TICKET, [0, 0, 0, 9, 0, 0, 0, 1, 1, 5, 0, 1, 7, 0, 0]), mut out) } }
+        "after: bent" => { w.seal(.ApplicationData, "bent", mut out); let at: u64 = out.len() - 1; out.set(at, out.byte(at) ^ 1) }
+        "after: twice" => { w.seal(.ApplicationData, "twice", mut out); let same: Vec<u8> = out.view_of().to_vec(); out.push_bytes(same) }
+        "after: dropped" => { w.seal(.ApplicationData, "gone", mut out); out.clear() }
+        _ => ()
+    }
+    if t == "after: dropped" { w.seal(.ApplicationData, "next", mut out) }
+    w.seal(.ApplicationData, "!", mut out)
+}
+
+priv fn n_evil() -> Evil fails { btorrent.Fault } {
+    let (_, leaf): (Club, Vec<u8>) = made_leaf("tracker.example")?
+    let own: Identity = Identity.from_p256(leaf, [9; 32])?
+    let hs = handshake_new(false, .ClientHello, "", [2; 32], TEST_NOW)
+    hs.show(move own)
+    Evil { hs: move hs, leaf }
+}
+
+/// How `t` ends for Blood's own client, or for this one with `joined`.
+priv fn n_run(t: str, joined: bool, chunk: u64) -> str fails { btorrent.Fault, tls.CertRejected } {
+    let (club, _): (Club, Vec<u8>) = made_leaf("tracker.example")?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(club.root)?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let e = n_evil()?
+    let news: Vec<Handshake> = []
+    let olds: Vec<tls.TlsHandshake> = []
+    let conns: Vec<Conn> = []
+    let sessions: Vec<tls.Session> = []
+    if joined {
+        let made: Result<Handshake, btorrent.Fault> = try { Handshake.web("tracker.example", [1; 32], TEST_NOW)? }
+        match move made {
+            .Ok(hs) => {
+                if t.starts_with("offered") { hs.offer(["http/1.1"]) ?? () }
+                news.push(hs)
+            }
+            .Err(_) => ()
+        }
+    } else { olds.push(tls.TlsHandshake.client(tls.ClientConfig { server_name: tls.ServerName.parse("tracker.example") ?? tls.ServerName.Ip4 { addr: 0 }, roots: roots.clone(), alpn: if t.starts_with("offered") { ["http/1.1"] } else { [] } }, [1; 32], std.time.Timestamp { ns: TEST_NOW * 1000000000 })) }
+    let told: str = ""
+    let rx = std.bytes.Bytes.new()
+    for round in 0..4u64 {
+        let queue: Vec<u8> = to_client.view_of().to_vec()
+        to_client.clear()
+        let at: u64 = 0
+        loop {
+            let end: u64 = std.num.min<u64>(queue.len(), at + chunk)
+            rx.push_bytes(queue[at..end])
+            at = end
+            let next: Option<Handshake> = try news.remove(0)
+            if move next is .Some(hs) {
+                let went: Result<Progress, Broken> = try { hs.step(mut rx, mut to_server)? }
+                match move went {
+                    .Ok(.Check { hs }) => {
+                        hs.check(roots)
+                        match move (try { hs.step(mut rx, mut to_server)? }) {
+                            .Ok(.More { hs }) | .Ok(.Check { hs }) | .Ok(.Asked { hs, .. }) => news.push(hs)
+                            .Ok(.Done { conn }) => { conns.push(conn); told = "up" }
+                            .Err(Broken { reason }) => told = "refused $reason"
+                        }
+                    }
+                    .Ok(.More { hs }) | .Ok(.Asked { hs, .. }) => news.push(hs)
+                    .Ok(.Done { conn }) => { conns.push(conn); told = "up" }
+                    .Err(Broken { reason }) => told = "refused $reason"
+                }
+            }
+            let next: Option<tls.TlsHandshake> = try olds.remove(0)
+            if move next is .Some(hs) {
+                let went: Result<tls.Progress, tls.Error> = try { hs.step(mut rx, mut to_server)? }
+                match move went {
+                    .Ok(.NeedMore { hs }) => olds.push(hs)
+                    .Ok(.Established { session, .. }) => { sessions.push(session); told = "up" }
+                    .Err(error) => told = "refused $error"
+                }
+            }
+            if told != "" || at >= queue.len() { break }
+        }
+        if told != "" { break }
+        if round == 0 || (t.starts_with("retry") && round == 1) {
+            if n_first_kind(to_server) == 20 { to_server.consume(6) }
+            if n_first_kind(to_server) != 22 { break }
+            let sent: Result<(), Broken> = try { n_flight(mut e, t, mut to_server, mut to_client)? }
+            if sent is .Err(Broken { reason }) { told = "the test's server failed: $reason"; break }
+        } else { break }
+    }
+    for hs in move news { hs.abort() }
+    for hs in move olds { let _ = hs.abort() }
+    if told == "" { told = "waits" }
+    let was_up: bool = told == "up"
+    let wire = std.bytes.Bytes.new()
+    if was_up { n_after(mut e.hs.write, e.hs.suite, e.hs.secrets.server_data, t, mut wire) }
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    for c in move conns {
+        let c: Conn = c
+        for _ in 0..60u64 {
+            match (try { c.open_at(wire.view_of(), 0, mut plain, mut tx)? }) {
+                .Ok((what, len)) => { wire.consume(len); if what == .More { break }; if what == .Closed { told = "up, closed"; break } }
+                .Err(Broken { reason }) => { told = "up, refused $reason"; break }
+            }
+        }
+        c.end()
+    }
+    for s in move sessions {
+        let s: tls.Session = s
+        for _ in 0..60u64 {
+            match (try { s.open(mut wire, mut plain, mut tx)? }) {
+                .Ok(what) => { if what == .NeedMore { break }; if what == .PeerClosed { told = "up, closed"; break } }
+                .Err(error) => { told = "up, refused $error"; break }
+            }
+        }
+        s.abort()
+    }
+    if was_up { told = "$told '${plain.into_str_lossy()}' answers ${tx.len() > 0}" }
+    let Evil { hs, .. } = e
+    hs.abort()
+    told
+}
+
+priv fn n_first_kind(b: std.bytes.Bytes) -> u8 { if b.len() < 6 { 0 } else { b.byte(0) } }
+
+/// How far it went, without the words for why, which are each client's own.
+priv fn n_ending(told: str) -> str {
+    if told.starts_with("refused") { return "refused" }
+    if told.contains("refused") { return "up, refused" }
+    if told.contains("closed") { return "up, closed" }
+    if told.starts_with("up") { "up" } else { told.clone() }
+}
+
+test "a web server of TLS 1.3 gets no further than with Blood's own client" {
+    let cases: Vec<str> = [
+        "", "legacy version 1.1", "other session", "no session", "suite of 1.2", "unknown suite", "compresses", "no versions", "version 1.2 named", "draft version", "long version",
+        "low order share", "short share", "share of another curve", "share leftover", "no share", "share twice", "psk", "hello extension", "cookie in hello", "hello leftover", "marker",
+        "data before hello", "more behind hello", "hello in two", "change inside hello", "warning inside hello",
+        "retry", "retry with cookie", "retry for the same", "retry for none offered", "retry for nothing", "retry twice", "retry and more",
+        "no change", "odd change", "long change", "many changes", "extensions in the clear", "alert in the clear", "wrong keys",
+        "protocol never offered", "offered: chosen", "offered: another chosen", "offered: two chosen", "offered: empty choice", "offered: nothing chosen", "early data", "unknown encrypted extension", "name answered", "name answered with bytes", "groups told", "groups torn", "key share again", "groups twice", "no extensions message", "ticket too early",
+        "asks", "asks with a context", "asks without schemes", "asks twice the same", "asks with a key share", "asks with something new", "asks and asks",
+        "no certificates", "11 certificates", "40 certificates", "certificate with a stapled answer", "certificate with timestamps", "certificate with something new", "certificate with a context", "certificate leftover", "no certificate message", "change inside certificate flight",
+        "proof of a client", "proof bent", "proof under PKCS 1", "proof under SHA-1", "proof under PSS", "proof under P-384", "no proof", "proof twice",
+        "finished bent", "finished short", "finished and more", "finished in the clear", "finished of the client", "data before finished", "empty record before finished", "goodbye before finished", "finished record bent",
+        "after: ticket", "after: torn ticket", "after: new keys", "after: new keys that are not", "after: new keys asked with 2", "after: new keys and more", "after: long new keys", "after: hello request", "after: asks for a certificate", "after: data inside a message",
+        "after: change", "after: clear data", "after: clear alert", "after: warning", "after: canceled", "after: fatal canceled", "after: alert of level 3", "after: long alert", "after: goodbye", "after: empty records", "after: many tickets", "after: bent", "after: twice", "after: dropped",
+    ]
+    for t in cases {
+        let theirs: str = n_ending(n_run(t, false, 1_000_000)?)
+        for chunk in [1_000_000u64, 1u64] { assert n_ending(n_run(t, true, chunk)?) == theirs }
+    }
+}
+
+test "before its hello a web server may warn of the name and nothing else" {
+    assert n_run("warning before hello", true, 1_000_000)?.starts_with("up")
+    assert n_run("change before hello", true, 1_000_000)?.starts_with("refused")
+}

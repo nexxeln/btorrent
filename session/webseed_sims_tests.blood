@@ -1,0 +1,797 @@
+/// libtorrent's own simulations of web seeds, with their files, addresses and outcomes, on a whole
+/// session. The internet of a simulation is on this machine: every address leads to a socket here.
+namespace btorrent
+
+priv enum Reply {
+    /// The bytes of a file of the torrent.
+    File(u64)
+    /// The same with every byte wrong.
+    Wrong(u64)
+    /// A script that serves pieces of 16 KiB of a torrent with one file (BEP 17). Its path here is without a query.
+    Script
+    Moved(str)
+    Status(str)
+    /// These bytes as they are.
+    Raw(str)
+    Silence
+}
+
+/// What one path of one server answers.
+priv struct Page { host: str, path: str, reply: Reply }
+
+priv fn page(host: str, path: str, move reply: Reply) -> Page { Page { host: host.clone(), path: path.clone(), reply } }
+
+/// A torrent, the servers it can come from, and how the session is set.
+priv struct Sim {
+    files: Vec<(str, u64)>
+    /// Hybrid torrents align every file to a piece with padding, v1 torrents do not.
+    format: TorrentFormat = .Hybrid
+    pages: Vec<Page>
+    /// Web seeds, and the value of the `Authorization` header that goes with each.
+    seeds: Vec<(str, str)>
+    /// Scripts that serve pieces.
+    scripts: Vec<str> = []
+    /// The session is given the torrent file, and nothing else about the servers.
+    from_file: bool = false
+    settings: Settings = Settings {}
+    /// Adds the web seeds only once the torrent has been running this many milliseconds.
+    late: Option<u64> = .None
+    /// What else to send with every request, when `late` is set.
+    headers: Vec<btorrent.http.Header> = []
+    /// All servers speak HTTPS and prove to be `webseed.example.com`. `trusts` is the root the session knows.
+    secure: bool = false
+    trusts: str = ""
+    tracker: str = ""
+    /// Removes a web seed as soon as it is connected.
+    fickle: bool = false
+    /// Milliseconds to go on for after a web seed was given up.
+    linger: u64 = 1300
+    /// Blocks these addresses.
+    blocks: Option<(std.sys.IpAddr, std.sys.IpAddr)> = .None
+    /// Seconds after which a download that did not finish never will.
+    patience: u64 = 10
+}
+
+priv struct Outcome {
+    finished: bool = false
+    /// The files came out as they are on the server.
+    right: bool = false
+    /// The requests each server got, as `host path`, and their headers.
+    hits: Vec<str> = []
+    heads: Vec<str> = []
+    /// Host names that were looked up here.
+    names: Vec<str> = []
+    said: Vec<Alert> = []
+    /// What the connections were to.
+    kinds: Vec<PeerKind> = []
+    /// Web seeds the session would still use, and those it writes to resume data.
+    seeds: Vec<str> = []
+    kept: Vec<str> = []
+}
+
+priv fn Outcome.hit(o: Outcome, what: str) -> bool { o.hits.contains(what) }
+
+/// Leads every address of the simulation to a port of this machine, and all others nowhere.
+priv layer Rerouted(ways: Vec<(std.sys.SocketAddr, u16)>): std.sys.Net needs { std.sys.Net } {
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        for w in ways {
+            if w.0 == addr {
+                std.sys.Net.connect_fd(fd, .localhost(w.1))?
+                return
+            }
+        }
+        fail std.sys.io_of(std.os.ECONNREFUSED, "")
+    }
+    ..
+}
+
+priv fn address_of(host: str) -> Option<str> {
+    match host {
+        "2.server.com" | "2.xn--server-.com" | "webseed.example.com" => .Some("2.2.2.2"),
+        "3.server.com" | "3.xn--server-.com" => .Some("3.3.3.3"),
+        "local-network.com" => .Some("192.168.1.13"),
+        _ => .None,
+    }
+}
+
+/// The names of the simulation. Remembers which were asked for.
+priv layer Named(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sync.Shared.with_mutex(asked, |mut a: Vec<str>| { a.push(host.clone()) })
+        if address_of(host) is .Some(ip) { [ip] } else { fail std.sys.DnsError.NotFound { host: host.clone() } }
+    }
+}
+
+priv fn header_line(head: str, name: str) -> str {
+    for line in head.split("\r\n") { if line.starts_with("$name: ") { return line[name.len() + 2..].clone() } }
+    ""
+}
+
+/// Answers the first request in `got` for `host`, once all of it is there. Asked for whole URLs, the server
+/// is a proxy for all the others.
+priv fn answer_for(host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, mut got: std.bytes.Bytes, mut heads: Vec<str>) -> Option<std.bytes.Bytes> {
+    let text = std.text.from_utf8_lossy(got)
+    let .Some(end) = (try std.text.find(text, "\r\n\r\n")).ok() else { return .None }
+    let head = text[0..end].clone()
+    got.consume(end + 4)
+    let at = host.clone()
+    let path = head.split(" ")[1].clone()
+    if path.starts_with("http://") {
+        let whole = btorrent.http.Url.parse(path) catch { _ => return .None }
+        at = "${address_of(whole.host) ?? whole.host}:${whole.port_or_default()}"
+        path = whole.path
+    }
+    heads.push("$at$path\r\n$head")
+    let reply = Reply.Status("404 Not Found")
+    for p in pages { if p.host == at && (p.path == path || (p.reply is .Script && path.starts_with("${p.path}?"))) { reply = p.reply.clone() } }
+    let out = std.bytes.Bytes.new()
+    match reply {
+        .Silence => {},
+        .Raw(s) => out.push_str(s),
+        .Status(s) => out.push_str("HTTP/1.1 $s\r\nContent-Length: 0\r\n\r\n"),
+        .Moved(to) => out.push_str("HTTP/1.1 301 Moved Permanently\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n"),
+        .Script => {
+            let words = path.split("&piece=")[1].split("&ranges=")
+            let ends = words[1].split("-")
+            let base = (std.num.parse_u64(words[0]) ?? 0) * 0x4000
+            let body = files[0].view_of()[base + (std.num.parse_u64(ends[0]) ?? 0)..base + (std.num.parse_u64(ends[1]) ?? 0) + 1]
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n")
+            out.push_bytes(body)
+        },
+        .File(i) | .Wrong(i) => {
+            let ends = header_line(head, "Range").replace("bytes=", "").split("-")
+            let from = std.num.parse_u64(ends[0]) ?? 0
+            let to = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? 0 } else { files[i].len() - 1 }
+            out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to + 1 - from}\r\nContent-Range: bytes $from-$to/${files[i].len()}\r\n\r\n")
+            if reply is .Wrong(_) { for b in files[i].view_of()[from..to + 1] { out.push_bytes([b ^ 255]) } } else { out.push_bytes(files[i].view_of()[from..to + 1]) }
+        },
+    }
+    .Some(out)
+}
+
+/// A connection to a simulated server, with what it said and what it has yet to hear.
+priv struct Visitor { raw: i32, got: std.bytes.Bytes = std.bytes.Bytes.new(), out: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Takes connections until `over`, and answers the requests that came. With `secure` they are HTTPS, and
+/// come one after the other.
+priv fn attend(door: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, secure: bool, over: Atomic<bool>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let heads: Vec<str> = []
+    let all: Vec<Visitor> = []
+    while !over.load(.Acquire) {
+        while (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, !secure)
+            if secure { talk_securely(move fd, host, pages, files, mut heads) } else { all.push(Visitor { raw: std.os.into_raw(move fd) }) }
+        }
+        for v in mut all {
+            let here = pull(v.raw, mut v.got)
+            while answer_for(host, pages, files, mut v.got, mut heads) is .Some(out) { v.out.push_bytes(out) }
+            if pour(v.raw, mut v.out) && here { continue }
+            shut_raw(v.raw)
+            v.raw = -1
+        }
+        all.retain(|v| v.raw >= 0)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for v in all { shut_raw(v.raw) }
+    heads
+}
+
+/// A root, the certificate it gave `webseed.example.com` for a hundred years, and that one's key.
+priv const SIM_ROOT: str = "3082016130820113a003020102021458e1dc4e19263d12a9ca0472655438120e2e8f18300506032b6570301d311b301906035504030c1262746f7272656e74207465737420726f6f743020170d3236313232333035333033395a180f32313236313132393035333033395a301d311b301906035504030c1262746f7272656e74207465737420726f6f74302a300506032b6570032100745a92d5372affd3efe893741b072d8c33684980940fd46ab00a02fd9710de15a3633061301d0603551d0e04160414771d6212eb1584a2fd9d3c35bc0f53978cb64b86301f0603551d23041830168014771d6212eb1584a2fd9d3c35bc0f53978cb64b86300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300506032b6570034100574887df858fce34678a4145bf823513378d808be08218972cdec20e1b6ccc2755ccc1c143a1bbd830b707fb08a464d56580a25ca5c975e94226d5187e77b702"
+priv const SIM_LEAF: str = "3082019630820148a00302010202146af693bc7d63781e84dd3698c7f5ba46be286559300506032b6570301d311b301906035504030c1262746f7272656e74207465737420726f6f743020170d3236313232333035333034305a180f32313236313132393035333034305a301e311c301a06035504030c13776562736565642e6578616d706c652e636f6d302a300506032b657003210091d65b7185b2379feabd0d8cf5bb885517d786080ee86f2e71921cf375268dbba38196308193301e0603551d11041730158213776562736565642e6578616d706c652e636f6d300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e04160414b3e7dcb533e64ab693e93305300b80727491a6c2301f0603551d23041830168014771d6212eb1584a2fd9d3c35bc0f53978cb64b86300506032b6570034100b88cd0a37f6e75821ec0ff161c67c333053026a5b61198f1f2ac5e14f6b0514529ad4d34e0ab06e8e3a4970abe85ecb337318e622c18f33dbe570ca4207d3d0e"
+priv const SIM_KEY: str = "4c8e9a6bea33e22a22570e569f01b8fe40eb519fe29df9bd6bee7be2698148db"
+
+/// The certificates that the machine of a simulation trusts.
+priv layer Trusting(root: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Der { certs: if root.is_empty() { [] } else { [std.text.from_hex(root) ?? []] } } }
+}
+
+priv fn sim_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let key = tls.ServerKey.ed25519(tls.array32(std.text.from_hex(SIM_KEY) ?? []))
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [tls.ServerIdentity { chain: [std.text.from_hex(SIM_LEAF) ?? []], key, names: ["webseed.example.com"] }], fallback: .Some(0), alpn: [] })?
+}
+
+/// Reads more of a connection. False when it ended.
+priv fn hear_more(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch { _ => 0 }
+    n > 0
+}
+
+/// Sends what is in `tx`. False when the connection broke.
+priv fn say_all(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if tx.len() == 0 { return true }
+    let sent = try std.sys.Net.send(fd, tx)
+    tx.clear()
+    sent is .Ok(_)
+}
+
+/// One HTTPS connection, from the handshake to its end.
+priv fn talk_securely(move fd: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>, mut heads: Vec<str>) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let server = match move (try sim_server()) { .Ok(x) => move x, .Err(_) => return }
+    defer server.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let opened: Option<tls.Session> = loop (hs: tls.ServerHandshake = server.handshake([7; 32])) {
+        let went = try hs.step(mut rx, mut tx)
+        let sent = say_all(fd, mut tx)
+        match move went {
+            .Ok(.Established { session, .. }) => break .Some(move session),
+            .Ok(.NeedMore { hs: next }) => {
+                if !sent || !hear_more(fd, mut rx) {
+                    let _ = next.abort()
+                    break .None
+                }
+                continue(next)
+            },
+            .Err(_) => break .None,
+        }
+    }
+    let .Some(session) = move opened else { return }
+    let got = std.bytes.Bytes.new()
+    loop {
+        if answer_for(host, pages, files, mut got, mut heads) is .Some(out) {
+            tx.reserve(tls.sealed_len(out.len()))
+            if session.seal(out, mut tx) is .Err(_) || !say_all(fd, mut tx) { break }
+            continue
+        }
+        let what = try session.open(mut rx, mut got, mut tx)
+        if !say_all(fd, mut tx) { break }
+        match what {
+            .Ok(.NeedMore) => if !hear_more(fd, mut rx) { break },
+            .Ok(.Data) | .Ok(.Handled) => {},
+            .Ok(.PeerClosed) | .Err(_) => break,
+        }
+    }
+    session.abort()
+}
+
+/// Downloads until the torrent is done or nothing more can come of it.
+priv fn follow_sim(mut s: Session, p: AddTorrent, sim: Sim, mut out: Outcome) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let t = s.add(p.clone())?.torrent
+    if sim.late is .Some(ms) {
+        let from = std.sys.Clock.now() + ms * 1_000_000
+        while std.sys.Clock.now() < from { let _ = s.wait_alerts(10_000_000)? }
+        if s.status(t)?.state != .Downloading { fail Error.invalid("the torrent was not running yet") }
+    }
+    for u in sim.seeds { if !u.1.is_empty() || sim.late is .Some(_) { s.add_web_seed(t, u.0, u.1, sim.headers.clone())? } }
+    let end = std.sys.Clock.now() + sim.patience * 1_000_000_000
+    // The files can be here before the tracker answered.
+    let heard = sim.tracker.is_empty()
+    while !(out.finished && heard) && std.sys.Clock.now() < end {
+        for a in s.wait_alerts(10_000_000)? {
+            if a.alert is .TrackerError { .. } | .TrackerReply { .. } { heard = true }
+            if a.alert is .TorrentFinished { .. } { out.finished = true }
+            // A web seed was given up. What follows from that comes within the next second.
+            if a.alert is .UrlSeed { .. } { end = std.num.min(end, std.sys.Clock.now() + sim.linger * 1_000_000) }
+            if a.alert is .PeerConnect { .. } && sim.fickle { s.remove_web_seed(t, sim.seeds[0].0)? }
+            out.said.push(a.alert.clone())
+        }
+        for x in s.peers(t)? { if !out.kinds.contains(x.kind) { out.kinds.push(x.kind) } }
+    }
+    out.seeds = s.web_seeds(t)?
+    out.kept = s.torrents[s.index(t)?].params([]).web_seeds.clone()
+}
+
+priv fn Sim.run(sim: Sim) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-sim")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-sim")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = torrent_of(from.path(), sim.files, CreateOptions { format: sim.format, piece_length: 0x4000 })?
+    let .Some(m) = p.metainfo else { fail Error.of(.NoMetadata) }
+    let layout = m.layout.clone()
+    let files: Vec<Vec<u8>> = []
+    for f in layout.files { files.push(if f.pad { [] } else { std.sys.Fs.read(from.join(f.path))? }) }
+    p.have_pieces = .None
+    p.save_path = to.path().clone()
+    if sim.tracker.len() > 0 { p.trackers = [Tracker { url: sim.tracker.clone() }] }
+    for u in sim.seeds { if u.1.is_empty() && sim.late is .None { p.web_seeds.push(u.0.clone()) } }
+    p.http_seeds = sim.scripts.clone()
+    if sim.from_file { p = AddTorrent.from_torrent(p.to_torrent(WriteOptions {})?, to.path())? }
+
+    let hosts: Vec<str> = []
+    for x in sim.pages { if !hosts.contains(x.host) { hosts.push(x.host.clone()) } }
+    let doors = Vec.new_linear<std.os.Fd>()
+    defer doors.drain_with({ move d => std.sys.Net.close_quiet(move d) })
+    let ways: Vec<(std.sys.SocketAddr, u16)> = []
+    for h in hosts {
+        let d = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try { std.sys.Net.local_port(d)? } catch { _ => 0 }
+        let _ = try std.sys.Net.set_nonblocking(d, true)
+        doors.push_linear(move d)
+        ways.push((try { std.sys.SocketAddr.parse(h)? } catch { _ => std.sys.SocketAddr.unspecified(0) }, port))
+    }
+    let set = sim.settings.clone()
+    set.alert_mask = -1
+    set.listen_interfaces = "127.0.0.1:0"
+    set.enable_dht = false
+    let out = Outcome {}
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { Rerouted(ways), Named(asked), Trusting(sim.trusts) } {
+        let (s, lanes) = start(Config { settings: set, lanes: 2 })?
+        defer lanes.close()
+        let over: Atomic<bool> = Atomic.new(false)
+        scope {
+            let servers = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+            for i in 0..hosts.len() { servers.push_linear(fork { attend(doors.view_linear()[i], hosts[i], sim.pages, files, sim.secure, over) }) }
+            let work = fork { lanes.run() }
+            if sim.blocks is .Some(b) {
+                let filter = btorrent.policy.IpFilter.new()
+                let _ = filter.add_rule(b.0, b.1, 1)
+                s.set_ip_filter(filter)
+            }
+            let watched: Result<(), Error> = try follow_sim(mut s, p, sim, mut out)
+            s.stop()
+            work.join_ok()
+            over.store(true, .Release)
+            servers.drain_with({ move t => {
+                for h in std.tasks.Task.join_ok(move t) { out.hits.push(h.split("\r\n")[0].clone()); out.heads.push(h.clone()) }
+            } })
+            if watched is .Err(e) { fail e }
+        }
+    }
+    out.names = std.sync.Shared.with_mutex(asked, |mut a: Vec<str>| -> Vec<str> { a.clone() })
+    out.right = true
+    for i in 0..layout.files.len() {
+        if layout.files[i].pad { continue }
+        if (try { std.sys.Fs.read(to.join(layout.files[i].path))? } catch { _ => [] }) != files[i] { out.right = false }
+    }
+    out
+}
+
+priv const HERE_ONE: str = "2.2.2.2:8080"
+
+/// Nothing arrived that was wrong, and no server broke the protocol.
+priv fn Outcome.clean(o: Outcome) -> bool { !o.said.any({ a => a is .HashFailed { .. } || a is .PeerError { .. } }) }
+
+test "a session escapes a file name in its request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = Sim { files: [("abc'abc", 0x8000)], pages: [page(HERE_ONE, "/abc%27abc", .Status("404 Not Found"))], seeds: [("http://2.2.2.2:8080/", "")] }.run()?
+        assert o.hit("2.2.2.2:8080/abc%27abc") && !o.finished
+    }
+}
+
+test "a session asks a server that lacks one file for the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = Sim { files: [("foo/abc'abc", 0x8000), ("foo/bar", 0x3000)], pages: [page(HERE_ONE, "/", .Silence)], seeds: [("http://2.2.2.2:8080/", "")] }.run()?
+        assert o.hit("2.2.2.2:8080/foo/abc%27abc") && o.hit("2.2.2.2:8080/foo/bar")
+    }
+}
+
+/// Two files that the first server sends to other places.
+priv fn moved(first: u64, format: TorrentFormat, one: (str, str), two: (str, str)) -> Sim {
+    let second: u64 = if format == .Hybrid && first % 0x4000 != 0 { 2 } else { 1 }
+    Sim {
+        files: [("foo/1", first), ("foo/2", 0xc030)], format,
+        pages: [
+            page(HERE_ONE, "/foo/1", .Moved("http://${one.0}${one.1}")), page(HERE_ONE, "/foo/2", .Moved("http://${two.0}${two.1}")),
+            page(one.0, one.1, .File(0)), page(two.0, two.1, .File(second)),
+        ],
+        seeds: [("http://2.2.2.2:8080/", "")],
+    }
+}
+
+test "two unaligned files that redirect to one server reach a session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = moved(0xc030, .V1, ("3.3.3.3:4444", "/bla/file1"), ("3.3.3.3:4444", "/bar/file2")).run()?
+        assert o.finished && o.right
+    }
+}
+
+test "padded files that redirect to two servers reach a session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = moved(0xc030, .Hybrid, ("3.3.3.3:4444", "/bla/file1"), ("4.4.4.4:9999", "/bar/file2")).run()?
+        assert o.finished && o.right && o.clean()
+    }
+}
+
+test "aligned files that redirect to two servers reach a session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = moved(0xc000, .Hybrid, ("3.3.3.3:4444", "/bla/file1"), ("4.4.4.4:9999", "/bar/file2")).run()?
+        assert o.finished && o.right && o.clean()
+    }
+}
+
+test "a session never gets a piece that lies in files of two servers, and says nothing went wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let sim = moved(0xc030, .V1, ("3.3.3.3:4444", "/bla/file1"), ("4.4.4.4:9999", "/bar/file2"))
+        sim.patience = 4
+        let o = sim.run()?
+        assert !o.finished && o.clean()
+        assert o.hit("3.3.3.3:4444/bla/file1") && o.hit("4.4.4.4:9999/bar/file2")
+    }
+}
+
+/// Whether the login went to the server and to where that redirects.
+priv fn login_goes(to: str, beside: bool) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let o = Sim {
+        files: [("file1", 0xc000)],
+        pages: [page(HERE_ONE, "/file1", .Moved(to.clone())), page("3.3.3.3:4444", "/", .Silence)],
+        seeds: [if beside { ("http://2.2.2.2:8080/", "Bearer secret-token") } else { ("http://testuser:testpass@2.2.2.2:8080/", "") }],
+    }.run()?
+    let login = if beside { "\r\nAuthorization: Bearer secret-token" } else { "\r\nAuthorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=" }
+    let (first, second, reached) = (false, false, false)
+    for h in o.heads {
+        if h.starts_with("2.2.2.2:8080/file1\r\n") { first = h.contains(login) }
+        if h.split("\r\n")[0].ends_with("/file1_redirected") { reached = true; second = second || h.contains("\r\nAuthorization:") }
+    }
+    if !reached { fail Error.invalid("nobody followed the redirect") }
+    (first, second)
+}
+
+test "a session sends a login in the address along to the same origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert login_goes("/file1_redirected", false)? == (true, true) }
+}
+
+test "a session sends a login beside the address along to the same origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert login_goes("/file1_redirected", true)? == (true, true) }
+}
+
+test "a session keeps a login in the address from another host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert login_goes("http://3.3.3.3:4444/file1_redirected", false)? == (true, false) }
+}
+
+test "a session keeps a login beside the address from another host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert login_goes("http://3.3.3.3:4444/file1_redirected", true)? == (true, false) }
+}
+
+test "a session drops a web server that says nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = Sim {
+            files: [("timeout_test", 0x8000)], pages: [page(HERE_ONE, "/timeout_test", .Silence)], seeds: [("http://2.2.2.2:8080/", "")],
+            settings: Settings { urlseed_timeout: 2 }, patience: 6,
+        }.run()?
+        assert o.said.any({ a => a is .PeerDisconnected { error, .. } && error == Fault.of(.TimedOutInactivity) })
+        // It tries again a second later, as libtorrent does.
+        assert o.hits.len() == 2
+    }
+}
+
+test "a session takes an error that nobody asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = Sim {
+            files: [("file1", 1)], seeds: [("http://2.2.2.2:8080/", "")], settings: Settings { close_redundant_connections: false }, patience: 4,
+            pages: [page(HERE_ONE, "/file1", .Raw("HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/1\r\n\r\nAHTTP/1.1 408 REQUEST TIMEOUT\r\nContent-Length: 0\r\n\r\n"))],
+        }.run()?
+        assert o.hit("2.2.2.2:8080/file1")
+    }
+}
+
+test "a session uses no more web servers at once than it may" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let sim = Sim { files: [("file1", 1)], pages: [], seeds: [], settings: Settings { max_web_seed_connections: 2 }, patience: 4 }
+        for i in 1..5 {
+            sim.pages.push(page("2.2.2.$i:8080", "/file1", .Raw("HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\n")))
+            sim.seeds.push(("http://2.2.2.$i:8080/", ""))
+        }
+        assert sim.run()?.hits.len() == 2
+    }
+}
+
+/// Whether a file comes from this web seed. `redirect` is where `2.2.2.2` and `192.168.1.14` send it.
+priv fn comes(url: str, redirect: str, settings: Settings) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let pages: Vec<Page> = []
+    for h in ["3.3.3.3:8080", "192.168.1.13:8080"] { for q in ["", "?query_string=1"] { pages.push(page(h, "/1$q", .File(0))) } }
+    for h in [HERE_ONE, "192.168.1.14:8080"] { if redirect != "" { pages.push(page(h, "/1", .Moved(redirect.clone()))) } }
+    let o = Sim { files: [("1", 0xc030)], pages, seeds: [(url.clone(), "")], settings: settings.clone() }.run()?
+    if o.finished && !o.right { fail Error.invalid("the file came out wrong") }
+    // Every way out of a simulation but a refusal is a mistake.
+    if !o.finished && !o.said.any({ a => a is .UrlSeed { .. } }) { fail Error.invalid("$url came to nothing") }
+    o.finished
+}
+
+test "a session uses a name in Punycode only when that is allowed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for allow in [false, true] {
+            assert comes("http://3.server.com:8080", "", Settings { allow_idna: allow })?
+            assert comes("http://3.xn--server-.com:8080", "", Settings { allow_idna: allow })? == allow
+        }
+    }
+}
+
+test "a session follows a redirect to a name in Punycode only when that is allowed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for allow in [false, true] {
+            for from in ["2.server.com", "2.xn--server-.com"] {
+                for to in ["3.server.com", "3.xn--server-.com"] {
+                    let plain = !from.contains("xn--") && !to.contains("xn--")
+                    assert comes("http://$from:8080", "http://$to:8080/1", Settings { allow_idna: allow })? == (allow || plain)
+                }
+            }
+        }
+    }
+}
+
+test "a session sends no query to a server on the local network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for guard in [false, true] {
+            for host in ["192.168.1.13", "local-network.com"] {
+                assert comes("http://$host:8080/1", "", Settings { ssrf_mitigation: guard })?
+                assert comes("http://$host:8080/1?query_string=1", "", Settings { ssrf_mitigation: guard })? == !guard
+            }
+        }
+    }
+}
+
+test "a session lets no server on the internet redirect it into the local network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for guard in [false, true] {
+            for host in ["192.168.1.13", "local-network.com"] {
+                for q in ["", "?query_string=1"] {
+                    assert comes("http://2.2.2.2:8080/1", "http://$host:8080/1$q", Settings { ssrf_mitigation: guard })? == !guard
+                }
+            }
+        }
+    }
+}
+
+test "a session follows redirects that stay in one network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for guard in [false, true] {
+            for q in ["", "?query_string=1"] {
+                for host in ["3.3.3.3", "3.server.com"] { assert comes("http://2.2.2.2:8080/1", "http://$host:8080/1$q", Settings { ssrf_mitigation: guard })? }
+                for host in ["192.168.1.13", "local-network.com"] {
+                    assert comes("http://192.168.1.14:8080/1", "http://$host:8080/1$q", Settings { ssrf_mitigation: guard })? == (!guard || q.is_empty())
+                }
+            }
+        }
+    }
+}
+
+test "a web seed added to a running torrent is used at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for url in ["http://3.3.3.3:8080/", "http://3.server.com:8080/"] {
+            let o = Sim { files: [("1", 0xc030)], pages: [page("3.3.3.3:8080", "/1", .File(0))], seeds: [(url.clone(), "")], late: .Some(1500), patience: 3 }.run()?
+            assert o.finished && o.right
+        }
+    }
+}
+
+/// How many bytes each request asked for.
+priv fn Outcome.sizes(o: Outcome) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in o.heads {
+        let ends = header_line(h, "Range").replace("bytes=", "").split("-")
+        if ends.len() == 2 { out.push((std.num.parse_u64(ends[1]) ?? 0) + 1 - (std.num.parse_u64(ends[0]) ?? 0)) }
+    }
+    out
+}
+
+/// One server with one file of 128 KiB.
+priv fn one_server(move reply: Reply, settings: Settings) -> Sim {
+    Sim { files: [("big", 0x20000)], pages: [page(HERE_ONE, "/big", reply)], seeds: [("http://2.2.2.2:8080/", "")], settings: settings.clone() }
+}
+
+test "a torrent comes from a script that serves pieces, and the peer list says what each server is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (format, from_file) in [(TorrentFormat.V1, false), (.V1, true), (.Hybrid, true)] {
+            let o = Sim { files: [("big", 0x1c123)], format, pages: [page(HERE_ONE, "/seed.php", .Script)], seeds: [], scripts: ["http://2.2.2.2:8080/seed.php"], from_file }.run()?
+            assert o.finished && o.right && o.clean() && o.kinds == [PeerKind.HttpSeed]
+            assert o.hits.all({ h => h.starts_with("2.2.2.2:8080/seed.php?info_hash=") }) && o.seeds.is_empty() && o.kept.is_empty()
+        }
+        assert one_server(.File(0), Settings {}).run()?.kinds == [PeerKind.WebSeed]
+    }
+}
+
+test "scripts that serve pieces are added once, listed, removed and kept apart from web seeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        defer s.stop()
+        let p = AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [7; 20] })), save_path: "/tmp", web_seeds: ["http://a.com/"], http_seeds: ["http://a.com/"] }
+        let t = s.add(p)?.torrent
+        for u in ["http://a.com/", "http://b.com/x.php"] { s.add_http_seed(t, u)? }
+        assert s.http_seeds(t)? == ["http://a.com/", "http://b.com/x.php"] && s.web_seeds(t)? == ["http://a.com/"]
+        let saved = s.torrents[s.index(t)?].params([]).to_resume_data()
+        assert AddTorrent.from_resume_data(saved)?.http_seeds == ["http://a.com/", "http://b.com/x.php"] && AddTorrent.from_resume_data(saved)?.web_seeds == ["http://a.com/"]
+        s.remove_http_seed(t, "http://a.com/")?
+        assert s.http_seeds(t)? == ["http://b.com/x.php"] && s.web_seeds(t)? == ["http://a.com/"]
+        s.remove_web_seed(t, "http://b.com/x.php")?
+        assert s.http_seeds(t)? == ["http://b.com/x.php"]
+    }
+}
+
+test "one request to a web server asks for as much as the settings allow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let small = one_server(.File(0), Settings { urlseed_max_request_bytes: 0x8000 }).run()?.sizes()
+        let any = one_server(.File(0), Settings {}).run()?.sizes()
+        assert small.len() >= 4 && small.all({ n => n <= 0x8000 })
+        assert any.any({ n => n > 0x8000 })
+    }
+}
+
+test "a web server that answered nonsense is asked again after the wait in the settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (wait, again) in [(1i64, true), (30, false)] {
+            let sim = one_server(.Raw("hello there\r\n\r\n"), Settings { urlseed_wait_retry: wait })
+            sim.patience = 7
+            let o = sim.run()?
+            assert !o.finished && (o.hits.len() > 1) == again
+        }
+    }
+}
+
+test "the name of a web server is looked up again after the wait in the settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (wait, again) in [(1i64, true), (1800, false)] {
+            let o = Sim {
+                files: [("big", 0x8000)], pages: [], seeds: [("http://nowhere.example/", "")], settings: Settings { web_seed_name_lookup_retry: wait }, linger: 5000,
+            }.run()?
+            assert !o.finished && (o.names.len() > 1) == again
+        }
+    }
+}
+
+test "a web server with nothing but wrong bytes is banned unless the settings say otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for ban in [true, false] {
+            let sim = one_server(.Wrong(0), Settings { ban_web_seeds: ban, urlseed_wait_retry: 1 })
+            sim.patience = 5
+            let o = sim.run()?
+            assert !o.finished && o.said.any({ a => a is .HashFailed { .. } })
+            assert o.said.any({ a => a is .UrlSeed { error, .. } && error == Fault.of(.PeerBanned) }) == ban
+            assert o.seeds.is_empty() == ban
+            // It may be used again the next time the torrent is added.
+            assert o.kept == ["http://2.2.2.2:8080/"]
+        }
+    }
+}
+
+test "a web server is told our name once, or in every request when the settings say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for always in [false, true] {
+            let o = one_server(.File(0), Settings { urlseed_max_request_bytes: 0x8000, user_agent: "sim/1.0", always_send_user_agent: always }).run()?
+            assert o.finished && o.heads.len() >= 4 && header_line(o.heads[0], "User-Agent") == "sim/1.0"
+            assert o.heads[1..].all({ h => (header_line(h, "User-Agent") == "sim/1.0") == always })
+        }
+    }
+}
+
+test "the headers of a web seed go along with every request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let sim = one_server(.File(0), Settings { urlseed_max_request_bytes: 0x8000 })
+        sim.late = .Some(100)
+        sim.headers = [btorrent.http.Header { name: "X-Key", value: "abc" }, btorrent.http.Header { name: "X-Other", value: "d e" }]
+        let o = sim.run()?
+        assert o.finished && o.right && o.heads.len() >= 4
+        assert o.heads.all({ h => header_line(h, "X-Key") == "abc" && header_line(h, "X-Other") == "d e" })
+    }
+}
+
+test "a web seed that is removed is let go at once and not used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let sim = one_server(.Silence, Settings { urlseed_wait_retry: 1 })
+        sim.fickle = true
+        sim.patience = 4
+        let o = sim.run()?
+        assert o.said.any({ a => a is .PeerDisconnected { .. } }) && o.hits.len() <= 1
+        assert o.seeds.is_empty() && o.kept.is_empty()
+    }
+}
+
+test "a redirect is used but not kept in resume data" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = moved(0xc000, .Hybrid, ("3.3.3.3:4444", "/bla/file1"), ("4.4.4.4:9999", "/bar/file2")).run()?
+        assert o.finished && o.seeds.len() == 3 && o.kept == ["http://2.2.2.2:8080/"]
+    }
+}
+
+test "web seeds are added once, listed and removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        defer s.stop()
+        let link = AddTorrent.from_magnet("magnet:?xt=urn:btih:abaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&ws=https://test.com/test", "/tmp")?
+        let t = s.add(link)?.torrent
+        assert s.web_seeds(t)? == ["https://test.com/test"]
+        for u in ["http://a.com/", "http://b.com/", "http://a.com/"] { s.add_web_seed(t, u)? }
+        assert s.web_seeds(t)? == ["https://test.com/test", "http://a.com/", "http://b.com/"]
+        s.remove_web_seed(t, "http://a.com/")?
+        s.remove_web_seed(t, "http://nobody.com/")?
+        assert s.web_seeds(t)? == ["https://test.com/test", "http://b.com/"]
+        s.remove(t, false)?
+        assert (try s.add_web_seed(t, "http://a.com/")).is_err() && (try s.remove_web_seed(t, "http://b.com/")).is_err() && (try s.web_seeds(t)).is_err()
+    }
+}
+
+/// An HTTPS server at this name, for a session that trusts `root`.
+priv fn from_https(name: str, root: str, checks: bool) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    Sim {
+        files: [("big", 0x90000)], pages: [page("2.2.2.2:8443", "/big", .File(0)), page("2.2.2.2:8443", "/announce", .Status("404 Not Found"))], seeds: [("https://$name:8443/", "")], secure: true, trusts: root.clone(), patience: 6,
+        settings: Settings { urlseed_max_request_bytes: 0x20000, validate_https_trackers: checks }, tracker: "https://$name:8443/announce",
+    }.run()?
+}
+
+test "a torrent comes from an HTTPS server that proves its name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = from_https("webseed.example.com", SIM_ROOT, true)?
+        assert o.finished && o.right && o.clean() && o.heads.len() >= 5 && o.asked_tracker()
+    }
+}
+
+test "an HTTPS server that does not prove its name gets no request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // Another name than the certificate has, and a root nobody knows.
+        for (name, root) in [("2.server.com", SIM_ROOT), ("webseed.example.com", "")] {
+            let o = from_https(name, root, true)?
+            assert !o.finished && o.heads.is_empty()
+            assert o.said.any({ a => a is .PeerDisconnected { operation, .. } && operation == .SslHandshake })
+        }
+    }
+}
+
+priv fn Outcome.asked_tracker(o: Outcome) -> bool { o.hits.any({ h => h.contains("/announce?") }) }
+
+test "with validate_https_trackers off, HTTPS trackers and web seeds need no name and no known root" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (name, root) in [("2.server.com", SIM_ROOT), ("webseed.example.com", "")] {
+            let o = from_https(name, root, false)?
+            assert o.finished && o.right && o.clean() && o.asked_tracker()
+        }
+    }
+}
+
+priv fn behind_proxy(kind: ProxyType, names: bool) -> Settings {
+    Settings { proxy_type: kind, proxy_hostname: "50.50.50.50", proxy_port: 4445, proxy_username: "testuser", proxy_password: "testpass", proxy_hostnames: names }
+}
+
+test "a session follows redirects through an HTTP proxy and goes nowhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for kind in [ProxyType.Http, .HttpPassword] {
+            let sim = moved(0xc000, .Hybrid, ("3.3.3.3:4444", "/bla/file1"), ("4.4.4.4:9999", "/bar/file2"))
+            sim.pages.push(page("50.50.50.50:4445", "/", .Silence))
+            sim.settings = behind_proxy(kind, true)
+            let o = sim.run()?
+            assert o.finished && o.right && o.clean()
+            assert o.heads.len() >= 4
+            for h in o.heads {
+                assert h.contains("GET http://")
+                // Only the type with a password may tell it.
+                assert h.contains("Proxy-Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=") == (kind == .HttpPassword)
+            }
+        }
+    }
+}
+
+test "a filter over addresses that nobody has blocks no web seed whose name the proxy looks up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = Sim {
+            files: [("test-file", 0x8000)], pages: [page(HERE_ONE, "/test-file", .File(0)), page("50.50.50.50:4445", "/", .Silence)],
+            seeds: [("http://webseed.example.com:8080/", "")], settings: behind_proxy(.Http, true),
+            blocks: .Some((.V4(std.sys.Ipv4Addr { addr: 0 }), .V4(std.sys.Ipv4Addr { addr: 0x00ffffff }))),
+        }.run()?
+        assert o.finished && o.right && !o.names.contains("webseed.example.com")
+    }
+}
+
+test "a session looks up a web seed's name only when the proxy does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for names in [false, true] {
+            let o = Sim {
+                files: [("test-file", 0x8000)], pages: [page(HERE_ONE, "/test-file", .File(0)), page("50.50.50.50:4445", "/", .Silence)],
+                seeds: [("http://webseed.example.com:8080/", "")], settings: behind_proxy(.Http, names),
+            }.run()?
+            assert o.finished && o.right
+            assert o.names.contains("webseed.example.com") == !names
+        }
+    }
+}
+
+/// What the alerts about web seeds say besides the error.
+priv fn Outcome.words(o: Outcome) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in o.said { if a is .UrlSeed { message, .. } { out.push(message.clone()) } }
+    out
+}
+
+test "an alert about a web seed quotes the server, and is silent when only the error is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let gone = Sim { files: [("abc", 0x8000)], pages: [page(HERE_ONE, "/abc", .Status("404 Not Found"))], seeds: [("http://2.2.2.2:8080/", "")] }.run()?
+        assert gone.words() == ["404 Not Found"]
+        let odd = Sim { files: [("abc", 0x8000)], pages: [], seeds: [("ftp://2.2.2.2:8080/", "")] }.run()?
+        assert odd.words() == [""]
+        assert odd.said.any({ a => a is .UrlSeed { error, .. } && error == Fault.of(.UnsupportedUrlProtocol) })
+    }
+}

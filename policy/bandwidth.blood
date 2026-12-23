@@ -1,0 +1,207 @@
+/// Shares limited bandwidth between the peers that want it, in one direction.
+///
+/// Each peer class with a limit is a channel, numbered like its class. A peer asks for bytes and
+/// names the channels it is under. It gets them at once when none of them is short, or in a later
+/// tick, by the same rules as libtorrent: every channel splits what it may send by priority, and a
+/// peer gets the least of its shares.
+namespace btorrent.policy
+
+/// Channels one ask can be under. More are ignored, as in libtorrent.
+pub const ASK_CHANNELS: u64 = 10
+
+/// Ticks an ask waits before it takes what it has been given so far.
+priv const PATIENCE: u8 = 20
+
+/// No limit or quota goes above this.
+priv const MOST: i64 = 2147483647
+
+@derive(Copy)
+priv struct Channel {
+    /// Bytes per second, 0 for no limit.
+    limit: i64 = 0
+    /// Bytes that may go now. Below zero when protocol overhead took more.
+    quota: i64 = 0
+    /// While a tick runs: the priorities of everyone waiting, and the bytes to split between them.
+    weight: i64 = 0
+    share: i64 = 0
+}
+
+@derive(Copy)
+priv struct Ask {
+    peer: btorrent.lane.Peer
+    wanted: i64
+    given: i64 = 0
+    priority: u8
+    patience: u8 = PATIENCE
+    count: u8 = 0
+    channels: [u32; 10]
+}
+
+/// Bytes a peer may move.
+@derive(Copy, Eq, Show)
+pub struct Grant { pub peer: btorrent.lane.Peer, pub bytes: u64 }
+
+pub struct Bandwidth {
+    priv channels: Vec<Channel>
+    priv asks: Vec<Ask>
+    priv waiting: i64
+    /// An ask that was given this much ends at the next tick, though it wanted more. libtorrent never ends one
+    /// early, which leaves a fast peer waiting for bytes it could already use.
+    pub worth: i64
+    /// An ask waits for this much, or all it wanted, however long it takes. Under a very low limit libtorrent
+    /// sends a few bytes at a time, and the packet headers eat up the limit.
+    pub least: i64
+    priv last: u64
+}
+
+pub fn Bandwidth.new(now: u64) -> Bandwidth { Bandwidth { channels: [], asks: [], waiting: 0, worth: MOST, least: 1, last: now } }
+
+priv fn Bandwidth.reach(mut b: Bandwidth, channel: u32) {
+    while b.channels.len() <= channel.to_u64() { b.channels.push(Channel {}) }
+}
+
+/// Bytes per second for one channel. 0 and below is no limit.
+pub fn Bandwidth.set_limit(mut b: Bandwidth, channel: u32, limit: i64) {
+    b.reach(channel)
+    b.channels[channel].limit = if limit <= 0 { 0 } else if limit >= MOST { MOST - 1 } else { limit }
+}
+
+/// The channel's limit in bytes per second, 0 for none.
+pub fn Bandwidth.limit(b: Bandwidth, channel: u32) -> i64 {
+    if channel < b.channels.len() { b.channels[channel].limit } else { 0 }
+}
+
+/// Starts the channel again with no limit and nothing saved up, for a new class with an old number.
+pub fn Bandwidth.reset(mut b: Bandwidth, channel: u32) {
+    b.reach(channel)
+    b.channels[channel] = Channel {}
+}
+
+/// Whether any of these channels has a limit. A peer for which none does needs no metering.
+pub fn Bandwidth.limits(b: Bandwidth, channels: [u32]) -> bool {
+    for c in channels { if b.limit(c) > 0 { return true } }
+    false
+}
+
+/// Asks for bytes under the given channels. Answers how many the peer may move right now: all of
+/// them, or 0 when it has to wait for a grant from Bandwidth.tick. A peer that waits should not
+/// ask again before then. Priorities go from 1 to 255, and more priority gets a larger share.
+pub fn Bandwidth.ask(mut b: Bandwidth, peer: btorrent.lane.Peer, bytes: u64, priority: u8, channels: [u32]) -> u64 {
+    let wanted = if bytes > MOST.to_u64() { MOST } else { bytes.to_i64() }
+    if wanted == 0 { return 0 }
+    let ask = Ask { peer, wanted, priority: if priority == 0 { 1 } else { priority }, channels: [0; 10] }
+    for c in channels {
+        if ask.count.to_u64() == ASK_CHANNELS { break }
+        if b.limit(c) == 0 { continue }
+        let limit = b.channels[c].limit
+        // More than a second's worth saved up is spent at once.
+        if b.channels[c].quota - wanted >= limit {
+            b.channels[c].quota -= wanted
+        } else {
+            ask.channels[ask.count] = c
+            ask.count += 1
+        }
+    }
+    if ask.count == 0 { return wanted.to_u64() }
+    b.waiting += wanted
+    b.asks.push(ask)
+    0
+}
+
+/// Drops what the peer asked for and gives back what it had been given. For a peer that is gone.
+pub fn Bandwidth.forget(mut b: Bandwidth, peer: btorrent.lane.Peer) {
+    let kept: u64 = 0
+    for i in 0..b.asks.len() {
+        let a = b.asks[i]
+        if a.peer != peer {
+            b.asks[kept] = a
+            kept += 1
+            continue
+        }
+        b.waiting -= a.wanted - a.given
+        for j in 0..a.count.to_u64() {
+            let c = a.channels[j]
+            if b.channels[c].limit > 0 { b.channels[c].quota += a.given }
+        }
+    }
+    b.asks.truncate(kept)
+}
+
+/// Counts bytes that went without asking, such as packet headers. True when they alone are over
+/// the limit of one of the channels, so its peers will get nothing.
+pub fn Bandwidth.spend(mut b: Bandwidth, bytes: u64, channels: [u32]) -> bool {
+    let amount = if bytes > MOST.to_u64() { MOST } else { bytes.to_i64() }
+    let over = false
+    for c in channels {
+        if b.limit(c) == 0 { continue }
+        if b.channels[c].quota > -MOST { b.channels[c].quota -= amount }
+        if b.channels[c].limit < amount { over = true }
+    }
+    over
+}
+
+/// Splits the time since the last tick between everyone who waits, and adds a grant to out for
+/// each peer that is done waiting. Time over 3 seconds is not made up for.
+pub fn Bandwidth.tick(mut b: Bandwidth, now: u64, mut out: Vec<Grant>) {
+    let passed = if now > b.last { (now - b.last) / 1_000_000 } else { 0 }
+    b.last += passed * 1_000_000
+    if b.asks.is_empty() { return }
+    let ms: i64 = if passed > 3000 { 3000 } else { passed.to_i64() }
+
+    for i in 0..b.asks.len() {
+        for j in 0..b.asks[i].count.to_u64() {
+            let c = b.asks[i].channels[j]
+            if b.channels[c].weight == 0 { b.channels[c].fill(ms) }
+            b.channels[c].weight += b.asks[i].priority.to_i64()
+        }
+    }
+
+    let kept: u64 = 0
+    for i in 0..b.asks.len() {
+        let a = b.asks[i]
+        let part = a.wanted - a.given
+        for j in 0..a.count.to_u64() {
+            let ch = b.channels[a.channels[j]]
+            if ch.limit == 0 { continue }
+            let mine = ch.share * a.priority.to_i64() / ch.weight
+            if mine < part { part = mine }
+        }
+        for j in 0..a.count.to_u64() {
+            let c = a.channels[j]
+            if b.channels[c].limit > 0 { b.channels[c].quota -= part }
+        }
+        a.given += part
+        if a.patience > 0 { a.patience -= 1 }
+        b.waiting -= part
+        if a.given == a.wanted || a.given >= b.worth || (a.patience == 0 && a.given >= b.least) {
+            b.waiting -= a.wanted - a.given
+            out.push(Grant { peer: a.peer, bytes: a.given.to_u64() })
+        } else {
+            b.asks[kept] = a
+            kept += 1
+        }
+    }
+    b.asks.truncate(kept)
+    for ch in mut b.channels { ch.weight = 0 }
+}
+
+/// Adds the quota that ms milliseconds are worth, up to 3 seconds of it.
+priv fn Channel.fill(mut c: Channel, ms: i64) {
+    if c.limit == 0 { return }
+    c.quota += (c.limit * ms + 500) / 1000
+    if c.quota / 3 > c.limit { c.quota = c.limit * 3 }
+    if c.quota > MOST { c.quota = MOST }
+    c.share = if c.quota > 0 { c.quota } else { 0 }
+}
+
+/// How many asks wait, and for how many bytes.
+pub fn Bandwidth.asks_waiting(b: Bandwidth) -> u64 { b.asks.len() }
+pub fn Bandwidth.bytes_waiting(b: Bandwidth) -> u64 { b.waiting.to_u64() }
+
+/// Bytes of IP and TCP headers that moving this many bytes takes, in each direction: a header for
+/// each packet and one for its answer.
+pub fn ip_overhead(bytes: u64, v6: bool) -> u64 {
+    let header: u64 = if v6 { 60 } else { 40 }
+    let packet = 1500 - header
+    std.num.max(1, bytes / packet + (if bytes % packet > 0 { 1 } else { 0 })) * header
+}

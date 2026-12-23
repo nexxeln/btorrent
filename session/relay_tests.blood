@@ -1,0 +1,124 @@
+/// Errors on encrypted connections, which a relay between two sessions brings about. What is counted was
+/// read from two real libtorrents with the same relay.
+namespace btorrent
+
+/// What the relay does once both sides have met.
+@derive(Copy, Eq, Show)
+priv enum Mischief {
+    /// Throws a choke that is a byte too long into what the accepting side reads.
+    ToSeed
+    ToLeech
+    /// Garbles the first bytes that the connecting side sends, and adds more than a handshake may have.
+    Shake
+}
+
+/// Carries what `from` says to `to`. Answers false once one of them is gone.
+priv fn carry(from: std.os.Fd, to: std.os.Fd, garble: bool, mut seen: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(from, mut input, 65536)? } catch { e => return e.kind is .WouldBlock }
+    if n == 0 { return false }
+    if garble && seen == 0 { for i in 0..input.len() { input.set(i, input.byte(i) ^ 0x55) } }
+    seen += n
+    let sent: u64 = 0
+    while sent < n { sent += try { std.sys.Net.send_from(to, input, sent)? } catch { _ => return false } }
+    true
+}
+
+/// Carries what the sessions say until one of them hangs up, and does its mischief once they know each other.
+priv fn meddle(door: std.os.Fd, mut seed: Session, mut leech: Session, what: Mischief, junk: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError, Error } {
+    let caller = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move caller)
+    let called = std.sys.Net.connect(std.sys.SocketAddr.localhost(seed.listen_port()), .None)?
+    defer std.sys.Net.close_quiet(move called)
+    std.sys.Net.set_nonblocking(caller, true)?
+    std.sys.Net.set_nonblocking(called, true)?
+    let (there_seen, back_seen): (u64, u64) = (0, 0)
+    let thrown = false
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end && carry(caller, called, what == .Shake, mut there_seen) && carry(called, caller, false, mut back_seen) {
+        let _ = seed.wait_alerts(1_000_000)?
+        let _ = leech.wait_alerts(1_000_000)?
+        if thrown || (what == .Shake && there_seen == 0) || (what != .Shake && !(knows_peer(seed) && knows_peer(leech))) { continue }
+        if what != .ToLeech { std.sys.Net.send(called, junk)? } else { std.sys.Net.send(caller, junk)? }
+        thrown = true
+    }
+}
+
+/// Joins two sessions through the relay, and answers what each counted of errors once the connection is over.
+priv fn relayed(policy: EncryptionPolicy, level: EncryptionLevel, what: Mischief, junk: [u8]) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let config = quiet()
+    config.lanes = 1
+    config.settings.out_enc_policy = policy
+    config.settings.in_enc_policy = policy
+    config.settings.allowed_enc_level = level
+    config.settings.enable_outgoing_utp = false
+    config.settings.close_redundant_connections = false
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let (seed, lanes) = start(config.clone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p.clone())?.torrent
+        let (leech, others) = start(config.clone())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.piece_priorities = Vec.filled(100, Priority.SKIP)
+            let t = leech.add(q)?.torrent
+            while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding || leech.status(t)?.state is .CheckingFiles | .CheckingResumeData {
+                let _ = seed.wait_alerts(1_000_000)?
+                let _ = leech.wait_alerts(1_000_000)?
+            }
+            leech.connect_peer(t, std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?))?
+            for _ in 0u32..50 { let _ = leech.wait_alerts(1_000_000)? }
+            meddle(door, mut seed, mut leech, what, junk)?
+            let end = std.sys.Clock.now() + 10_000_000_000
+            // Lanes hand over what they counted once a second.
+            while std.sys.Clock.now() < end && (seed.counters().get(.DisconnectedPeers) == 0 || leech.counters().get(.DisconnectedPeers) == 0) {
+                let _ = seed.wait_alerts(1_000_000)?
+                let _ = leech.wait_alerts(1_000_000)?
+            }
+            (peer_errors(seed.counters()), peer_errors(leech.counters()))
+        }
+    }
+}
+
+/// Whether the session has a peer whose handshake is complete.
+priv fn knows_peer(s: Session) -> bool { s.links.list.any({ l => l.id is .Some(_) }) }
+
+/// The counters of peers that ended with an error.
+priv fn peer_errors(c: Counters) -> str {
+    let out = ""
+    for x in [(Metric.ErrorPeers, "peer "), (.ErrorEncryptedPeers, "encrypted "), (.ErrorRc4Peers, "rc4 "), (.ErrorTcpPeers, "tcp "), (.ErrorIncomingPeers, "incoming "), (.ErrorOutgoingPeers, "outgoing ")] {
+        for _ in 0..c.get(x.0) { out.push(x.1) }
+    }
+    out
+}
+
+test "errors on encrypted connections are counted as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // A choke that is a byte too long, and to RC4 only noise.
+        let choke: [u8; 6] = [0, 0, 0, 2, 0, 0]
+        let noise: [u8; 64] = [0x5a; 64]
+        assert relayed(.Forced, .Plaintext, .ToSeed, choke)? == ("peer encrypted tcp incoming ", "")
+        assert relayed(.Forced, .Plaintext, .ToLeech, choke)? == ("", "peer encrypted tcp outgoing ")
+        assert relayed(.Forced, .Rc4, .ToSeed, noise)? == ("peer encrypted rc4 tcp incoming ", "")
+        assert relayed(.Forced, .Rc4, .ToLeech, noise)? == ("", "peer encrypted rc4 tcp outgoing ")
+        assert relayed(.Enabled, .Both, .ToSeed, choke)? == ("peer tcp incoming ", "")
+        assert relayed(.Enabled, .Both, .ToLeech, choke)? == ("", "peer tcp outgoing ")
+        assert relayed(.Forced, .Rc4, .Shake, Vec.filled(1000, 0x5au8))? == ("tcp incoming ", "")
+    }
+}

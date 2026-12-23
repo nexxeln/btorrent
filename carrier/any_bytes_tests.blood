@@ -1,0 +1,124 @@
+namespace btorrent.carrier
+
+/// Bytes close to `like`: some of it, with a few bytes changed, added or dropped.
+priv fn near(mut g: std.rand.Rng, like: [u8]) -> Vec<u8> {
+    let b = like.to_vec()
+    for _ in 0..g.below(5) {
+        if b.len() == 0 { break }
+        let i = g.below(b.len())
+        match g.below(3) {
+            0 => { b[i] = g.below(256).to_u8() },
+            1 => b.push(g.below(256).to_u8()),
+            _ => b.truncate(i),
+        }
+    }
+    b
+}
+
+/// Feeds a tunnel in pieces of `step` and says how it ended.
+priv fn run_tunnel(p: btorrent.http.Proxy, bytes: [u8], step: u64) -> (bool, str, Option<btorrent.Fault>) {
+    let t = talk(p, .Address(v4(1, 2, 3, 4, 5)), bytes, step)
+    (t.done, t.plain, t.fault)
+}
+
+test "any answer from a proxy opens the tunnel or fails, however it is split" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let kinds: Vec<btorrent.ProxyType> = [.Socks4, .Socks5, .Socks5Password, .Http, .HttpPassword]
+    let answers: Vec<Vec<u8>> = [
+        hex("005a000000000000 6869")
+        hex("0500 05000004 00000000000000000000000000000001 0001 6869")
+        hex("0502 0100 0500000304686f73741f90 6869")
+        std.bytes.of_str("HTTP/1.0 200 OK\r\nVia: x\r\n\r\nhi")
+        std.bytes.of_str("HTTP/1.0 200 OK\n\nhi")
+    ]
+    for _ in 0..300 {
+        let i = g.below(5)
+        let b = near(mut g, answers[i])
+        assert run_tunnel(proxy(kinds[i]), b, 1 + g.below(9)) == run_tunnel(proxy(kinds[i]), b, 1000)
+    }
+}
+
+test "any UDP packet from a proxy is read or ignored" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let packets: Vec<Vec<u8>> = [hex("00000001 01020304 1ae1 61626364"), hex("00000004 20010000000000000000000000000009 04d2 78797a"), hex("00000003 0b6578616d706c652e6f7267 0050 6869")]
+    for _ in 0..1000 {
+        let b = near(mut g, packets[g.below(3)])
+        let at = match unwrap_udp(b) { .Some((_, at)) => at, .None => 0 }
+        assert at <= b.len()
+    }
+}
+
+test "any line from the SAM bridge is taken or fails, however it is split" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let good = std.bytes.of_str("HELLO REPLY RESULT=OK VERSION=3.1\nSTREAM STATUS RESULT=OK MESSAGE=\"a b\"\nabcd== X=1\nhi")
+    for _ in 0..300 {
+        let b = near(mut g, good)
+        let ends: Vec<(bool, Option<btorrent.Fault>, str)> = []
+        for step in [1 + g.below(20), 1000] {
+            let out = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let s = Sam.accept("x", mut out)
+            let done = false
+            let fault: Option<btorrent.Fault> = .None
+            let at: u64 = 0
+            while at < b.len() && fault.is_none() {
+                let to = if at + step > b.len() { b.len() } else { at + step }
+                match (try s.feed(b[at..to], mut out, mut plain)) {
+                    .Ok(p) => { done = p == .Done },
+                    .Err(f) => { fault = .Some(f.clone()) },
+                }
+                at = to
+            }
+            ends.push((done, fault, text(plain)))
+        }
+        assert ends[0] == ends[1]
+    }
+}
+
+test "any bytes to the bridge and the relay keep them going" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let lines = std.bytes.of_str("HELLO REPLY RESULT=OK\nSESSION STATUS RESULT=OK\nNAMING REPLY RESULT=OK VALUE=a\nNAMING REPLY RESULT=OK VALUE=b\n")
+    for _ in 0..200 {
+        let out: Vec<Step> = []
+        let b = Bridge.start(bridge_settings(), bytes20(1), mut out).get()?
+        b.look_up("a.i2p", mut out)
+        b.resolved([(v4(127, 0, 0, 1, 0)).ip()], 0, mut out)
+        let _ = b.connected()
+        b.received(near(mut g, lines), 0, mut out)
+        assert b.is_up() || b.next_deadline().is_some() || !show(out).contains("report")
+        let r = relay_with(relay_settings(), std.enc.hex_str(near(mut g, hex("0500 05000001020304051000"))), 0, mut out)?
+        assert r.target().is_none() || r.next_deadline().is_none()
+    }
+}
+
+/// Both ends of an encrypted handshake, with what goes between them spoiled now and then.
+test "a spoiled encrypted handshake fails or waits, and never traps" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    for round in 0u64..12 {
+        let to_b = std.bytes.Bytes.new()
+        let to_a = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let a = Mse.start(Keys.new(bytes20(seed ^ round)), the_hash(), HELLO, CryptoOptions {}, bytes20(round), mut to_b)
+        let b = Mse.accept(Keys.new(bytes20(round + 7)), CryptoOptions {}, bytes20(round + 9))
+        let stop = false
+        let spoiled = false
+        for _ in 0..4 {
+            if stop { break }
+            let sent = to_b.view_range(0, to_b.len()).to_vec()
+            let x = if g.below(4) == 0 { near(mut g, sent) } else { sent.clone() }
+            spoiled = spoiled || x != sent
+            to_b.clear()
+            match (try b.feed(x, mut to_a, mut plain)) {
+                .Ok(.Torrent(_)) => { stop = (try b.found(the_hash(), mut to_a, mut plain)).is_err() },
+                .Ok(_) => {},
+                .Err(_) => { stop = true },
+            }
+            let back = to_a.view_range(0, to_a.len()).to_vec()
+            let y = if g.below(4) == 0 { near(mut g, back) } else { back.clone() }
+            spoiled = spoiled || y != back
+            to_a.clear()
+            if (try a.feed(y, mut to_b, mut plain)).is_err() { stop = true }
+        }
+        assert spoiled || (!stop && a.phase == .Finished && b.phase == .Finished && text(plain) == HELLO)
+    }
+}

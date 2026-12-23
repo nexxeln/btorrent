@@ -1,0 +1,387 @@
+/// Fetches one address over HTTP/1.1 and follows redirects. The client does no IO: it asks for each
+/// step in a `Vec<Step>`, and whoever owns the sockets does it and tells the client what happened.
+namespace btorrent.http
+
+/// What to fetch, and how.
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    /// Headers besides the ones every request has.
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub user_agent: str = ""
+    /// `user:password`, used when the address has none of its own.
+    pub auth: str = ""
+    /// Nanoseconds for each address the host has, from the connection attempt to the last byte.
+    pub timeout: u64 = 5_000_000_000
+    /// The most bytes a response may take, packed and unpacked.
+    pub max_size: u64 = 835584
+    pub redirects: u32 = 5
+    pub proxy: Proxy = Proxy {}
+    /// Connect to addresses of this family only.
+    pub family: Option<std.sys.IpFamily> = .None
+    /// Follow host names in Punycode.
+    pub allow_idna: bool = true
+    /// Refuse this machine's own addresses unless the path starts with `/announce`, so that a
+    /// torrent cannot reach the services that run here. Holds for redirects too.
+    pub guard_loopback: bool = false
+}
+
+@derive(Eq)
+pub struct Proxy {
+    pub kind: btorrent.ProxyType = .None
+    pub host: str = ""
+    pub port: u16 = 0
+    pub user: str = ""
+    pub password: str = ""
+    /// The proxy looks names up.
+    pub hostnames: bool = true
+    /// Name the host when asking an HTTP proxy for a tunnel, not its address.
+    pub send_host: bool = false
+    /// Reach names that end in `.i2p` through I2P.
+    pub i2p: bool = false
+}
+
+pub fn Proxy.of(s: btorrent.Settings) -> Proxy {
+    Proxy {
+        kind: s.proxy_type,
+        host: s.proxy_hostname.clone(),
+        port: s.proxy_port.to_u16(),
+        user: s.proxy_username.clone(),
+        password: s.proxy_password.clone(),
+        hostnames: s.proxy_hostnames,
+        send_host: s.proxy_send_host_in_connect,
+        i2p: s.i2p_hostname.len() > 0,
+    }
+}
+
+pub fn Proxy.is_http(p: Proxy) -> bool { p.kind is .Http | .HttpPassword }
+/// Whether the proxy finds the address of a host, so that its name never reaches the local resolver.
+pub fn Proxy.resolves(p: Proxy) -> bool { p.hostnames && p.kind is .Socks5 | .Socks5Password | .Http | .HttpPassword }
+/// Whether this host's name must not be looked up here. SOCKS 4 can't look names up either, so such a
+/// host is out of reach.
+pub fn Proxy.hides(p: Proxy, host: str) -> bool { p.hostnames && !(p.kind is .None) && host != p.host }
+/// The value of a `Basic` header.
+pub fn Proxy.credentials(p: Proxy) -> str { std.enc.base64_str("${p.user}:${p.password}", .Standard) }
+
+/// How to open a connection.
+@derive(Eq)
+pub struct Dial {
+    pub host: str
+    pub port: u16
+    /// The address to connect to. `None` when the proxy or I2P has to find it from `host`.
+    pub address: Option<std.sys.IpAddr>
+    /// Speak TLS on it, to `host`.
+    pub tls: bool
+    /// Go through the proxy: SOCKS, or a tunnel that an HTTP proxy opens for `CONNECT`.
+    pub tunnel: bool
+    /// Give the proxy `host` even though `address` is known.
+    pub name_host: bool
+}
+
+/// What the owner of the sockets has to do, in order.
+pub enum Step {
+    /// Look a host up and call `Client.resolved`.
+    Resolve(str)
+    /// Drop the connection there is, if any. Open this one, then call `connected` or `failed`. Its
+    /// address still has to pass the IP filter: a host written as an address never gets a `Resolve`.
+    Connect(Dial)
+    /// Send this on the connection.
+    Send(std.bytes.Bytes)
+    /// Drop the connection. Nothing more comes from it.
+    Close
+    /// The answer. It is always the last step.
+    Done(Response)
+}
+
+pub struct Response {
+    /// What went wrong. A connection that closed is reported here also when a body without a size
+    /// ended that way; `Response.failure` leaves that case out.
+    pub fault: Option<btorrent.Fault>
+    pub head: Head
+    pub body: std.bytes.Bytes
+    /// The body ended where it should.
+    pub whole: bool
+    /// Where the answer came from, after redirects.
+    pub url: str
+}
+
+/// Why there is no good answer, whatever its status.
+pub fn Response.failure(r: Response) -> Option<btorrent.Fault> { if r.whole { .None } else { r.fault.clone() } }
+
+/// What the owner of the sockets sees when the other side closes.
+pub fn end_of_file() -> btorrent.Fault { btorrent.Fault { category: "asio.misc", code: 2, message: "End of file" } }
+priv fn system_fault(code: i32, message: str) -> btorrent.Fault { btorrent.Fault { category: "system", code, message: message.clone() } }
+
+@derive(Copy, Eq)
+priv enum Phase { Idle, Resolving, Connecting, Reading, Finished }
+
+pub struct Client {
+    priv request: Request
+    priv url: Url
+    priv phase: Phase = .Idle
+    priv parser: Parser = Parser.new()
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv received: u64 = 0
+    priv addresses: Vec<std.sys.IpAddr> = []
+    priv next_address: u64 = 0
+    priv started: u64 = 0
+    priv is_i2p: bool = false
+}
+
+/// Starts to fetch. Steps come at once, also when the address cannot be used.
+pub fn Client.start(move request: Request, now: u64, mut out: Vec<Step>) -> Client {
+    let empty = Url { scheme: "", auth: "", host: "", port: .None, path: "/" }
+    let c = Client { request: move request, url: empty }
+    c.open(now, mut out)
+    c
+}
+
+pub fn Client.is_done(c: Client) -> bool { c.phase is .Finished }
+
+/// When `tick` has to be called.
+pub fn Client.next_deadline(c: Client) -> Option<u64> {
+    match c.phase {
+        .Idle | .Finished => .None,
+        .Resolving => .Some(c.started + c.patience() * 2),
+        _ => .Some(c.started + c.patience()),
+    }
+}
+
+/// I2P is slow, so it gets four times as long.
+priv fn Client.patience(c: Client) -> u64 { if c.is_i2p { c.request.timeout * 4 } else { c.request.timeout } }
+
+/// Starts over at `c.request.url`.
+priv fn Client.open(mut c: Client, now: u64, mut out: Vec<Step>) {
+    c.parser.reset()
+    c.body.clear()
+    c.received = 0
+    c.addresses.clear()
+    c.next_address = 0
+    c.started = now
+    c.url = Url.parse(c.request.url) catch { e => return c.finish(.Some(e), mut out) }
+    if !c.request.allow_idna && is_idna(c.url.host) { return c.finish(.Some(btorrent.Fault.of(.BlockedByIdna)), mut out) }
+    if c.url.scheme != "http" && c.url.scheme != "https" { return c.finish(.Some(btorrent.Fault.of(.UnsupportedUrlProtocol)), mut out) }
+    if c.url.port_or_default() == 0 { return c.finish(.Some(btorrent.Fault.of(.InvalidPort)), mut out) }
+    c.is_i2p = c.url.host.ends_with(".i2p")
+    if c.is_i2p {
+        if !c.request.proxy.i2p { return c.finish(.Some(btorrent.Fault.of(.NoI2pRouter)), mut out) }
+        return c.dial(.None, mut out)
+    }
+    if (c.url.is_tls() || !c.request.proxy.is_http()) && c.request.proxy.resolves() {
+        let address = (try std.sys.IpAddr.parse(c.url.host)).ok()
+        return c.dial(address, mut out)
+    }
+    let host = if c.forwards() { c.request.proxy.host.clone() } else { c.url.host.clone() }
+    let literal = try std.sys.IpAddr.parse(host)
+    match literal {
+        .Ok(ip) => c.resolved(.Ok([ip]), 0, now, mut out),
+        .Err(_) => {
+            c.phase = .Resolving
+            out.push(.Resolve(host))
+        },
+    }
+}
+
+/// Whether the request goes to an HTTP proxy as it is, without a tunnel.
+priv fn Client.forwards(c: Client) -> bool { c.request.proxy.is_http() && !c.url.is_tls() && !c.is_i2p }
+
+priv fn Client.dial(mut c: Client, address: Option<std.sys.IpAddr>, mut out: Vec<Step>) {
+    c.phase = .Connecting
+    let p = c.request.proxy
+    let forwards = c.forwards()
+    out.push(.Connect(Dial {
+        host: if forwards { p.host.clone() } else { c.url.host.clone() },
+        port: if forwards { p.port } else { c.url.port_or_default() },
+        address,
+        tls: c.url.is_tls(),
+        tunnel: c.is_i2p || (!forwards && !(p.kind is .None)),
+        name_host: p.send_host && p.is_http(),
+    }))
+}
+
+/// The addresses of the host in the last `Resolve`, without those a filter refuses, or why there
+/// are none. `random` decides which goes first.
+pub fn Client.resolved(mut c: Client, result: Result<Vec<std.sys.IpAddr>, btorrent.Fault>, random: u64, now: u64, mut out: Vec<Step>) {
+    if !(c.phase is .Idle | .Resolving) { return }
+    let found: Vec<std.sys.IpAddr> = []
+    match result {
+        .Err(e) => return c.finish(.Some(e.clone()), mut out),
+        .Ok(all) => { for ip in all { found.push(ip) } },
+    }
+    if found.is_empty() { return c.finish(.Some(host_not_found()), mut out) }
+    if c.request.guard_loopback && !c.forwards() && !c.url.path.starts_with("/announce") {
+        found.retain { ip => !is_loopback(ip) }
+        if found.is_empty() { return c.finish(.Some(btorrent.Fault.of(.SsrfMitigation)), mut out) }
+    }
+    if c.request.family is .Some(family) {
+        found.retain { ip => ip.family() == family }
+        if found.is_empty() { return c.finish(.Some(system_fault(std.os.EAFNOSUPPORT, "Address family not supported by protocol")), mut out) }
+    }
+    let seed = random
+    for i in 1..found.len() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        found.swap(i, (seed >> 33) % (i + 1))
+    }
+    c.addresses = found
+    c.started = now
+    let _ = c.try_next(mut out)
+}
+
+pub fn host_not_found() -> btorrent.Fault { btorrent.Fault { category: "asio.netdb", code: 1, message: "Host not found (authoritative)" } }
+
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match unmapped(ip) { .V4(a) => a.octets()[0] == 127, .V6(a) => a == std.sys.Ipv6Addr.LOCALHOST }
+}
+
+/// Connects to the next address. False when none is left.
+priv fn Client.try_next(mut c: Client, mut out: Vec<Step>) -> bool {
+    if c.next_address >= c.addresses.len() { return false }
+    let ip = c.addresses[c.next_address]
+    c.next_address += 1
+    c.dial(.Some(ip), mut out)
+    true
+}
+
+/// The connection is open, with TLS and any tunnel done.
+pub fn Client.connected(mut c: Client, now: u64, mut out: Vec<Step>) {
+    if !(c.phase is .Connecting) { return }
+    c.phase = .Reading
+    c.started = now
+    c.parser.reset()
+    c.body.clear()
+    c.received = 0
+    out.push(.Send(c.write_request()))
+}
+
+/// The connection could not be opened, or broke. A connection that never opened makes the client try
+/// the host's next address.
+pub fn Client.failed(mut c: Client, fault: btorrent.Fault, now: u64, mut out: Vec<Step>) {
+    match c.phase {
+        .Connecting => { c.started = now; if !c.try_next(mut out) { c.finish(.Some(fault.clone()), mut out) } },
+        .Reading => c.finish(.Some(fault.clone()), mut out),
+        _ => {},
+    }
+}
+
+/// The other side closed the connection.
+pub fn Client.closed(mut c: Client, now: u64, mut out: Vec<Step>) { c.failed(end_of_file(), now, mut out) }
+
+pub fn Client.tick(mut c: Client, now: u64, mut out: Vec<Step>) {
+    let .Some(at) = c.next_deadline() else { return }
+    if now < at { return }
+    c.started = now
+    if !(c.phase is .Resolving) && c.try_next(mut out) { return }
+    c.finish(.Some(btorrent.Fault.of(.TimedOut)), mut out)
+}
+
+/// Gives up. Nothing more comes of it.
+pub fn Client.cancel(mut c: Client) { c.phase = .Finished }
+
+/// Bytes that came in on the connection.
+pub fn Client.feed(mut c: Client, data: [u8], now: u64, mut out: Vec<Step>) {
+    if !(c.phase is .Reading) { return }
+    c.received += data.len()
+    let at: u64 = 0
+    loop {
+        let part = c.parser.next(data, mut at) catch { e => return c.finish(.Some(e), mut out) }
+        match part {
+            .More => break,
+            .Head => { if c.redirect(now, mut out) { return } },
+            .Body { from, to } => {
+                if c.body.len() + (to - from) > c.request.max_size { return c.too_large(mut out) }
+                c.body.push_bytes(data[from..to])
+            },
+            .End => return c.finish(.None, mut out),
+        }
+    }
+    if c.received >= c.request.max_size { c.too_large(mut out) }
+}
+
+priv fn Client.too_large(mut c: Client, mut out: Vec<Step>) { c.finish(.Some(system_fault(std.os.EFBIG, "File too large")), mut out) }
+
+/// Goes to where a redirect points. False when the response is to be read as it is.
+priv fn Client.redirect(mut c: Client, now: u64, mut out: Vec<Step>) -> bool {
+    let status = c.parser.head.status
+    if c.request.redirects == 0 || !is_redirect(status) { return false }
+    let location = c.parser.head.get("location") ?? ""
+    if location.is_empty() {
+        c.finish(.Some(btorrent.Fault.of(.HttpMissingLocation)), mut out)
+        return true
+    }
+    let to = resolve_redirect(c.request.url, location)
+    if !same_origin(c.request.url, to) {
+        c.request.auth = ""
+        c.request.headers.retain { h => !is_secret(h.name) }
+    }
+    if status != 307 && status != 308 {
+        c.request.method = "GET"
+        c.request.body.clear()
+    }
+    c.request.url = to
+    c.request.redirects -= 1
+    out.push(.Close)
+    c.phase = .Idle
+    c.open(now, mut out)
+    true
+}
+
+priv fn is_secret(header: str) -> bool { same_text(header, "authorization") || same_text(header, "cookie") }
+
+priv fn Client.finish(mut c: Client, move fault: Option<btorrent.Fault>, mut out: Vec<Step>) {
+    if c.phase is .Finished { return }
+    let was_open = c.phase is .Reading | .Connecting
+    c.phase = .Finished
+    if was_open { out.push(.Close) }
+    // The parser may have seen the end of a body that was too large to keep.
+    let large = fault == .Some(system_fault(std.os.EFBIG, "File too large"))
+    let whole = !large && (c.parser.is_finished() || (c.parser.ends_here() && fault == .Some(end_of_file())))
+    let problem: Option<btorrent.Fault> = if c.parser.is_finished() && !large { .None } else { fault }
+    let head = std.mem.replace(mut c.parser.head, Head {})
+    let body = std.mem.replace(mut c.body, std.bytes.Bytes.new())
+    body.truncate(body.len() - std.num.min(c.parser.partial_chunk(), body.len()))
+    let packing = head.get("content-encoding") ?? ""
+    if (packing == "gzip" || packing == "x-gzip") && !body.is_empty() && (whole || problem.is_none()) {
+        let unpacked = try gunzip(body, c.request.max_size)
+        match unpacked {
+            .Ok(plain) => { body = plain.clone() },
+            .Err(e) => { problem = .Some(e.clone()); whole = false },
+        }
+    }
+    out.push(.Done(Response { fault: move problem, head: move head, body: move body, whole, url: c.request.url.clone() }))
+}
+
+/// Adds a header, unless it would add more than one line.
+priv fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    if name.contains("\r") || name.contains("\n") || value.contains("\r") || value.contains("\n") { return }
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// A path or address as it goes into the first line of a request: without its fragment, and with
+/// nothing that could end the line.
+priv fn push_target(mut out: std.bytes.Bytes, target: str) {
+    out.push_str(escape_binary(target[0..first(target, 0, '#')]))
+}
+
+priv fn Client.write_request(c: Client) -> std.bytes.Bytes {
+    let r = c.request
+    let out = std.bytes.Bytes.with_capacity(512 + r.body.len())
+    out.push_str(r.method)
+    out.push_byte(' ')
+    if c.forwards() { push_target(mut out, r.url) } else { push_target(mut out, c.url.path) }
+    out.push_str(" HTTP/1.1\r\n")
+    if c.forwards() && r.proxy.kind is .HttpPassword { push_header(mut out, "Proxy-Authorization", "Basic ${r.proxy.credentials()}") }
+    push_header(mut out, "Host", c.url.host_header())
+    if !r.user_agent.is_empty() { push_header(mut out, "User-Agent", r.user_agent) }
+    push_header(mut out, "Accept-Encoding", "gzip")
+    let auth = if c.url.auth.is_empty() { r.auth.clone() } else { c.url.auth.clone() }
+    if !auth.is_empty() { push_header(mut out, "Authorization", "Basic ${std.enc.base64_str(auth, .Standard)}") }
+    for h in r.headers { push_header(mut out, h.name, h.value) }
+    if !r.body.is_empty() || r.method != "GET" { push_header(mut out, "Content-Length", "${r.body.len()}") }
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(r.body)
+    out
+}

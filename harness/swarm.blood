@@ -1,0 +1,221 @@
+/// One session among others, as `simulation/setup_swarm.cpp` sets them up. The first is the one under
+/// test. The others have their own tasks and only talk to it.
+namespace btorrent.harness
+
+pub struct Swarm {
+    pub nodes: u32
+    /// The one under test has the torrent and the others want it, instead of the other way round.
+    pub upload: bool = false
+    /// Pieces of 16 KiB.
+    pub pieces: u32 = 9
+    pub settings: btorrent.Settings
+    /// Bytes per second each of the others gets in each direction, or 0 for as fast as loopback goes.
+    /// libtorrent simulates links, and a test that acts in the middle of a transfer needs a slow one.
+    pub rate: u64 = 0
+    /// How many requests each of the others takes at once, which it says in its handshake.
+    pub requests: i64 = 2000
+    /// More peers the torrent knows of from the start.
+    pub peers: Vec<std.sys.SocketAddr> = []
+    /// How long a turn of the test takes when nothing happens, in nanoseconds.
+    pub turn: u64 = 5_000_000
+    pub flags: btorrent.TorrentFlags = btorrent.TorrentFlags { paused: false, auto_managed: false }
+    /// Puts peers on this machine in the class of those elsewhere, which take turns for the upload slots. Peers
+    /// of a local network are sent to at once.
+    pub remote: bool = false
+    /// How long it may take, in seconds.
+    pub limit: u64 = 20
+}
+
+/// What the session under test did.
+pub struct Outcome {
+    /// Whether `step` ended it, and not the clock.
+    pub ended: bool
+    pub said: Vec<btorrent.Alert>
+    /// How many of the others have the whole torrent.
+    pub complete: u32
+    /// How many pieces it suggested to the others.
+    pub suggested: i64
+    /// What went wrong with the session itself, or an empty text.
+    pub wrong: str
+}
+
+/// The settings of `run_test`: TCP on one address, and nothing that looks for peers.
+pub fn quiet() -> btorrent.Settings { plain().config().settings.clone() }
+
+/// Runs the swarm. `step` gets the session under test, its torrent and what it said since the last
+/// time, and says whether the test is over.
+pub fn Swarm.run(w: Swarm, step: |mut btorrent.Session, btorrent.TorrentId, Vec<btorrent.Alert>| -> bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-swarm")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let field = Field { made: craft(dir.join("full"), Pair { files: [(w.pieces.to_u64() * 16384, false)], piece_length: 16384 })?, base: dir.path().clone(), wants: w.upload, rate: w.rate, requests: w.requests, ports: std.sync.Channel.unbounded(), over: std.sync.Shared.new_atomic(false), complete: std.sync.Shared.new_atomic(0u32) }
+    let out = scope {
+        let all = fork { others(field, w.nodes) }
+        let r = w.guarded(field, step)
+        field.over.with({ a => a.store(true, .Release) })
+        all.join_ok()
+        move r
+    }
+    out.complete = field.complete.with({ a => a.load(.Acquire) })
+    field.close()
+    out
+}
+
+/// What the sessions of a swarm share.
+priv struct Field { made: Crafted, base: str, wants: bool, rate: u64, requests: i64, ports: std.sync.Channel<(u32, u16)>, over: std.sync.Shared<std.sync.Atomic<bool>>, complete: std.sync.Shared<std.sync.Atomic<u32>> }
+
+priv fn Field.close(move f: Field) {
+    let Field { made: _, base: _, wants: _, rate: _, ports, over, complete } = move f
+    std.sync.Channel.release(move ports)
+    std.sync.Shared.release_atomic(move over)
+    std.sync.Shared.release_atomic(move complete)
+}
+
+/// Runs all of the others until the test is over.
+priv fn others(field: Field, nodes: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 1..nodes { tasks.push_linear(fork { other(field, i) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+/// Runs one of the others until the test is over.
+priv fn other(field: Field, number: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    try { play_other(field, number)? } catch {
+        btorrent.Error { message, .. } => { let _ = std.dbg(message, 0) },
+    }
+}
+
+priv fn play_other(field: Field, number: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { btorrent.Error } {
+    // An address of its own, since a session talks to one peer for each address.
+    let (s, lanes) = btorrent.start(btorrent.Config { settings: btorrent.Settings { listen_interfaces: "127.0.0.${number + 1}:0", max_allowed_in_request_queue: field.requests, ..quiet() }, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let p = field.made.add.clone()
+        if field.wants { p.save_path = "${field.base}/$number" } else { p.have_pieces = .Some(btorrent.Bitfield.full(field.made.layout.pieces().to_u64())) }
+        let t = s.add(move p)?.torrent
+        // A peer that comes before the files are checked is turned away.
+        while s.listen_port() == 0 || s.status(t)?.state is .CheckingFiles | .CheckingResumeData { let _ = s.wait_alerts(1_000_000)? }
+        let own = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001 + number), s.listen_port())
+        let link = fork { pace(own, number, field) }
+        defer link.join_ok()
+        if field.rate == 0 { field.ports.send((number, s.listen_port())) }
+        let had = false
+        while !field.over.with({ a => a.load(.Acquire) }) {
+            let _ = s.wait_alerts(10_000_000)?
+            if field.wants && !had && s.status(t)?.state is .Seeding {
+                had = true
+                field.complete.with({ a => { let _ = a.fetch_add(1, .AcqRel) } })
+            }
+        }
+    }
+}
+
+/// Never fails, so that the others are always told to stop.
+priv fn Swarm.guarded(w: Swarm, field: Field, step: |mut btorrent.Session, btorrent.TorrentId, Vec<btorrent.Alert>| -> bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    try { w.under_test(field, step)? } catch {
+        btorrent.Error { message, .. } => Outcome { ended: false, said: [], complete: 0, suggested: 0, wrong: message.clone() },
+        std.sys.IoError { path, .. } => Outcome { ended: false, said: [], complete: 0, suggested: 0, wrong: "failed on $path" },
+    }
+}
+
+priv fn Swarm.under_test(w: Swarm, field: Field, step: |mut btorrent.Session, btorrent.TorrentId, Vec<btorrent.Alert>| -> bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Error } {
+    let (s, lanes) = btorrent.start(btorrent.Config { settings: w.settings.clone(), lanes: 2 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        if w.remote {
+            let f = btorrent.policy.IpFilter.new()
+            let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0 }), .V4(std.sys.Ipv4Addr { addr: 0xffffffff }), 1)
+            s.set_peer_class_filter(move f)
+        }
+        let p = field.made.add.clone()
+        p.flags = w.flags
+        if !w.upload { p.save_path = "${field.base}/0" } else if !w.flags.seed_mode { p.have_pieces = .Some(btorrent.Bitfield.full(field.made.layout.pieces().to_u64())) }
+        p.peers = w.peers.clone()
+        let t = s.add(move p)?.torrent
+        let out = Outcome { ended: false, said: [], complete: 0, suggested: 0, wrong: "" }
+        let end = std.sys.Clock.now() + w.limit * 1_000_000_000
+        while !out.ended && std.sys.Clock.now() < end {
+            while field.ports.try_recv() is .Ok(at) { s.connect_peer(t, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001 + at.0), at.1))? }
+            let new = [a.alert.clone() for a in s.wait_alerts(w.turn)?]
+            for a in new { out.said.push(a.clone()) }
+            out.ended = step(mut s, t, new)
+            out.suggested = s.counters().get(.NumOutgoingSuggest)
+            if w.upload && w.nodes > 1 && field.complete.with({ a => a.load(.Acquire) }) == w.nodes - 1 { break }
+        }
+        move out
+    }
+}
+
+/// One connection through a slow link, and what it holds on the way.
+priv struct Pipe { near: std.os.Fd, far: std.os.Fd, up: std.bytes.Bytes, down: std.bytes.Bytes }
+
+/// Takes connections for the session at `target` and passes them on at the swarm's rate.
+priv fn pace(target: std.sys.SocketAddr, number: u32, field: Field) needs { std.sys.Net, std.sys.Clock } {
+    if field.rate == 0 { return }
+    try { pass_on(target, number, field)? } catch { std.sys.IoError { path, .. } => { let _ = std.dbg("a slow link failed on $path", 0) } }
+}
+
+priv fn pass_on(target: std.sys.SocketAddr, number: u32, field: Field) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001 + number), 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    field.ports.send((number, std.sys.Net.local_port(door)?))
+    let pipes = Vec.new_linear<Pipe>()
+    let last = std.sys.Clock.now()
+    while !field.over.with({ a => a.load(.Acquire) }) {
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(near) {
+            match (try std.sys.Net.connect(target, .None)) {
+                .Ok(far) => {
+                    let _ = try std.sys.Net.set_nonblocking(near, true)
+                    let _ = try std.sys.Net.set_nonblocking(far, true)
+                    pipes.push_linear(Pipe { near: move near, far: move far, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() })
+                },
+                .Err(_) => std.sys.Net.close_quiet(move near),
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+        let now = std.sys.Clock.now()
+        let most = std.num.max(field.rate * std.num.min(now - last, 100_000_000) / 1_000_000_000, 1)
+        last = now
+        let kept = Vec.new_linear<Pipe>()
+        for p in move pipes {
+            let pipe = move p
+            if hand_on(pipe.near, pipe.far, mut pipe.up, most) && hand_on(pipe.far, pipe.near, mut pipe.down, most) { kept.push_linear(move pipe) } else { shut(move pipe) }
+        }
+        pipes = move kept
+    }
+    pipes.drain_with({ move p => shut(move p) })
+}
+
+/// Moves at most `most` bytes. False once either end is closed.
+priv fn hand_on(from: std.os.Fd, to: std.os.Fd, mut held: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    if held.is_empty() {
+        match (try std.sys.Net.recv_upto(from, mut held, most)) {
+            .Ok(n) => if n == 0 { return false },
+            .Err(e) => return e.kind is .WouldBlock,
+        }
+    }
+    match (try std.sys.Net.send_from(to, held, 0)) {
+        .Ok(n) => {
+            held.consume(n)
+            true
+        },
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+priv fn shut(move p: Pipe) needs { std.sys.Net } {
+    let Pipe { near, far, up: _, down: _ } = move p
+    std.sys.Net.close_quiet(move near)
+    std.sys.Net.close_quiet(move far)
+}

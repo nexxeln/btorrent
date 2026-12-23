@@ -1,0 +1,139 @@
+/// Asks the session about pieces while scripted peers send them. What it must answer is what real
+/// libtorrent did with the same peers.
+namespace btorrent
+
+/// Runs the session and its peers for some milliseconds, and answers what was said.
+priv fn carry_on(mut s: Session, mut peers: Vec<Scripted>, ms: u64) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let said: Vec<Alert> = []
+    let end = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < end {
+        for a in s.wait_alerts(MS)? { said.push(a.alert.clone()) }
+        turn_peers(mut peers, std.sys.Clock.now())
+    }
+    said
+}
+
+/// What became of a session with the usual scripted torrent: what it said, what it answered about its
+/// pieces at the end, and the port of the first peer.
+priv struct Answers { said: Vec<Alert>, queue: Vec<DownloadingPiece>, availability: Vec<u32>, posted: Vec<u32>, ordered: bool, port: u16, files: Vec<u64>, whole: Vec<u64>, told: Vec<u64>, status: Option<TorrentStatus> }
+
+/// Meets the peers and runs for some milliseconds. `from` sets a range to fetch in order first.
+priv fn ask(habits: [Habit], auto_sequential: bool, from: Option<(u32, Option<u32>)>, ms: u64) -> Answers needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-calls")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let peers = meet_peers(habits)?
+    let out = Answers { said: [], queue: [], availability: [], posted: [], ordered: false, port: peers[0].port, files: [], whole: [], told: [], status: .None }
+    let settings = Settings { alert_mask: -1, enable_dht: false, enable_outgoing_utp: false, listen_interfaces: "127.0.0.1:0", allow_multiple_connections_per_ip: true, auto_sequential, torrent_connect_boost: 50 }
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(habit_torrent(to.path())?)?.torrent
+        let none: Vec<Scripted> = []
+        while s.status(t)?.state != .Downloading { let _ = carry_on(mut s, mut none, 10)? }
+        if from is .Some(f) { if f.1 is .Some(last) { s.set_sequential_range(t, f.0, last)? } else { s.set_sequential_from(t, f.0)? } }
+        for p in peers { s.connect_peer(t, std.sys.SocketAddr.localhost(p.port))? }
+        out.said = carry_on(mut s, mut peers, ms)?
+        out.queue = s.downloading_pieces(t)?
+        s.post_piece_availability(t)?
+        s.post_file_progress(t)?
+        for a in carry_on(mut s, mut peers, 20)? {
+            if a is .PieceAvailability { counts, .. } { out.posted = counts.clone() }
+            if a is .FileProgress { bytes, .. } { out.told = bytes.clone() }
+        }
+        out.files = s.file_progress(t)?
+        out.whole = s.file_progress(t, true)?
+        out.status = .Some(s.status(t)?)
+        out.availability = s.piece_availability(t)?
+        out.ordered = s.status(t)?.flags.sequential_download
+    }
+    close_peers(peers)
+    out
+}
+
+/// The picks that were logged: why, and the first block's piece.
+priv fn picks(said: [Alert]) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for a in said { if a is .PickerLog { reason, blocks, .. } { if blocks.len() > 0 { out.push((reason.clone(), blocks[0].piece)) } } }
+    out
+}
+
+test "a piece half here shows each block as libtorrent does, and who sent it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let got = ask([Habit { has: 1, stall: 2, pause: 6000 }], true, .None, 1500)?
+        assert got.availability == [if i == 0 { 1u32 } else { 0 } for i in 0u32..16]
+        assert got.posted == got.availability
+        assert got.queue.len() == 1
+        // The blocks that are here count for their file, and for the torrent.
+        assert got.files.len() == 1 && got.files == [32768u64] && got.told == got.files && got.whole == [0u64]
+        assert got.status is .Some(now) && now.total_done == 32768 && now.total_wanted_done == 32768 && now.progress_ppm == 31250 && now.num_pieces == 0 && now.files[0].verified == 0
+        let p = got.queue[0]
+        assert p.piece == 0 && p.blocks.len() == 4 && p.requested == 2
+        // libtorrent counts the first two as writing until its disk thread is done with the piece.
+        assert p.finished + p.writing == 2
+        for i in 0u64..4 {
+            let b = p.blocks[i]
+            assert b.size == 16384 && b.peer == .Some(std.sys.SocketAddr.localhost(got.port))
+            if i < 2 { assert (b.state == .Writing || b.state == .Finished) && b.received == 16384 && b.peers == 0 } else { assert b.state == .Requested && b.received == 0 && b.peers == 1 }
+        }
+    }
+}
+
+test "a range is fetched in order from its first piece, and the log names libtorrent's reasons" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let usual = ask([Habit { wait: 30 }], true, .None, 400)?
+        let why = picks(usual.said)
+        assert !usual.ordered && why.len() > 0
+        for x in why { assert x.0.contains("random_pieces") || x.0.contains("prioritize_partials") }
+        for last in [Option<u32>.Some(6), .None] {
+            let ordered = ask([Habit { wait: 30 }], true, .Some((3, last)), 400)?
+            let why = picks(ordered.said)
+            assert ordered.ordered && why.len() > 1 && why[0].1 == 3
+            // Once the whole range is asked for, the others follow by how rare they are.
+            for i in 1..why.len() {
+                if why[i].1 < 3 || why[i].1 > (last ?? 15) { break }
+                assert why[i].1 >= why[i - 1].1 && why[i].0.contains("sequential_pieces")
+            }
+            assert why[0].0.contains("sequential_pieces")
+        }
+    }
+}
+
+test "ten seeds and nobody else are fetched from in order, unless the setting is off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for c in [(9u64, true), (10, true), (10, false)] {
+            let got = picks(ask(Vec.filled(c.0, Habit { wait: 60, unchoke: 1500 }), c.1, .None, 2600)?.said)
+            assert got.len() > 10
+            for x in got { assert x.0.contains("sequential_pieces") == (c.0 == 10 && c.1) }
+        }
+    }
+}
+
+test "deadlines that are dropped leave the lowest priority and say that nothing will be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let to = std.r#test.TempDir.with_prefix("btorrent-calls")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let (s, lanes) = start(Config { settings: Settings { alert_mask: -1, enable_dht: false, enable_outgoing_utp: false, listen_interfaces: "127.0.0.1:0" }, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(habit_torrent(to.path())?)?.torrent
+            let none: Vec<Scripted> = []
+            while s.status(t)?.state != .Downloading { let _ = carry_on(mut s, mut none, 10)? }
+            for piece in [2u32, 5, 8] { s.set_piece_deadline(t, piece, 60_000 * MS, true)? }
+            s.clear_piece_deadline(t, 5)?
+            let said = carry_on(mut s, mut none, 100)?
+            assert s.piece_priorities(t)? == levels("4474414474444444")
+            s.clear_piece_deadlines(t)?
+            for a in carry_on(mut s, mut none, 100)? { said.push(a.clone()) }
+            assert s.piece_priorities(t)? == levels("4414414414444444")
+            let unread: Vec<(u32, i32)> = []
+            for a in said { if a is .ReadPiece { piece, error, .. } { if error is .Some(e) { unread.push((piece, e.code)) } } }
+            assert unread == [(5, 125), (2, 125), (8, 125)]
+        }
+    }
+}

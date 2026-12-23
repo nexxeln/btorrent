@@ -1,0 +1,256 @@
+/// The way to the proxy: where it is, and the relays a SOCKS 5 proxy keeps for our UDP ports.
+///
+/// Its name is the only one looked up here for its sake. Whatever goes through it asks this for its
+/// address, so that nobody takes another way while it is not known.
+namespace btorrent.session
+
+/// Tokens of the connections that hold relays open.
+priv const RELAY_TOKENS: u64 = 1u64 << 60
+/// How long to wait after a lookup that failed.
+priv const LOOK_AGAIN: u64 = 5_000_000_000
+/// How long to leave a proxy alone that peers could not be reached through.
+priv const REST: u64 = 2_000_000_000
+
+/// What the session has to do for a `ProxyWay`.
+pub enum ProxyNews {
+    /// Look this host up, and give the answer to `ProxyWay.found`.
+    LookUp(str)
+    /// Where the proxy is from now on. `None` when that is not known, and then nothing may go through it.
+    At(Option<std.sys.SocketAddr>)
+    /// The UDP port at `address` may use the relay at `to` from now on, or has none.
+    Relay { address: std.sys.SocketAddr, to: Option<std.sys.SocketAddr> }
+    Post(btorrent.Alert)
+}
+
+/// The relay for one UDP port, and the connection that holds it open.
+priv struct Hold {
+    /// The number of the listener whose port it is.
+    id: u32
+    local: std.sys.SocketAddr
+    relay: btorrent.carrier.Relay
+    /// The relay waits for the proxy's address.
+    naming: bool = false
+    line: Stream = Stream.new()
+    /// What the lanes were told last.
+    told: Option<std.sys.SocketAddr> = .None
+    /// It was open once, or failed once.
+    tried: bool = false
+}
+
+pub struct ProxyWay {
+    priv settings: btorrent.Settings
+    /// How long the proxy's address stays good.
+    priv keep: u64
+    priv known: Vec<std.sys.IpAddr> = []
+    priv until: u64 = 0
+    priv asking: bool = false
+    priv told: Option<std.sys.SocketAddr> = .None
+    priv holds: Vec<Hold> = []
+    priv turn: u32 = 0
+    /// No connection through the proxy before this.
+    priv rests: u64 = 0
+}
+
+pub fn ProxyWay.new(settings: btorrent.Settings) -> ProxyWay {
+    ProxyWay { settings: settings.clone(), keep: std.num.clamp(settings.resolver_cache_timeout, 5, 1_000_000_000).to_u64() * 1_000_000_000 }
+}
+
+/// Whether other settings change who is contacted for the same thing. Then no connection may go on.
+pub fn reroutes(a: btorrent.Settings, b: btorrent.Settings) -> bool {
+    if a.proxy_type is .None && b.proxy_type is .None { return false }
+    a.proxy_type != b.proxy_type || a.proxy_hostname != b.proxy_hostname || a.proxy_port != b.proxy_port || a.proxy_username != b.proxy_username || a.proxy_password != b.proxy_password
+        || a.proxy_peer_connections != b.proxy_peer_connections || a.proxy_tracker_connections != b.proxy_tracker_connections || a.socks5_udp_send_local_ep != b.socks5_udp_send_local_ep
+}
+
+/// Takes other settings. Every relay has to be opened again.
+pub fn ProxyWay.configure(mut w: ProxyWay, settings: btorrent.Settings, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll } {
+    if !reroutes(w.settings, settings) {
+        w.keep = ProxyWay.new(settings).keep
+        w.settings = settings.clone()
+        return
+    }
+    w.shut(mut poller, mut out)
+    let (was, turn) = (w.told, w.turn)
+    w = ProxyWay.new(settings)
+    w.turn = turn
+    w.told = was
+    w.tell(mut out)
+}
+
+/// Whether an event of the poller is for `ProxyWay.ready`.
+pub fn is_relay(token: std.sys.Token) -> bool { token.raw >= RELAY_TOKENS && token.raw < RELAY_TOKENS * 2 }
+
+/// The proxy did not let us through. Leave it alone for a while.
+pub fn ProxyWay.missed(mut w: ProxyWay, now: u64) { w.rests = now + REST }
+
+/// Whether it makes sense to connect through the proxy now.
+pub fn ProxyWay.is_ready(w: ProxyWay, now: u64) -> bool { w.told is .Some(_) && now >= w.rests }
+
+/// The relay of the UDP port at `address`.
+pub fn ProxyWay.relay(w: ProxyWay, address: std.sys.SocketAddr) -> Option<std.sys.SocketAddr> {
+    for h in w.holds { if h.local == address { return h.relay.target() } }
+    .None
+}
+
+/// Whether any UDP port has a relay.
+pub fn ProxyWay.has_relay(w: ProxyWay) -> bool { w.holds.any({ h => h.relay.target() is .Some(_) }) }
+
+/// Whether the relay of this port is still being opened for the first time.
+pub fn ProxyWay.is_opening(w: ProxyWay, id: u32) -> bool { w.holds.any({ h => h.id == id && !h.tried }) }
+
+pub fn ProxyWay.next_deadline(w: ProxyWay) -> Option<u64> {
+    if w.settings.proxy_type is .None { return .None }
+    let first: Option<u64> = if w.asking { .None } else { .Some(w.until) }
+    for h in w.holds { if h.relay.next_deadline() is .Some(at) && at < (first ?? at + 1) { first = .Some(at) } }
+    first
+}
+
+/// Keeps a relay for each of these UDP ports, which have the numbers of their listeners, and for no other.
+pub fn ProxyWay.follow(mut w: ProxyWay, ports: [(u32, std.sys.SocketAddr)], now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    for i in 0..w.holds.len() {
+        let id = w.holds[i].id
+        if ports.any({ p => p.0 == id }) { continue }
+        // The place in the list is part of a token, so everyone after it has to begin again too.
+        w.shut(mut poller, mut out)
+        break
+    }
+    for p in ports { w.open(p.0, p.1, now, mut poller, mut out) }
+}
+
+/// Opens a relay for a UDP port, if the proxy can have one.
+priv fn ProxyWay.open(mut w: ProxyWay, id: u32, address: std.sys.SocketAddr, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if w.settings.proxy_type is .None || w.holds.any({ h => h.id == id }) { return }
+    let steps: Vec<btorrent.carrier.Step> = []
+    let .Some(relay) = btorrent.carrier.Relay.start(w.settings, address, mut steps) else { return }
+    w.holds.push(Hold { id, local: address, relay })
+    w.carry_out(w.holds.len() - 1, move steps, now, mut poller, mut out)
+}
+
+/// Lets go of every relay.
+pub fn ProxyWay.shut(mut w: ProxyWay, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..w.holds.len() {
+        w.holds[i].line.hang_up(mut poller)
+        if w.holds[i].told is .Some(_) { out.push(.Relay { address: w.holds[i].local, to: .None }) }
+    }
+    w.holds.clear()
+}
+
+/// Does what is due.
+pub fn ProxyWay.run(mut w: ProxyWay, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if w.settings.proxy_type is .None { return }
+    if now >= w.until { w.look(now, mut poller, mut out) }
+    for i in 0..w.holds.len() {
+        let steps: Vec<btorrent.carrier.Step> = []
+        w.holds[i].relay.tick(now, mut steps)
+        w.carry_out(i, move steps, now, mut poller, mut out)
+    }
+}
+
+priv fn ProxyWay.look(mut w: ProxyWay, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if w.asking { return }
+    let host = w.settings.proxy_hostname.clone()
+    if (try std.sys.IpAddr.parse_bytes(host)).ok() is .Some(ip) {
+        w.until = std.u64.MAX
+        w.learn([ip], now, mut poller, mut out)
+        return
+    }
+    if host.is_empty() {
+        w.until = now + LOOK_AGAIN
+        w.learn([], now, mut poller, mut out)
+        return
+    }
+    w.asking = true
+    out.push(.LookUp(host))
+}
+
+/// A host was looked up.
+pub fn ProxyWay.found(mut w: ProxyWay, x: btorrent.http.NameFound, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if !w.asking || x.host != w.settings.proxy_hostname { return }
+    w.asking = false
+    match x.result {
+        .Ok(all) => {
+            w.until = now + if all.is_empty() { LOOK_AGAIN } else { w.keep }
+            w.learn(all, now, mut poller, mut out)
+        },
+        .Err(_) => {
+            w.until = now + LOOK_AGAIN
+            // An address that worked is better than none.
+            w.learn(w.known.clone(), now, mut poller, mut out)
+        },
+    }
+}
+
+/// These are the proxy's addresses. IPv4 goes first, because that is what our UDP port behind it speaks.
+priv fn ProxyWay.learn(mut w: ProxyWay, all: [std.sys.IpAddr], now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let sorted: Vec<std.sys.IpAddr> = []
+    for v4 in [true, false] { for ip in all { if ip is .V4(_) == v4 { sorted.push(ip) } } }
+    w.known = sorted
+    w.tell(mut out)
+    for i in 0..w.holds.len() {
+        if !w.holds[i].naming { continue }
+        w.holds[i].naming = false
+        let steps: Vec<btorrent.carrier.Step> = []
+        w.holds[i].relay.resolved(w.known, now, mut steps)
+        w.carry_out(i, move steps, now, mut poller, mut out)
+    }
+}
+
+priv fn ProxyWay.tell(mut w: ProxyWay, mut out: Vec<ProxyNews>) {
+    let port = btorrent.http.Proxy.of(w.settings).port
+    let at: Option<std.sys.SocketAddr> = if w.settings.proxy_type is .None || w.known.is_empty() || port == 0 { .None } else { .Some(std.sys.SocketAddr.from_ip(w.known[0], port)) }
+    if at == w.told { return }
+    w.told = at
+    out.push(.At(at))
+}
+
+priv fn relay_token(i: u64, turn: u32) -> std.sys.Token { std.sys.Token { raw: RELAY_TOKENS | (turn.to_u64() << 32) | i } }
+
+/// Does what a relay asks for, and what follows from it.
+priv fn ProxyWay.carry_out(mut w: ProxyWay, i: u64, move steps: Vec<btorrent.carrier.Step>, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let todo = move steps
+    while todo.len() > 0 {
+        let more: Vec<btorrent.carrier.Step> = []
+        for step in move todo {
+            match move step {
+                .Resolve(_) => if w.known.is_empty() {
+                    w.holds[i].naming = true
+                    if w.until == 0 || now >= w.until { w.look(now, mut poller, mut out) }
+                } else { w.holds[i].relay.resolved(w.known, now, mut more) },
+                .Connect(to) => {
+                    w.turn = (w.turn + 1) & 0x0fff_ffff
+                    let went = try w.holds[i].line.dial(to, w.holds[i].local.ip(), w.settings, relay_token(i, w.turn), mut poller)
+                    if went is .Err(e) { w.holds[i].relay.failed(btorrent.Fault.system(e), now, mut more) }
+                },
+                .Send(bytes) => {
+                    if (try w.holds[i].line.say(bytes, mut poller)) is .Err(e) { w.holds[i].relay.failed(btorrent.Fault.system(e), now, mut more) }
+                },
+                .Close => w.holds[i].line.hang_up(mut poller),
+                .Report { address, operation, fault } => {
+                    w.holds[i].tried = true
+                    out.push(.Post(.Socks5 { address: address ?? w.holds[i].local, operation, error: fault }))
+                },
+                .Up | .Named { .. } => {},
+            }
+        }
+        todo = move more
+    }
+    let to = w.holds[i].relay.target()
+    if to is .Some(_) { w.holds[i].tried = true }
+    if to == w.holds[i].told { return }
+    w.holds[i].told = to
+    out.push(.Relay { address: w.holds[i].local, to })
+}
+
+/// Takes an event whose token `is_relay`.
+pub fn ProxyWay.ready(mut w: ProxyWay, event: std.sys.PollEvent, now: u64, mut poller: std.sys.Poller, mut out: Vec<ProxyNews>) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    let i = event.token.raw & 0xffff_ffff
+    if i >= w.holds.len() || !w.holds[i].line.owns(event.token) { return }
+    let steps: Vec<btorrent.carrier.Step> = []
+    match move (try w.holds[i].line.ready(mut poller)) {
+        .Ok(.Connected) => steps.push(.Send(w.holds[i].relay.connected())),
+        .Ok(.Heard(b)) => w.holds[i].relay.received(b, now, mut steps),
+        .Ok(.Nothing) => {},
+        .Err(f) => w.holds[i].relay.failed(f, now, mut steps),
+    }
+    w.carry_out(i, move steps, now, mut poller, mut out)
+}

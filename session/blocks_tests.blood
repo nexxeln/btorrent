@@ -1,0 +1,220 @@
+/// Unfinished pieces across a restart and a pause.
+namespace btorrent
+
+/// Which blocks of a piece are on the disk already: none, the first, one in the middle, the last, or all
+/// but one. Pieces 5 to 9 are whole.
+priv fn old_blocks(piece: u32, blocks: u32) -> Bitfield {
+    let out = Bitfield.new(blocks.to_u64())
+    let last = (blocks - 1).to_u64()
+    match piece % 5 {
+        0 => {},
+        1 => out.insert(0),
+        2 => out.insert(last / 2),
+        3 => out.insert(last),
+        _ => { for i in 0..last { out.insert(i) } },
+    }
+    // Resume data with all blocks of a piece asks for a check, which has a test of its own.
+    if out.is_full() { Bitfield.new(blocks.to_u64()) } else { out }
+}
+
+/// What a download did that began with old blocks, one of them wrong when `spoiled`.
+///
+/// `lacks` counts what it has to ask for. In a hybrid torrent that is whole blocks, also when a file ends
+/// in one and the rest is padding.
+priv struct Restarted { state: State, before: u64, here: u64, lacks: u64, down: u64, failed: Vec<u32>, banned: bool, same: bool }
+
+priv fn restart(format: TorrentFormat, spoiled: bool) -> Restarted needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.NotFound } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-from")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-to")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let .Some(m) = p.metainfo.clone() else { fail std.NotFound {} }
+    let out = Restarted { state: .Downloading, before: 0, here: 0, lacks: 0, down: 0, failed: [], banned: false, same: true }
+    // Only the old blocks are right in the files of the second session.
+    let good: Vec<Vec<u8>> = [if f.pad { [] } else { std.sys.Fs.read(from.join(f.path)?)? } for f in m.layout.files]
+    let mine: Vec<Vec<u8>> = [Vec.filled(b.len(), 0u8) for b in good]
+    let q = p.clone()
+    let have = Bitfield.new(m.layout.pieces().to_u64())
+    q.partial_pieces = []
+    for piece in 0..m.layout.pieces() {
+        let blocks = m.layout.blocks(piece)
+        let old = if piece >= 5 && piece < 10 { Bitfield.full(blocks.to_u64()) } else { old_blocks(piece, blocks) }
+        if old.is_full() { have.insert(piece.to_u64()) } else if old.count() > 0 { q.partial_pieces.push(PartialPiece { piece, blocks: old.clone() }) }
+        for b in 0..blocks {
+            let at = piece.to_u64() * m.layout.piece_length.to_u64() + b.to_u64() * BLOCK.to_u64()
+            let length = std.num.min(BLOCK, m.layout.piece_size(piece) - b * BLOCK).to_u64()
+            let data: u64 = 0
+            for x in m.layout.slices(at, length) { if !m.layout.files[x.file.to_u64()].pad { data += x.size } }
+            if data > 0 && !old.has(b.to_u64()) { out.lacks += if format == .Hybrid { length } else { data } }
+            for x in m.layout.slices(at, length) {
+                if m.layout.files[x.file.to_u64()].pad || !old.has(b.to_u64()) { continue }
+                out.here += x.size
+                for i in x.offset..x.offset + x.size { mine[x.file.to_u64()][i] = good[x.file.to_u64()][i] }
+            }
+        }
+    }
+    // Piece 11 has its first block.
+    if spoiled { mine[0][11 * 65536 + 5] = mine[0][11 * 65536 + 5] ^ 1 }
+    std.sys.Fs.make_dir_all(to.join("t")?)?
+    for i in 0..good.len() { if !m.layout.files[i].pad { std.sys.Fs.write(to.join(m.layout.files[i].path)?, mine[i])? } }
+    q.save_path = "${to.path()}"
+    q.have_pieces = .Some(have)
+    // The way through resume data is part of it.
+    let back = AddTorrent.from_resume_data(q.to_resume_data())?
+    let (seed, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let _ = seed.add(p.clone())?
+        while seed.listen_port() == 0 { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(quiet())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            back.flags = no_flags()
+            let t = leech.add(back)?.torrent
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while leech.status(t)?.state != .Downloading && std.sys.Clock.now() < end { let _ = leech.wait_alerts(1_000_000)? }
+            out.before = leech.status(t)?.total_done
+            leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(1_000_000)?
+                for a in leech.wait_alerts(1_000_000)? {
+                    match a.alert {
+                        .HashFailed { piece, .. } => out.failed.push(piece),
+                        .PeerBan { .. } => { out.banned = true },
+                        _ => {},
+                    }
+                }
+            }
+            out.state = leech.status(t)?.state
+            // The bytes of a second are counted at its end.
+            let end = std.sys.Clock.now() + 2_500_000_000
+            while std.sys.Clock.now() < end { let _ = leech.wait_alerts(10_000_000)? }
+            out.down = leech.status(t)?.total_payload_download
+        }
+    }
+    for i in 0..good.len() { if !m.layout.files[i].pad && std.sys.Fs.read(to.join(m.layout.files[i].path)?)? != good[i] { out.same = false } }
+    out
+}
+
+test "a restarted download goes on with the blocks it had, in every format" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .V2, .Hybrid] {
+            let x = restart(format, false)?
+            assert "$format ${x.state} ${x.failed.len()} ${x.banned} ${x.same}" == "$format State.Seeding 0 false true"
+            assert "$format before ${x.before} down ${x.down}" == "$format before ${x.here} down ${x.lacks}"
+        }
+    }
+}
+
+test "an old block that is wrong costs its piece and nobody's good name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for format in [TorrentFormat.V1, .V2, .Hybrid] {
+            let x = restart(format, true)?
+            assert "$format ${x.state} ${x.failed} ${x.banned} ${x.same}" == "$format State.Seeding [11] false true"
+            // All of that piece comes, after what it lacked did.
+            assert "$format down ${x.down}" == "$format down ${x.lacks + 65536}"
+        }
+    }
+}
+
+test "a pause and resume data keep the blocks of an unfinished piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let to = std.r#test.TempDir.with_prefix("btorrent-half")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        // It has only the first piece, and stops after two of its four blocks.
+        let peers = meet_peers([Habit { has: 1, stall: 2, pause: 60000 }])?
+        let settings = Settings { alert_mask: -1, enable_dht: false, listen_interfaces: "127.0.0.1:0" }
+        let (s, lanes) = start(Config { settings, lanes: 2 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(habit_torrent(to.path())?)?.torrent
+            s.connect_peer(t, std.sys.SocketAddr.localhost(peers[0].port))?
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while s.status(t)?.total_done < 32768 && std.sys.Clock.now() < end { let _ = carry_on(mut s, mut peers, 10)? }
+            let half = saved_of(mut s, t)?.partial_pieces
+            assert half.len() == 1 && half[0].piece == 0 && half[0].blocks.count() == 2 && half[0].blocks.has(0) && half[0].blocks.has(1)
+            for _ in 0..3 {
+                s.pause(t)?
+                assert until(mut s, "torrent_paused")? is .Some(_)
+                assert s.status(t)?.total_done == 32768 && saved_of(mut s, t)?.partial_pieces == half
+                s.resume(t)?
+                let _ = carry_on(mut s, mut peers, 50)?
+                let now = s.downloading_pieces(t)?
+                assert now.len() == 1 && now[0].finished == 2 && now[0].requested == 0 && s.status(t)?.total_done == 32768
+                assert saved_of(mut s, t)?.partial_pieces == half
+            }
+            // Without waiting for the lanes to let go.
+            for _ in 0..5 {
+                s.pause(t)?
+                s.resume(t)?
+                let _ = carry_on(mut s, mut peers, 20)?
+                assert s.status(t)?.total_done == 32768 && saved_of(mut s, t)?.partial_pieces == half
+            }
+            // Pieces are looked for afresh when the program asks for a check. Blocks are not.
+            s.recheck(t)?
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(t)?.total_done == 0 && s.downloading_pieces(t)?.is_empty() && saved_of(mut s, t)?.partial_pieces.is_empty()
+        }
+        close_peers(peers)
+    }
+}
+
+test "blocks of files that are gone or too short are not believed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (size, here) in [(131072u64, 32768u64), (32768, 32768), (32767, 0), (0, 0)] {
+            let to = std.r#test.TempDir.with_prefix("btorrent-gone")?
+            defer std.r#test.TempDir.close_quiet(move to)
+            if size > 0 { std.sys.Fs.write(to.join("data")?, Vec.filled(size, 0u8))? }
+            let p = habit_torrent(to.path())?
+            p.flags = no_flags()
+            p.have_pieces = .Some(Bitfield.new(HABIT_PIECES.to_u64()))
+            let two = Bitfield.new(4)
+            two.insert(0)
+            two.insert(1)
+            p.partial_pieces = [PartialPiece { piece: 0, blocks: two.clone() }, PartialPiece { piece: HABIT_PIECES, blocks: two.clone() }, PartialPiece { piece: std.u32.MAX, blocks: two.clone() }]
+            let (s, lanes) = start(quiet())?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(p)?.torrent
+                assert until(mut s, "torrent_checked")? is .Some(_)
+                assert "$size ${s.status(t)?.total_done}" == "$size $here"
+            }
+        }
+    }
+}
+
+test "the short last block of an unfinished piece counts with its real size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let to = std.r#test.TempDir.with_prefix("btorrent-short")?
+        defer std.r#test.TempDir.close_quiet(move to)
+        let p = torrent_of(to.path(), [("a", 40000u64)], CreateOptions { piece_length: 65536, format: .V1 })?
+        p.flags = no_flags()
+        p.have_pieces = .Some(Bitfield.new(1))
+        let last = Bitfield.new(3)
+        last.insert(2)
+        p.partial_pieces = [PartialPiece { piece: 0, blocks: last }]
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert s.status(t)?.total_done == 40000 - 2 * 16384
+        }
+    }
+}

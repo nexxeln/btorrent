@@ -1,0 +1,614 @@
+/// Lanes that work for each other: what happens when a helper is slow, fails or stops.
+namespace btorrent.lane
+
+priv const SENDER: Peer = Peer { number: 1 }
+
+/// Two pieces of two blocks each, with nothing in the files. The last `padding` bytes of the first
+/// piece belong to no file.
+priv fn empty_home(disk: btorrent.disk.Disk, dir: str, padding: u64) -> Home needs { std.sys.Fs } fails { btorrent.disk.Failure } {
+    let layout = btorrent.FileLayout.new("t", 32768)
+    if padding == 0 { layout.push(btorrent.FileEntry { path: "t", size: 65536, offset: 0 }) } else {
+        layout.push(btorrent.FileEntry { path: "t", size: 32768 - padding, offset: 0 })
+        layout.push(btorrent.FileEntry { path: "pad", size: padding, offset: 32768 - padding, pad: true })
+        layout.push(btorrent.FileEntry { path: "u", size: 32768, offset: 32768 })
+    }
+    let hashes: Vec<u8> = []
+    for i in 0u32..2 { hashes.push_bytes(std.crypto.sha1(piece_data(i, 32768))) }
+    home(1, hashes, btorrent.disk.Store.open(disk, layout, dir, btorrent.disk.Options {})?, btorrent.Bitfield.new(2))
+}
+
+/// A lane with one open connection, and a second lane in its crew that the test plays.
+struct Scene { l: Lane, held: Vec<Held>, homes: Homes, poller: std.sys.Poller }
+
+fn Scene.new(disk: btorrent.disk.Disk, dir: str, padding: u64 = 0) -> Scene needs { std.sys.Fs, std.sys.Poll } fails { btorrent.disk.Failure, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let first = empty_home(disk, dir, padding)?
+    let homes = Homes.new()
+    homes.put(move first)
+    let l = Lane.new(0, 2, 10_000_000_000)
+    l.configured = true
+    homes.crew.join(0)
+    homes.crew.join(1)
+    let held = Vec.new_linear<Held>()
+    l.hold(TORRENT, mut held, homes)
+    let s = Scene { l: move l, held: move held, homes: move homes, poller: move poller }
+    s.meet(SENDER)
+    s
+}
+
+/// Adds an open connection. It has no socket: the test puts its bytes where they would arrive.
+fn Scene.meet(mut s: Scene, peer: Peer) {
+    let slot = s.l.place(peer, std.sys.SocketAddr.localhost(1), .Tcp, true)
+    s.l.conns[slot].live = true
+    s.l.conns[slot].phase = .Open
+    s.l.conns[slot].torrent = .Some(TORRENT)
+}
+
+fn Scene.close(move s: Scene) needs { std.sys.Fs, std.sys.Poll } {
+    let Scene { l, held, homes, poller } = move s
+    held.drain_with({ move h => let_go(move h) })
+    l.end()
+    homes.close()
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+}
+
+/// Has a peer send these blocks of a piece in one full read. Answers how many were taken.
+fn Scene.send(mut s: Scene, peer: Peer, piece: u32, blocks: [u32]) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let slot = s.l.slots.lookup(peer) ?? 0
+    let rx = std.bytes.Bytes.new()
+    let data = piece_data(piece, 32768)
+    for b in blocks { rx.push_bytes(data[b * btorrent.BLOCK..(b + 1) * btorrent.BLOCK]) }
+    s.homes.crew.eager.store(true, .Relaxed)
+    s.l.b.hands = s.l.gathers(s.homes, rx.len())
+    let taken: u32 = 0
+    let home = s.held.view_linear()[0].home.share()
+    for i in 0..blocks.len() {
+        let start = blocks[i] * btorrent.BLOCK
+        home.with({ h => s.l.conns[slot].begin(btorrent.Request { piece, start, length: btorrent.BLOCK }, .Yes, h, mut s.l.b) })
+        let .Some(a) = s.l.conns[slot].arriving else { continue }
+        if !a.spare { taken += 1 }
+        let from = i.to_u32() * btorrent.BLOCK
+        if a.away { s.l.conns[slot].gather(a, rx, start, from, from + btorrent.BLOCK, true, mut s.l.b) } else {
+            home.with({ h => if h.files() is .Some(c) { let _ = try s.l.conns[slot].accept(a, c, h, start, rx.view_range(from.to_u64(), (from + btorrent.BLOCK).to_u64()), true, mut s.l.b) } })
+        }
+    }
+    leave_home(move home)
+    s.l.send_off(peer, .Some(TORRENT), s.held, s.homes, mut rx, mut s.poller)
+    taken
+}
+
+/// Has the second lane do all its jobs, and the first take in what came of them.
+fn Scene.work(mut s: Scene) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let scratch = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        let _ = s.homes.help(1, 100, mut scratch)
+        s.l.collect(s.held, s.homes, mut s.poller)
+    }
+}
+
+/// Answers the second lane's next job with a write that failed.
+priv fn Scene.fail_next(mut s: Scene, fault: btorrent.Fault) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let (task, _) = s.homes.crew.next(1)
+    match move task {
+        .Some(t) => {
+            let Task { from, bytes, job } = move t
+            match move job {
+                .Write { load } => {
+                    let x = move load
+                    for i in 0..x.segs.len() { x.segs[i].fate = .Failed }
+                    x.failures.push((0, btorrent.disk.Failure { fault: fault.clone(), operation: .FileWrite, file: .Some(0) }))
+                    s.homes.crew.answer(1, from, bytes, .Wrote { load: move x })
+                },
+                .Hash { home, owed } => s.homes.crew.answer(1, from, bytes, .Hashed { home: move home, owed, got: .Err(btorrent.disk.Failure { fault: fault.clone(), operation: .FileRead, file: .Some(0) }) }),
+                .Receive { read } => { let _ = (move read).end() },
+            }
+        },
+        .None => {},
+    }
+    s.l.collect(s.held, s.homes, mut s.poller)
+}
+
+/// Takes the lane's events, as one letter for each that matters here.
+priv fn Scene.heard(mut s: Scene) -> str {
+    let out = ""
+    for i in 0..s.l.conns.len() { if s.l.conns[i].live { s.l.conns[i].report(mut s.l.b.events) } }
+    for e in std.mem.take(mut s.l.b.events) {
+        match e {
+            .Arrived { lease, .. } => { out = "${out}a${lease.piece}:${lease.count} " },
+            .Passed { piece, .. } => { out = "${out}p$piece " },
+            .Failed { piece, .. } => { out = "${out}f$piece " },
+            .DiskError { piece, .. } => { out = "${out}e$piece " },
+            .Closed { .. } => { out = "${out}c " },
+            .Detached { .. } => { out = "${out}d " },
+            .Wasted { .. } => { out = "${out}w " },
+            _ => {},
+        }
+    }
+    out
+}
+
+test "a piece passes only once a helper wrote it and it is hashed" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let taken = s.send(SENDER, 0, [0, 1])
+        let before = s.heard()
+        s.l.collect(s.held, s.homes, mut s.poller)
+        let still = s.heard()
+        s.work()
+        assert (taken, before, still, s.heard()) == (2, "a0:2 ", "", "p0 ")
+        assert std.sys.Fs.read("${dir.path()}/t")?[..32768] == piece_data(0, 32768)
+    }
+}
+
+test "a write that failed never makes a piece pass, and its blocks come again" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let _ = s.send(SENDER, 0, [0, 1])
+        s.fail_next(btorrent.Fault.system(std.sys.io_of(std.os.ENOSPC, "")))
+        s.work()
+        assert s.heard() == "a0:2 e0 c "
+        s.meet(Peer { number: 2 })
+        assert s.send(Peer { number: 2 }, 0, [0, 1]) == 2
+        s.work()
+        assert s.heard() == "a0:2 p0 "
+    }
+}
+
+test "what the disk refuses is lost, and comes again once it takes data" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        // A folder is in the file's place.
+        std.sys.Fs.create_dir("${dir.path()}/t")?
+        let _ = s.send(SENDER, 0, [0, 1])
+        s.work()
+        assert s.heard() == "a0:2 e0 c "
+        std.sys.Fs.rename("${dir.path()}/t", "${dir.path()}/gone")?
+        s.meet(Peer { number: 2 })
+        assert s.send(Peer { number: 2 }, 0, [0, 1]) == 2
+        s.work()
+        assert s.heard() == "a0:2 p0 "
+    }
+}
+
+test "padding that isn't zero ends the connection and costs one block" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path(), 5000)?
+        defer s.close()
+        assert s.send(SENDER, 0, [0, 1]) == 2
+        s.work()
+        assert s.heard() == "a0:2 c "
+        s.meet(Peer { number: 2 })
+        assert s.send(Peer { number: 2 }, 0, [0, 1]) == 1
+    }
+}
+
+test "a piece that can't be read back starts over" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let _ = s.send(SENDER, 0, [0, 1])
+        let scratch = std.bytes.Bytes.new()
+        let _ = s.homes.help(1, 1, mut scratch)
+        s.l.collect(s.held, s.homes, mut s.poller)
+        s.fail_next(btorrent.Fault.system(std.sys.io_of(std.os.EIO, "")))
+        s.work()
+        assert s.heard() == "a0:2 e0 "
+        assert s.send(SENDER, 0, [0, 1]) == 2
+        s.work()
+        assert s.heard() == "a0:2 p0 "
+    }
+}
+
+test "blocks that find the files busy are written later" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let _ = s.send(SENDER, 0, [0, 1])
+        // An answer without a word on any block is what a helper gives when the files were busy.
+        let (task, _) = s.homes.crew.next(1)
+        match move task {
+            .Some(t) => {
+                let Task { from, bytes, job } = move t
+                match move job {
+                    .Write { load } => s.homes.crew.answer(1, from, bytes, .Wrote { load: move load }),
+                    .Hash { home, owed: _ } => leave_home(move home),
+                    .Receive { read } => { let _ = (move read).end() },
+                }
+            },
+            .None => {},
+        }
+        s.l.collect(s.held, s.homes, mut s.poller)
+        let before = s.heard()
+        s.l.rewrite(s.held, s.homes, mut s.poller)
+        s.work()
+        assert (before, s.heard()) == ("a0:2 ", "p0 ")
+        assert s.homes.crew.out.load(.Relaxed) == 0
+    }
+}
+
+/// Gives the first peer a socket. Answers the peer's end.
+fn Scene.wire(mut s: Scene) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let far = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?)
+    let slot = s.l.slots.lookup(SENDER) ?? 0
+    s.l.conns[slot].fd = std.os.into_raw(std.sys.Net.accept_nonblocking(door)?)
+    std.os.from_raw(far)
+}
+
+/// Has the first peer asked for the first piece, and other lanes read from it.
+priv fn Scene.ask(mut s: Scene) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    s.homes.crew.eager.store(true, .Relaxed)
+    let hello = std.bytes.Bytes.new()
+    btorrent.wire.write_bitfield(mut hello, btorrent.Bitfield.full(2))
+    btorrent.wire.write_unchoke(mut hello)
+    s.l.digest(0, s.held, s.homes, mut hello, mut s.poller)
+    s.tell(.Interested { peer: SENDER, on: true })
+    s.tell(.Request { peer: SENDER, leases: [Lease { piece: 0, first: 0, count: 2 }] })
+    s.l.push(0, s.held, mut s.poller)
+}
+
+/// A block of the first piece, as a peer sends it.
+priv fn sent(block: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    btorrent.wire.write_piece(mut b, btorrent.Request { piece: 0, start: block * btorrent.BLOCK, length: btorrent.BLOCK })
+    b.push_bytes(piece_data(0, 32768)[block * btorrent.BLOCK..(block + 1) * btorrent.BLOCK])
+    b
+}
+
+test "while another lane reads from a peer the poller is quiet, and it speaks again once nobody reads" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let far = s.wire()?
+        defer std.sys.Net.close_quiet(move far)
+        s.ask()
+        let seen: Vec<std.sys.PollEvent> = []
+        std.sys.Net.send(far, sent(0))?
+        let first = std.sys.Poll.wait(mut s.poller, mut seen, .Some(2_000_000_000))?
+        let rx = std.bytes.Bytes.new()
+        s.l.receive(0, s.held, s.homes, mut rx, mut s.poller)
+        let away = s.l.conns[0].away
+        std.sys.Net.send(far, sent(1))?
+        let lent = std.sys.Poll.wait(mut s.poller, mut seen, .Some(20_000_000))?
+        s.work()
+        let after = (s.l.conns[0].away, s.heard())
+        let quiet = std.sys.Poll.wait(mut s.poller, mut seen, .Some(20_000_000))?
+        std.sys.Net.send(far, sent(1))?
+        let again = std.sys.Poll.wait(mut s.poller, mut seen, .Some(2_000_000_000))?
+        s.l.close(0, btorrent.Fault.of(.SessionIsClosing), .Bittorrent, s.held, mut s.poller)
+        assert (first, away, lent) == (1, true, 0)
+        assert after.0 == false && after.1.ends_with("p0 ")
+        assert (quiet, again) == (0, 1)
+    }
+}
+
+test "what another lane read while the files got busy is used once they are free" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let far = s.wire()?
+        defer std.sys.Net.close_quiet(move far)
+        s.ask()
+        std.sys.Net.send(far, sent(0))?
+        let rx = std.bytes.Bytes.new()
+        s.l.receive(0, s.held, s.homes, mut rx, mut s.poller)
+        let away = s.l.conns[0].away
+        // The connection now waits for the files, with nothing of its own to write.
+        s.l.conns[0].stall.push(Stall { start: 0, bytes: [], done: false, rest: [] })
+        s.l.stall(0)
+        std.sys.Net.send(far, sent(1))?
+        s.work()
+        let before = s.heard()
+        s.l.b.now += 1_000_000_000
+        s.l.again(s.held, s.homes, mut s.poller)
+        s.work()
+        let after = s.heard()
+        s.l.close(0, btorrent.Fault.of(.SessionIsClosing), .Bittorrent, s.held, mut s.poller)
+        assert away && !before.contains("p0") && after.ends_with("p0 ")
+    }
+}
+
+test "late bytes never land on a piece that started over" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let other = Peer { number: 2 }
+        s.meet(other)
+        // Two loads of one piece are out. The first fails, so the piece starts over.
+        assert s.send(SENDER, 0, [0]) == 1
+        assert s.send(other, 0, [1]) == 1
+        s.fail_next(btorrent.Fault.system(std.sys.io_of(std.os.ENOSPC, "")))
+        let third = Peer { number: 3 }
+        s.meet(third)
+        // The second is still on its way to the file, so nobody may send its block yet.
+        assert s.send(third, 0, [0, 1]) == 1
+        s.work()
+        assert s.send(third, 0, [1]) == 1
+        s.work()
+        assert s.heard().ends_with("p0 ")
+    }
+}
+
+test "blocks stay taken while a helper has them, though their peer is gone" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let _ = s.send(SENDER, 0, [0, 1])
+        let slot = s.l.slots.lookup(SENDER) ?? 0
+        s.l.close(slot, btorrent.Fault.of(.TimedOut), .Bittorrent, s.held, mut s.poller)
+        let other = Peer { number: 2 }
+        s.meet(other)
+        let taken = s.send(other, 0, [0, 1])
+        let before = s.heard()
+        s.work()
+        assert (taken, before, s.heard()) == (0, "a0:2 c w w ", "p0 ")
+    }
+}
+
+test "a torrent is given back only when no helper has any of it" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let _ = s.send(SENDER, 0, [0, 1])
+        let _ = s.l.obey(.Detach { torrent: TORRENT, why: .TorrentRemoved }, mut s.poller, mut s.held, s.homes)
+        let before = s.heard()
+        s.work()
+        assert (before, s.heard()) == ("a0:2 c ", "p0 d ")
+    }
+}
+
+test "a lane does the work itself when no buffer is left or no lane is free" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        for _ in 0..BUFFERS { assert s.homes.crew.reserve(0, s.l.b.now) }
+        let _ = s.send(SENDER, 0, [0, 1])
+        // It writes at once, and only has the piece hashed.
+        assert std.sys.Fs.read("${dir.path()}/t")?[..32768] == piece_data(0, 32768)
+        let before = s.heard()
+        s.work()
+        assert (before, s.heard()) == ("a0:2 ", "p0 ")
+        for _ in 0..BUFFERS { s.homes.crew.returned() }
+        // A helper that stops between the offer and the job.
+        assert s.homes.crew.reserve(0, s.l.b.now)
+        s.homes.crew.leave(1)
+        assert !s.homes.crew.reserve(0, s.l.b.now)
+        s.homes.crew.returned()
+        let _ = s.send(SENDER, 1, [1, 0])
+        assert s.heard() == "a1:1 a1:1 p1 "
+        assert s.homes.crew.out.load(.Relaxed) == 0
+    }
+}
+
+test "blocks that come together are written with one call, and hashed without reading them back when no lane is free" {
+    provide { std.sys.Host, btorrent.device.System } {
+        for alone in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+            defer btorrent.disk.Disk.close(move disk)
+            let s = Scene.new(disk, dir.path())?
+            defer s.close()
+            if alone { s.homes.crew.leave(1) }
+            // The first piece in order, the second the other way round.
+            let _ = s.send(SENDER, 0, [0, 1])
+            let _ = s.send(SENDER, 1, [1, 0])
+            s.work()
+            assert s.heard().contains("p0 ")
+            let c = btorrent.Counters.new()
+            disk.count(mut c)
+            assert (c.get(.NumBlocksWritten), c.get(.NumWriteOps)) == (4, 3)
+            // Block 1 of the second piece came first, but is hashed after block 0 while its bytes are still there.
+            assert c.get(.NumReadBack) == (if alone { 0 } else { 4 })
+            let whole = std.sys.Fs.read("${dir.path()}/t")?
+            assert whole[..32768] == piece_data(0, 32768) && whole[32768..] == piece_data(1, 32768)
+        }
+    }
+}
+
+test "a helper that stops does the jobs it has" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let _ = s.send(SENDER, 0, [0, 1])
+        let helper = Lane.new(1, 2, 10_000_000_000)
+        defer helper.end()
+        let poller = std.sys.Poll.open()?
+        let none = Vec.new_linear<Held>()
+        let ready: Vec<std.sys.PollEvent> = []
+        helper.wind_up(none, s.homes, mut poller, mut ready)
+        none.drain_with({ move h => let_go(move h) })
+        std.sys.Poll.close(mut poller)?
+        s.l.wind_up(s.held, s.homes, mut s.poller, mut ready)
+        assert s.heard() == "a0:2 p0 "
+    }
+}
+
+test "a torrent crosses while other lanes write and hash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for transport in [btorrent.Transport.Tcp, .Utp] {
+            for jobs in [false, true] {
+                let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                assert download(dir.path(), 40, 131072, 20001, .None, true, transport, jobs, true)? == (40, 0)
+                assert std.sys.Fs.read("${dir.path()}/seed/t")? == std.sys.Fs.read("${dir.path()}/leech/t")?
+            }
+        }
+    }
+}
+
+test "a wrong byte fails its piece when other lanes write and hash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert download(dir.path(), 5, 131072, 32768, .Some(2), false, .Tcp, false, true)? == (4, 1)
+    }
+}
+
+test "all lanes together keep no more spare buffers than may be out, and none once it is quiet" {
+    let c = Crew.new()
+    for _ in 0..3 {
+        // Each buffer goes out from one lane and comes back from another.
+        let out: Vec<std.bytes.Bytes> = []
+        while c.out.fetch_add(1, .AcqRel) < BUFFERS { out.push(c.buffer(0, RECEIVE)) }
+        c.returned()
+        let lane: u32 = 0
+        for b in move out {
+            c.take_back(move b, lane)
+            lane += 1
+        }
+        assert c.spare.with({ v => v.len() }) == BUFFERS
+    }
+    let b = c.buffer(1, RECEIVE)
+    let _ = c.out.fetch_add(1, .AcqRel)
+    c.tidy()
+    assert c.spare.with({ v => v.len() }) == BUFFERS - 1
+    c.take_back(move b, 1)
+    c.tidy()
+    assert c.spare.with({ v => v.len() }) == 0
+    provide { std.sys.Host } { c.close() }
+}
+
+test "a lane gets the buffer back that it used last, and a new one to read for others while there are few" {
+    let c = Crew.new()
+    for lane in 0u32..3 { c.keep(std.bytes.Bytes.with_capacity(1000 + lane.to_u64()), lane) }
+    assert c.buffer(1, WIDE).cap() == 1001
+    assert c.buffer(1, WIDE).cap() >= WIDE
+    // It only has to hold a read of its own, so another lane's does.
+    let got = c.buffer(1, RECEIVE).cap()
+    assert got == 1000 || got == 1002
+    provide { std.sys.Host } { c.close() }
+}
+
+test "lanes read for others only while two are free for each busy one" {
+    let c = Crew.new()
+    for lane in 0u32..7 { c.join(lane) }
+    let now: u64 = 10_000_000_000
+    let lends: Vec<bool> = []
+    for busy in 1u32..6 {
+        c.say_busy(busy - 1, now)
+        let yes = c.reserve_read(0, now)
+        if yes { c.returned() }
+        lends.push(yes)
+    }
+    assert lends == [true, true, false, false, false]
+    assert c.out.load(.Relaxed) == 0
+    // Those that were busy are free again a while later.
+    assert c.reserve_read(0, now + BUSY)
+    provide { std.sys.Host } { c.close() }
+}
+
+/// Writes the first piece without having it checked. Answers its turn.
+priv fn first_try(h: Home) -> u32 needs { std.sys.Fs, btorrent.device.Device } {
+    let .Some(c) = h.files() else { return 99 }
+    let _ = try c.store.write(0, 0, piece_data(0, 32768))
+    let turn = claimed(c, 0, SENDER)
+    let _ = claimed(c, 1, SENDER)
+    let _ = c.pieces.with({ mut p => p.wrote_run(0, turn, 0, [.None, .None]) })
+    turn
+}
+
+/// Goes on after a pause, and claims the block that is to come again.
+priv fn second_try(h: Home) -> u32 {
+    let .Some(c) = h.files() else { return 99 }
+    let _ = c.go_on(btorrent.Bitfield.new(2))
+    claimed(c, 1, Peer { number: 2 })
+}
+
+priv fn claimed(c: Content, block: u32, peer: Peer) -> u32 {
+    let got = c.pieces.with({ mut p => p.claim(0, block, peer, Shape { blocks: 2, data: 2 }) })
+    if got is .Ours { turn, .. } { turn } else { 99 }
+}
+
+/// Notes that the second block of the first piece is written.
+priv fn last_written(h: Home, turn: u32) -> Step {
+    let .Some(c) = h.files() else { return .Nothing }
+    c.pieces.with({ mut p => p.wrote_run(0, turn, 1, [.None]) })
+}
+
+test "a check that waited for the files over a pause judges nothing afterwards" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-crew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = btorrent.disk.Disk.new(btorrent.Settings {})
+        defer btorrent.disk.Disk.close(move disk)
+        let s = Scene.new(disk, dir.path())?
+        defer s.close()
+        let home = s.held.view_linear()[0].home.share()
+        defer leave_home(move home)
+        let first = home.with({ h => first_try(h) })
+        let old = Owed { torrent: TORRENT, from: Arriving { piece: 0, block: 1, turn: first, sha: .None, leaf: .None, covers: 0 }, first: 0, count: 0, sha: Digest.new() }
+        // The files were busy, so the check waits. The lane drops it when it lets go of the torrent.
+        s.l.b.owed.push(old.clone())
+        let _ = s.l.obey(.Detach { torrent: TORRENT, why: .TorrentPaused }, mut s.poller, mut s.held, s.homes)
+        assert s.heard() == "c d " && s.l.b.owed.is_empty()
+        // Should one be left after all, it has no say over the attempt that follows.
+        let next = home.with({ h => second_try(h) })
+        assert next != first && next != 99
+        home.with({ h => settle_owed(h, old, mut s.l.b) })
+        assert s.heard() == "" && !(home.with({ h => if h.files() is .Some(c) { c.pieces.with({ p => p.is_done(0) }) } else { true } }))
+        // Nor while the last block of its own attempt is still to come.
+        old.from.turn = next
+        home.with({ h => settle_owed(h, old, mut s.l.b) })
+        assert s.heard() == ""
+        assert home.with({ h => last_written(h, next) }) is .Read { .. }
+        home.with({ h => settle_owed(h, old, mut s.l.b) })
+        assert s.heard() == "p0 "
+    }
+}

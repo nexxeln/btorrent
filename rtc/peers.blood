@@ -1,0 +1,741 @@
+namespace btorrent.rtc
+
+/// A connection to a peer. An old one never names a newer connection.
+@derive(Copy, Eq, Show)
+pub struct Id { pub slot: u32, pub generation: u32 }
+
+/// Datagrams for one address that lie one after the other in `Output.bytes`. Each is `segment` bytes
+/// long, and only the last may be shorter, so UDP segmentation offload can send them in one call.
+@derive(Copy, Eq, Show)
+pub struct Run { pub socket: u32, pub to: std.sys.SocketAddr, pub start: u64, pub len: u64, pub segment: u64 }
+
+/// The most datagrams, and bytes, that one call to the system can send at once.
+priv const RUN_PACKETS: u64 = 64
+priv const RUN_BYTES: u64 = 65507
+
+@derive(Eq)
+pub enum Event {
+    /// Offers for the tracker to hand out, as many as `invite` asked for.
+    Offers { torrent: btorrent.TorrentId, offers: Vec<Offer> }
+    /// The reply to an offer, for the tracker it came from.
+    Answered { torrent: btorrent.TorrentId, tracker: u32, answer: Answer }
+    /// A peer gave an address by a name of the local network, which multicast DNS resolves. Hand what
+    /// comes of it to `found`.
+    Lookup { socket: Id, name: str }
+    /// A connection is there, to be used like one over TCP. `incoming` tells that the peer made the offer.
+    Connected { socket: Id, torrent: btorrent.TorrentId, from: std.sys.SocketAddr, peer: btorrent.PeerId, incoming: bool }
+    /// `receive` has bytes. Sent once until they are taken.
+    Readable { socket: Id }
+    /// `send` takes bytes again after it took fewer than it was given.
+    Writable { socket: Id }
+    /// The connection is gone, or never came to be. Let go of it with `close`. Bytes that arrived can
+    /// still be read.
+    Failed { socket: Id, torrent: btorrent.TorrentId, fault: btorrent.Fault }
+}
+
+/// What the WebRTC code hands back: datagrams to send and news about connections.
+pub struct Output { pub bytes: std.bytes.Bytes, pub runs: Vec<Run>, pub events: Vec<Event> }
+
+pub fn Output.new() -> Output { Output { bytes: std.bytes.Bytes.new(), runs: [], events: [] } }
+
+/// Forgets the datagrams once they are sent. The memory is kept for the next batch.
+pub fn Output.clear(mut o: Output) {
+    o.bytes.clear()
+    o.runs.clear()
+}
+
+/// Datagram `i` of a run.
+pub fn Output.datagram(o: Output, r: Run, i: u64) -> [u8] {
+    let from: u64 = r.start + i * r.segment
+    o.bytes.view_range(from, std.num.min<u64>(from + r.segment, r.start + r.len))
+}
+
+/// How many datagrams a run holds.
+pub fn Run.count(r: Run) -> u64 { (r.len + r.segment - 1) / r.segment }
+
+/// Makes what was pushed since `from` one datagram.
+@inline
+priv fn Output.sent(mut o: Output, path: Path, from: u64) {
+    let size: u64 = o.bytes.len() - from
+    if size == 0 { return }
+    let n: u64 = o.runs.len()
+    if n > 0 {
+        let r: Run = o.runs[n - 1]
+        if r.len % r.segment == 0 && size <= r.segment && r.len + size <= RUN_BYTES && r.len < r.segment * RUN_PACKETS && r.socket == path.socket && r.to == path.to {
+            o.runs[n - 1].len = r.len + size
+            return
+        }
+    }
+    o.runs.push(Run { socket: path.socket, to: path.to, start: from, len: size, segment: size })
+}
+
+priv fn Output.push(mut o: Output, packets: Vec<Packet>) {
+    for p in packets {
+        let from: u64 = o.bytes.len()
+        o.bytes.push_bytes(p.data)
+        o.sent(Path { socket: p.socket, to: p.to }, from)
+    }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Seconds from an offer to an open connection, at least 1: `webtorrent_connection_timeout`.
+    pub connection_timeout: u32 = 120
+    /// Offers of others that may wait at once for each torrent: `max_webtorrent_offers`.
+    pub max_offers: u32 = 10
+    /// Connections in all, with those that are still being made.
+    pub max_connections: u32 = 4096
+}
+
+/// How old the answer of the STUN servers may be when an offer is made, and how often they are asked
+/// while anybody waits. Routers forget a UDP port that is silent for 30 seconds.
+priv const ADDRESS_LASTS: u64 = 30 * SECOND
+priv const ADDRESS_AGAIN: u64 = 20 * SECOND
+/// How long a closed connection may take to hand over what is left.
+priv const LINGER: u64 = 10 * SECOND
+/// Packets kept for a connection whose answer is still on its way.
+priv const MAX_EARLY: u64 = 4
+priv const MAX_ROUTES: u64 = 8
+/// The number that the questions to STUN servers carry instead of a slot.
+priv const SCOUT: u16 = 0xffff
+
+/// Where a packet came from.
+@derive(Copy, Eq)
+priv struct Route { high: u64, low: u64, end: u64 }
+
+impl std.SipHash for Route {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13_le(key.hash13_le(key.hash13_le(x.end, 8) ^ x.high, 8) ^ x.low, 8) }
+}
+
+@inline
+priv fn Route.of(p: Path) -> Route {
+    match p.to {
+        .V4 { ip, port } => Route { high: 0, low: ip.bits().to_u64(), end: (p.socket.to_u64() << 17) | port.to_u64() }
+        .V6 { ip, port, .. } => {
+            let b = ip.octets()
+            Route { high: std.bytes.load_u64_be(b, 0), low: std.bytes.load_u64_be(b, 8), end: (p.socket.to_u64() << 17) | (1 << 16) | port.to_u64() }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LinkState {
+    /// Nobody's.
+    Free
+    /// Our offer is out.
+    Offered
+    /// The two descriptions are known, and the rest is on its way.
+    Joining
+    Open
+    /// It failed, and `close` has not been called.
+    Failed
+    /// `close` was called, and what is left goes out.
+    Closing
+}
+
+/// One connection. The parts that need the other peer's description are there once it is, in lists of
+/// one, because that is how they can be changed in place.
+priv struct Link {
+    generation: u32 = 1
+    state: LinkState = .Free
+    torrent: btorrent.TorrentId
+    offer: [u8; 20]
+    peer: btorrent.PeerId
+    incoming: bool = false
+    agent: Agent
+    pass: Passport
+    names: Vec<(str, Candidate)> = []
+    /// The other peer's addresses, as its description has them.
+    theirs: Vec<Candidate> = []
+    dtls: Vec<Dtls> = []
+    sctp: Vec<Sctp> = []
+    /// What `sctp` starts with.
+    sctp_port: u16 = 5000
+    longest: u32 = 0
+    client: bool = false
+    /// DTLS from a peer whose answer has not arrived.
+    early: Vec<Vec<u8>> = []
+    routes: Vec<Route> = []
+    path: Option<Path> = .None
+    /// When it is given up.
+    until: u64 = 18446744073709551615
+    due: u64 = 18446744073709551615
+    dirty: bool = false
+    told: bool = false
+    wants_room: bool = false
+}
+
+priv fn Link.end(move l: Link) {
+    l.pass.wipe()
+    let Link { dtls, .. } = l
+    for d in move dtls { d.end() }
+}
+
+/// Offers that wait for the STUN servers.
+@derive(Copy)
+priv struct Wish { torrent: btorrent.TorrentId, count: u32, until: u64 }
+
+priv struct Invited { torrent: btorrent.TorrentId, tracker: u32, offer: Offer, until: u64 }
+
+/// Every WebRTC connection, over the UDP sockets that uTP and the DHT use as well. It does no IO. For
+/// each batch of datagrams:
+///
+/// 1. Give each to `packet`.
+/// 2. Handle `out.events`: `receive` what arrived and `send` what there is to say.
+/// 3. Call `flush`, then send `out` and clear it.
+///
+/// Call `tick` when `next_deadline` says so. `now` is in nanoseconds on a clock that never goes back.
+pub struct Peers {
+    priv options: Options
+    priv links: Vec<Link>
+    priv free: Vec<u32> = []
+    priv used: u64 = 0
+    priv offers: std.SecureMap<str, u32>
+    priv names: std.SecureMap<str, u32>
+    priv routes: std.SecureMap<Route, u32>
+    priv last: (Route, u32)
+    priv locals: Vec<Local> = []
+    priv servers: Vec<std.sys.SocketAddr> = []
+    /// Asks the STUN servers for all connections.
+    priv scout: Agent
+    priv scout_at: Option<u64> = .None
+    priv public: Vec<Candidate> = []
+    priv public_at: Option<u64> = .None
+    priv wishes: Vec<Wish> = []
+    priv invited: Vec<Invited> = []
+    priv dirty: Vec<u32> = []
+    priv deadline: u64 = 18446744073709551615
+    priv seed: [u8; 32]
+    priv draws: u64 = 0
+    /// The Unix time in seconds at 0 of the other clock.
+    priv epoch: i64
+    /// Room for one packet, before it is sealed and after it is opened.
+    priv plain: std.bytes.Bytes
+}
+
+/// `seed` must be 32 fresh random bytes, and `wall` the Unix time in seconds at `now`.
+pub fn Peers.new(options: Options, seed: [u8; 32], wall: i64, now: u64) -> Peers {
+    let zeros: [u8; 32] = [0; 32]
+    let half: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut half, btorrent.tls.v12.draw(seed, "webrtc maps")[0..16])
+    let key = std.crypto.SipKey.from_bytes(half)
+    Peers {
+        options, links: [], offers: std.SecureMap.with_key<str, u32>(key), names: std.SecureMap.with_key<str, u32>(key), routes: std.SecureMap.with_key<Route, u32>(key)
+        last: (Route { high: 0, low: 0, end: 0 }, 0), scout: Agent.new(true, [], [], zeros, SCOUT, 0)
+        seed, epoch: wall - (now / SECOND).to_i64(), plain: std.bytes.Bytes.new()
+    }
+}
+
+/// Drops every connection without a word, and wipes the keys.
+pub fn Peers.end(move u: Peers) {
+    std.mem.volatile_zero(mut u.seed)
+    let Peers { links, .. } = u
+    for l in move links { l.end() }
+}
+
+/// Takes new options. They hold for connections made from now on.
+pub fn Peers.set_options(mut u: Peers, options: Options) { u.options = options }
+
+/// Says which sockets there are, with an address others reach them at, and which STUN servers to ask,
+/// from `webtorrent_stun_server`. Open connections go on. Saying the same again changes nothing.
+pub fn Peers.set_network(mut u: Peers, locals: Vec<Local>, servers: Vec<std.sys.SocketAddr>) {
+    // An answer on its way, and the address it brought last, are still good.
+    if u.locals == locals && u.servers == servers { return }
+    u.locals = locals.clone()
+    u.servers = servers.clone()
+    u.public = []
+    u.public_at = .None
+    u.scout_at = .None
+    if !u.wishes.is_empty() || !u.invited.is_empty() { u.deadline = 0 }
+}
+
+/// How many connections there are, with those that are still being made or closed.
+pub fn Peers.len(u: Peers) -> u64 { u.used }
+
+/// Whether a datagram on a shared port is for this part. DTLS and STUN begin with bytes that neither uTP
+/// nor the DHT do (RFC 7983).
+@inline
+pub fn is_rtc(packet: [u8]) -> bool { (packet.len > 13 && packet[0] >= 20 && packet[0] < 24 && packet[1] == 0xfe) || is_stun(packet) }
+
+priv fn Peers.draw(mut u: Peers) -> [u8; 32] {
+    u.draws += 1
+    btorrent.tls.v12.draw(u.seed, "webrtc ${u.draws}")
+}
+
+@inline
+priv fn Peers.find(u: Peers, id: Id) -> Option<u64> {
+    let i: u64 = id.slot.to_u64()
+    if i < u.links.len() && u.links[i].generation == id.generation && u.links[i].state != .Free { .Some(i) } else { .None }
+}
+
+@inline
+priv fn Peers.id(u: Peers, i: u64) -> Id { Id { slot: i.to_u32(), generation: u.links[i].generation } }
+
+priv fn offer_key(id: [u8; 20]) -> str { std.enc.hex_str(id) }
+
+@inline
+priv fn Peers.touch(mut u: Peers, i: u64) {
+    if u.links[i].dirty { return }
+    u.links[i].dirty = true
+    u.dirty.push(i.to_u32())
+}
+
+priv fn Peers.add(mut u: Peers, torrent: btorrent.TorrentId, offer: [u8; 20], incoming: bool, until: u64, now: u64) -> Option<u64> {
+    if u.used >= std.num.min<u64>(u.options.max_connections.to_u64(), SCOUT.to_u64()) { return .None }
+    let slot: u32 = (try u.free.pop()).ok() ?? u.links.len().to_u32()
+    let i: u64 = slot.to_u64()
+    let agent: Agent = Agent.new(!incoming, u.locals, [], u.draw(), slot.to_u16(), now)
+    for c in u.public { agent.add_public(c) }
+    let pass: Passport = Passport.new(u.draw(), u.epoch + (now / SECOND).to_i64())
+    let link = Link { state: .Offered, torrent, offer, peer: btorrent.PeerId { bytes: [0; 20] }, incoming, agent, pass, until, due: until }
+    u.names.insert(link.agent.user(), slot)
+    u.offers.insert(offer_key(offer), slot)
+    if i < u.links.len() {
+        link.generation = u.links[i].generation
+        link.dirty = u.links[i].dirty
+        std.mem.replace<Link>(mut u.links[i], move link).end()
+    } else { u.links.push(move link) }
+    u.used += 1
+    u.deadline = std.num.min<u64>(u.deadline, until)
+    .Some(i)
+}
+
+/// Frees a link's place.
+@overflow(wrap)
+priv fn Peers.drop(mut u: Peers, i: u64) {
+    u.unlist(i)
+    let _ = u.names.remove(u.links[i].agent.user())
+    for r in u.links[i].routes { if u.routes.get_cloned(r) == .Some(i.to_u32()) { let _ = u.routes.remove(r) } }
+    u.links[i].routes = []
+    u.last = (Route { high: 0, low: 0, end: 0 }, 0)
+    while u.links[i].dtls.len() > 0 { if (try u.links[i].dtls.pop()).ok() is .Some(d) { d.end() } }
+    u.links[i].sctp = []
+    u.links[i].early = []
+    u.links[i].names = []
+    u.links[i].pass.wipe()
+    u.links[i].state = .Free
+    u.links[i].due = std.u64.MAX
+    u.links[i].generation += 1
+    u.free.push(i.to_u32())
+    u.used -= 1
+}
+
+/// Forgets the offer, whose number may be used again once the connection stands.
+priv fn Peers.unlist(mut u: Peers, i: u64) {
+    let key: str = offer_key(u.links[i].offer)
+    if u.offers.get_cloned(key) == .Some(i.to_u32()) { let _ = u.offers.remove(key) }
+}
+
+/// Asks for `count` offers. `Event.Offers` brings them, at once if the STUN servers were asked lately.
+pub fn Peers.invite(mut u: Peers, torrent: btorrent.TorrentId, count: u32, now: u64, mut out: Output) {
+    u.wishes.push(Wish { torrent, count, until: u.give_up(now) })
+    u.gather(now, mut out)
+}
+
+priv fn Peers.give_up(u: Peers, now: u64) -> u64 { now + std.num.max<u64>(u.options.connection_timeout.to_u64(), 1) * SECOND }
+
+/// Takes an offer that a tracker passed on. `Event.Answered` brings the answer, with `tracker` as it is
+/// here. An offer that was seen before, one past the limit, one that makes no sense and one from a peer
+/// that is connected already get none.
+pub fn Peers.offered(mut u: Peers, torrent: btorrent.TorrentId, tracker: u32, offer: Offer, now: u64, mut out: Output) {
+    if u.offers.contains(offer_key(offer.id)) || u.invited.any({ o => o.offer.id == offer.id }) { return }
+    let waiting: u64 = 0
+    for o in u.invited { if o.torrent == torrent { waiting += 1 } }
+    for i in 0..u.links.len() { if u.links[i].incoming && u.links[i].state == .Joining && u.links[i].torrent == torrent { waiting += 1 } }
+    if waiting >= u.options.max_offers.to_u64() { return }
+    u.invited.push(Invited { torrent, tracker, offer: offer.clone(), until: u.give_up(now) })
+    u.gather(now, mut out)
+}
+
+/// Takes the answer to one of our offers. Only the first counts.
+pub fn Peers.answered(mut u: Peers, answer: Answer, now: u64, mut out: Output) {
+    let .Some(slot) = u.offers.get_cloned(offer_key(answer.offer)) else { return }
+    let i: u64 = slot.to_u64()
+    if u.links[i].state != .Offered || u.links[i].incoming { return }
+    u.links[i].peer = answer.peer
+    let read: Result<Description, btorrent.Fault> = try { Description.read(answer.sdp)? }
+    match read {
+        .Ok(d) => u.join(i, d, now, mut out)
+        .Err(f) => u.fail_link(i, f, mut out)
+    }
+}
+
+/// Hands over what the name in `Event.Lookup` stands for.
+pub fn Peers.found(mut u: Peers, id: Id, name: str, addresses: Vec<std.sys.SocketAddr>, now: u64) {
+    let .Some(i) = u.find(id) else { return }
+    if u.links[i].state != .Joining { return }
+    for (n, c) in u.links[i].names.clone() {
+        if n != name { continue }
+        for a in addresses { u.links[i].agent.add_remote(a.with_port(c.address.port()), c.priority, now) }
+    }
+    u.touch(i)
+}
+
+/// Gives up every connection of a torrent that is not open yet, without a word.
+pub fn Peers.forget(mut u: Peers, torrent: btorrent.TorrentId) {
+    let wishes: Vec<Wish> = [w for w in u.wishes if w.torrent != torrent]
+    u.wishes = wishes
+    let invited: Vec<Invited> = std.mem.replace<Vec<Invited>>(mut u.invited, [])
+    for o in invited { if o.torrent != torrent { u.invited.push(o.clone()) } }
+    for i in 0..u.links.len() {
+        if u.links[i].torrent == torrent && (u.links[i].state == .Offered || u.links[i].state == .Joining) { u.drop(i) }
+    }
+}
+
+/// Goes on with the offers that wait for a public address, if there is one or none to be had.
+priv fn Peers.gather(mut u: Peers, now: u64, mut out: Output) {
+    let waiting: bool = !u.wishes.is_empty() || !u.invited.is_empty()
+    let old: bool = match u.public_at { .Some(t) => now > t + ADDRESS_LASTS, .None => true }
+    if !u.servers.is_empty() && (waiting || u.is_joining()) && u.scout_at is .None && (match u.public_at { .Some(t) => now >= t + ADDRESS_AGAIN, .None => true }) {
+        u.scout = Agent.new(true, u.locals, u.servers, u.draw(), SCOUT, now)
+        u.scout_at = .Some(now)
+    }
+    if u.scout_at is .Some(_) {
+        let packets: Vec<Packet> = []
+        u.scout.tick(now, mut packets)
+        out.push(packets)
+        if u.scout.is_gathered() {
+            u.public = [c for c in u.scout.candidates() if c.origin == .Server]
+            u.public_at = .Some(now)
+            u.scout_at = .None
+            old = false
+        } else if u.scout.next_deadline() is .Some(t) { u.deadline = std.num.min<u64>(u.deadline, t) }
+    }
+    if u.public_at is .Some(t) && !u.servers.is_empty() && u.is_joining() { u.deadline = std.num.min<u64>(u.deadline, t + ADDRESS_AGAIN) }
+    if !waiting || (old && !u.servers.is_empty()) { return }
+    for w in std.mem.replace<Vec<Wish>>(mut u.wishes, []) {
+        let offers: Vec<Offer> = []
+        for _ in 0..w.count {
+            let id: [u8; 20] = [0; 20]
+            let _ = std.slice.copy_bytes(mut id, u.draw()[0..20])
+            let .Some(i) = u.add(w.torrent, id, false, w.until, now) else { break }
+            offers.push(Offer { id, peer: btorrent.PeerId { bytes: [0; 20] }, sdp: u.describe(i, .Either, "0") })
+        }
+        out.events.push(.Offers { torrent: w.torrent, offers })
+    }
+    for o in std.mem.replace<Vec<Invited>>(mut u.invited, []) {
+        let read: Result<Description, btorrent.Fault> = try { Description.read(o.offer.sdp)? }
+        let .Ok(d) = read else { continue }
+        if u.rival(.None, d.candidates) is .Some(_) { continue }
+        let .Some(i) = u.add(o.torrent, o.offer.id, true, o.until, now) else { continue }
+        u.links[i].peer = o.offer.peer
+        // The one that answers opens the connection, unless the offer rules it out.
+        let setup: Setup = if d.setup == .Active { .Passive } else { .Active }
+        let sdp: str = u.describe(i, setup, d.mid)
+        out.events.push(.Answered { torrent: o.torrent, tracker: o.tracker, answer: Answer { offer: o.offer.id, peer: o.offer.peer, sdp } })
+        u.join(i, d, now, mut out)
+    }
+}
+
+/// Whether anybody waits for a connection, for which the public address has to stay the same.
+priv fn Peers.is_joining(u: Peers) -> bool {
+    for i in 0..u.links.len() { if u.links[i].state == .Offered || u.links[i].state == .Joining { return true } }
+    false
+}
+
+priv fn Peers.describe(mut u: Peers, i: u64, setup: Setup, mid: str) -> str {
+    let number: u64 = std.bytes.load_u64_be(u.draw(), 0) >> 2
+    Description {
+        user: u.links[i].agent.user(), password: u.links[i].agent.password(), fingerprint: u.links[i].pass.fingerprint()
+        setup, mid: mid.clone(), max_message: 262144, candidates: u.links[i].agent.candidates()
+    }.write(number)
+}
+
+/// Starts to connect, with both descriptions known.
+priv fn Peers.join(mut u: Peers, i: u64, d: Description, now: u64, mut out: Output) {
+    let client: bool = if u.links[i].incoming { d.setup != .Active } else { d.setup == .Passive }
+    let seed: [u8; 32] = u.draw()
+    u.links[i].state = .Joining
+    u.links[i].client = client
+    u.links[i].sctp_port = d.sctp_port
+    u.links[i].longest = d.max_message
+    u.links[i].dtls.push(Dtls.new(client, u.links[i].pass, d.fingerprint, seed, now))
+    u.links[i].agent.connect(d.user, d.password, d.candidates, now)
+    u.links[i].names = d.names.clone()
+    u.links[i].theirs = d.candidates.clone()
+    if u.rival(.Some(i), d.candidates) is .Some(o) {
+        // Both ends keep the same one: the one in use, or else the first by name.
+        let old: bool = u.links[o].path is .Some(_) || u.links[o].agent.both_names() <= u.links[i].agent.both_names()
+        u.fail_link(if old { i } else { o }, system(std.os.ECONNREFUSED), mut out)
+        if old { return }
+    }
+    let id: Id = u.id(i)
+    for (name, _) in d.names { out.events.push(.Lookup { socket: id, name: name.clone() }) }
+    let early: Vec<Vec<u8>> = std.mem.replace<Vec<Vec<u8>>>(mut u.links[i].early, [])
+    for p in early { u.sealed(i, p, now) }
+    u.touch(i)
+}
+
+/// Whether two peers' candidates are the same sockets: their public addresses tell, or their own ones
+/// where a side has no public one.
+priv fn same_end(a: Vec<Candidate>, b: Vec<Candidate>) -> bool {
+    let (pa, pb): (Vec<std.sys.SocketAddr>, Vec<std.sys.SocketAddr>) = ([c.address for c in a if c.origin == .Server], [c.address for c in b if c.origin == .Server])
+    if !pa.is_empty() && !pb.is_empty() { return pa.any { x => pb.contains(x) } }
+    let own: Vec<std.sys.SocketAddr> = [c.address for c in a if c.origin == .Host]
+    !own.is_empty() && own == [c.address for c in b if c.origin == .Host]
+}
+
+/// The connection to the same sockets of the same peer, if there is one. Two would mix, because DTLS
+/// packets tell nothing but where they come from. It happens only when both peers share one port among
+/// their connections, as this side does, and send each other offers.
+priv fn Peers.rival(u: Peers, i: Option<u64>, candidates: Vec<Candidate>) -> Option<u64> {
+    for o in 0..u.links.len() {
+        if i != .Some(o) && (u.links[o].state == .Joining || u.links[o].state == .Open) && same_end(u.links[o].theirs, candidates) { return .Some(o) }
+    }
+    .None
+}
+
+/// Remembers that packets from `path` are for link `i`, unless another uses it.
+priv fn Peers.claim(mut u: Peers, i: u64, path: Path) -> bool {
+    let r: Route = Route.of(path)
+    if u.routes.get_cloned(r) is .Some(slot) && slot.to_u64() != i && u.links[slot.to_u64()].path is .Some(_) { return false }
+    u.routes.insert(r, i.to_u32())
+    u.last = (r, i.to_u32())
+    if !u.links[i].routes.contains(r) && u.links[i].routes.len() < MAX_ROUTES { u.links[i].routes.push(r) }
+    true
+}
+
+/// Takes a datagram. Answers false when it is not WebRTC, so that another protocol on the port can have
+/// it.
+pub fn Peers.packet(mut u: Peers, socket: u32, from: std.sys.SocketAddr, packet: [u8], now: u64, mut out: Output) -> bool {
+    if is_stun(packet) {
+        u.stun(Path { socket, to: from }, packet, now, mut out)
+        return true
+    }
+    if !is_rtc(packet) { return false }
+    let r: Route = Route.of(Path { socket, to: from })
+    let slot: u32 = if u.last.0 == r { u.last.1 } else { u.routes.get_cloned(r) ?? return true }
+    u.last = (r, slot)
+    let i: u64 = slot.to_u64()
+    if u.links[i].dtls.is_empty() {
+        if u.links[i].early.len() < MAX_EARLY && packet.len <= 2048 { u.links[i].early.push(packet.to_vec()) }
+        return true
+    }
+    u.sealed(i, packet, now)
+    u.news(i, now, mut out)
+    u.touch(i)
+    true
+}
+
+/// Opens the records of a datagram.
+priv fn Peers.sealed(mut u: Peers, i: u64, packet: [u8], now: u64) {
+    let at: u64 = 0
+    while at < packet.len {
+        u.plain.clear()
+        if !u.links[i].dtls[0].open(packet, mut at, now, mut u.plain) { continue }
+        u.start(i, now)
+        if u.links[i].sctp.len() > 0 { u.links[i].sctp[0].packet(u.plain, now) }
+    }
+}
+
+/// Starts SCTP once DTLS is there.
+priv fn Peers.start(mut u: Peers, i: u64, now: u64) {
+    if u.links[i].sctp.len() > 0 || !u.links[i].dtls[0].is_open() { return }
+    let seed: [u8; 32] = u.draw()
+    u.links[i].sctp.push(Sctp.new(!u.links[i].incoming, u.links[i].client, SCTP_PORT, u.links[i].sctp_port, u.links[i].longest, u.links[i].agent.round_trip(), seed, now))
+}
+
+priv fn Peers.stun(mut u: Peers, path: Path, packet: [u8], now: u64, mut out: Output) {
+    let .Some(m) = Stun.read(packet) else { return }
+    let slot: u32 = if m.kind == .Request {
+        // It is our name, a colon, and theirs.
+        u.names.get_cloned(m.user.split(":")[0]) ?? return
+    } else { std.bytes.load_u16_be(m.id, 0).to_u32() }
+    let packets: Vec<Packet> = []
+    if slot == SCOUT.to_u32() {
+        u.scout.receive(path.socket, path.to, packet, now, mut packets)
+        return u.gather(now, mut out)
+    }
+    let i: u64 = slot.to_u64()
+    if i >= u.links.len() || u.links[i].state == .Free || u.links[i].state == .Failed { return }
+    let proved: bool = u.links[i].agent.receive(path.socket, path.to, packet, now, mut packets)
+    if proved { let _ = u.claim(i, path) }
+    out.push(packets)
+    u.touch(i)
+}
+
+/// Tells the caller what changed.
+priv fn Peers.news(mut u: Peers, i: u64, now: u64, mut out: Output) {
+    let state: LinkState = u.links[i].state
+    if state != .Joining && state != .Open { return }
+    let id: Id = u.id(i)
+    let torrent: btorrent.TorrentId = u.links[i].torrent
+    if u.links[i].dtls[0].failure() is .Some(why) { return u.fail_link(i, why.fault(), mut out) }
+    if u.links[i].sctp.len() > 0 {
+        if state == .Joining && u.links[i].sctp[0].is_open() {
+            let from: std.sys.SocketAddr = match u.links[i].path { .Some(p) => p.to, .None => std.sys.SocketAddr.unspecified(0) }
+            u.unlist(i)
+            u.links[i].state = .Open
+            u.links[i].until = std.u64.MAX
+            u.links[i].names = []
+            out.events.push(.Connected { socket: id, torrent, from, peer: u.links[i].peer, incoming: u.links[i].incoming })
+        }
+        if u.links[i].state == .Open {
+            if !u.links[i].told && u.links[i].sctp[0].available() > 0 {
+                u.links[i].told = true
+                out.events.push(.Readable { socket: id })
+            }
+            if u.links[i].wants_room && u.links[i].sctp[0].space() >= ROOM_WORTH {
+                u.links[i].wants_room = false
+                out.events.push(.Writable { socket: id })
+            }
+        }
+        if u.links[i].sctp[0].ended() is .Some(why) {
+            let code: i32 = match why { .Closed | .Aborted => std.os.ECONNRESET, .TimedOut => std.os.ETIMEDOUT, .Text => EBADMSG }
+            return u.fail_link(i, system(code), mut out)
+        }
+    }
+    if u.links[i].dtls[0].is_closed() { return u.fail_link(i, system(std.os.ECONNRESET), mut out) }
+    if u.links[i].agent.is_dead(now) { u.fail_link(i, system(if state == .Open { std.os.ETIMEDOUT } else { std.os.ECONNREFUSED }), mut out) }
+}
+
+/// The room that is worth telling a writer about.
+priv const ROOM_WORTH: u64 = 65536
+
+/// What libtorrent fails with when text arrives.
+priv const EBADMSG: i32 = 74
+
+priv fn system(code: i32) -> btorrent.Fault { btorrent.Fault { category: "system", code, message: (std.os.Errno { code }).message() } }
+
+priv fn Peers.fail_link(mut u: Peers, i: u64, move fault: btorrent.Fault, mut out: Output) {
+    u.links[i].state = .Failed
+    u.links[i].until = std.u64.MAX
+    u.unlist(i)
+    let id: Id = u.id(i)
+    out.events.push(.Failed { socket: id, torrent: u.links[i].torrent, fault: move fault })
+}
+
+/// Sends what is due on link `i`: checks of the path, the handshake, and data.
+priv fn Peers.pump(mut u: Peers, i: u64, now: u64, mut out: Output) {
+    let state: LinkState = u.links[i].state
+    if state == .Free || u.links[i].dtls.is_empty() { return }
+    let packets: Vec<Packet> = []
+    if state != .Failed { u.links[i].agent.tick(now, mut packets) }
+    out.push(packets)
+    let path: Option<Path> = u.links[i].agent.path()
+    if path != u.links[i].path && path is .Some(p) {
+        if !u.claim(i, p) {
+            if state == .Joining { u.fail_link(i, system(std.os.ECONNREFUSED), mut out) }
+            return
+        }
+        u.links[i].path = path
+    }
+    let .Some(p) = path else { return }
+    let flight: Vec<Vec<u8>> = []
+    u.links[i].dtls[0].flush(now, mut flight)
+    for data in flight {
+        let from: u64 = out.bytes.len()
+        out.bytes.push_bytes(data)
+        out.sent(p, from)
+    }
+    if !u.links[i].dtls[0].is_open() { return }
+    u.start(i, now)
+    loop {
+        u.plain.clear()
+        if !u.links[i].sctp[0].next_packet(now, mut u.plain) { break }
+        let from: u64 = out.bytes.len()
+        u.links[i].dtls[0].seal(u.plain, mut out.bytes) ?? ()
+        out.sent(p, from)
+    }
+    if state == .Closing && u.links[i].sctp[0].is_over() {
+        let from: u64 = out.bytes.len()
+        u.links[i].dtls[0].close(mut out.bytes)
+        out.sent(p, from)
+    }
+}
+
+priv fn Peers.plan(mut u: Peers, i: u64) {
+    let at: u64 = u.links[i].until
+    if u.links[i].state != .Failed {
+        if u.links[i].agent.next_deadline() is .Some(t) { at = std.num.min<u64>(at, t) }
+        if u.links[i].dtls.len() > 0 && u.links[i].path is .Some(_) && u.links[i].dtls[0].next_deadline() is .Some(t) { at = std.num.min<u64>(at, t) }
+        if u.links[i].sctp.len() > 0 && u.links[i].sctp[0].next_deadline() is .Some(t) { at = std.num.min<u64>(at, t) }
+    }
+    u.links[i].due = at
+    u.deadline = std.num.min<u64>(u.deadline, at)
+}
+
+/// Ends a batch: sends what `packet`, `send` and `receive` left to say.
+pub fn Peers.flush(mut u: Peers, now: u64, mut out: Output) {
+    while u.dirty.len() > 0 {
+        let dirty: Vec<u32> = std.mem.replace<Vec<u32>>(mut u.dirty, [])
+        for slot in dirty {
+            let i: u64 = slot.to_u64()
+            u.links[i].dirty = false
+            if u.links[i].state == .Free { continue }
+            u.pump(i, now, mut out)
+            u.news(i, now, mut out)
+            if u.links[i].state == .Closing && (now >= u.links[i].until || u.links[i].dtls.is_empty() || u.links[i].dtls[0].is_closed() || u.links[i].agent.is_dead(now)) { u.drop(i) } else { u.plan(i) }
+        }
+    }
+}
+
+/// When `tick` has something to do.
+pub fn Peers.next_deadline(u: Peers) -> Option<u64> {
+    if !u.dirty.is_empty() { return .Some(0) }
+    if u.deadline == std.u64.MAX { .None } else { .Some(u.deadline) }
+}
+
+/// Does what the time calls for: asks again, gives up.
+pub fn Peers.tick(mut u: Peers, now: u64, mut out: Output) {
+    if now >= u.deadline {
+        u.deadline = std.u64.MAX
+        u.gather(now, mut out)
+        for i in 0..u.links.len() {
+            if u.links[i].state == .Free { continue }
+            if u.links[i].due > now {
+                u.deadline = std.num.min<u64>(u.deadline, u.links[i].due)
+                continue
+            }
+            if now >= u.links[i].until && (u.links[i].state == .Offered || u.links[i].state == .Joining) { u.fail_link(i, system(std.os.ETIMEDOUT), mut out) }
+            u.touch(i)
+        }
+    }
+    u.flush(now, mut out)
+}
+
+/// The path a connection uses, once it has one.
+pub fn Peers.path(u: Peers, id: Id) -> Option<Path> {
+    let .Some(i) = u.find(id) else { return .None }
+    u.links[i].path
+}
+
+/// Writes to a connection. Answers how many bytes it took. `Writable` follows once it takes more, if it
+/// did not take them all. They go out with `flush`.
+pub fn Peers.send(mut u: Peers, id: Id, bytes: [u8]) -> u64 {
+    let .Some(i) = u.find(id) else { return 0 }
+    if u.links[i].state != .Open { return 0 }
+    let n: u64 = u.links[i].sctp[0].send(bytes)
+    if n < bytes.len { u.links[i].wants_room = true }
+    if n > 0 { u.touch(i) }
+    n
+}
+
+/// How many bytes `send` would take now.
+pub fn Peers.space(u: Peers, id: Id) -> u64 {
+    let .Some(i) = u.find(id) else { return 0 }
+    if u.links[i].state == .Open { u.links[i].sctp[0].space() } else { 0 }
+}
+
+/// Moves everything that arrived to the end of `into`. An empty `into` trades places with the
+/// connection's own buffer, so nothing is copied.
+pub fn Peers.receive(mut u: Peers, id: Id, mut into: std.bytes.Bytes) -> u64 {
+    let .Some(i) = u.find(id) else { return 0 }
+    if u.links[i].sctp.is_empty() || u.links[i].state == .Closing { return 0 }
+    u.links[i].told = false
+    let n: u64 = u.links[i].sctp[0].receive(mut into)
+    if n > 0 { u.touch(i) }
+    n
+}
+
+/// Lets go of a connection. The peer still gets every byte `send` took. The `Id` means nothing
+/// afterwards.
+pub fn Peers.close(mut u: Peers, id: Id, now: u64) {
+    let .Some(i) = u.find(id) else { return }
+    let open: bool = u.links[i].state == .Open
+    if u.links[i].state == .Closing { return }
+    u.links[i].state = .Closing
+    u.links[i].until = if open { now + LINGER } else { now }
+    if u.links[i].sctp.len() > 0 { u.links[i].sctp[0].close() }
+    u.touch(i)
+}

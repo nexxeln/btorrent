@@ -1,0 +1,121 @@
+/// `no_proxy` of libtorrent's `test/test_privacy.cpp`: whom a session contacts when nothing hides it. The cases
+/// with a proxy are in `session/proxy_tests.blood`.
+namespace btorrent.harness
+
+/// Two trackers, a DHT node and a peer, and what each of them got.
+priv linear struct Doors { http: std.os.Fd, udp: std.os.Fd, dht: std.os.Fd, peer: std.os.Fd, asking: Vec<Asking> }
+
+/// A connection to the HTTP tracker that has not sent its whole request yet.
+priv linear struct Asking { line: std.os.Fd, got: std.bytes.Bytes }
+
+priv struct Visits { http: u32, udp: u32, dht: u32, peer: u32 }
+
+priv fn anywhere() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+
+priv fn Doors.open() -> Doors needs { std.sys.Net } fails { std.sys.IoError } {
+    let d = Doors {
+        http: std.sys.Net.listen(anywhere(), std.sys.ListenOptions {})?, udp: std.sys.bind_udp(anywhere())?
+        dht: std.sys.bind_udp(anywhere())?, peer: std.sys.Net.listen(anywhere(), std.sys.ListenOptions {})?, asking: Vec.new_linear<Asking>()
+    }
+    let _ = try std.sys.Net.set_nonblocking(d.http, true)
+    let _ = try std.sys.Net.set_nonblocking(d.udp, true)
+    let _ = try std.sys.Net.set_nonblocking(d.dht, true)
+    let _ = try std.sys.Net.set_nonblocking(d.peer, true)
+    d
+}
+
+priv fn Doors.close(move d: Doors) needs { std.sys.Net } {
+    let Doors { http, udp, dht, peer, asking } = move d
+    asking.drain_with({ move a => Asking.close(move a) })
+    std.sys.Net.close_quiet(move http)
+    std.sys.Net.close_quiet(move udp)
+    std.sys.Net.close_quiet(move dht)
+    std.sys.Net.close_quiet(move peer)
+}
+
+priv fn Asking.close(move a: Asking) needs { std.sys.Net } {
+    let Asking { line, got: _ } = move a
+    std.sys.Net.close_quiet(move line)
+}
+
+/// Answers whoever came since the last look. The trackers know one peer, as libtorrent's do.
+priv fn Doors.look(mut d: Doors, mut v: Visits) needs { std.sys.Net } {
+    let packet = std.bytes.Bytes.with_capacity(2048)
+    while (try std.sys.Net.recv_from(d.udp, mut packet, 2048)) is .Ok(from) {
+        if packet.len() >= 98 && std.bytes.load_u32_be(packet, 8) == 1 { v.udp += 1 }
+        if answer_udp(packet, [127, 0, 0, 2, 5, 57], 1800) is .Some(a) { let _ = try std.sys.Net.send_to(d.udp, from.addr, a) }
+        packet.clear()
+    }
+    while (try std.sys.Net.recv_from(d.dht, mut packet, 2048)) is .Ok(_) {
+        v.dht += 1
+        packet.clear()
+    }
+    while (try std.sys.Net.accept_nonblocking(d.peer)) is .Ok(line) {
+        v.peer += 1
+        std.sys.Net.close_quiet(move line)
+    }
+    while (try std.sys.Net.accept_nonblocking(d.http)) is .Ok(line) {
+        let _ = try std.sys.Net.set_nonblocking(line, true)
+        d.asking.push_linear(Asking { line: move line, got: std.bytes.Bytes.new() })
+    }
+    // The session runs on this task too, so nobody may wait for it here.
+    let waiting = std.mem.replace(mut d.asking, Vec.new_linear<Asking>())
+    for x in move waiting {
+        let a = move x
+        let _ = try std.sys.Net.recv_upto(a.line, mut a.got, 4096)
+        if a.got.view_of().ends_with(b"\r\n\r\n") {
+            v.http += 1
+            let _ = try std.sys.Net.send(a.line, b"HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:e")
+            Asking.close(move a)
+        } else { d.asking.push_linear(move a) }
+    }
+}
+
+priv fn port(fd: std.os.Fd) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(fd) ?? 0 }
+
+/// `test_proxy`: a seed with two trackers, a DHT node and a peer, all on this machine, for as long as
+/// libtorrent waits. Answers whom it reached, and from which trackers it says it heard.
+priv fn visits() -> (Visits, Vec<str>)
+    needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-privacy")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let made = craft(dir.path(), Pair { files: [(13 * 16384, false)], piece_length: 16384 })?
+    let doors = Doors.open()?
+    defer Doors.close(move doors)
+    let config = plain().config()
+    config.settings = btorrent.Settings {
+        stop_tracker_timeout: 2, tracker_completion_timeout: 2, tracker_receive_timeout: 2, announce_to_all_trackers: true, announce_to_all_tiers: true
+        enable_dht: true, dht_bootstrap_nodes: "", ..config.settings
+    }
+    let (s, lanes) = btorrent.start(config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let add = made.add.clone()
+        add.trackers = [btorrent.Tracker { url: "http://127.0.0.1:${port(doors.http)}/announce" }, btorrent.Tracker { url: "udp://127.0.0.1:${port(doors.udp)}/announce", tier: 1 }]
+        add.flags.seed_mode = true
+        add.dht_nodes = [("127.0.0.1", port(doors.dht))]
+        let t = s.add(move add)?.torrent
+        s.connect_peer(t, std.sys.SocketAddr.localhost(port(doors.peer)))?
+        let seen = Visits { http: 0, udp: 0, dht: 0, peer: 0 }
+        let heard: Vec<str> = []
+        let end = std.sys.Clock.now() + 1_500_000_000
+        while std.sys.Clock.now() < end {
+            for a in s.wait_alerts(5_000_000)? { if a.alert is .TrackerReply { url, .. } { heard.push(if url.starts_with("udp") { "udp" } else { "http" }) } }
+            doors.look(mut seen)
+        }
+        (move seen, move heard)
+    }
+}
+
+test "a session without a proxy reaches its trackers, the DHT and peers by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (seen, heard) = visits()?
+        assert seen.http == 2 && seen.udp == 2 && seen.dht > 0 && seen.peer > 0
+        // Once for each of the torrent's two hashes.
+        heard.sort()
+        assert heard == ["http", "http", "udp", "udp"]
+    }
+}

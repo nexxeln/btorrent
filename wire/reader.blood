@@ -1,0 +1,329 @@
+/// The peer protocol of BEPs 3, 5, 6, 10 and 52, after decryption.
+namespace btorrent.wire
+
+/// The longest message a peer may send, as in libtorrent. Longer ones end the connection.
+pub const MAX_MESSAGE: u32 = 1_048_576
+/// The most memory a reader holds on to between messages.
+priv const KEPT: u64 = 1024
+
+/// One message from a peer. Those with a body of their own leave it in `Reader.body`.
+@derive(Copy, Eq, Show)
+pub enum Message {
+    KeepAlive
+    Choke
+    Unchoke
+    Interested
+    NotInterested
+    Have(u32)
+    /// The body is the bitfield.
+    Bitfield
+    Request(btorrent.Request)
+    /// A block starts. Its bytes follow as `Payload`.
+    Piece(btorrent.Request)
+    /// Bytes `from` to `to` of the input belong at `start` in the piece. `done` marks the block's last.
+    Payload { piece: u32, start: u32, from: u32, to: u32, done: bool }
+    Cancel(btorrent.Request)
+    /// The UDP port of the peer's DHT node.
+    Port(u16)
+    Suggest(u32)
+    HaveAll
+    HaveNone
+    Reject(btorrent.Request)
+    AllowedFast(u32)
+    /// The body is what follows the number. Number 0 is the extension handshake.
+    Extended(u8)
+    /// `HashRequest.read` takes the body of these three apart.
+    HashRequest
+    Hashes
+    HashReject
+    /// A message no BEP names. Only with `Rules.unknown`.
+    Unknown(u8)
+}
+
+/// What this connection may send, from the handshake and the torrent.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// The peer set the fast extension's bit (BEP 6).
+    pub fast: bool = false
+    /// The connection speaks BitTorrent v2 (BEP 52), so hash messages are allowed.
+    pub v2: bool = false
+    /// The torrent's piece count, once the metadata is here. A bitfield has to match it.
+    pub pieces: Option<u32> = .None
+    /// The longest block a peer may send.
+    pub block: u32 = btorrent.BLOCK
+    /// Hand over messages with unknown numbers instead of failing.
+    pub unknown: bool = false
+}
+
+/// Takes a peer's bytes apart into messages. It copies only messages that arrive in several
+/// reads, and never payload.
+pub struct Reader {
+    pub rules: Rules
+    /// The start of a message whose end has not arrived.
+    priv held: std.bytes.Bytes
+    /// True while the last body lies in `held`.
+    priv held_body: bool
+    priv from: u64
+    priv to: u64
+    priv piece: u32
+    priv start: u32
+    /// Payload of the current block still to come.
+    priv left: u32
+}
+
+pub fn Reader.new(rules: Rules) -> Reader {
+    Reader { rules, held: std.bytes.Bytes.new(), held_body: false, from: 0, to: 0, piece: 0, start: 0, left: 0 }
+}
+
+/// The next message in `input` from byte `at` on, which moves past it. `None` means all of the input
+/// is used: read more from the peer and start again at 0. After a `Fault` the connection has to close.
+pub fn Reader.next(mut r: Reader, input: [u8], mut at: u64) -> Option<Message> fails { btorrent.Fault } {
+    let have = input.len() - at
+    if r.left > 0 {
+        if have == 0 { return .None }
+        return .Some(r.payload(have, mut at))
+    }
+    if r.held_body {
+        r.let_go()
+        r.held_body = false
+    }
+    if !r.held.is_empty() { return r.resume(input, mut at)? }
+    if have < 4 { return r.hold(input, mut at) }
+    let size = std.bytes.load_u32_be(input, at)
+    if size == 0 {
+        at += 4
+        r.from = 0
+        r.to = 0
+        return .Some(.KeepAlive)
+    }
+    if size > MAX_MESSAGE { fail btorrent.Fault.of(.PacketTooLarge) }
+    if have < 5 { return r.hold(input, mut at) }
+    r.check(input[at + 4], size)?
+    if input[at + 4] == 20 {
+        if have < 6 { return r.hold(input, mut at) }
+        Reader.check_extended(input[at + 5], size)?
+    }
+    let need = Reader.needed(input[at + 4], size)
+    if have < need { return r.hold(input, mut at) }
+    let m = r.read(input, at + 4, size)
+    at += need
+    .Some(m)
+}
+
+/// Takes the handshake at the start of the peer's bytes. `Whole` comes once, and messages follow it.
+pub fn Reader.handshake(mut r: Reader, input: [u8], mut at: u64) -> Handshake {
+    let _ = r.fill(HANDSHAKE, input, mut at)
+    let h = Handshake.read(r.held)
+    if h is .Whole { .. } { r.held.clear() }
+    h
+}
+
+/// Whether the next message starts at the start of the input, with nothing kept from before it.
+pub fn Reader.at_start(r: Reader) -> bool { r.left == 0 && r.held.is_empty() }
+
+/// The number of an extension message that has started but is not all here. 0 is the handshake.
+pub fn Reader.extended_ahead(r: Reader) -> Option<u8> {
+    if r.held_body || r.held.len() < 6 || r.held.view_of()[4] != 20 { return .None }
+    .Some(r.held.view_of()[5])
+}
+
+/// The body of the last message, which lies in `input` or in the reader. Valid until the next call
+/// of `Reader.next`.
+pub fn Reader.body(r: Reader, input: [u8]) -> [u8] from { r, input } {
+    if r.held_body { r.held.view_of()[r.from..r.to] } else { input[r.from..r.to] }
+}
+
+/// Puts a body back whose message was handed over before. Only between two messages.
+pub fn Reader.lend(mut r: Reader, move body: std.bytes.Bytes) {
+    r.from = 0
+    r.to = body.len()
+    r.held = move body
+    r.held_body = true
+}
+
+/// How many bytes of the current block are still to come. While it is over 0, a caller may read that
+/// many straight from the socket to where they belong and then say so with `Reader.took`.
+pub fn Reader.payload_left(r: Reader) -> u32 { r.left }
+
+/// Bytes of the next message that are here already, and the piece whose block is not over, with what is left of it.
+pub fn Reader.midway(r: Reader) -> (u64, Option<(u32, u64)>) { if r.left > 0 { (0, .Some((r.piece, r.left.to_u64()))) } else { (r.held.len(), .None) } }
+
+/// How much of a block is here whose end has not arrived.
+pub fn Reader.payload_here(r: Reader) -> u32 { if r.left == 0 { 0 } else { r.start % btorrent.BLOCK } }
+
+/// Notes that the caller read `size` bytes of the current block itself, and answers where they go.
+pub fn Reader.took(mut r: Reader, size: u32) -> Message {
+    let n = if size < r.left { size } else { r.left }
+    let start = r.start
+    r.start += n
+    r.left -= n
+    .Payload { piece: r.piece, start, from: 0, to: n, done: r.left == 0 }
+}
+
+priv fn Reader.payload(mut r: Reader, have: u64, mut at: u64) -> Message {
+    let n = if have < r.left { have.to_u32() } else { r.left }
+    let from = at.to_u32()
+    let start = r.start
+    at += n.to_u64()
+    r.start += n
+    r.left -= n
+    .Payload { piece: r.piece, start, from, to: from + n, done: r.left == 0 }
+}
+
+/// Empties `held`, and frees it when a large message passed through it: thousands of idle peers each
+/// keep what is left here.
+priv fn Reader.let_go(mut r: Reader) { if r.held.cap() > KEPT { r.held = std.bytes.Bytes.new() } else { r.held.clear() } }
+
+/// Bytes of a message, with its length, that have to be here before it is handed over.
+priv fn Reader.needed(id: u8, size: u32) -> u64 { if id == 7 { 13 } else { size.to_u64() + 4 } }
+
+priv fn Reader.hold(mut r: Reader, input: [u8], mut at: u64) -> Option<Message> {
+    r.held.push_bytes(input[at..input.len()])
+    at = input.len()
+    .None
+}
+
+/// Moves input into `held` until it holds `need` bytes. False when the input ends first.
+priv fn Reader.fill(mut r: Reader, need: u64, input: [u8], mut at: u64) -> bool {
+    if r.held.len() >= need { return true }
+    let want = need - r.held.len()
+    let have = input.len() - at
+    let n = if have < want { have } else { want }
+    r.held.push_bytes(input[at..at + n])
+    at += n
+    n == want
+}
+
+priv fn Reader.resume(mut r: Reader, input: [u8], mut at: u64) -> Option<Message> fails { btorrent.Fault } {
+    if !r.fill(4, input, mut at) { return .None }
+    let size = std.bytes.load_u32_be(r.held, 0)
+    if size == 0 {
+        r.held.clear()
+        r.from = 0
+        r.to = 0
+        return .Some(.KeepAlive)
+    }
+    if size > MAX_MESSAGE { fail btorrent.Fault.of(.PacketTooLarge) }
+    if !r.fill(5, input, mut at) { return .None }
+    let id = r.held.view_of()[4]
+    r.check(id, size)?
+    if id == 20 {
+        if !r.fill(6, input, mut at) { return .None }
+        Reader.check_extended(r.held.view_of()[5], size)?
+    }
+    if !r.fill(Reader.needed(id, size), input, mut at) { return .None }
+    let head: [u8; 17] = [0; 17]
+    let n = if r.held.len() < 17 { r.held.len() } else { 17 }
+    for i in 0..n { head[i] = r.held.view_of()[i] }
+    let m = r.read(head, 4, size)
+    r.held_body = true
+    .Some(m)
+}
+
+/// Fails for a message this peer may not send or whose size is wrong, before its body arrives.
+priv fn Reader.check(r: Reader, id: u8, size: u32) fails { btorrent.Fault } {
+    let fast = r.rules.fast
+    let wrong: Option<btorrent.Code> = match id {
+        0 => if size == 1 { .None } else { .Some(.InvalidChoke) },
+        1 => if size == 1 { .None } else { .Some(.InvalidUnchoke) },
+        2 => if size == 1 { .None } else { .Some(.InvalidInterested) },
+        3 => if size == 1 { .None } else { .Some(.InvalidNotInterested) },
+        4 => if size == 5 { .None } else { .Some(.InvalidHave) },
+        5 => match r.rules.pieces {
+            .Some(n) => if size - 1 == n / 8 + (if n % 8 == 0 { 0 } else { 1 }) { .None } else { .Some(.InvalidBitfieldSize) },
+            .None => .None,
+        },
+        6 => if size == 13 { .None } else { .Some(.InvalidRequest) },
+        7 => if size < 9 { .Some(.InvalidPiece) } else if size - 9 > r.rules.block { .Some(.PacketTooLarge) } else { .None },
+        8 => if size == 13 { .None } else { .Some(.InvalidCancel) },
+        9 => if size == 3 { .None } else { .Some(.InvalidDhtPort) },
+        13 => if fast && size == 5 { .None } else { .Some(.InvalidSuggest) },
+        14 => if fast && size == 1 { .None } else { .Some(.InvalidHaveAll) },
+        15 => if fast && size == 1 { .None } else { .Some(.InvalidHaveNone) },
+        16 => if fast && size == 13 { .None } else { .Some(.InvalidReject) },
+        17 => if fast && size == 5 { .None } else { .Some(.InvalidAllowFast) },
+        20 => if size >= 2 { .None } else { .Some(.InvalidExtended) },
+        21 => if !r.rules.v2 { .Some(.InvalidMessage) } else if size == 49 { .None } else { .Some(.InvalidHashRequest) },
+        22 => if !r.rules.v2 { .Some(.InvalidMessage) } else if size >= 49 && (size - 49) % 32 == 0 { .None } else { .Some(.InvalidHashes) },
+        23 => if !r.rules.v2 { .Some(.InvalidMessage) } else if size == 49 { .None } else { .Some(.InvalidHashReject) },
+        _ => if r.rules.unknown { .None } else { .Some(.InvalidMessage) },
+    }
+    if wrong is .Some(code) { fail btorrent.Fault.of(code) }
+}
+
+/// Fails for a metadata or peer exchange message over libtorrent's limit.
+priv fn Reader.check_extended(number: u8, size: u32) fails { btorrent.Fault } {
+    let payload = size.to_u64() - 2
+    if number == Extension.Metadata.number() && payload > MAX_METADATA_MESSAGE { fail btorrent.Fault.of(.InvalidMetadataMessage) }
+    if (number == Extension.Pex.number() || number == Extension.I2pPex.number()) && payload > MAX_PEX { fail btorrent.Fault.of(.PexMessageTooLarge) }
+}
+
+/// The checked message whose number is at `at` in `b`. `b` needs to hold its fixed fields only.
+priv fn Reader.read(mut r: Reader, b: [u8], at: u64, size: u32) -> Message {
+    let end = at + size.to_u64()
+    r.from = at + 1
+    r.to = end
+    match b[at] {
+        0 => .Choke,
+        1 => .Unchoke,
+        2 => .Interested,
+        3 => .NotInterested,
+        4 => .Have(std.bytes.load_u32_be(b, at + 1)),
+        5 => .Bitfield,
+        6 => .Request(Reader.request(b, at + 1)),
+        7 => {
+            r.piece = std.bytes.load_u32_be(b, at + 1)
+            r.start = std.bytes.load_u32_be(b, at + 5)
+            r.left = size - 9
+            .Piece(btorrent.Request { piece: r.piece, start: r.start, length: r.left })
+        },
+        8 => .Cancel(Reader.request(b, at + 1)),
+        9 => .Port(std.bytes.load_u16_be(b, at + 1)),
+        13 => .Suggest(std.bytes.load_u32_be(b, at + 1)),
+        14 => .HaveAll,
+        15 => .HaveNone,
+        16 => .Reject(Reader.request(b, at + 1)),
+        17 => .AllowedFast(std.bytes.load_u32_be(b, at + 1)),
+        20 => {
+            r.from += 1
+            .Extended(b[at + 1])
+        },
+        21 => .HashRequest,
+        22 => .Hashes,
+        23 => .HashReject,
+        _ => .Unknown(b[at]),
+    }
+}
+
+priv fn Reader.request(b: [u8], at: u64) -> btorrent.Request {
+    btorrent.Request {
+        piece: std.bytes.load_u32_be(b, at)
+        start: std.bytes.load_u32_be(b, at + 4)
+        length: std.bytes.load_u32_be(b, at + 8)
+    }
+}
+
+/// Which hashes of a file's merkle tree a peer asks for or sends (BEP 52): `count` hashes from
+/// `index` on in the layer `base` above the blocks, and the uncles that prove them for
+/// `proof_layers` layers up.
+@derive(Copy, Eq, Hash)
+pub struct HashRequest {
+    pub root: btorrent.Sha256Hash
+    pub base: u32
+    pub index: u32
+    pub count: u32
+    pub proof_layers: u32
+}
+
+/// The request at the start of a hash message's body. For `Hashes`, the hashes follow its 48 bytes.
+pub fn HashRequest.read(body: [u8]) -> Option<HashRequest> {
+    if body.len() < 48 { return .None }
+    let .Some(root) = btorrent.Sha256Hash.read(body) else { return .None }
+    .Some(HashRequest {
+        root
+        base: std.bytes.load_u32_be(body, 32)
+        index: std.bytes.load_u32_be(body, 36)
+        count: std.bytes.load_u32_be(body, 40)
+        proof_layers: std.bytes.load_u32_be(body, 44)
+    })
+}

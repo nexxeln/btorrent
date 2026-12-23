@@ -1,0 +1,136 @@
+namespace btorrent.disk
+
+/// Files of two pieces and a little more each.
+priv fn odd_files(piece: u32, files: u64) -> btorrent.FileLayout {
+    let l = btorrent.FileLayout.new("test-torrent", piece)
+    for i in 0..files { l.push(btorrent.FileEntry { path: "test-torrent/file-$i", size: piece.to_u64() * 2 + i * 11, offset: 0 }) }
+    l
+}
+
+/// Tries again for as long as a job has the files to itself.
+priv fn written(s: Store, piece: u32, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs, btorrent.device.Device } {
+    loop {
+        match (try s.write(piece, at.to_u32(), bytes)) {
+            .Ok(_) => return true
+            .Err(e) => if !e.is_busy() { return false }
+        }
+    }
+}
+priv fn holds_bytes(s: Store, piece: u32, want: [u8], checked: bool) -> bool needs { std.sys.Fs, btorrent.device.Device } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let done = if checked { try s.read(piece, 0, want.len().to_u32(), mut got) } else { try s.read_back(piece, 0, want.len().to_u32(), mut got) }
+        match done {
+            .Ok(_) => return got.view_of() == want
+            .Err(e) => if !e.is_busy() { return false }
+        }
+    }
+}
+
+/// Writes every piece block by block, reads each back before and after it passes, and says how many
+/// came back as they were. With `fence`, jobs that want the files to themselves come in between.
+priv fn round_trip(s: Store, data: Vec<u8>, tasks: u64, fence: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    let (next, good) = (Atomic.new(0u32), Atomic.new(0u64))
+    std.tasks.parallel_for(tasks, |_| {
+        loop {
+            let p = next.fetch_add(1, .Relaxed)
+            if p >= s.layout().pieces() { break }
+            let from = p.to_u64() * s.layout().piece_length.to_u64()
+            let piece: [u8] = data[from..from + s.layout().piece_size(p).to_u64()]
+            let at: u64 = 0
+            let ok = true
+            while at < piece.len() {
+                if fence { let _ = try s.release() }
+                let n = std.num.min(piece.len() - at, 16384)
+                if !written(s, p, at, piece[at..at + n]) { ok = false }
+                at += n
+            }
+            if !holds_bytes(s, p, piece, false) { ok = false }
+            s.passed(p)
+            if !holds_bytes(s, p, piece, true) { ok = false }
+            if ok { let _ = good.fetch_add(1, .Relaxed) }
+        }
+    })
+    good.load(.Relaxed)
+}
+
+test "every block comes back as it was written, on any number of tasks and with jobs in between" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for tasks in [1u64, 2, 8] {
+            for piece in [300u32, 0x8000] {
+                for fence in [false, true] {
+                    let l = odd_files(piece, 3)
+                    let data = sample(l.total, piece.to_u64())
+                    let r = rig(btorrent.Settings {}, move l, Options {})?
+                    defer clean(move r)
+                    assert round_trip(r.s, data, tasks, fence) == r.s.layout().pieces().to_u64()
+                    assert r.s.pieces().is_full()
+                }
+            }
+        }
+    }
+}
+
+test "a read across two blocks gives the latest bytes of each" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        for (first, second) in [(false, false), (true, true), (true, false)] {
+            for fence in [false, true] {
+                let r = rig(btorrent.Settings {}, layout_of(0x8000, [("test/file-0", 0x8000 * 9)]), Options {})?
+                defer clean(move r)
+                for p in 0u32..8 {
+                    let old = sample(0x8000, p.to_u64())
+                    let new: Vec<u8> = []
+                    for x in old { new.push(~x) }
+                    r.s.write(p, 0, old)?
+                    if first { r.s.write(p, 0, new[0..0x4000])? }
+                    if fence { r.s.release()? }
+                    if second { r.s.write(p, 0x4000, new[0x4000..])? }
+                    let got = std.bytes.Bytes.new()
+                    r.s.read_back(p, 0x2000, 0x4000, mut got)?
+                    assert got.view_of()[0..0x2000] == (if first { new[0x2000..0x4000] } else { old[0x2000..0x4000] })
+                    assert got.view_of()[0x2000..] == (if second { new[0x4000..0x6000] } else { old[0x4000..0x6000] })
+                }
+            }
+        }
+    }
+}
+
+test "two torrents on one disk keep their pieces and blocks apart" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let one = rig(btorrent.Settings {}, layout_of(0x8000, [("t/a", 0x10000)]), Options {})?
+        defer clean(move one)
+        let two = Store.open(one.disk, layout_of(0x8000, [("u/a", 0x10000)]), one.dir.path(), Options {})?
+        defer quit(move two)
+        for p in 0u32..2 {
+            for b in 0u32..2 {
+                one.s.write(p, b * 0x4000, Vec.filled(0x4000, (1 + p * 2 + b).to_u8()))?
+                two.write(p, b * 0x4000, Vec.filled(0x4000, (11 + p * 2 + b).to_u8()))?
+            }
+        }
+        for p in 0u32..2 {
+            for b in 0u32..2 {
+                let got = std.bytes.Bytes.new()
+                one.s.read_back(p, b * 0x4000, 0x4000, mut got)?
+                two.read_back(p, b * 0x4000, 0x4000, mut got)?
+                assert got.view_of()[0..0x4000] == Vec.filled(0x4000, (1 + p * 2 + b).to_u8()) && got.view_of()[0x4000..] == Vec.filled(0x4000, (11 + p * 2 + b).to_u8())
+            }
+        }
+        one.s.release()?
+        assert one.s.open_files().is_empty() && two.open_files().len() == 1
+    }
+}
+
+test "a piece that failed its hash is written again over what was there" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(0x8000, [("t/a", 0x8000)]), Options {})?
+        defer clean(move r)
+        r.s.write(0, 0, Vec.filled(0x8000, 1u8))?
+        r.s.forget(0)
+        let got = std.bytes.Bytes.new()
+        assert (try r.s.read(0, 0, 1, mut got)).is_err()
+        r.s.write(0, 0x4000, sample(0x8000, 7)[0x4000..])?
+        r.s.write(0, 0, sample(0x8000, 7)[0..0x4000])?
+        r.s.read_back(0, 0, 0x8000, mut got)?
+        assert got.view_of() == sample(0x8000, 7)
+    }
+}

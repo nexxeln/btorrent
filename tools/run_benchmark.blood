@@ -1,0 +1,519 @@
+/// Measures how fast client_test downloads and uploads, for each kind of torrent and each way to reach the
+/// disk, and writes a report with tables, charts and a page for each run.
+namespace btorrent.tools.run_benchmark
+
+priv const USAGE: str = """
+usage: run_benchmark.py [-h] [--toolset TOOLSET]
+                        [--download-peers DOWNLOAD_PEERS]
+                        [--upload-peers UPLOAD_PEERS] [--save-path SAVE_PATH]
+                        [--results-path RESULTS_PATH]
+                        [--variants {v1,v2,hybrid} [{v1,v2,hybrid} ...]]
+                        [--io-backends {mmap,pread,posix} [{mmap,pread,posix} ...]]
+                        [--modes {download,upload,dual} [{download,upload,dual} ...]]
+                        [--num-pieces NUM_PIECES]
+                        [--disk-cache-size DISK_CACHE_SIZE]
+                        [--aio-threads AIO_THREADS]
+                        [--hasher-threads HASHER_THREADS]
+
+"""
+
+priv const HELP: str = """
+
+options:
+  -h, --help            show this help message and exit
+  --toolset TOOLSET
+  --download-peers DOWNLOAD_PEERS
+                        Number of peers to use for download test
+  --upload-peers UPLOAD_PEERS
+                        Number of peers to use for upload test
+  --save-path SAVE_PATH
+                        The directory to download to or upload from
+  --results-path RESULTS_PATH
+                        Directory to write benchmark results and per-test logs
+                        to (in a 'benchmarks' subdirectory). Defaults to the
+                        current working directory, independent of --save-path
+                        -- so the payload data can live on a fast/non-ZFS
+                        volume while results stay in the repo.
+  --variants {v1,v2,hybrid} [{v1,v2,hybrid} ...]
+                        Torrent metadata variants to test. Each selected
+                        variant is run through the full backend/test matrix.
+  --io-backends {mmap,pread,posix} [{mmap,pread,posix} ...]
+                        Disk I/O backends to test. Each selected backend is
+                        run through the full variant/test matrix.
+  --modes {download,upload,dual} [{download,upload,dual} ...]
+                        Transfer modes to test. 'download' measures the client
+                        downloading from peers, 'upload' measures it seeding
+                        to peers, and 'dual' runs both directions at once.
+                        Each selected mode is run through the full
+                        variant/backend matrix.
+  --num-pieces NUM_PIECES
+                        Number of pieces in the generated test torrent. Piece
+                        size is 1 MiB, so total size is num_pieces MiB.
+  --disk-cache-size DISK_CACHE_SIZE
+                        Disk write cache size in MiB -- libtorrent's
+                        max_queued_disk_bytes setting (the max bytes queued
+                        for write before the download rate is throttled).
+  --aio-threads AIO_THREADS
+                        Number of disk I/O threads -- libtorrent's aio_threads
+                        setting.
+  --hasher-threads HASHER_THREADS
+                        Number of disk threads used for piece hashing --
+                        libtorrent's hashing_threads setting.
+
+"""
+
+
+priv const VARIANTS: [str; 3] = ["v1", "v2", "hybrid"]
+priv const BACKENDS: [str; 3] = ["mmap", "pread", "posix"]
+priv const MODES: [str; 3] = ["download", "upload", "dual"]
+priv const FILES: u32 = 15
+
+priv const NO_PERF: str = """
+ERROR: 'perf' is not installed.
+  Debian/Ubuntu: sudo apt install linux-tools-$$(uname -r) linux-tools-generic
+  Fedora/RHEL:   sudo dnf install perf
+"""
+
+priv const PERF_HELP: str = """
+Common causes and fixes:
+  1. kernel.perf_event_paranoid is too restrictive:
+       sudo sysctl kernel.perf_event_paranoid=1
+  2. kernel.yama.ptrace_scope blocks attaching to another process:
+       sudo sysctl kernel.yama.ptrace_scope=0
+  3. kernel.kptr_restrict hides kernel addresses (so kernel symbols won't resolve):
+       sudo sysctl kernel.kptr_restrict=0
+  4. Or grant capabilities to the perf binary:
+       sudo setcap cap_perfmon,cap_sys_ptrace+ep $$(which perf)
+"""
+
+/// What every run has in common.
+priv struct Setup { examples: str, save: str, results: str, down_peers: i64, up_peers: i64, pieces: i64, cache: i64, disk_threads: i64, hash_threads: i64, header: str = "" }
+
+/// One of the runs.
+priv struct Test { mode: str, variant: str, backend: str }
+
+/// What a run measured. Rates are in MB/s, `memory` in MiB and `latency` in milliseconds.
+priv struct Result { of: Test, up: f64, down: f64, memory: f64, latency: f64 }
+
+priv enum Column { Down, Up, Latency, Memory }
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, btorrent.tools.Programs } {
+    let numbers: Vec<str> = ["--download-peers", "--upload-peers", "--num-pieces", "--disk-cache-size", "--aio-threads", "--hasher-threads"]
+    let choices: Vec<btorrent.tools.Choice> = [
+        btorrent.tools.Choice { names: ["--toolset"] }, btorrent.tools.Choice { names: ["--save-path"] }, btorrent.tools.Choice { names: ["--results-path"] }
+        btorrent.tools.Choice { names: ["--variants"], many: true, among: VARIANTS.to_vec() }, btorrent.tools.Choice { names: ["--io-backends"], many: true, among: BACKENDS.to_vec() }
+        btorrent.tools.Choice { names: ["--modes"], many: true, among: MODES.to_vec() }
+    ]
+    for n in numbers { choices.push(btorrent.tools.Choice { names: [n.clone()] }) }
+    let c = btorrent.tools.Command { name: "run_benchmark.py", usage: USAGE, help: HELP, needs: [], choices }
+    try {
+        let a = c.read(args)?
+        let examples = btorrent.tools.below(resolved(".."), "examples")
+        let p = Setup {
+            examples: examples.clone(), save: btorrent.tools.tidy(a.get("--save-path", ".")), results: btorrent.tools.tidy(a.get("--results-path", ".")), down_peers: c.whole(a, "--download-peers", 50)?,
+            up_peers: c.whole(a, "--upload-peers", 20)?, pieces: c.whole(a, "--num-pieces", 10000)?, cache: c.whole(a, "--disk-cache-size", 100)?,
+            disk_threads: c.whole(a, "--aio-threads", 5)?, hash_threads: c.whole(a, "--hasher-threads", 2)?,
+        }
+        let variants = a.lists.lookup("--variants") ?? VARIANTS.to_vec()
+        let backends = a.lists.lookup("--io-backends") ?? BACKENDS.to_vec()
+        let modes = a.lists.lookup("--modes") ?? MODES.to_vec()
+        warn_of_limits()
+        if !btorrent.tools.Programs.has("gnuplot") {
+            btorrent.tools.say("warning: gnuplot is not installed; result charts will not be generated (the tables in results.rst are still produced).\n\n")
+        }
+        suggest_dirty_limit()
+        if btorrent.tools.build(["client_test", "connection_tester"], examples) != 0 { fail btorrent.tools.Stop { why: "client_test and connection_tester could not be built" } }
+        for v in variants { p.make_torrent(v)? }
+        btorrent.tools.clear("t")
+        p.header = p.describe()
+        let results: Vec<Result> = []
+        for variant in variants {
+            // All uploads of a variant use the same files, so these are made once.
+            let ready = false
+            for mode in MODES {
+                if !modes.contains(mode) { continue }
+                for backend in backends {
+                    if mode == "upload" && ready { btorrent.tools.clear(".ses_state") } else { p.reset(variant) }
+                    if mode == "upload" && !ready {
+                        tested(p, ["gen-data", "-t", p.torrent(variant), "-P", p.save.clone(), "-R"])?
+                        ready = true
+                    }
+                    p.measure(Test { mode: mode.clone(), variant: variant.clone(), backend: backend.clone() }, mut results)?
+                }
+            }
+        }
+        0
+    } catch {
+        btorrent.tools.Ended { code, out, err } => btorrent.tools.Ended { code, out: out.clone(), err: err.clone() }.tell(),
+        btorrent.tools.Stop { why } => btorrent.tools.give_up(btorrent.tools.Stop { why: why.clone() }),
+    }
+}
+
+/// The whole path, or the same if there is nothing there.
+priv fn resolved(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(path)).ok() ?? path.clone() }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+priv fn Setup.name(p: Setup, variant: str) -> str { "cpu_benchmark-$variant-${p.pieces}p" }
+priv fn Setup.torrent(p: Setup, variant: str) -> str { btorrent.tools.below(p.examples, "${p.name(variant)}.torrent") }
+
+/// Runs connection_tester, which has to go well.
+priv fn tested(p: Setup, rest: Vec<str>) needs { btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    let argv: Vec<str> = [btorrent.tools.below(p.examples, "connection_tester")]
+    for r in rest { argv.push(r.clone()) }
+    let code = btorrent.tools.Programs.run(argv, "")
+    if code != 0 { fail btorrent.tools.Stop { why: "Command '${btorrent.tools.listed(argv)}' returned non-zero exit status $code." } }
+}
+
+/// Makes the torrent of a variant, if it is not there from an earlier run. One with v2 hashes has a file
+/// with its hash trees beside it, so that connection_tester need not make them again.
+priv fn Setup.make_torrent(p: Setup, variant: str) needs { std.sys.Fs, btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    let torrent = p.torrent(variant)
+    if there(torrent) && (variant == "v1" || there("$torrent.merkle")) { return }
+    let version = match variant { "v1" => "1", "v2" => "2", _ => "h" }
+    tested(p, ["gen-torrent", "-s", "${p.pieces}", "-n", "$FILES", "-V", version, "-t", torrent])?
+}
+
+/// Removes what an earlier run downloaded.
+priv fn Setup.reset(p: Setup, variant: str) needs { std.sys.Fs } {
+    btorrent.tools.clear(".ses_state")
+    btorrent.tools.clear(btorrent.tools.below(p.save, ".resume"))
+    btorrent.tools.clear(btorrent.tools.below(p.save, p.name(variant)))
+}
+
+/// The kind of the file system a path is on, from the longest mount point it is below.
+priv fn file_system(path: str) -> Option<str> needs { std.sys.Fs } {
+    let whole = resolved(path)
+    let text = (try std.sys.Fs.read("/proc/mounts")).ok() ?? []
+    let best: Option<(u64, str)> = .None
+    for line in std.text.lines(std.text.from_utf8_lossy(text)) {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 3 { continue }
+        let at = words[1].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+        if at != "/" && whole != at && !whole.starts_with("$at/") { continue }
+        if best is .Some(b) { if at.len() <= b.0 { continue } }
+        best = .Some((at.len(), words[2].clone()))
+    }
+    best.map({ move b => b.1.clone() })
+}
+
+/// The first lines of the report.
+priv fn Setup.describe(p: Setup) -> str needs { std.sys.Fs } {
+    std.text.join([
+        "Benchmark configuration", "=======================", "", ":Filesystem: ${file_system(p.save) ?? "unknown"} (${resolved(p.save)})", ":Download peers: ${p.down_peers}"
+        ":Upload peers: ${p.up_peers}", ":Torrent size: ${p.pieces} MiB (${p.pieces} pieces x 1 MiB, $FILES files)", ":Disk cache: ${p.cache} MiB (max_queued_disk_bytes)"
+        ":AIO threads: ${p.disk_threads} (aio_threads)", ":Hasher threads: ${p.hash_threads} (hashing_threads)", "", ""
+    ], "\n")
+}
+
+/// Has the system forget what it keeps of these files in memory, so that a run reads them from the disk.
+priv fn forget(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !there(path) { return }
+    for e in (try std.fs_ops.walk_dir(path)).ok() ?? [] {
+        if e.is_dir { continue }
+        let .Ok(fd) = move (try std.sys.Fs.open(e.path, .Read)) else { continue }
+        let _ = try std.sys.Fs.sync(fd, .Ordered)
+        let _ = try std.sys.advise_file(fd.borrow(), 0, 0, .DontNeed)
+        std.sys.Fs.close_quiet(move fd)
+    }
+    match file_system(path) ?? "" {
+        "zfs" => btorrent.tools.say("warning: $path is on ZFS. POSIX_FADV_DONTNEED does not evict the ZFS ARC, so the data stays cached and 'cold-cache' runs are effectively warm-cache. For cold reads, set 'zfs set primarycache=metadata <dataset>' (needs root), shrink zfs_arc_max, or point --save-path at a non-ZFS filesystem. Run 'df -hT' to find alternative volumes to test on.\n"),
+        "tmpfs" => btorrent.tools.say("warning: $path is on tmpfs (RAM-backed). POSIX_FADV_DONTNEED is a no-op there -- there is no backing store to evict to, so the data is always warm and 'cold-cache' runs are effectively warm-cache. Point --save-path at a real on-disk, non-ZFS filesystem (ext4/xfs/btrfs) for cold reads. Run 'df -hT' to find alternative volumes to test on.\n"),
+        _ => {},
+    }
+}
+
+/// A setting of the kernel.
+priv fn setting(name: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text("/proc/sys/${name.replace(".", "/")}")).ok().map({ move t => t.trim().clone() })
+}
+
+/// Warns early of settings that keep `perf` from its work.
+priv fn warn_of_limits() needs { std.sys.Fs, std.sys.Stdio } {
+    let all: Vec<str> = []
+    if setting("kernel.kptr_restrict") is .Some(x) {
+        if x != "0" { all.push("  kernel.kptr_restrict = $x -- kernel symbols will not resolve in perf script.\n    fix: sudo sysctl kernel.kptr_restrict=0") }
+    }
+    if setting("kernel.perf_event_paranoid") is .Some(x) {
+        if x != "-1" && x != "0" && x != "1" { all.push("  kernel.perf_event_paranoid = $x -- 'perf record' may fail to attach or miss kernel samples.\n    fix: sudo sysctl kernel.perf_event_paranoid=1") }
+    }
+    if setting("kernel.yama.ptrace_scope") is .Some(x) {
+        if x != "0" { all.push("  kernel.yama.ptrace_scope = $x -- 'perf record -p' may not be able to attach.\n    fix: sudo sysctl kernel.yama.ptrace_scope=0") }
+    }
+    if !all.is_empty() { btorrent.tools.say("warning: perf environment is restrictive:\n${std.text.join(all, "\n")}\n\n") }
+}
+
+priv fn number(name: str) -> i64 needs { std.sys.Fs } { try { btorrent.tools.to_int(setting(name) ?? "0")? } catch { _ => 0 } }
+
+/// With much memory, a download stays in it for long and the disk hardly matters. Says how to change that.
+priv fn suggest_dirty_limit() needs { std.sys.Fs, std.sys.Stdio } {
+    let kib: i64 = 0
+    for l in std.text.lines((try std.sys.Fs.read_text("/proc/meminfo")).ok() ?? "") {
+        if l.starts_with("MemTotal:") { kib = try { btorrent.tools.to_int(btorrent.tools.part(std.text.split_whitespace(l).map({ w => w.clone() }), 1)?)? } catch { _ => 0 } }
+    }
+    let gib = kib.to_f64() / 1048576.0
+    if gib < 32.0 { return }
+    let (background, dirty): (i64, i64) = (838860800, 1677721600)
+    let (now, now_background) = (number("vm.dirty_bytes"), number("vm.dirty_background_bytes"))
+    if now > 0 && now <= dirty && now_background > 0 && now_background <= background { return }
+    let restore = if now != 0 {
+        "vm.dirty_background_bytes=$now_background vm.dirty_bytes=$now"
+    } else {
+        "vm.dirty_background_ratio=${setting("vm.dirty_background_ratio") ?? "10"} vm.dirty_ratio=${setting("vm.dirty_ratio") ?? "20"}"
+    }
+    btorrent.tools.say("note: this host has ${btorrent.tools.fixed(gib, 0)} GiB RAM. The OS dirty-page writeback\n  thresholds default to a percentage of RAM, so a multi-GB download\n  buffers in the page cache and writeback rarely throttles -- disk-bound\n  results won't represent a typical (e.g. 8 GB) machine. To emulate one,\n  cap the thresholds before running (needs root):\n    sudo sysctl -w vm.dirty_background_bytes=$background vm.dirty_bytes=$dirty\n  and restore your current setting afterward with:\n    sudo sysctl -w $restore\n\n")
+}
+
+priv fn started(argv: Vec<str>, out: str) -> btorrent.tools.Running needs { btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    try { btorrent.tools.Programs.start(argv, out, out)? } catch { e => fail btorrent.tools.Stop { why: "${argv[0]}: ${btorrent.Fault.system(e).message}" } }
+}
+
+/// Runs a test, and adds what it measured to the report.
+priv fn Setup.measure(p: Setup, t: Test, mut results: Vec<Result>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    let _ = try std.sys.Fs.make_dir_all(btorrent.tools.below(p.results, "benchmarks"))
+    let folder = resolved(btorrent.tools.below(p.results, "benchmarks"))
+    let name = "${t.mode}-${t.variant}-${t.backend}"
+    let out = btorrent.tools.below(folder, name)
+    btorrent.tools.clear(out)
+    try { std.sys.Fs.make_dir_all(out)? } catch { e => fail btorrent.tools.Stop { why: "$out: ${btorrent.Fault.system(e).message}" } }
+    let port = std.sys.Clock.wall().ns / 1_000_000_000 % 50000 + 2000
+    forget(btorrent.tools.below(p.save, p.name(t.variant)))
+    let start = std.sys.Clock.now()
+    let peers = if t.mode == "upload" { p.up_peers } else { p.down_peers }
+    let torrent = p.torrent(t.variant)
+    let client: Vec<str> = [
+        btorrent.tools.below(p.examples, "client_test"), torrent.clone(), "-k", "-O", "$out/counters.log", "-T", "${peers * 2}", "-f", "$out/events.log", "-s", p.save.clone()
+        "--listen_interfaces=127.0.0.1:$port", "--enable_dht=0", "--enable_lsd=0", "--enable_upnp=0", "--enable_natpmp=0", "--allow_multiple_connections_per_ip=1"
+        "--connections_limit=${peers * 2}", "--max_queued_disk_bytes=${p.cache * 1048576}", "--aio_threads=${p.disk_threads}", "--hashing_threads=${p.hash_threads}"
+        "--alert_mask=error,status,connect,performance_warning,storage,peer,torrent_log"
+    ]
+    let more: Vec<str> = if t.mode == "upload" { ["-e", "240"] } else { ["-1"] }
+    for m in more { client.push(m.clone()) }
+    client.push("-i")
+    client.push(t.backend.clone())
+    let action = match t.mode { "download" => "upload", "upload" => "download", _ => "dual" }
+    let tester: Vec<str> = [btorrent.tools.below(p.examples, "connection_tester"), action, "-c", "$peers", "-d", "127.0.0.1", "-p", "$port", "-t", torrent, "-s", p.save.clone()]
+    p.work(out, client, tester, start)?
+    let (sent, received) = rates((try std.sys.Fs.read("$out/test.out")).ok() ?? [])
+    let memory = peak_memory((try std.sys.Fs.read("$out/memory_stats.log")).ok() ?? [])
+    let latency = btorrent.tools.disk_latency.collect("$out/counters.log", 2.0)?
+    let _ = latency.plot("$out/disk_read_latency.png", "$name: disk read latency")?
+    let _ = btorrent.tools.parse_piece_downloads.plot("$out/events.log", "$out/piece_downloads.png", "$name: piece pass order")?
+    // What the tester sent is what the client downloaded.
+    let r = Result { of: t.clone(), up: received, down: sent, memory: memory / 1048576.0, latency: latency.peak }
+    results = results.filter({ x => !(x.of.mode == t.mode && x.of.variant == t.variant && x.of.backend == t.backend) })
+    results.push(r)
+    report(folder, p.header, results)?
+    btorrent.tools.say("generating call tree report...\n")
+    btorrent.tools.perf_call_tree.write("$out/perf.data", "$out/profile.html", 0.1, 0.25, btorrent.tools.perf_call_tree.Names {})?
+    btorrent.tools.parse_session_stats.report("$out/counters.log", out)?
+    btorrent.tools.put("$out/summary.html", summary(out, name))?
+}
+
+/// Runs client_test with `perf` on it and connection_tester against it, until the tester is done.
+priv fn Setup.work(p: Setup, out: str, client: Vec<str>, tester: Vec<str>, start: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    btorrent.tools.say("client_cmd: ${std.text.join(client, " ")}\n")
+    btorrent.tools.put("$out/test.out", "")?
+    let c = started(client, "$out/client.out")?
+    defer {
+        c.interrupt()
+        let _ = (move c).wait()
+    }
+    std.sys.Clock.sleep(std.time.millis(2000))
+    let watch: Vec<str> = ["perf", "record", "-F", "999", "--call-graph", "dwarf,65528", "-o", "$out/perf.data", "-p", "${c.pid()}"]
+    btorrent.tools.say("perf_cmd: ${std.text.join(watch, " ")}\n")
+    let profiler = try { btorrent.tools.Programs.start(watch, "$out/perf.log", "$out/perf.log")? } catch { _ => fail btorrent.tools.Stop { why: NO_PERF } }
+    let stopped = false
+    defer {
+        if !stopped { profiler.interrupt() }
+        let _ = (move profiler).wait()
+    }
+    // It ends at once when the kernel does not let it look.
+    std.sys.Clock.sleep(std.time.millis(500))
+    if profiler.ended() is .Some(code) {
+        let said = std.text.from_utf8_lossy((try std.sys.Fs.read("$out/perf.log")).ok() ?? []).trim().clone()
+        fail btorrent.tools.Stop { why: "ERROR: 'perf record' exited with code $code.\n\nperf output:\n$said\n\n$PERF_HELP" }
+    }
+    btorrent.tools.say("test_cmd: \"${std.text.join(tester, " ")}\"\n")
+    let t = started(tester, "$out/test.out")?
+    defer { let _ = (move t).wait() }
+    let used = btorrent.tools.vmstat.Samples {}
+    loop {
+        used.capture(c.pid(), (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0)?
+        std.sys.Clock.sleep(std.time.millis(100))
+        if t.ended() is .Some(_) { break }
+    }
+    let took = (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0
+    profiler.interrupt()
+    stopped = true
+    let names = used.write("$out/memory_stats.log")?
+    btorrent.tools.vmstat.plot("$out/memory_stats.log", names)?
+    btorrent.tools.say("runtime ${btorrent.tools.fixed(took, 2)} seconds\n")
+}
+
+/// The rates that connection_tester sent and received at, in MB/s, or zeros.
+priv fn rates(out: Vec<u8>) -> (f64, f64) {
+    let parts = std.text.split(std.text.from_utf8_lossy(out), "rate sent:")
+    for i in 1..parts.len() {
+        let words = std.text.split_whitespace(parts[i])
+        if words.len() < 5 || words[1] != "MB/s" || words[2] != "received:" || words[4] != "MB/s" { continue }
+        let both: Option<(f64, f64)> = try { (btorrent.tools.to_float(words[0].clone())?, btorrent.tools.to_float(words[3].clone())?) }
+        if both is .Some(b) { return b }
+    }
+    (0.0, 0.0)
+}
+
+/// The most memory in the table of `vmstat`, in bytes.
+priv fn peak_memory(table: Vec<u8>) -> f64 {
+    let peak = 0.0
+    let at: Option<u64> = .None
+    let first = true
+    for line in std.text.lines(std.text.from_utf8_lossy(table)) {
+        let words = std.text.split_whitespace(line)
+        if first {
+            for i in 0..words.len() { if words[i] == "rss" { at = .Some(i) } }
+            first = false
+            continue
+        }
+        let .Some(i) = at else { return 0.0 }
+        if i < words.len() { peak = std.num.max(peak, (try btorrent.tools.to_float(words[i].clone())).ok() ?? 0.0) }
+    }
+    peak
+}
+
+priv fn Result.get(r: Result, c: Column) -> f64 { match c { .Down => r.down, .Up => r.up, .Latency => r.latency, .Memory => r.memory } }
+
+/// The names in `all` that these results have, in its order.
+priv fn used(all: [str], results: Vec<Result>, name: |Result| -> str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { if results.any({ r => name(r) == a }) { out.push(a.clone()) } }
+    out
+}
+
+priv fn cell(results: Vec<Result>, variant: str, backend: str, c: Column) -> Option<f64> {
+    for r in results { if r.of.variant == variant && r.of.backend == backend { return .Some(r.get(c)) } }
+    .None
+}
+
+/// A table with a row for each way to the disk and a column for each kind of torrent. Each number links to
+/// the page of its run.
+priv fn table(results: Vec<Result>, c: Column, mode: str) -> str {
+    let variants = used(VARIANTS, results, { r => r.of.variant.clone() })
+    let rows: Vec<Vec<str>> = []
+    let links: Vec<str> = []
+    let head: Vec<str> = ["Backend"]
+    for v in variants { head.push(v.clone()) }
+    for b in used(BACKENDS, results, { r => r.of.backend.clone() }) {
+        let row: Vec<str> = [b.clone()]
+        for v in variants {
+            match cell(results, v, b, c) {
+                .Some(x) => {
+                    row.push("`${btorrent.tools.fixed(x, 2)}`__")
+                    links.push("__ $mode-$v-$b/summary.html")
+                },
+                .None => row.push("-"),
+            }
+        }
+        rows.push(row)
+    }
+    let widths: Vec<u64> = head.map({ h => h.len() })
+    for r in rows { for i in 0..r.len() { widths[i] = std.num.max(widths[i], r[i].len()) } }
+    let bar = std.text.join(widths.map({ w => std.text.repeat("=", w) }), "  ")
+    let out = "$bar\n${line(head, widths)}\n$bar\n"
+    for r in rows { out.push("${line(r, widths)}\n") }
+    out.push("$bar\n")
+    if !links.is_empty() { out.push("\n${std.text.join(links, "\n")}\n") }
+    out
+}
+
+priv fn line(cells: Vec<str>, widths: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    for i in 0..cells.len() { out.push(btorrent.tools.left(cells[i], widths[i])) }
+    std.text.join(out, "  ")
+}
+
+/// Draws the same numbers as bars. Answers false when there is no gnuplot.
+priv fn chart(results: Vec<Result>, c: Column, title: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { btorrent.tools.Stop } {
+    let variants = used(VARIANTS, results, { r => r.of.variant.clone() })
+    let backends = used(BACKENDS, results, { r => r.of.backend.clone() })
+    let n = std.num.max(variants.len(), 1)
+    let width = 0.8 / n.to_f64()
+    let memory = c is .Memory
+    // What matplotlib takes from its palette "viridis" for one, two or three bars.
+    let palette: Vec<str> = if !memory { btorrent.tools.COLORS.to_vec() } else if n == 1 { ["#21918c"] } else if n == 2 { ["#3b528b", "#5ec962"] } else { ["#443983", "#21918c", "#90d743"] }
+    let ticks: Vec<str> = []
+    for i in 0..backends.len() { ticks.push("${btorrent.tools.in_script(backends[i])} $i") }
+    let plots: Vec<str> = []
+    let data = ""
+    for i in 0..variants.len() {
+        let block = "$$v$i << EOD\n"
+        for k in 0..backends.len() {
+            let x = k.to_f64() + (i.to_f64() - (n - 1).to_f64() / 2.0) * width
+            let y = cell(results, variants[i], backends[k], c) ?? 0.0
+            block.push("${btorrent.tools.fixed(x, 4)} ${btorrent.tools.fixed(y, 4)} ${if y == 0.0 { "\"\"" } else { btorrent.tools.fixed(y, 1) }}\n")
+        }
+        data.push("${block}EOD\n")
+        plots.push("$$v$i using 1:2 with boxes lc rgb '${palette[i]}' title '${variants[i]}'")
+        plots.push("$$v$i using 1:2:3 with labels offset 0,0.5 font ',8' notitle")
+    }
+    let script = "${data}set title ${btorrent.tools.in_script(title)}\nset style fill solid\nset boxwidth ${btorrent.tools.fixed(width, 4)}\nset xlabel 'disk I/O backend'\nset ylabel '${if memory { "MiB" } else { "MB/s" }}'\nset xtics (${std.text.join(ticks, ", ")})\nset xrange [-0.5:${btorrent.tools.fixed(backends.len().to_f64() - 0.5, 1)}]\nset yrange [${if memory { "1" } else { "0" }}:*]\nset key title 'variant'\nplot ${std.text.join(plots, ", ")}\n"
+    btorrent.tools.draw(path, std.num.max(600u64, backends.len() * 160).to_u32(), 400, script)?
+}
+
+/// Writes the tables and charts for all results so far, so that a run that is stopped leaves a whole report.
+priv fn report(folder: str, header: str, results: Vec<Result>) needs { std.sys.Fs, std.sys.Process, btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    let out = header.clone()
+    for mode in MODES {
+        let these = results.filter({ r => r.of.mode == mode })
+        if these.is_empty() { continue }
+        let heading = match mode { "download" => "Download only", "upload" => "Upload only", _ => "Upload & Download" }
+        out.push(under(heading, "="))
+        let rates: Vec<(Column, str)> = []
+        if mode != "upload" { rates.push((.Down, "download")) }
+        if mode != "download" { rates.push((.Up, "upload")) }
+        for (c, way) in rates {
+            let name = if way == "download" { "Download rate (MB/s)" } else { "Upload rate (MB/s)" }
+            out.push("${under(name, "-")}${table(these, c, mode)}\n")
+            let file = if mode == "dual" { "chart_dual_$way.png" } else { "chart_$mode.png" }
+            if chart(these, c, name, "$folder/$file")? { out.push(".. image:: $file\n   :alt: $name\n\n") }
+        }
+        out.push("${under("Disk read latency (peak p95, ms)", "-")}${table(these, .Latency, mode)}\n")
+        out.push("${under("Max memory usage (MiB RSS)", "-")}${table(these, .Memory, mode)}\n")
+        let file = "chart_${mode}_rss.png"
+        if chart(these, .Memory, "$heading: Max memory usage (MiB RSS)", "$folder/$file")? { out.push(".. image:: $file\n   :alt: $heading: Max memory usage (MiB RSS)\n\n") }
+    }
+    let path = "$folder/results.rst"
+    btorrent.tools.put("$path.tmp", out)?
+    try { std.sys.Fs.rename("$path.tmp", path)? } catch { e => fail btorrent.tools.Stop { why: "$path: ${btorrent.Fault.system(e).message}" } }
+    // This comes with Python's docutils.
+    if btorrent.tools.Programs.has("rst2html5") { let _ = btorrent.tools.Programs.run(["rst2html5", path, "$folder/results.html"], "") }
+}
+
+priv fn under(heading: str, mark: str) -> str { "$heading\n${std.text.repeat(mark, heading.len())}\n\n" }
+
+/// The page of a run, with links to what is there.
+priv fn summary(out: str, name: str) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = ["<!doctype html>", "<html><head><meta charset='utf-8'>", "<title>$name</title></head><body>", "<h1>$name</h1>"]
+    let links: Vec<str> = []
+    for (file, label) in [
+        ("index.html", "session stats"), ("events.log", "events.log (libtorrent alerts)"), ("test.out", "test.out (connection_tester output)"), ("profile.html", "profile.html (call tree)")
+    ] { if there("$out/$file") { links.push("<li><a href=\"$file\">$label</a></li>") } }
+    if !links.is_empty() {
+        parts.push("<ul>")
+        for l in links { parts.push(l.clone()) }
+        parts.push("</ul>")
+    }
+    let pictures: Vec<str> = []
+    for (file, label) in [
+        ("disk_read_latency.png", "disk read latency (time x latency heat-map)"), ("piece_downloads.png", "piece pass order (time x piece index)"), ("memory_stats.log-memory.png", "memory usage")
+        ("memory_stats.log-vm.png", "vm stats"), ("memory_stats.log-read.png", "disk read"), ("memory_stats.log-write.png", "disk write")
+    ] { if there("$out/$file") { pictures.push("<p><img src=\"$file\" alt=\"$label\" style=\"max-width:100%\"></p>") } }
+    if !pictures.is_empty() {
+        parts.push("<h2>resource usage</h2>")
+        for x in pictures { parts.push(x.clone()) }
+    }
+    parts.push("</body></html>")
+    std.text.join(parts, "\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { btorrent.tools.Programs.Live } { run(btorrent.tools.arguments()) } }

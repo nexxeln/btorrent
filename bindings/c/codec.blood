@@ -1,0 +1,282 @@
+/// Calls that need no session: reading and writing torrents, filters and saved state, and making torrents.
+namespace btorrent.c
+
+/// A torrent being made, for as long as its caller keeps the number.
+priv const MAKER: std.hot.BoxKey<btorrent.NewTorrent> = std.hot.box_key<btorrent.NewTorrent>()
+
+/// Answers one request.
+@export("bt_call")
+pub fn bt_call(request: [u8], mut reply: u64, mut size: u64) -> i32 {
+    reply = 0
+    size = 0
+    let r = Reader { data: request, at: 0 }
+    let a = provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { done(work(mut r)?) } catch {
+            Malformed { path } => malformed(path),
+            btorrent.Fault { category, code, message } => refusal(btorrent.Error.native(btorrent.Fault { category: category.clone(), code, message: message.clone() })),
+            btorrent.Error { kind, message, fault } => refusal(btorrent.Error { kind, message: message.clone(), fault: fault.clone() }),
+        }
+    }
+    keep(move a, mut reply, mut size)
+}
+
+priv fn work(mut r: Reader) -> btorrent.codec.Writer needs { std.sys.Fs, std.tasks.Tasks } fails { Malformed, btorrent.Fault, btorrent.Error } {
+    let w = btorrent.codec.Writer.new()
+    r.open()?
+    let op = r.words()?
+    match op {
+        "defaults" => put_settings(mut w, btorrent.Settings.default()),
+        "check" => { let b = r.bytes()?
+            let _ = btorrent.codec.Node.parse(b, btorrent.codec.Limits {})? },
+        "read_magnet" => put_add_torrent(mut w, btorrent.AddTorrent.from_magnet(r.bytes()?, "")?),
+        "to_magnet" => w.text(std.bytes.of_str(take_add_torrent(mut r)?.to_magnet())),
+        "read_torrent" => {
+            let limits = take_limits(mut r)?
+            let b = r.bytes()?
+            put_add_torrent(mut w, btorrent.AddTorrent.from_torrent_with(b, "", limits)?)
+        },
+        "to_torrent" => {
+            let o = btorrent.WriteOptions {}
+            o.allow_missing_layers = r.number(0, 1)? == 1
+            o.web_seeds = r.number(0, 1)? == 1
+            o.dht_nodes = r.number(0, 1)? == 1
+            w.text(take_add_torrent(mut r)?.to_torrent(o)?)
+        },
+        "read_resume" => {
+            let limits = take_limits(mut r)?
+            let b = r.bytes()?
+            put_add_torrent(mut w, btorrent.AddTorrent.from_resume_data_with(b, limits)?)
+        },
+        "write_resume" => w.text(take_add_torrent(mut r)?.to_resume_data()),
+        "filter" => put_filter(mut w, take_filter(mut r)?),
+        "filter_access" => {
+            let f = take_filter(mut r)?
+            w.int(f.access(r.ip()?).to_i64())
+        },
+        "read_state" => {
+            let parts = take_parts(mut r)?
+            let b = r.bytes()?
+            let s = btorrent.SessionState.read(b, parts)?
+            w.begin_list()
+            put_settings(mut w, s.settings)
+            w.text(s.dht.write())
+            put_filter(mut w, s.filter)
+            w.begin_list()
+            for e in s.extensions { w.text(e.0); w.text(e.1) }
+            w.end()
+            w.end()
+        },
+        "write_state" => {
+            let parts = take_parts(mut r)?
+            let s = btorrent.SessionState.new()
+            take_settings(mut r, mut s.settings)?
+            s.dht = btorrent.dht.State.read(r.bytes()?)
+            s.filter = take_filter(mut r)?
+            r.open()?
+            while r.more() {
+                let name = r.bytes()?
+                s.extensions.push((move name, r.bytes()?))
+            }
+            w.text(s.write(parts))
+        },
+        "metrics" => {
+            w.begin_list()
+            for m in btorrent.Metric.all() { w.text(std.bytes.of_str(m.name)); w.flag(m.gauge); w.int(m.number.to_i64()) }
+            w.end()
+        },
+        "message" => {
+            let category = r.words()?
+            w.text(std.bytes.of_str(message_of(category, r.number(-2147483648, 2147483647)?.to_i32())))
+        },
+        "client" => w.text(std.bytes.of_str((btorrent.PeerId { bytes: r.bytes_20()? }).client())),
+        "list_files" => {
+            let path = r.path()?
+            let o = btorrent.ListOptions {}
+            o.links = r.number(0, 1)? == 1
+            o.attributes = r.number(0, 1)? == 1
+            w.begin_list()
+            for f in btorrent.list_files(path, o, { _ => true })? { put_file_entry(mut w, f) }
+            w.end()
+        },
+        "make" => {
+            let files: Vec<btorrent.FileEntry> = []
+            r.open()?
+            while r.more() { files.push(take_file_entry(mut r)?) }
+            let t = btorrent.NewTorrent.new(files, take_options(mut r)?)?
+            w.begin_list()
+            put_file_layout(mut w, t.layout)
+            match std.hot.try_box_new_shared_with_key<btorrent.NewTorrent>(move t, MAKER) {
+                .Ok(number) => w.text(std.bytes.of_str("$number")),
+                .Err(_) => fail btorrent.Error.invalid("too many torrents are being made"),
+            }
+            w.end()
+        },
+        "make_end" => {
+            match std.hot.try_box_lease<btorrent.NewTorrent>(a_maker(mut r)?, MAKER) {
+                .Claimed { value } => {
+                    let (lease, _) = move value
+                    std.hot.box_retire(move lease)
+                },
+                .Invalid => {},
+                .Busy => {},
+            }
+        },
+        "make_hash" => {
+            let m = a_maker(mut r)?
+            let piece = r.number(0, 4294967295)?.to_u32()
+            let h = btorrent.Sha1Hash { bytes: r.bytes_20()? }
+            let made = with_maker(m, { mut t => try { t.set_v1(piece, h)? } })?
+            made?
+        },
+        "make_files" => {
+            let m = a_maker(mut r)?
+            let base = r.path()?
+            let p = btorrent.CreateProgress.new()
+            let made = with_maker(m, { mut t => try { t.hash_files(base, std.tasks.Tasks.width(), p)? } })?
+            made?
+        },
+        "make_write" => {
+            let m = a_maker(mut r)?
+            let told = take_told(mut r)?
+            let made = with_maker(m, { mut t =>
+                told.tell(mut t)
+                try { t.write()? }
+            })?
+            w.text(made?)
+        },
+        _ => fail btorrent.Error.invalid(NO_CALL),
+    }
+    w
+}
+
+/// The number of a torrent being made. It has more bits than bencoding's numbers, so it goes as text.
+priv fn a_maker(mut r: Reader) -> u64 fails { Malformed } {
+    let n: u64 = 0
+    let b = r.bytes()?
+    if b.is_empty() || b.len() > 20 { fail Malformed {} }
+    for c in b {
+        if c < '0' || c > '9' { fail Malformed {} }
+        n = n.wrapping_mul(10).wrapping_add((c - '0').to_u64())
+    }
+    n
+}
+
+priv fn with_maker<R>(number: u64, body: |mut btorrent.NewTorrent| -> R) -> R fails { btorrent.Error } {
+    match std.hot.try_box_lease<btorrent.NewTorrent>(number, MAKER) {
+        .Claimed { value } => {
+            let (lease, t) = move value
+            let out = body(mut t)
+            std.hot.box_restore(move lease, move t)
+            out
+        },
+        .Invalid => fail btorrent.Error.invalid("no such torrent is being made"),
+        .Busy => fail btorrent.Error.invalid("the torrent is in use on another thread"),
+    }
+}
+
+/// What a new torrent says besides its files.
+priv struct Told { trackers: Vec<btorrent.Tracker>, web_seeds: Vec<str>, nodes: Vec<(str, u16)>, comment: str, created_by: str, created: i64, private: bool, collections: Vec<str>, similar: Vec<btorrent.Sha1Hash>, ssl_cert: str }
+
+priv fn Told.tell(t: Told, mut n: btorrent.NewTorrent) {
+    n.trackers = t.trackers.clone()
+    n.web_seeds = t.web_seeds.clone()
+    n.dht_nodes = t.nodes.clone()
+    n.comment = t.comment.clone()
+    n.created_by = t.created_by.clone()
+    n.created = t.created
+    n.private = t.private
+    n.collections = t.collections.clone()
+    n.similar = t.similar.clone()
+    n.ssl_cert = t.ssl_cert.clone()
+}
+
+priv fn take_told(mut r: Reader) -> Told fails { Malformed } {
+    let t = Told { trackers: [], web_seeds: [], nodes: [], comment: "", created_by: "", created: 0, private: false, collections: [], similar: [], ssl_cert: "" }
+    r.open()?
+    while r.more() { t.trackers.push(take_tracker(mut r)?) }
+    r.open()?
+    while r.more() { t.web_seeds.push(r.words()?) }
+    r.open()?
+    while r.more() {
+        let host = r.words()?
+        t.nodes.push((move host, r.number(0, 65535)?.to_u16()))
+    }
+    t.comment = r.words()?
+    t.created_by = r.words()?
+    t.created = r.number(std.i64.MIN, std.i64.MAX)?
+    t.private = r.number(0, 1)? == 1
+    r.open()?
+    while r.more() { t.collections.push(r.words()?) }
+    r.open()?
+    while r.more() { t.similar.push(btorrent.Sha1Hash { bytes: r.bytes_20()? }) }
+    t.ssl_cert = r.words()?
+    t
+}
+
+priv fn take_limits(mut r: Reader) -> btorrent.TorrentLimits fails { Malformed } {
+    let l = btorrent.TorrentLimits {}
+    r.open()?
+    l.bytes = r.number(0, std.i64.MAX)?.to_u64()
+    l.pieces = r.number(0, 4294967295)?.to_u32()
+    l.depth = r.number(0, 4294967295)?.to_u32()
+    l.tokens = r.number(0, 4294967295)?.to_u32()
+    r.close()?
+    l
+}
+
+priv fn take_options(mut r: Reader) -> btorrent.CreateOptions fails { Malformed } {
+    let o = btorrent.CreateOptions {}
+    r.open()?
+    o.format = match r.number(0, 2)? { 0 => .Hybrid, 1 => .V1, _ => .V2 }
+    o.piece_length = r.number(0, 4294967295)?.to_u32()
+    o.padding = match r.number(0, 2)? { 0 => .None, 1 => .Full, _ => .NotLast }
+    o.times = r.number(0, 1)? == 1
+    o.links = r.number(0, 1)? == 1
+    o.odd_pieces = r.number(0, 1)? == 1
+    r.close()?
+    o
+}
+
+priv fn take_parts(mut r: Reader) -> btorrent.StateParts fails { Malformed } {
+    let p = btorrent.StateParts {}
+    p.settings = r.number(0, 1)? == 1
+    p.dht = r.number(0, 1)? == 1
+    p.filter = r.number(0, 1)? == 1
+    p.extensions = r.number(0, 1)? == 1
+    p
+}
+
+/// A filter from its rules, each a first and a last address and the flags between them.
+fn take_filter(mut r: Reader) -> btorrent.policy.IpFilter fails { Malformed } {
+    let f = btorrent.policy.IpFilter.new()
+    let rules: Vec<(std.sys.IpAddr, std.sys.IpAddr, u32)> = []
+    r.open()?
+    while r.more() {
+        let first = r.ip()?
+        let last = r.ip()?
+        rules.push((first, last, r.number(0, 4294967295)?.to_u32()))
+    }
+    for x in rules { if !f.add_rule(x.0, x.1, x.2) { fail Malformed {} } }
+    f
+}
+
+fn put_filter(mut w: btorrent.codec.Writer, f: btorrent.policy.IpFilter) {
+    w.begin_list()
+    w.begin_list()
+    for x in f.v4_ranges() { w.text(std.bytes.of_str(x.first.text())); w.text(std.bytes.of_str(x.last.text())); w.int(x.flags.to_i64()) }
+    w.end()
+    w.begin_list()
+    for x in f.v6_ranges() { w.text(std.bytes.of_str(x.first.text())); w.text(std.bytes.of_str(x.last.text())); w.int(x.flags.to_i64()) }
+    w.end()
+    w.end()
+}
+
+/// The words for an error number, or nothing for one of a category that is not known here.
+priv fn message_of(category: str, code: i32) -> str {
+    match category {
+        "libtorrent" => if btorrent.Code.from_number(code) is .Some(c) { c.message() } else { "Unknown error" },
+        "system" => (std.os.Errno { code }).message(),
+        "generic" => (std.os.Errno { code }).message(),
+        _ => "",
+    }
+}

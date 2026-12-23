@@ -1,0 +1,325 @@
+/// The disk's slow jobs, in tasks of their own, so that neither the session nor a lane waits for them.
+namespace btorrent.disk
+
+/// Something to do with a torrent's files that takes time.
+pub enum Job {
+    /// Makes the files ready, and checks the pieces when `resume` does not vouch for them. Pieces that
+    /// pass can be read from then on. [[Store.progress]] tells how far the check is, and can stop it.
+    Load { resume: Resume, metainfo: btorrent.Metainfo, tasks: u64 }
+    /// Checks every piece from `from` on, whatever is known about them. Those before it stay as they are.
+    Check { metainfo: btorrent.Metainfo, tasks: u64, from: u32 = 0 }
+    Move { folder: str, mode: MoveMode }
+    Rename { file: u32, name: str }
+    Priorities { priorities: Vec<btorrent.Priority> }
+    /// Reads a piece that passed, for the user. Prove one that nobody checked first: see [[Order.reads]].
+    Read { piece: u32 }
+    /// Reads a piece whatever is known about it, to find out who sent a bad block. Give these bytes to
+    /// nobody.
+    ReadBack { piece: u32 }
+    /// Hashes the blocks of the pieces from `first` on, for a peer that asks for them. `roots` are the pieces'
+    /// v2 hashes, and the job fails when a piece does not match its own.
+    HashBlocks { first: u32, roots: Vec<btorrent.Sha256Hash> }
+    /// Finds the v2 hashes of `count` pieces from `first` on. Nobody checks them here.
+    HashPieces { first: u32, count: u32 }
+    /// Writes out where the part file's pieces are, before resume data is saved.
+    Flush
+    /// Closes the files, as a pause promises.
+    Release
+    Truncate
+    Delete { files: bool }
+    /// Writes a piece the program gave. The lanes' `Content.put` does it, because they know which blocks
+    /// are missing and check the piece.
+    Put { piece: u32, data: Vec<u8>, overwrite: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JobKind { Load, Check, Move, Rename, Priorities, Read, Flush, Release, Truncate, Delete, ReadBack, Put, HashBlocks, HashPieces }
+
+pub fn Job.kind(j: Job) -> JobKind {
+    match j {
+        .Load { .. } => .Load, .Check { .. } => .Check, .Move { .. } => .Move, .Rename { .. } => .Rename, .Priorities { .. } => .Priorities,
+        .Read { .. } => .Read, .Flush => .Flush, .Release => .Release, .Truncate => .Truncate, .Delete { .. } => .Delete, .ReadBack { .. } => .ReadBack, .Put { .. } => .Put, .HashBlocks { .. } => .HashBlocks, .HashPieces { .. } => .HashPieces,
+    }
+}
+
+priv const KINDS: u64 = 14
+
+priv fn JobKind.index(k: JobKind) -> u64 {
+    match k { .Load => 0, .Check => 1, .Move => 2, .Rename => 3, .Priorities => 4, .Read => 5, .Flush => 6, .Release => 7, .Truncate => 8, .Delete => 9, .ReadBack => 10, .Put => 11, .HashBlocks => 12, .HashPieces => 13 }
+}
+
+/// How a job ended.
+pub enum Done {
+    /// `pieces` are those that can be read. `checked` says whether they were hashed just now. With
+    /// `unproven` the files look whole and the user says they are, but no piece can be read before a
+    /// [[prove]] of it. `layers` are piece hashes that the metadata lacked and the check found.
+    /// `rejected` says why the resume data was not believed, and `failure` what ended the check early.
+    /// The pieces found until then count. `started` has the blocks of other pieces that still count. `next` is where a check has to go on that [[Progress.hold]] held.
+    Loaded { pieces: btorrent.Bitfield, checked: bool, unproven: bool, oversized: Vec<u32>, layers: Vec<Layer>, rejected: Option<Failure>, failure: Option<Failure>, next: Option<u32>, started: Vec<btorrent.PartialPiece> = [] }
+    /// `check` asks for a [[Job.Check]], since the files there may be others.
+    Moved { folder: str, old: str, check: bool }
+    Renamed { file: u32, name: str, old: str }
+    Piece { piece: u32, bytes: Vec<u8> }
+    /// The hash of every block of the pieces from `first` on.
+    Blocks { first: u32, hashes: Vec<btorrent.Sha256Hash> }
+    /// The v2 hashes of the pieces from `first` on.
+    Pieces { first: u32, hashes: Vec<btorrent.Sha256Hash> }
+    /// The job did what it says, and there is nothing to add.
+    Finished
+    /// The torrent has no store any more.
+    Gone
+    Failed { failure: Failure }
+}
+
+pub struct Report { pub torrent: btorrent.TorrentId, pub kind: JobKind, pub done: Done }
+
+pub struct Order { pub torrent: btorrent.TorrentId, priv job: Job }
+
+/// Where a job finds a torrent's store.
+pub trait Stores {
+    /// Lends the store of `torrent` to `f`, or does nothing when there is none.
+    fn with_store(s: Self, torrent: btorrent.TorrentId, f: |Store| -> ())
+}
+
+/// The waiting jobs. Those of one torrent run in the order they were sent. Those of different
+/// torrents run beside each other, as many as there are tasks.
+pub struct Jobs {
+    priv lines: Vec<std.sync.Channel<Vec<Order>>>
+    /// Jobs of each kind that were sent and are not done.
+    priv open: Vec<Atomic<u64>>
+    priv running: Atomic<u64>
+    priv serving: Atomic<u64>
+    /// One permit for each task that may work now.
+    priv turns: std.sync.Semaphore
+    priv share: Mutex<Share>
+}
+
+/// `owed` tasks still work and must not go on after that.
+priv struct Share { limit: u64, owed: u64 }
+
+pub fn Jobs.new(tasks: u32) -> Jobs {
+    let lines = Vec.new_linear<std.sync.Channel<Vec<Order>>>()
+    let all = std.num.max(tasks, 1).to_u64()
+    for _ in 0..all { lines.push_linear(std.sync.Channel.unbounded<Vec<Order>>()) }
+    let open: Vec<Atomic<u64>> = []
+    for _ in 0u64..KINDS { open.push(Atomic.new(0)) }
+    Jobs { lines: move lines, open: move open, running: Atomic.new(0), serving: Atomic.new(0), turns: std.sync.Semaphore.new(all), share: Mutex.new(Share { limit: all, owed: 0 }) }
+}
+
+/// Lets at most `tasks` of the tasks work at once from now on, and at least one. Jobs that began go on.
+pub fn Jobs.allow(j: Jobs, tasks: u32) {
+    let limit = std.num.clamp(tasks, 1, j.tasks()).to_u64()
+    j.share.with { mut s =>
+        if limit > s.limit {
+            let more = limit - s.limit
+            let kept = std.num.min(s.owed, more)
+            s.owed -= kept
+            j.turns.release(more - kept)
+        } else { s.owed += s.limit - limit }
+        while s.owed > 0 && j.turns.try_acquire_one() { s.owed -= 1 }
+        s.limit = limit
+    }
+}
+
+/// How many tasks have to call [[Jobs.serve]].
+pub fn Jobs.tasks(j: Jobs) -> u32 { j.lines.len_linear().to_u32() }
+
+pub fn Jobs.send(j: Jobs, torrent: btorrent.TorrentId, move job: Job) {
+    let all = j.lines.view_linear()
+    j.note(job.kind(), true)
+    let _ = all[torrent.number.to_u64() % all.len()].send([Order { torrent, job: move job }])
+}
+
+/// Ends every [[Jobs.serve]] once the jobs already sent are done.
+pub fn Jobs.stop(j: Jobs) { for line in j.lines.view_linear() { line.close() } }
+
+/// Gives up the jobs. Those that never ran are dropped.
+pub fn Jobs.close(move j: Jobs) {
+    let Jobs { lines, open: _, running: _, serving: _, turns: _, share } = move j
+    let _ = Mutex.into_inner(move share)
+    lines.drain_with({ move line => line.release() })
+}
+
+/// Does the jobs of task `index` until [[Jobs.stop]]. Each ends in one report, after which `session`
+/// is woken.
+pub fn Jobs.serve<S: Stores + ?Discard + std.Shareable>(j: Jobs, index: u32, stores: S, reports: std.sync.Channel<Report>, session: std.sys.Waker) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    j.came()
+    defer j.went()
+    while j.next(index) is .Some(orders) {
+        j.enter()
+        defer j.leave()
+        for o in orders {
+            let found = false
+            j.began()
+            stores.with_store(o.torrent) { s =>
+                found = true
+                let _ = reports.send(o.on(s))
+            }
+            j.ended()
+            if !found { let _ = reports.send(o.gone()) }
+            j.over(o, session)
+        }
+    }
+}
+
+/// Waits for jobs of task `index`. `None` after [[Jobs.stop]]. Run each with its store, or not at all
+/// when it has none, and then say that it is over. [[Jobs.serve]] does all this for stores that can be
+/// lent without closing files.
+pub fn Jobs.next(j: Jobs, index: u32) -> Option<Vec<Order>> { (try j.lines.view_linear()[index.to_u64()].recv()).ok() }
+
+/// The piece to write and whether to overwrite what is there, if the job is [[Job.Put]].
+pub fn Order.gives(o: Order, f: |u32, [u8], bool| -> ()) -> bool {
+    if o.job is .Put { piece, data, overwrite } {
+        f(piece, data, overwrite)
+        return true
+    }
+    false
+}
+
+/// The piece a [[Job.Read]] is for. In seed mode it may have to be proven before the store gives it out.
+pub fn Order.reads(o: Order) -> Option<u32> { if o.job is .Read { piece } { .Some(piece) } else { .None } }
+
+/// The report of a job that ended before it began.
+pub fn Order.failed(o: Order, f: Failure) -> Report { Report { torrent: o.torrent, kind: o.job.kind(), done: .Failed { failure: f.clone() } } }
+
+/// Does the job with the torrent's store.
+pub fn Order.on(o: Order, s: Store) -> Report needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    Report { torrent: o.torrent, kind: o.job.kind(), done: s.perform(o.job) }
+}
+
+/// The order with `info` in its metadata, if that came without its info dictionary. It is only added
+/// when the job starts, so that waiting jobs need not hold every torrent's hashes.
+pub fn Order.with_info(move o: Order, info: [u8]) -> Order {
+    let Order { torrent, job } = move o
+    let whole = match move job {
+        .Load { resume, metainfo, tasks } => btorrent.disk.Job.Load { resume, metainfo: filled(metainfo, info), tasks },
+        .Check { metainfo, tasks, from } => btorrent.disk.Job.Check { metainfo: filled(metainfo, info), tasks, from },
+        other => other,
+    }
+    Order { torrent, job: whole }
+}
+
+priv fn filled(m: btorrent.Metainfo, info: [u8]) -> btorrent.Metainfo {
+    let whole = m.clone()
+    if whole.info.is_empty() { whole.info = info.to_vec() }
+    whole
+}
+
+/// The report of a job whose torrent has no store.
+pub fn Order.gone(o: Order) -> Report {
+    let file: Option<u32> = if o.job is .Rename { file, .. } { .Some(file) } else { .None }
+    let canceled = Failure { fault: btorrent.Fault { category: "generic", code: 125, message: "Operation canceled" }, operation: .FileRename, file }
+    // Whoever asked for one of these waits for an answer.
+    let done: Done = if o.job is .Move { .. } || o.job is .Rename { .. } || o.job is .Delete { .. } { .Failed { failure: move canceled } } else { .Gone }
+    Report { torrent: o.torrent, kind: o.job.kind(), done: move done }
+}
+
+/// Call these around the jobs of one [[Jobs.next]]. The first waits until no more tasks work than
+/// [[Jobs.allow]] says.
+pub fn Jobs.enter(j: Jobs) { j.turns.acquire(1) }
+pub fn Jobs.leave(j: Jobs) { j.share.with { mut s => if s.owed > 0 { s.owed -= 1 } else { j.turns.release(1) } } }
+
+/// Call these around a loop over [[Jobs.next]], for the counters.
+pub fn Jobs.came(j: Jobs) { count(j.serving, 1) }
+pub fn Jobs.went(j: Jobs) { uncount(j.serving) }
+
+/// Call these around [[Order.on]], for the counters.
+pub fn Jobs.began(j: Jobs) { count(j.running, 1) }
+pub fn Jobs.ended(j: Jobs) { uncount(j.running) }
+
+pub fn Jobs.over(j: Jobs, o: Order, session: std.sys.Waker) {
+    j.note(o.job.kind(), false)
+    session.wake()
+}
+
+priv fn Jobs.note(j: Jobs, k: JobKind, more: bool) {
+    let all: [Atomic<u64>] = j.open
+    if more { count(all[k.index()], 1) } else { uncount(all[k.index()]) }
+}
+priv fn Jobs.pending(j: Jobs, k: JobKind) -> u64 {
+    let all: [Atomic<u64>] = j.open
+    all[k.index()].load(.Relaxed)
+}
+priv fn uncount(c: Atomic<u64>) { let _ = c.fetch_sub(1, .Relaxed) }
+
+/// Sets the counters of jobs to those that wait and run now. A job that keeps the lanes out counts
+/// as fenced, under its own name.
+pub fn Jobs.count(j: Jobs, mut c: btorrent.Counters) {
+    let all: u64 = 0
+    for k in [JobKind.Load, .Check, .Move, .Rename, .Priorities, .Read, .Flush, .Release, .Truncate, .Delete, .ReadBack, .HashBlocks, .HashPieces] { all += j.pending(k) }
+    let running = j.running.load(.Relaxed)
+    let set: Vec<(btorrent.Metric, u64)> = [
+        (.NumJobs, all), (.NumRunningDiskJobs, running), (.QueuedDiskJobs, all.saturating_sub(running)), (.NumRunningThreads, std.num.min(j.serving.load(.Relaxed), j.share.with { mut s => s.limit })),
+        (.NumReadJobs, j.pending(.Read)), (.NumFencedMoveStorage, j.pending(.Move)),
+        (.NumFencedReleaseFiles, j.pending(.Release)), (.NumFencedDeleteFiles, j.pending(.Delete)),
+        (.NumFencedCheckFastresume, j.pending(.Load)), (.NumFencedRenameFile, j.pending(.Rename)),
+        (.NumFencedFilePriority, j.pending(.Priorities)),
+    ]
+    for (m, n) in set { c.set(m, n.to_i64()) }
+}
+
+/// Does one job here and now.
+pub fn Store.perform(s: Store, job: Job) -> Done needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    match (try work(s, job)) { .Ok(d) => d, .Err(e) => Done.Failed { failure: e.clone() } }
+}
+
+priv fn work(s: Store, job: Job) -> Done needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } fails { Failure } {
+    if !(job is .Load { .. } | .Put { .. }) { s.look_for_skipped()? }
+    match job {
+        .Load { resume, metainfo, tasks } => {
+            let ready = s.prepare(resume)?
+            let layers: Vec<Layer> = []
+            let end = Looked {}
+            if ready.check { end = check_and_learn(s, metainfo, tasks, 0, mut layers) } else {
+                for i in 0..s.layout.pieces() {
+                    let had = if resume.have is .Some(b) { b.has(i.to_u64()) } else { false }
+                    if had { s.passed(i) } else { s.forget(i) }
+                }
+            }
+            if !ready.check { for p in resume.whole { if p < s.layout.pieces() { let _ = prove(s, metainfo, p)? } } }
+            let unproven = resume.seed && resume.have.is_none() && !ready.check
+            let started: Vec<btorrent.PartialPiece> = if ready.check { [] } else { s.still_there(resume.started)? }
+            Done.Loaded { pieces: s.pieces(), checked: ready.check, unproven, oversized: ready.oversized.clone(), layers, rejected: ready.rejected.clone(), failure: end.failure.clone(), next: end.next, started }
+        }
+        .Check { metainfo, tasks, from } => {
+            let layers: Vec<Layer> = []
+            let end = check_and_learn(s, metainfo, tasks, from, mut layers)
+            Done.Loaded { pieces: s.pieces(), checked: true, unproven: false, oversized: [], layers, rejected: .None, failure: end.failure.clone(), next: end.next }
+        }
+        .Move { folder, mode } => {
+            let old = s.folder()
+            let check = s.move_to(folder, mode)?
+            Done.Moved { folder: folder.clone(), old, check }
+        }
+        .Rename { file, name } => {
+            let old = if file < s.layout.files.len() { s.path_of(file) } else { "" }
+            s.rename(file, name)?
+            Done.Renamed { file, name: name.clone(), old }
+        }
+        .Priorities { priorities } => { s.set_priorities(priorities)?; Done.Finished }
+        .Read { piece } => {
+            let out = std.bytes.Bytes.new()
+            s.read(piece, 0, s.layout.piece_size(piece), mut out)?
+            Done.Piece { piece, bytes: out.view_of().to_vec() }
+        }
+        .ReadBack { piece } => {
+            let out = std.bytes.Bytes.new()
+            s.read_back(piece, 0, s.layout.piece_size(piece), mut out)?
+            Done.Piece { piece, bytes: out.view_of().to_vec() }
+        }
+        .HashBlocks { first, roots } => Done.Blocks { first, hashes: hash_blocks(s, first, roots)? }
+        .HashPieces { first, count } => Done.Pieces { first, hashes: hash_pieces(s, first, count)? }
+        .Flush => { s.flush()?; Done.Finished }
+        .Release => { s.release()?; Done.Finished }
+        .Truncate => { s.truncate()?; Done.Finished }
+        .Delete { files } => { s.delete(files)?; Done.Finished }
+        .Put { .. } => Done.Finished
+    }
+}
+
+/// The pieces that passed.
+pub fn Store.pieces(s: Store) -> btorrent.Bitfield {
+    let out = btorrent.Bitfield.new(s.layout.pieces().to_u64())
+    for i in 0..s.layout.pieces() { if s.has(i) { out.insert(i.to_u64()) } }
+    out
+}

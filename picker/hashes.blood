@@ -1,0 +1,258 @@
+/// Which hashes of a v2 torrent to ask for (BEP 52).
+///
+/// A magnet for a v2 torrent brings only the root of each file's hash tree. The hashes of its pieces
+/// come from peers, 512 at a time. When a piece fails its check, the hashes of its blocks are asked
+/// for as well, so that only the bad blocks are fetched again. The trees belong to the caller.
+namespace btorrent.picker
+
+/// Pieces whose hashes are asked for at once.
+priv const SPAN: u32 = 512
+/// Hashes in the largest request that is answered. libtorrent has the same limit.
+pub const MAX_HASHES: u32 = 8192
+/// How long to wait for hashes before asking again.
+priv const HASH_WAIT: u64 = 3000000000
+
+/// `count` hashes from `index` on, in the layer `base` above the blocks of a file's tree, and the
+/// nodes that prove them for `proof_layers` layers up.
+@derive(Copy, Eq, Show)
+pub struct HashAsk { pub file: u32, pub base: u32, pub index: u32, pub count: u32, pub proof_layers: u32 }
+
+/// What the hash of a block that arrived says, and which pieces of the torrent it settles.
+@derive(Copy, Eq)
+pub struct BlockCheck { pub answer: btorrent.codec.merkle.Answer, pub first: u32, pub count: u32 }
+
+@derive(Copy)
+priv struct TreeFile { first_piece: u32, pieces: u32, blocks: u32 }
+
+/// The hashes of up to `SPAN` pieces.
+@derive(Copy)
+priv struct Span { asked: Option<u64>, here: bool }
+
+/// A piece that failed, whose block hashes are wanted.
+@derive(Copy)
+priv struct Suspect { file: u32, piece: u32, asked: Option<u64>, times: u32 }
+
+pub struct HashPicker {
+    /// Every file, with no blocks for padding and empty files.
+    priv files: Vec<TreeFile>
+    /// Files that hold pieces, in order.
+    priv holders: Vec<u32>
+    priv spans: Vec<Vec<Span>>
+    /// Files with spans that are not here.
+    priv open: Vec<u32>
+    priv suspects: Vec<Suspect>
+    priv per_piece: u32
+    /// Levels between the hashes of pieces and those of blocks.
+    priv depth: u32
+}
+
+priv fn layers(f: TreeFile) -> u32 { btorrent.codec.merkle.levels(btorrent.codec.merkle.width(f.blocks.to_u64())) }
+
+/// `trees` holds one tree for each file, or none for a torrent without v2 hashes.
+pub fn HashPicker.new(l: btorrent.FileLayout, trees: Vec<btorrent.codec.merkle.Tree>) -> HashPicker {
+    let per_piece = std.num.max(l.piece_length / btorrent.BLOCK, 1)
+    let h = HashPicker { files: [], holders: [], spans: [], open: [], suspects: [], per_piece, depth: btorrent.codec.merkle.levels(per_piece.to_u64()) }
+    let size = std.num.max(l.piece_length, 1).to_u64()
+    for i in 0..l.files.len() {
+        let f = view_of_file(l, i)
+        h.spans.push([])
+        if f.2 || f.1 == 0 || i >= trees.len() {
+            h.files.push(TreeFile { first_piece: (f.0 / size).to_u32(), pieces: 0, blocks: 0 })
+            continue
+        }
+        let pieces = ((f.1 + size - 1) / size).to_u32()
+        h.files.push(TreeFile { first_piece: (f.0 / size).to_u32(), pieces, blocks: ((f.1 + btorrent.BLOCK.to_u64() - 1) / btorrent.BLOCK.to_u64()).to_u32() })
+        h.holders.push(i.to_u32())
+        if pieces < 2 { continue }
+        let missing = false
+        for s in 0..(pieces + SPAN - 1) / SPAN {
+            let here = true
+            for p in s * SPAN..std.num.min((s + 1) * SPAN, pieces) {
+                let known = if per_piece == 1 { trees[i].are_proven(p.to_u64(), 1) } else { trees[i].has(trees[i].first_piece() + p.to_u64()) }
+                if !known {
+                    here = false
+                    break
+                }
+            }
+            if !here { missing = true }
+            h.spans[i].push(Span { asked: .None, here })
+        }
+        if missing { h.open.push(i.to_u32()) }
+    }
+    h
+}
+
+/// Where a file starts, its size and whether it is padding.
+priv fn view_of_file(l: btorrent.FileLayout, i: u64) -> (u64, u64, bool) { (l.files[i].offset, l.files[i].size, l.files[i].pad) }
+
+/// Whether a request fits the torrent. Check one from a peer before answering it.
+pub fn HashPicker.is_valid(h: HashPicker, a: HashAsk) -> bool {
+    if a.file >= h.files.len() || a.count == 0 || a.count > MAX_HASHES { return false }
+    let f = h.files[a.file]
+    if f.blocks == 0 { return false }
+    let all = layers(f)
+    if a.base >= all { return false }
+    let row = btorrent.codec.merkle.width(f.blocks.to_u64()) >> a.base
+    a.index.to_u64() + a.count.to_u64() <= row && a.proof_layers < all - a.base
+}
+
+/// How many layers above a node have to be sent to prove it, or -1 for the root.
+priv fn HashPicker.unproven(h: HashPicker, trees: Vec<btorrent.codec.merkle.Tree>, file: u32, node: u64) -> i64 {
+    if node == 0 { return -1 }
+    let most = btorrent.codec.merkle.levels(btorrent.codec.merkle.width(h.files[file].pieces.to_u64())).to_i64() - 1
+    let n: i64 = 0
+    let at = node
+    loop {
+        at = btorrent.codec.merkle.above(at)
+        if at == 0 || trees[file].has(at) { return n }
+        n += 1
+        if n == most { return n }
+    }
+}
+
+/// The next hashes to ask a peer for that has the pieces in `have`, as 64-bit words with piece 0 in
+/// the top bit. Hashes that did not come within three seconds are asked for again.
+pub fn HashPicker.pick(mut h: HashPicker, trees: Vec<btorrent.codec.merkle.Tree>, have: [u64], now: u64) -> Option<HashAsk> {
+    for i in 0..h.suspects.len() {
+        let s = h.suspects[i]
+        if s.asked is .Some(t) { if now <= t + HASH_WAIT { continue } }
+        let first = s.piece * h.per_piece
+        let proof = h.unproven(trees, s.file, trees[s.file].first_block() + first.to_u64())
+        h.suspects[i].times += 1
+        h.suspects[i].asked = .Some(now)
+        h.suspects.sort_by({ a, b => a.times.cmp(b.times) })
+        return .Some(HashAsk { file: s.file, base: 0, index: first, count: h.per_piece, proof_layers: std.num.max(proof, 0).to_u32() })
+    }
+    for file in h.open {
+        let f = h.files[file]
+        let all = layers(f)
+        let top = all - std.num.min(all, h.depth + 9)
+        for i in 0..h.spans[file].len() {
+            let s = h.spans[file][i]
+            if s.here { continue }
+            if s.asked is .Some(t) { if now < t + HASH_WAIT { continue } }
+            let from = i.to_u32() * SPAN
+            let end = std.num.min(from + SPAN, f.pieces)
+            if (f.first_piece + end - 1) / 64 >= have.len() || next_both(have, have, f.first_piece + from, f.first_piece + end) == NONE { continue }
+            h.spans[file][i].asked = .Some(now)
+            let proof = h.unproven(trees, file, btorrent.codec.merkle.node_at(top, i)) + (all - top - h.depth).to_i64()
+            return .Some(HashAsk {
+                file, base: h.depth, index: from
+                count: std.num.min(SPAN.to_u64(), btorrent.codec.merkle.width((f.pieces - from).to_u64())).to_u32()
+                proof_layers: std.num.max(proof, 0).to_u32()
+            })
+        }
+    }
+    .None
+}
+
+/// Whether a request is for the hashes of a span of pieces.
+priv fn HashPicker.is_span(h: HashPicker, a: HashAsk) -> bool {
+    if a.file >= h.files.len() || a.base != h.depth || a.index % SPAN != 0 || h.spans[a.file].len() == 0 { return false }
+    let pieces = h.files[a.file].pieces
+    if a.index >= pieces { return false }
+    a.count == SPAN || (a.count < SPAN && a.count >= pieces - a.index)
+}
+
+/// Whether a request is for the hashes of the blocks of one piece.
+priv fn HashPicker.is_piece(h: HashPicker, a: HashAsk) -> bool {
+    a.file < h.files.len() && a.base == 0 && a.index % h.per_piece == 0 && a.index < h.files[a.file].blocks && a.count == h.per_piece
+}
+
+priv fn HashPicker.suspect(h: HashPicker, file: u32, piece: u32) -> Option<u64> {
+    h.suspects.find_index({ s => s.file == file && s.piece == piece })
+}
+
+/// Takes the hashes a peer sent for a request: those asked for, and then the nodes that prove them.
+/// Answers which pieces that are on disk passed and which blocks of them failed, or `None` when the
+/// hashes are wrong or were never asked for.
+pub fn HashPicker.add_hashes(mut h: HashPicker, mut trees: Vec<btorrent.codec.merkle.Tree>, a: HashAsk, hashes: [btorrent.Sha256Hash]) -> Option<btorrent.codec.merkle.Added> {
+    if !h.is_valid(a) { return .None }
+    let inside = btorrent.codec.merkle.levels(btorrent.codec.merkle.width(a.count.to_u64()))
+    let proofs = if a.proof_layers + 1 > inside { a.proof_layers + 1 - inside } else { 0 }
+    if hashes.len() != a.count.to_u64() + proofs.to_u64() { return .None }
+    let span = h.is_span(a)
+    let piece = h.is_piece(a)
+    if !span && !piece { return .None }
+    let f = h.files[a.file]
+    let at = btorrent.codec.merkle.node_at(layers(f) - a.base, a.index.to_u64())
+    let split = a.count.to_u64()
+    let .Some(added) = trees[a.file].add_hashes(at, f.first_piece, hashes[0..split], hashes[split..hashes.len()]) else { return .None }
+    if span {
+        h.spans[a.file][a.index / SPAN].here = true
+        let left = false
+        for s in h.spans[a.file] { if !s.here { left = true } }
+        if !left { h.open.retain({ x => x != a.file }) }
+    }
+    if piece { if h.suspect(a.file, a.index / h.per_piece) is .Some(i) { let _ = h.suspects.try_remove(i) } }
+    .Some(move added)
+}
+
+/// A peer will not send the hashes of a request, so they can be asked of another at once.
+pub fn HashPicker.rejected(mut h: HashPicker, a: HashAsk) {
+    if h.is_piece(a) {
+        if h.suspect(a.file, a.index / h.per_piece) is .Some(i) {
+            h.suspects[i].asked = .None
+            h.suspects[i].times -= std.num.min(h.suspects[i].times, 1)
+            return
+        }
+    }
+    if h.is_span(a) { h.spans[a.file][a.index / SPAN].asked = .None }
+}
+
+/// The file a piece belongs to, or `None` for a piece of no file with a tree.
+priv fn HashPicker.file_of(h: HashPicker, piece: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = h.holders.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if h.files[h.holders[mid]].first_piece <= piece { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return .None }
+    let file = h.holders[low - 1]
+    if piece - h.files[file].first_piece < h.files[file].pieces { .Some(file) } else { .None }
+}
+
+/// Asks for the hashes of a piece's blocks, because the piece failed and it is not known which of
+/// them is bad.
+pub fn HashPicker.want_blocks(mut h: HashPicker, piece: u32) {
+    let .Some(file) = h.file_of(piece) else { return }
+    let k = piece - h.files[file].first_piece
+    if h.suspect(file, k) is .Some(_) { return }
+    let _ = try h.suspects.insert(0, Suspect { file, piece: k, asked: .None, times: 0 })
+}
+
+/// Checks the hash of a block that is on disk, `offset` bytes into its piece.
+pub fn HashPicker.set_block(h: HashPicker, mut trees: Vec<btorrent.codec.merkle.Tree>, piece: u32, offset: u32, hash: btorrent.Sha256Hash) -> BlockCheck {
+    let .Some(file) = h.file_of(piece) else { return BlockCheck { answer: .Right, first: piece, count: 0 } }
+    let f = h.files[file]
+    let block = (piece - f.first_piece).to_u64() * h.per_piece.to_u64() + (offset / btorrent.BLOCK).to_u64()
+    if block >= f.blocks || hash == btorrent.Sha256Hash.zero() { return BlockCheck { answer: .WrongBlock, first: piece, count: 0 } }
+    let c = trees[file].set_block(block, hash)
+    let per = h.per_piece.to_u64()
+    let end = std.num.min(c.first + c.count, f.pieces.to_u64() * per)
+    BlockCheck { answer: c.answer, first: f.first_piece + (c.first / per).to_u32(), count: ((end - std.num.min(end, c.first)) / per).to_u32() }
+}
+
+/// Whether the hash of a piece is known.
+pub fn HashPicker.has_hash(h: HashPicker, trees: Vec<btorrent.codec.merkle.Tree>, piece: u32) -> bool {
+    let .Some(file) = h.file_of(piece) else { return true }
+    h.files[file].pieces < 2 || trees[file].has(trees[file].first_piece() + (piece - h.files[file].first_piece).to_u64())
+}
+
+/// Whether the hashes of all pieces are known.
+pub fn HashPicker.has_pieces(h: HashPicker) -> bool { h.open.len() == 0 }
+
+/// Whether the hash of every block of a piece is known and proven.
+pub fn HashPicker.is_proven(h: HashPicker, trees: Vec<btorrent.codec.merkle.Tree>, piece: u32) -> bool {
+    let .Some(file) = h.file_of(piece) else { return true }
+    let f = h.files[file]
+    let first = (piece - f.first_piece) * h.per_piece
+    trees[file].are_proven(first.to_u64(), std.num.min(h.per_piece, f.blocks - first).to_u64())
+}
+
+/// The next hashes to ask one of the picker's peers for.
+pub fn Picker.pick_hashes(p: Picker, mut h: HashPicker, trees: Vec<btorrent.codec.merkle.Tree>, peer: btorrent.lane.Peer, now: u64) -> Option<HashAsk> {
+    let .Some(m) = p.index.get_cloned(peer.number) else { return .None }
+    h.pick(trees, p.members[m].have, now)
+}

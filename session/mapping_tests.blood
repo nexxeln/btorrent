@@ -1,0 +1,373 @@
+/// Port mapping and local discovery with real sockets on this machine. `session/check/nat.sh` has a real
+/// router and two machines.
+namespace btorrent
+
+priv fn gate_site(port: u16) -> btorrent.session.Site {
+    btorrent.session.Site { id: 9, address: .localhost(port), post: btorrent.carrier.Post { netmask: .Some(.V4(std.sys.Ipv4Addr.from_octets([255, 0, 0, 0]))) }, index: 1 }
+}
+
+/// Lets the sockets of some gates work until `end`, and answers what the gates said.
+priv fn work_gates(mut g: btorrent.session.Gates, mut poller: std.sys.Poller, time: u64) -> Vec<btorrent.session.GateNews> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let out: Vec<btorrent.session.GateNews> = []
+    let end = std.sys.Clock.now() + time
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() < end {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))?
+        for e in events { if btorrent.session.is_gate(e.token) { g.ready(e.token, std.sys.Clock.now(), mut poller, mut out) } }
+        g.tick(std.sys.Clock.now(), mut poller, mut out)
+    }
+    out
+}
+
+test "gates on one network hear what each other announces" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let s = Settings { enable_upnp: false, enable_natpmp: false }
+        let (a, b) = (btorrent.session.Gates.new(), btorrent.session.Gates.new())
+        let news: Vec<btorrent.session.GateNews> = []
+        let now = std.sys.Clock.now()
+        a.follow([gate_site(7001)], s, 1, now, mut poller, mut news)
+        assert a.has_lsd() && !b.has_lsd()
+        let poller_b = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller_b) }
+        b.follow([gate_site(7002)], s, 2, now, mut poller_b, mut news)
+        assert news.is_empty()
+        let hash = Sha1Hash { bytes: [77; 20] }
+        a.announce(hash, 7001, now, mut news)
+        let heard = work_gates(mut b, mut poller_b, 300_000_000)?.any({ n => if n is .Neighbour { address, info_hash } { address.port() == 7001 && info_hash == hash } else { false } })
+        assert heard
+        // Nobody takes his own voice for a neighbour's.
+        assert !work_gates(mut a, mut poller, 50_000_000)?.any({ n => if n is .Neighbour { info_hash, .. } { info_hash == hash } else { false } })
+        // Turned off, it hears nothing more.
+        b.follow([gate_site(7002)], Settings { enable_lsd: false, enable_upnp: false, enable_natpmp: false }, 3, now, mut poller_b, mut news)
+        a.announce(hash, 7001, std.sys.Clock.now(), mut news)
+        assert !b.has_lsd() && work_gates(mut b, mut poller_b, 100_000_000)?.is_empty()
+        a.clear(mut poller)
+        b.clear(mut poller_b)
+    }
+}
+
+test "a gate maps the ports of its listener, and drops them when the listener goes" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        // This router only knows NAT-PMP, and gives other ports than those it is asked for.
+        let router = std.sys.bind_udp(.localhost(btorrent.nat.NATPMP_PORT))?
+        defer std.sys.Net.close_quiet(move router)
+        std.sys.Net.set_nonblocking(router, true)?
+        let g = btorrent.session.Gates.new()
+        let s = Settings { enable_upnp: false, enable_lsd: false, natpmp_gateway: "127.0.0.1" }
+        let news: Vec<btorrent.session.GateNews> = []
+        g.follow([gate_site(7003)], s, 1, std.sys.Clock.now(), mut poller, mut news)
+        let mapped: Vec<str> = []
+        let dropped: Vec<str> = []
+        let packet = std.bytes.Bytes.new()
+        for round in 0u32..200 {
+            // The user's own mapping comes after ours, and the listener goes when all three are there.
+            if round == 60 { assert g.map(true, 9000, 9001, 5, std.sys.Clock.now(), mut poller, mut news).len() == 1 }
+            if round == 120 {
+                g.follow([], s, 2, std.sys.Clock.now(), mut poller, mut news)
+            }
+            for n in work_gates(mut g, mut poller, 2_000_000)? { news.push(n.clone()) }
+            loop {
+                packet.clear()
+                let .Ok(info) = (try std.sys.Net.recv_from(router, mut packet, 1500)) else { break }
+                let q = packet.view_of()
+                let op = q[1]
+                if q[0] != 0 {
+                    let _ = std.sys.Net.send_to(router, info.addr, [0, 128 | op, 0, 1, 0, 0, 0, 1])?
+                } else if op == 0 {
+                    let _ = std.sys.Net.send_to(router, info.addr, [0, 128, 0, 0, 0, 0, 0, 1, 5, 6, 7, 8])?
+                } else {
+                    let own = q[4].to_u16() << 8 | q[5].to_u16()
+                    let life = q[8].to_u32() | q[9].to_u32() | q[10].to_u32() | q[11].to_u32()
+                    if life == 0 { dropped.push("$op $own") }
+                    let outer = own + 1000
+                    let _ = std.sys.Net.send_to(router, info.addr, [0, 128 | op, 0, 0, 0, 0, 0, 1, q[4], q[5], (outer >> 8).to_u8(), (outer & 255).to_u8(), q[8], q[9], q[10], q[11]])?
+                }
+            }
+            if round == 119 { assert dropped.is_empty() }
+        }
+        for n in news {
+            if n is .Mapped { site, upnp, udp, ours, port, address, .. } { mapped.push("$site $upnp $udp $ours $port ${if address is .Some(a) { a.text() } else { "?" }}") }
+        }
+        assert mapped == ["9 false false true 8003 5.6.7.8", "9 false true true 8003 5.6.7.8", "9 false true false 10001 5.6.7.8"]
+        dropped.sort()
+        assert dropped == ["1 7003", "1 9001", "2 7003"]
+        assert g.is_idle()
+        g.clear(mut poller)
+    }
+}
+
+test "the local network hears of a torrent and adds peers to it only when it may" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, connection_speed: 0, torrent_connect_boost: 0 }
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let task = fork { lanes.run() }
+            defer task.join_ok()
+            defer s.stop()
+            let open = btorrent.session.sample_params()
+            let quiet = btorrent.session.sample_params()
+            quiet.flags.disable_lsd = true
+            let private = btorrent.session.sample_params()
+            for (n, p) in [(1u8, open), (2u8, quiet), (3u8, private)] {
+                let p = p.clone()
+                if p.metainfo is .Some(m) {
+                    let m = m.clone()
+                    m.info_hash = .V1(Sha1Hash { bytes: [n; 20] })
+                    m.private = n == 3
+                    p.metainfo = .Some(m)
+                }
+                let _ = s.add(move p)?
+            }
+            assert s.is_for_neighbours(0) && !s.is_for_neighbours(1) && !s.is_for_neighbours(2)
+            let said: Vec<btorrent.session.GateNews> = []
+            for n in 1u8..5 { said.push(.Neighbour { address: .localhost(7100 + n.to_u16()), info_hash: Sha1Hash { bytes: [n; 20] } }) }
+            s.hear_gates(move said, std.sys.Clock.now())
+            let peers: Vec<str> = []
+            for a in s.wait_alerts(0)? { if a.alert is .LsdPeer { torrent, peer, .. } { peers.push("${s.spot(torrent) ?? 9} $peer") } }
+            assert peers == ["0 127.0.0.1:7101"]
+        }
+    }
+}
+
+test "a mapped port is the one peers and trackers hear of" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: Settings { listen_interfaces: "127.0.0.1:0", enable_dht: false }, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let task = fork { lanes.run() }
+            defer task.join_ok()
+            defer s.stop()
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while s.listen_port() == 0 && std.sys.Clock.now() < end { let _ = s.wait_alerts(10_000_000)? }
+            let own = s.listen_port()
+            let id = s.listeners[0].id
+            let local = s.listeners[0].address.ip()
+            s.hear_gates([.Mapped { site: id, upnp: true, udp: true, ours: true, port: 41, address: .None, local }], std.sys.Clock.now())
+            s.hear_gates([.Mapped { site: id, upnp: true, udp: false, ours: false, port: 42, address: .None, local }], std.sys.Clock.now())
+            assert own != 0 && s.listen_port() == own && s.listeners[0].outer_port(true) == 41
+            s.hear_gates([.Mapped { site: id, upnp: true, udp: false, ours: true, port: 43, address: .None, local }], std.sys.Clock.now())
+            assert s.listen_port() == 43
+            s.hear_gates([.Mapped { site: id, upnp: false, udp: false, ours: true, port: 44, address: .None, local }], std.sys.Clock.now())
+            assert s.listen_port() == 44
+        }
+    }
+}
+
+test "asked to look at its sockets again, a session keeps those that still fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0l", enable_dht: false }
+        let (s, lanes) = start(Config { settings, lanes: 2 })?
+        defer lanes.close()
+        scope {
+            let task = fork { lanes.run() }
+            defer task.join_ok()
+            defer s.stop()
+            let seen: Vec<u32> = []
+            for round in 0u32..3 {
+                let listening: u32 = 0
+                let end = std.sys.Clock.now() + (if round == 0 { 5_000_000_000 } else { 200_000_000 })
+                while std.sys.Clock.now() < end && (round > 0 || listening < 2) {
+                    for a in s.wait_alerts(20_000_000)? {
+                        if a.alert is .ListenSucceeded { .. } { listening += 1 }
+                        // There is no router on a loopback address.
+                        assert !(a.alert is .Portmap { .. } | .PortmapError { .. } | .PortmapLog { .. })
+                    }
+                }
+                seen.push(listening)
+                s.reopen_network_sockets(round == 0)
+            }
+            assert seen == [2, 0, 0]
+        }
+    }
+}
+
+priv fn is_about(got: i64, want: i64) -> bool { got >= want - 1 && got <= want + 1 }
+
+/// How often the session looked whom to announce to the local network within so many milliseconds, once the
+/// torrents were there.
+priv fn local_turns(on: bool, torrents: u8, interval: i64, ms: u64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let settings = Settings { listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_upnp: false, enable_natpmp: false, enable_lsd: on, local_service_announce_interval: interval }
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        for n in 0..torrents { let _ = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [n + 1; 20] })), save_path: "/tmp", flags: TorrentFlags { paused: false, auto_managed: false } })? }
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() < start + 600_000_000 { let _ = s.wait_alerts(5_000_000)? }
+        let before = s.counters().get(.OnLsdCounter)
+        while std.sys.Clock.now() < start + (600 + ms) * 1_000_000 { let _ = s.wait_alerts(5_000_000)? }
+        s.counters().get(.OnLsdCounter) - before
+    }
+}
+
+test "the turns to announce to the local network are counted, as many as libtorrent takes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // libtorrent took one a second, with two torrents and four seconds one in two, and with none one a second.
+        assert is_about(local_turns(true, 1, 1, 2900)?, 3)
+        assert is_about(local_turns(true, 2, 4, 3900)?, 2)
+        assert is_about(local_turns(true, 0, 1, 1900)?, 2)
+        assert local_turns(false, 1, 1, 1500)? == 0
+    }
+}
+
+/// Answers for a router that only knows NAT-PMP, and notes what it was asked: `TCP 9001 for 60`.
+priv fn play_router(router: std.os.Fd, mut asked: Vec<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let packet = std.bytes.Bytes.new()
+    loop {
+        packet.clear()
+        let .Ok(info) = (try std.sys.Net.recv_from(router, mut packet, 1500)) else { break }
+        let q = packet.view_of()
+        let op = q[1]
+        if q[0] == 2 { asked.push("PCP for ${std.bytes.load_u32_be(q, 4)}") }
+        if q[0] != 0 {
+            let _ = std.sys.Net.send_to(router, info.addr, [0, 128 | op, 0, 1, 0, 0, 0, 1])?
+        } else if op == 0 {
+            let _ = std.sys.Net.send_to(router, info.addr, [0, 128, 0, 0, 0, 0, 0, 1, 5, 6, 7, 8])?
+        } else {
+            asked.push("${if op == 1 { "UDP" } else { "TCP" }} ${std.bytes.load_u16_be(q, 4)} for ${std.bytes.load_u32_be(q, 8)}")
+            let _ = std.sys.Net.send_to(router, info.addr, [0, 128 | op, 0, 0, 0, 0, 0, 1, q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]])?
+        }
+    }
+}
+
+/// Opens a gate for a session on the loopback interface, where it opens none itself. It is no listener's, because
+/// the session looks at its listeners again when the port of one is mapped.
+priv fn open_gate(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while s.listen_port() == 0 && std.sys.Clock.now() < end { let _ = s.wait_alerts(10_000_000)? }
+    run_for(mut s, 50_000_000)?
+    let news: Vec<btorrent.session.GateNews> = []
+    s.gates.follow([gate_site(s.listen_port())], s.config.settings, 5, std.sys.Clock.now(), mut s.poller, mut news)
+    s.hear_gates(move news, std.sys.Clock.now())
+}
+
+test "a program maps a port for as long as natpmp_lease_duration, and has the router forget it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let at = std.sys.Ipv4Addr.from_octets([127, 0, 0, 80])
+        let router = std.sys.bind_udp(.v4(at, btorrent.nat.NATPMP_PORT))?
+        defer std.sys.Net.close_quiet(move router)
+        std.sys.Net.set_nonblocking(router, true)?
+        let settings = Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_lsd: false, enable_upnp: false, natpmp_gateway: "127.0.0.80", natpmp_lease_duration: 1234 }
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            open_gate(mut s)?
+            let end = std.sys.Clock.now() + 10_000_000_000
+            let mappings = s.add_port_mapping(.Tcp, 9000, 9001)
+            assert mappings.len() == 1
+            let asked: Vec<str> = []
+            let mapped = false
+            while !mapped && std.sys.Clock.now() < end {
+                play_router(router, mut asked)?
+                for a in s.wait_alerts(5_000_000)? { if a.alert is .Portmap { mapping, udp, external_port, .. } { if mapping == mappings[0] { mapped = !udp && external_port == 9000 } } }
+            }
+            assert mapped && asked.contains("PCP for 1234") && asked.contains("TCP 9001 for 1234") && !asked.contains("TCP 9001 for 0")
+            s.delete_port_mapping(mappings[0])
+            while !asked.contains("TCP 9001 for 0") && std.sys.Clock.now() < end {
+                play_router(router, mut asked)?
+                let _ = s.wait_alerts(5_000_000)?
+            }
+            // The session's own ports stay mapped.
+            assert asked.contains("TCP 9001 for 0") && asked.count({ x => x.ends_with(" for 0") }) == 1
+        }
+    }
+}
+
+test "a torrent that is announced to the local network on demand does not wait for its turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let quiet = Settings { enable_upnp: false, enable_natpmp: false }
+        let neighbour = btorrent.session.Gates.new()
+        let news: Vec<btorrent.session.GateNews> = []
+        neighbour.follow([gate_site(7003)], quiet, 77, std.sys.Clock.now(), mut poller, mut news)
+        let settings = Settings { listen_interfaces: "127.0.0.1:0", enable_dht: false, enable_upnp: false, enable_natpmp: false }
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        let heard: Vec<bool> = []
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            open_gate(mut s)?
+            // The first is announced at once, and the others four seconds after each other.
+            let last = TorrentId { number: 0 }
+            for n in 201u8..205 { last = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [n; 20] })), save_path: "/tmp", flags: TorrentFlags { paused: false, auto_managed: false } })?.torrent }
+            for asked in [false, true] {
+                if asked { s.announce_to_lsd(last)? }
+                let there = false
+                for _ in 0..40 {
+                    let _ = s.wait_alerts(10_000_000)?
+                    for n in work_gates(mut neighbour, mut poller, 10_000_000)? { if n is .Neighbour { info_hash, .. } { if info_hash.bytes[0] == 204 { there = true } } }
+                }
+                heard.push(there)
+            }
+        }
+        neighbour.clear(mut poller)
+        assert heard == [false, true]
+    }
+}
+
+/// What a gate asks a router to do that told of itself from 127.0.0.78, or nothing when it does not listen to it.
+priv fn ask_upnp(settings: Settings, mask: [u8; 4]) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let router = std.sys.bind_udp(.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 78]), 0))?
+    defer std.sys.Net.close_quiet(move router)
+    let own = std.sys.Ipv4Addr.from_octets([127, 0, 0, 77])
+    let site = btorrent.session.Site { id: 9, address: .v4(own, 7004), post: btorrent.carrier.Post { netmask: .Some(.V4(std.sys.Ipv4Addr.from_octets(mask))) }, index: 1 }
+    let g = btorrent.session.Gates.new()
+    let news: Vec<btorrent.session.GateNews> = []
+    let set = settings.clone()
+    set.enable_natpmp = false
+    set.enable_lsd = false
+    g.follow([site], set, 5, std.sys.Clock.now(), mut poller, mut news)
+    let _ = std.sys.Net.send_to(router, .v4(own, btorrent.nat.SSDP_PORT), "HTTP/1.1 200 OK\r\nST:upnp:rootdevice\r\nLocation: http://10.0.0.1:4711/upnp.xml\r\n\r\n")?
+    let asked: Vec<str> = []
+    let end = std.sys.Clock.now() + 600_000_000
+    while std.sys.Clock.now() < end {
+        for n in work_gates(mut g, mut poller, 10_000_000)? { news.push(n.clone()) }
+        let now = std.sys.Clock.now()
+        for n in std.mem.take(mut news) {
+            let .Router { id, step, .. } = n else { continue }
+            match step {
+                .Connect(_) => g.heard(id, .Connected, now, mut poller, mut news),
+                .Send(b) => {
+                    let text = std.text.from_utf8_lossy(b.view_of())
+                    let body = "<s:Envelope><s:Body></s:Body></s:Envelope>"
+                    if text.starts_with("GET ") { body = "<root><device><modelName>M</modelName><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service></device></root>" }
+                    asked.push(text)
+                    let answer = std.bytes.Bytes.new()
+                    answer.push_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+                    g.heard(id, .Feed(answer), now, mut poller, mut news)
+                },
+                _ => {},
+            }
+        }
+    }
+    g.clear(mut poller)
+    asked
+}
+
+test "a router is asked for upnp_lease_duration, and upnp_ignore_nonrouters keeps off those of other networks" {
+    provide { std.sys.Host, btorrent.device.System } {
+        let near: [u8; 4] = [255, 0, 0, 0]
+        let far: [u8; 4] = [255, 255, 255, 255]
+        let asked = ask_upnp(Settings { upnp_lease_duration: 4321 }, near)?
+        assert asked.count({ x => x.contains("<NewLeaseDuration>4321</NewLeaseDuration>") }) == 2
+        assert !ask_upnp(Settings { upnp_ignore_nonrouters: true }, near)?.is_empty()
+        assert !ask_upnp(Settings {}, far)?.is_empty()
+        assert ask_upnp(Settings { upnp_ignore_nonrouters: true }, far)?.is_empty()
+    }
+}

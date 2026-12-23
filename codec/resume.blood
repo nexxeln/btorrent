@@ -1,0 +1,541 @@
+/// Resume data: what a torrent needs to go on where it stopped, in the form libtorrent writes it.
+namespace btorrent
+
+/// The version of libtorrent whose resume data this is.
+priv const VERSION: str = "2.1.2.0"
+
+const FORMAT: str = "libtorrent resume file"
+/// The highest file number that resume data may rename while the torrent's files are not known.
+const MAX_RENAMED: u32 = 3_000_000
+
+/// Reads resume data written by `to_resume_data` or by libtorrent.
+pub fn AddTorrent.from_resume_data(bytes: [u8]) -> AddTorrent fails { Fault } { AddTorrent.from_resume_data_with(bytes, TorrentLimits {})? }
+
+pub fn AddTorrent.from_resume_data_with(bytes: [u8], limits: TorrentLimits) -> AddTorrent fails { Fault } {
+    let doc = codec.Node.parse(bytes, codec.Limits { depth: limits.depth, tokens: limits.tokens })?
+    let n = doc.root()
+    if n.kind() != .Some(.Dict) { fail Fault.of(.NotADictionary) }
+    if (n.get_text("file-format") ?? []) != std.bytes.of_str(FORMAT) { fail Fault.of(.InvalidFileTag) }
+    let version = n.get_int("file-version") ?? 1
+    if version != 1 && version != 2 { fail Fault.of(.InvalidFileTag) }
+
+    let a = n.get_text("info-hash") ?? []
+    let b = n.get_text("info-hash2") ?? []
+    if a.len() != 20 && b.len() != 32 { fail Fault.of(.MissingInfoHash) }
+    // A hash of zeros stands for one the torrent doesn't have.
+    let v1 = if a.len() == 20 { Sha1Hash.read(a) } else { Option<Sha1Hash>.None }
+    if v1 == .Some(Sha1Hash.zero()) { v1 = .None }
+    let v2 = if b.len() == 32 { Sha256Hash.read(b) } else { Option<Sha256Hash>.None }
+    if v2 == .Some(Sha256Hash.zero()) { v2 = .None }
+
+    let p = AddTorrent { save_path: codec.repair(n.get_text("save_path") ?? []) }
+    p.info_hash = InfoHash.of(v1, v2)
+    p.name = codec.repair(n.get_text("name") ?? [])
+    p.comment = codec.repair(n.get_text("comment") ?? [])
+    p.created_by = codec.repair(n.get_text("created by") ?? [])
+    p.created = n.get_int("creation date") ?? 0
+    p.part_file_dir = codec.repair(n.get_text("part_file_dir") ?? [])
+    p.root_certificate = codec.repair(n.get_text("root_certificate") ?? [])
+    let how = n.get_text("allocation") ?? []
+    if how == b"allocate" || how == b"full" { p.storage = .Allocate }
+    if n.get_dict("info") is .Some(info) {
+        let m = read_info(info, check_info(info.raw(), v1, v2)?, limits)?
+        m.comment = p.comment.clone()
+        m.created_by = p.created_by.clone()
+        m.created = p.created
+        p.info_hash = .Some(m.info_hash)
+        p.metainfo = .Some(move m)
+    }
+
+    p.flags = read_flags(n)
+    p.total_uploaded = read_count(n, "total_uploaded")
+    p.total_downloaded = read_count(n, "total_downloaded")
+    p.active_seconds = read_count(n, "active_time")
+    p.finished_seconds = read_count(n, "finished_time")
+    p.seeding_seconds = read_count(n, "seeding_time")
+    p.added_time = n.get_int("added_time") ?? 0
+    p.completed_time = n.get_int("completed_time") ?? 0
+    p.last_seen_complete = n.get_int("last_seen_complete") ?? 0
+    p.last_download = n.get_int("last_download") ?? 0
+    p.last_upload = n.get_int("last_upload") ?? 0
+    p.tracker_complete = read_limit(n, "num_complete")
+    p.tracker_incomplete = read_limit(n, "num_incomplete")
+    p.tracker_downloaded = read_limit(n, "num_downloaded")
+    p.max_uploads = read_limit(n, "max_uploads")
+    p.max_connections = read_limit(n, "max_connections")
+    p.upload_limit = read_limit(n, "upload_rate_limit")
+    p.download_limit = read_limit(n, "download_rate_limit")
+
+    if n.get_list("mapped_files") is .Some(names) {
+        let i: u32 = 0
+        let at = names.first()
+        while at is .Some(x) {
+            let name = x.text() ?? []
+            if name.len() > 0 { p.renamed_files.push((i, codec.repair(name))) }
+            i += 1
+            at = x.after()
+        }
+    } else if p.metainfo is .Some(m) {
+        p.renamed_files = m.layout.duplicates(limits.duplicates)?
+    }
+    if n.get_list("file_priority") is .Some(list) {
+        let at = list.first()
+        while at is .Some(x) {
+            let level = (x.int() ?? 4) & 255
+            p.file_priorities.push(Priority { level: if level > 7 { 7 } else { level.to_u8() } })
+            // A torrent that skips a file was no seed.
+            if level == 0 { p.flags.seed_mode = false }
+            at = x.after()
+        }
+    }
+    for c in n.get_text("piece_priority") ?? [] { p.piece_priorities.push(Priority { level: if c > 7 { 7 } else { c } }) }
+    read_links(n, mut p)
+    read_pieces(n, version, limits, mut p)?
+    read_trees(n, version, limits, mut p)?
+    read_addresses(n.get_text("peers") ?? [], false, mut p.peers)
+    read_addresses(n.get_text("peers6") ?? [], true, mut p.peers)
+    read_addresses(n.get_text("banned_peers") ?? [], false, mut p.banned_peers)
+    read_addresses(n.get_text("banned_peers6") ?? [], true, mut p.banned_peers)
+    p
+}
+
+/// The hashes of an info dictionary that must be `v1` and `v2`. Fails when they are not.
+priv fn check_info(info: [u8], v1: Option<Sha1Hash>, v2: Option<Sha256Hash>) -> InfoSums fails { Fault } {
+    let sums = InfoSums { v1: .None, v2: .None }
+    if v1.is_some() { sums.v1 = .Some(Sha1Hash { bytes: std.crypto.sha1(info) }) }
+    if v2.is_some() { sums.v2 = .Some(Sha256Hash { bytes: std.crypto.sha256(info) }) }
+    if sums.v1 != v1 || sums.v2 != v2 { fail Fault.of(.MismatchingInfoHash) }
+    sums
+}
+
+/// A number that cannot be below zero.
+priv fn read_count(n: codec.Node, key: [u8]) -> u64 {
+    let i = n.get_int(key) ?? 0
+    if i > 0 { i.to_u64() } else { 0 }
+}
+
+/// A number where -1 stands for none.
+priv fn read_limit(n: codec.Node, key: [u8]) -> i32 {
+    let i = n.get_int(key) ?? -1
+    if i < -1 { -1 } else if i > i32.MAX.to_i64() { i32.MAX } else { i.to_i32() }
+}
+
+priv fn read_flags(n: codec.Node) -> TorrentFlags {
+    let f = TorrentFlags { need_save_resume: false }
+    f.seed_mode = read_flag(n, "seed_mode", f.seed_mode)
+    f.upload_mode = read_flag(n, "upload_mode", f.upload_mode)
+    f.share_mode = read_flag(n, "share_mode", f.share_mode)
+    f.apply_ip_filter = read_flag(n, "apply_ip_filter", f.apply_ip_filter)
+    f.paused = read_flag(n, "paused", f.paused)
+    f.auto_managed = read_flag(n, "auto_managed", f.auto_managed)
+    f.super_seeding = read_flag(n, "super_seeding", f.super_seeding)
+    f.i2p_torrent = read_flag(n, "i2p", f.i2p_torrent)
+    f.sequential_download = read_flag(n, "sequential_download", f.sequential_download)
+    f.stop_when_ready = read_flag(n, "stop_when_ready", f.stop_when_ready)
+    f.disable_dht = read_flag(n, "disable_dht", f.disable_dht)
+    f.disable_lsd = read_flag(n, "disable_lsd", f.disable_lsd)
+    f.disable_pex = read_flag(n, "disable_pex", f.disable_pex)
+    f.disable_v1_hashes = read_flag(n, "disable_v1_hashes", f.disable_v1_hashes)
+    f
+}
+
+priv fn read_flag(n: codec.Node, key: [u8], default: bool) -> bool {
+    match n.get_int(key) { .Some(i) => i != 0, .None => default }
+}
+
+/// Trackers and web seeds. A list that is there but empty means that somebody removed them all.
+priv fn read_links(n: codec.Node, mut p: AddTorrent) {
+    if n.get_list("trackers") is .Some(tiers) {
+        p.replaces_trackers = true
+        let tier: u8 = 0
+        let at = tiers.first()
+        while at is .Some(t) {
+            if t.kind() == .Some(.List) {
+                let url = t.first()
+                while url is .Some(u) {
+                    let text = u.text() ?? []
+                    if text.len() > 0 {
+                        if codec.is_i2p_url(text) { p.flags.i2p_torrent = true }
+                        p.trackers.push(Tracker { url: codec.url_text(text), tier })
+                    }
+                    url = u.after()
+                }
+                if tier < 255 { tier += 1 }
+            }
+            at = t.after()
+        }
+    }
+    read_http_seeds(n, mut p.http_seeds)
+    if n.get_list("url-list") is .Some(seeds) {
+        p.replaces_web_seeds = true
+        let at = seeds.first()
+        while at is .Some(s) {
+            let url = s.text() ?? []
+            if url.len() > 0 { p.web_seeds.push(codec.url_text(url)) }
+            at = s.after()
+        }
+    }
+}
+
+/// Bits stored eight to a byte, `most` of them at most.
+priv fn read_bits(t: [u8], most: u64) -> Bitfield fails { Fault } {
+    if t.len() > most / 8 { fail Fault.of(.TooManyPiecesInTorrent) }
+    Bitfield.load(t, t.len() * 8)
+}
+
+/// Bits stored one to a byte, set where `mask` is in the byte.
+priv fn read_loose_bits(t: [u8], mask: u8, value: u8) -> Bitfield {
+    let out = Bitfield.new(t.len())
+    for i in 0..t.len() { if t[i] & mask == value { out.insert(i) } }
+    out
+}
+
+/// Cuts bits that were filled up to a whole byte back to `count`. Fewer bits stay as they are: the
+/// check of the torrent's files had come that far.
+priv fn cut(mut b: Bitfield, count: u64) { if b.len() > count { b.resize(count, false) } }
+
+priv fn read_pieces(n: codec.Node, version: i64, limits: TorrentLimits, mut p: AddTorrent) fails { Fault } {
+    let have = Bitfield.new(0)
+    let verified = Bitfield.new(0)
+    if n.get_text("pieces") is .Some(t) {
+        if version == 1 {
+            have = read_loose_bits(t, 1, 1)
+            verified = read_loose_bits(t, 2, 2)
+        } else {
+            have = read_bits(t, limits.pieces.to_u64())?
+        }
+    }
+    if n.get_text("verified") is .Some(t) { verified = read_bits(t, limits.pieces.to_u64())? }
+    if p.metainfo is .Some(m) {
+        cut(mut have, m.layout.pieces().to_u64())
+        cut(mut verified, m.layout.pieces().to_u64())
+    }
+    if !have.is_empty() { p.have_pieces = .Some(move have) }
+    if !verified.is_clear() { p.verified_pieces = .Some(move verified) }
+
+    let .Some(list) = n.get_list("unfinished") else { return }
+    let found: std.BTreeMap<u32, Bitfield> = std.BTreeMap.new()
+    let at = list.first()
+    while at is .Some(x) {
+        at = x.after()
+        let piece = x.get_int("piece") ?? -1
+        let t = x.get_text("bitmask") ?? []
+        if piece < 0 || piece > i32.MAX.to_i64() || t.len() == 0 { continue }
+        let blocks = read_bits(t, i32.MAX.to_u64())?
+        if p.metainfo is .Some(m) {
+            if piece.to_u32() >= m.layout.pieces() { continue }
+            blocks.resize(m.layout.blocks(piece.to_u32()).to_u64(), false)
+        }
+        found.insert(piece.to_u32(), move blocks)
+    }
+    for x in found.entries_cloned() { p.partial_pieces.push(PartialPiece { piece: x.0, blocks: x.1.clone() }) }
+}
+
+priv fn read_trees(n: codec.Node, version: i64, limits: TorrentLimits, mut p: AddTorrent) fails { Fault } {
+    let .Some(list) = n.get_list("trees") else { return }
+    let at = list.first()
+    while at is .Some(x) {
+        let t = x.get_text("hashes")
+        let .Some(raw) = t else { break }
+        if raw.len() % 32 != 0 { break }
+        let tree = FileTree {}
+        for i in 0..raw.len() / 32 { if Sha256Hash.read(raw[i * 32..]) is .Some(h) { tree.hashes.push(h) } }
+        let verified = x.get_text("verified") ?? []
+        let mask = x.get_text("mask") ?? []
+        if version == 1 {
+            tree.verified = read_loose_bits(verified, 255, '1')
+            tree.mask = read_loose_bits(mask, 255, '1')
+        } else {
+            // A large file has more nodes than any torrent has pieces.
+            let most = limits.pieces.to_u64() * 2
+            if p.metainfo is .Some(m) {
+                if p.trees.len() < m.layout.files.len() {
+                    let nodes = codec.merkle.width(parts(m.layout.files[p.trees.len()].size, BLOCK.to_u64())) * 2
+                    if nodes > most { most = nodes }
+                }
+            }
+            tree.verified = read_bits(verified, most)?
+            tree.mask = read_bits(mask, most)?
+        }
+        p.trees.push(move tree)
+        at = x.after()
+    }
+}
+
+/// What is known of the hash tree of file `i`: what `tree` holds and its root proves. `None` for a
+/// file without a root, which is padding, empty or v1.
+priv fn proven_tree(l: FileLayout, i: u64, tree: FileTree) -> Option<codec.merkle.Tree> {
+    let f = l.files[i]
+    let .Some(root) = f.root else { return .None }
+    if f.pad || f.size == 0 { return .None }
+    let t = codec.merkle.Tree.new(root, parts(f.size, BLOCK.to_u64()), (l.piece_length / BLOCK).to_u64())
+    if tree.mask.is_empty() { t.load(tree.hashes, tree.verified) } else { t.load_sparse(tree.hashes, tree.mask, tree.verified) }
+    .Some(move t)
+}
+
+/// The hashes of the pieces of file `i` that `tree` proves. Nothing for a file of one piece, whose
+/// root says it all, or when some are missing.
+priv fn layer_of(l: FileLayout, i: u64, tree: FileTree) -> Vec<Sha256Hash> {
+    if l.files[i].size <= l.piece_length.to_u64() { return [] }
+    match proven_tree(l, i, tree) { .Some(t) => t.piece_layer(), .None => [] }
+}
+
+/// The hash trees of a v2 torrent, one for each file, with everything that `trees` or the torrent
+/// file's piece layers prove. A file without a tree has one of a single block with a root of zero.
+/// Empty for a v1 torrent, or while the files are not known.
+pub fn AddTorrent.hash_trees(p: AddTorrent) -> Vec<codec.merkle.Tree> {
+    let out: Vec<codec.merkle.Tree> = []
+    let .Some(m) = p.metainfo else { return out }
+    if m.info_hash.v2().is_none() { return out }
+    for i in 0..m.layout.files.len() {
+        let known = if i < p.trees.len() { proven_tree(m.layout, i, p.trees[i]) } else {
+            let layer: [Sha256Hash] = if i < m.piece_layers.len() { m.piece_layers[i] } else { [] }
+            proven_tree(m.layout, i, codec.merkle.layer_tree(parts(m.layout.files[i].size, BLOCK.to_u64()), layer))
+        }
+        out.push(known ?? codec.merkle.Tree.new(Sha256Hash.zero(), 1, 1))
+    }
+    out
+}
+
+priv fn read_addresses(t: [u8], six: bool, mut to: Vec<std.sys.SocketAddr>) {
+    let ip: u64 = if six { 16 } else { 4 }
+    for i in 0..t.len() / (ip + 2) {
+        let b = t[i * (ip + 2)..(i + 1) * (ip + 2)]
+        let port = b[ip].to_u16() * 256 + b[ip + 1].to_u16()
+        if six {
+            let raw: [u8; 16] = [0; 16]
+            for j in 0u64..16 { raw[j] = b[j] }
+            to.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(raw), port))
+        } else {
+            to.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]]), port))
+        }
+    }
+}
+
+/// Every tracker of the torrent: its file's, unless `trackers` replaces them, and then `trackers`.
+/// Each URL once, lowest tier first.
+pub fn AddTorrent.all_trackers(p: AddTorrent) -> Vec<Tracker> {
+    let out: Vec<Tracker> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    if p.metainfo is .Some(m) { if !p.replaces_trackers { for t in m.trackers { if seen.insert(t.url.clone()) { out.push(t.clone()) } } } }
+    for t in p.trackers { if seen.insert(t.url.clone()) { out.push(t.clone()) } }
+    out.sort_by_key { t => t.tier }
+    out
+}
+
+/// Every web seed of the torrent: its file's, unless `web_seeds` replaces them, and then `web_seeds`.
+pub fn AddTorrent.all_web_seeds(p: AddTorrent) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    if p.metainfo is .Some(m) { if !p.replaces_web_seeds { for s in m.web_seeds { if seen.insert(s.clone()) { out.push(s.clone()) } } } }
+    for s in p.web_seeds { if seen.insert(s.clone()) { out.push(s.clone()) } }
+    out
+}
+
+/// Writes trackers as a list of tiers.
+priv fn put_trackers(mut w: codec.Writer, list: Vec<Tracker>) {
+    w.begin_list()
+    let i: u64 = 0
+    let tier: u32 = 0
+    while i < list.len() {
+        w.begin_list()
+        while i < list.len() && list[i].tier.to_u32() == tier {
+            w.text(list[i].url)
+            i += 1
+        }
+        w.end()
+        tier += 1
+    }
+    w.end()
+}
+
+priv fn put_hashes(mut w: codec.Writer, list: [Sha256Hash]) {
+    let all = std.bytes.Bytes.with_capacity(list.len() * 32)
+    for h in list { all.push_bytes(h.bytes) }
+    w.text(all.view_of())
+}
+
+priv fn signed(n: u64) -> i64 { if n > i64.MAX.to_u64() { i64.MAX } else { n.to_i64() } }
+
+/// Everything about the torrent that `from_resume_data` reads back, and libtorrent as well.
+pub fn AddTorrent.to_resume_data(p: AddTorrent) -> Vec<u8> {
+    let size: u64 = 4096
+    if p.metainfo is .Some(m) { size += m.info.len() }
+    let w = codec.Writer.with_capacity(size)
+    let hash = p.info_hash
+    if p.metainfo is .Some(m) { hash = .Some(m.info_hash) }
+    let v1 = Sha1Hash.zero()
+    let v2 = Sha256Hash.zero()
+    if hash is .Some(h) {
+        v1 = h.v1() ?? v1
+        v2 = h.v2() ?? v2
+    }
+    w.begin_dict()
+    w.key_int("active_time", signed(p.active_seconds))
+    w.key_int("added_time", p.added_time)
+    w.key_text("allocation", if p.storage == .Allocate { "allocate" } else { "sparse" })
+    w.key_flag("apply_ip_filter", p.flags.apply_ip_filter)
+    w.key_flag("auto_managed", p.flags.auto_managed)
+    put_addresses(mut w, "banned_peers", "banned_peers6", p.banned_peers)
+    if p.comment.len() > 0 { w.key_text("comment", p.comment) }
+    w.key_int("completed_time", p.completed_time)
+    if p.created_by.len() > 0 { w.key_text("created by", p.created_by) }
+    if p.created != 0 { w.key_int("creation date", p.created) }
+    w.key_flag("disable_dht", p.flags.disable_dht)
+    w.key_flag("disable_lsd", p.flags.disable_lsd)
+    w.key_flag("disable_pex", p.flags.disable_pex)
+    w.key_flag("disable_v1_hashes", p.flags.disable_v1_hashes)
+    w.key_int("download_rate_limit", p.download_limit.to_i64())
+    w.key_text("file-format", FORMAT)
+    w.key_int("file-version", 2)
+    if p.file_priorities.len() > 0 {
+        w.key("file_priority")
+        w.begin_list()
+        for x in p.file_priorities { w.int(x.level.to_i64()) }
+        w.end()
+    }
+    w.key_int("finished_time", signed(p.finished_seconds))
+    put_http_seeds(mut w, p.http_seeds)
+    w.key_flag("i2p", p.flags.i2p_torrent)
+    if p.metainfo is .Some(m) {
+        w.key("info")
+        w.raw(m.info)
+    }
+    w.key_text("info-hash", v1.bytes)
+    w.key_text("info-hash2", v2.bytes)
+    w.key_int("last_download", p.last_download)
+    w.key_int("last_seen_complete", p.last_seen_complete)
+    w.key_int("last_upload", p.last_upload)
+    w.key_text("libtorrent-version", VERSION)
+    put_renamed(mut w, p)
+    w.key_int("max_connections", p.max_connections.to_i64())
+    w.key_int("max_uploads", p.max_uploads.to_i64())
+    if p.name.len() > 0 { w.key_text("name", p.name) }
+    w.key_int("num_complete", p.tracker_complete.to_i64())
+    w.key_int("num_downloaded", p.tracker_downloaded.to_i64())
+    w.key_int("num_incomplete", p.tracker_incomplete.to_i64())
+    w.key_text("part_file_dir", p.part_file_dir)
+    w.key_flag("paused", p.flags.paused)
+    put_addresses(mut w, "peers", "peers6", p.peers)
+    if p.piece_priorities.len() > 0 {
+        let levels: Vec<u8> = Vec.with_capacity(p.piece_priorities.len())
+        for x in p.piece_priorities { levels.push(x.level) }
+        w.key_text("piece_priority", levels)
+    }
+    if p.have_pieces is .Some(have) {
+        let b = have.as_bytes()
+        // Bits that fill up the last byte would read as pieces that were checked and are missing.
+        if p.metainfo is .Some(m) { if have.len() < m.layout.pieces().to_u64() { b = b[..have.len() / 8] } }
+        if b.len() > 0 { w.key_text("pieces", b) }
+    }
+    w.key_text("root_certificate", p.root_certificate)
+    w.key_text("save_path", p.save_path)
+    w.key_flag("seed_mode", p.flags.seed_mode)
+    w.key_int("seeding_time", signed(p.seeding_seconds))
+    w.key_flag("sequential_download", p.flags.sequential_download)
+    w.key_flag("share_mode", p.flags.share_mode)
+    w.key_flag("stop_when_ready", p.flags.stop_when_ready)
+    w.key_flag("super_seeding", p.flags.super_seeding)
+    w.key_int("total_downloaded", signed(p.total_downloaded))
+    w.key_int("total_uploaded", signed(p.total_uploaded))
+    w.key("trackers")
+    put_trackers(mut w, p.all_trackers())
+    put_trees(mut w, p)
+    if p.partial_pieces.len() > 0 {
+        w.key("unfinished")
+        w.begin_list()
+        for x in p.partial_pieces {
+            w.begin_dict()
+            w.key_text("bitmask", x.blocks.as_bytes())
+            w.key_int("piece", x.piece.to_i64())
+            w.end()
+        }
+        w.end()
+    }
+    w.key_flag("upload_mode", p.flags.upload_mode)
+    w.key_int("upload_rate_limit", p.upload_limit.to_i64())
+    w.key("url-list")
+    w.begin_list()
+    for s in p.all_web_seeds() { w.text(s) }
+    w.end()
+    if p.verified_pieces is .Some(v) { if !v.is_clear() { w.key_text("verified", v.as_bytes()) } }
+    w.end()
+    w.into_vec()
+}
+
+priv fn put_addresses(mut w: codec.Writer, four: str, six: str, list: Vec<std.sys.SocketAddr>) {
+    if list.len() == 0 { return }
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    for x in list {
+        let port = x.port()
+        match x.ip() {
+            .V4(ip) => {
+                a.push_bytes(ip.octets())
+                a.push_byte((port >> 8).to_u8())
+                a.push_byte((port & 255).to_u8())
+            },
+            .V6(ip) => {
+                b.push_bytes(ip.octets())
+                b.push_byte((port >> 8).to_u8())
+                b.push_byte((port & 255).to_u8())
+            },
+        }
+    }
+    w.key_text(four, a.view_of())
+    w.key_text(six, b.view_of())
+}
+
+/// The new names in a list by file number, with nothing for files that keep theirs.
+priv fn put_renamed(mut w: codec.Writer, p: AddTorrent) {
+    let most = MAX_RENAMED
+    if p.metainfo is .Some(m) { most = m.layout.files.len().to_u32() }
+    let names: std.BTreeMap<u32, str> = std.BTreeMap.new()
+    for r in p.renamed_files { if r.0 < most { names.insert(r.0, r.1.clone()) } }
+    if names.len() == 0 { return }
+    w.key("mapped_files")
+    w.begin_list()
+    let next: u32 = 0
+    for x in names.entries_cloned() {
+        while next < x.0 {
+            w.text([])
+            next += 1
+        }
+        w.text(x.1)
+        next += 1
+    }
+    w.end()
+}
+
+priv fn put_trees(mut w: codec.Writer, p: AddTorrent) {
+    if p.trees.len() > 0 {
+        w.key("trees")
+        w.begin_list()
+        for t in p.trees { put_tree(mut w, t) }
+        w.end()
+        return
+    }
+    let .Some(m) = p.metainfo else { return }
+    if m.piece_layers.len() == 0 { return }
+    w.key("trees")
+    w.begin_list()
+    for i in 0..m.layout.files.len() {
+        let f = m.layout.files[i]
+        if f.pad || f.size == 0 {
+            put_tree(mut w, FileTree {})
+            continue
+        }
+        let layer: [Sha256Hash] = if i < m.piece_layers.len() { m.piece_layers[i] } else { [] }
+        put_tree(mut w, codec.merkle.layer_tree(parts(f.size, BLOCK.to_u64()), layer))
+    }
+    w.end()
+}
+
+priv fn put_tree(mut w: codec.Writer, t: FileTree) {
+    w.begin_dict()
+    w.key("hashes")
+    put_hashes(mut w, t.hashes)
+    if !t.mask.is_empty() { w.key_text("mask", t.mask.as_bytes()) }
+    if !t.verified.is_empty() { w.key_text("verified", t.verified.as_bytes()) }
+    w.end()
+}

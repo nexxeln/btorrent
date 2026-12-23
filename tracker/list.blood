@@ -1,0 +1,139 @@
+namespace btorrent.tracker
+
+/// Trackers one torrent can have. libtorrent has no limit, but addresses also come from magnet links
+/// and from peers.
+pub const MAX_TRACKERS: u64 = 2048
+
+/// One listen socket's dealings with a tracker, in `states` for the v1 and the v2 hash.
+pub struct Endpoint { pub socket: Option<u32>, pub local: std.sys.SocketAddr, pub enabled: bool, pub states: Vec<btorrent.TrackerState> }
+
+pub struct Entry {
+    /// Names the tracker while others move around it.
+    pub id: u32
+    pub url: str
+    pub tracker_id: str
+    pub tier: u8
+    pub fail_limit: u8
+    pub source: btorrent.TrackerSource
+    pub verified: bool
+    pub i2p: bool
+    pub endpoints: Vec<Endpoint>
+}
+
+/// A torrent's trackers in the order they are tried: by tier, and a tracker that failed after the
+/// others of its tier.
+pub struct List { pub entries: Vec<Entry>, priv next_id: u32, pub last_working: Option<u32> }
+
+/// Whether the tracker is inside the I2P network.
+priv fn is_i2p(url: str) -> bool { if (try btorrent.http.Url.parse(url)) is .Ok(a) { a.host.ends_with(".i2p") } else { false } }
+
+priv fn is_working(s: btorrent.TrackerState) -> bool { s.fails == 0 }
+
+priv fn endpoint(socket: Option<Socket>) -> Endpoint {
+    let states: Vec<btorrent.TrackerState> = [btorrent.TrackerState {}, btorrent.TrackerState {}]
+    match socket {
+        .Some(s) => Endpoint { socket: .Some(s.id), local: s.local, enabled: true, states: move states },
+        .None => Endpoint { socket: .None, local: std.sys.SocketAddr.unspecified(0), enabled: true, states: move states },
+    }
+}
+
+/// Whether to ask now. A finished torrent's `completed` does not wait for the tracker's interval.
+priv fn can_announce(s: btorrent.TrackerState, now: u64, seed: bool, fail_limit: u8) -> bool {
+    now >= s.next_announce && (now >= s.min_announce || (seed && !s.complete_sent)) && (fail_limit == 0 || s.fails < fail_limit.to_u32()) && !s.updating
+}
+
+/// Counts a failure, and waits longer after each one: 17, 55, 117 seconds with the default backoff,
+/// up to an hour, and never less than the tracker asked for.
+priv fn count_failure(mut s: btorrent.TrackerState, backoff: u64, retry: u32, now: u64) {
+    if s.fails < 127 { s.fails += 1 }
+    let n = s.fails.to_u64()
+    let wait = std.num.max(retry.to_u64(), std.num.min(3600, 5 + n * n * 5 * backoff / 100))
+    s.next_announce = now + wait * SECOND
+    s.updating = false
+}
+
+priv fn no_source(s: btorrent.TrackerSource) -> bool { s.bits() == 0 }
+
+priv fn joined(a: btorrent.TrackerSource, b: btorrent.TrackerSource) -> btorrent.TrackerSource {
+    btorrent.TrackerSource { torrent: a.torrent || b.torrent, client: a.client || b.client, magnet: a.magnet || b.magnet, exchange: a.exchange || b.exchange }
+}
+
+pub fn List.new() -> List { List { entries: [], next_id: 1, last_working: .None } }
+
+pub fn List.find(l: List, url: str) -> Option<u64> {
+    for i in 0..l.entries.len() { if l.entries[i].url == url { return .Some(i) } }
+    .None
+}
+
+pub fn List.at(l: List, id: u32) -> Option<u64> {
+    for i in 0..l.entries.len() { if l.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Adds a tracker after the others of its tier. A tracker that is already there only gains the source.
+pub fn List.add(mut l: List, t: btorrent.Tracker, source: btorrent.TrackerSource) -> bool {
+    if t.url.is_empty() { return false }
+    if l.find(t.url) is .Some(i) {
+        l.entries[i].source = joined(l.entries[i].source, source)
+        return false
+    }
+    if l.entries.len() >= MAX_TRACKERS { return false }
+    let from = if no_source(source) { btorrent.TrackerSource { client: true } } else { source }
+    let e = Entry { id: l.next_id, url: t.url.clone(), tracker_id: t.tracker_id.clone(), tier: t.tier, fail_limit: t.fail_limit, source: from, verified: false, i2p: is_i2p(t.url), endpoints: [] }
+    l.next_id += 1
+    let at = l.entries.len()
+    while at > 0 && l.entries[at - 1].tier > t.tier { at -= 1 }
+    let _ = try l.entries.insert(at, move e)
+    true
+}
+
+pub fn List.replace(mut l: List, trackers: [btorrent.Tracker], source: btorrent.TrackerSource) {
+    l.entries = []
+    l.last_working = .None
+    for t in trackers { let _ = l.add(t, source) }
+}
+
+/// Moves the tracker behind the others of its tier.
+pub fn List.put_last(mut l: List, i: u64) {
+    let to = i + 1
+    while to < l.entries.len() && l.entries[to].tier == l.entries[i].tier { to += 1 }
+    for k in i + 1..to { l.entries.swap(k - 1, k) }
+}
+
+/// Puts a UDP tracker in the place of an HTTP one on the same host, which costs that host less.
+pub fn List.prefer_udp(mut l: List) {
+    let hosts: Vec<(bool, str)> = []
+    for e in l.entries {
+        let host = if (try btorrent.http.Url.parse(e.url)) is .Ok(a) { a.host.clone() } else { "" }
+        hosts.push((e.url.starts_with("udp://"), move host))
+    }
+    for i in 0..hosts.len() {
+        if !hosts[i].0 { continue }
+        for j in 0..i {
+            if hosts[j].0 || hosts[i].1.is_empty() || hosts[j].1 != hosts[i].1 { continue }
+            l.entries.swap(i, j)
+            hosts.swap(i, j)
+            break
+        }
+    }
+}
+
+/// Makes one endpoint for each listen socket, and keeps what is known of those that were there.
+pub fn Entry.refresh(mut e: Entry, sockets: [Socket], ssl: bool) {
+    if e.i2p {
+        if e.endpoints.is_empty() { e.endpoints.push(endpoint(.None)) }
+        return
+    }
+    let most = if e.url.starts_with("ws://") || e.url.starts_with("wss://") { 1 } else { sockets.len() }
+    let count: u64 = 0
+    for s in sockets {
+        if s.ssl != ssl { continue }
+        if count == most { break }
+        let at = count
+        while at < e.endpoints.len() && e.endpoints[at].socket != .Some(s.id) { at += 1 }
+        if at == e.endpoints.len() { e.endpoints.push(endpoint(.Some(s))) }
+        if at != count { e.endpoints.swap(count, at) }
+        count += 1
+    }
+    e.endpoints.truncate(count)
+}

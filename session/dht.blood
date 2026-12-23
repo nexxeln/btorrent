@@ -1,0 +1,714 @@
+/// The session's DHT node: when it runs, what it says, and when torrents announce to it.
+///
+/// `dht.Node` does no IO, so this brings it sockets, host names and the time, and sends what it writes. Calls
+/// only note what is wanted. `run_dht` does it, on each turn of the session's loop.
+namespace btorrent
+
+/// How many nodes, and names of nodes, wait for the DHT to run. libtorrent keeps as many nodes.
+priv const MOST_WAITING: u64 = 200
+/// A torrent with this many peers waits for its regular turn to announce.
+priv const PEERS_ENOUGH: u64 = 50
+/// The most time between two torrents that announce for the first time.
+priv const FIRST_PACE: u64 = 4_000_000_000
+/// With this many torrents one more does not change the pace.
+priv const STEADY: u64 = 40
+/// Three seconds of the upload limit have to fit in 32 bits.
+priv const MOST_UPLOAD: i64 = 715827882
+
+/// The name of a node to look up. `asked` once that has begun. When a proxy looks names up, the node is pinged by
+/// its name instead: `tries` times so far, next at `at`, and `mark` tells its answer.
+struct NodeName { host: str, port: u16, router: bool, asked: bool = false, mark: u64 = 0, tries: u32 = 0, at: u64 = 0 }
+
+/// How often a node is pinged by its name, how long each ping waits, and how long to leave it alone after the last.
+priv const NAME_TRIES: u32 = 4
+priv const NAME_WAIT: u64 = 3_000_000_000
+priv const NAME_REST: u64 = 300_000_000_000
+
+/// Whom the peers that a lookup finds are for.
+@derive(Copy)
+enum Finder { Torrent { torrent: TorrentId, v2: bool }, Caller, Request(u64) }
+
+/// A signed value on its way to the DHT.
+struct Letter { lookup: u32, value: Vec<u8>, by: Signer }
+
+enum Signer {
+    /// The seed of the key pair. The session numbers the version and signs it.
+    Seed([u8; 32])
+    /// The same with the key that a seed stands for.
+    Key(btorrent.dht.SecretKey)
+    Signed { sequence: i64, signature: [u8; 64] }
+}
+
+/// What a program asked of the DHT.
+enum DhtCall {
+    Peers(Sha1Hash)
+    Announce { hash: Sha1Hash, port: u16, options: btorrent.dht.AnnounceOptions }
+    Get(Sha1Hash)
+    GetSigned { key: [u8; 32], salt: Vec<u8> }
+    Put(Vec<u8>)
+    PutSigned { key: [u8; 32], salt: Vec<u8>, value: Vec<u8>, by: Signer }
+    Sample { address: std.sys.SocketAddr, target: Sha1Hash }
+    Request { address: std.sys.SocketAddr, message: Vec<u8>, number: u64 }
+}
+
+/// What `Session.serve_dht_store` answers.
+priv struct Shelved { socket: u32, address: std.sys.SocketAddr, message: Vec<u8> }
+
+/// A query from another node that the program answers itself, with `Session.answer_dht_query`.
+pub struct DhtQuery { priv socket: u32, pub address: std.sys.SocketAddr, pub message: Vec<u8> }
+
+/// Queries that may wait for the program. More are dropped.
+priv const MOST_QUERIES: u64 = 1000
+
+struct DhtDesk {
+    /// The settings want a DHT and there is a way to the network.
+    on: bool
+    node: btorrent.dht.Node<btorrent.dht.Store>
+    out: btorrent.dht.Output
+    /// Takes the place of `out` while that is read, so that neither allocates again.
+    spare: btorrent.dht.Output
+    /// What the node starts from: the last run, until it has started.
+    state: btorrent.dht.State
+    /// Queries the program answers, and those that wait for it.
+    hooks: Vec<str>
+    queries: Vec<DhtQuery>
+    /// Whether the program keeps the store of the next node, and the queries that wait for it.
+    outside: bool
+    shelved: Vec<Shelved>
+    /// Counts the nodes there were, which gives each other random numbers.
+    made: u32
+    /// The listeners the node uses, and the address it was told others see them at.
+    sockets: Vec<(u32, Option<std.sys.IpAddr>)>
+    routers: Vec<std.sys.SocketAddr>
+    names: Vec<NodeName>
+    /// Nodes to greet once the DHT runs.
+    waiting: Vec<std.sys.SocketAddr>
+    calls: Vec<DhtCall>
+    finders: Vec<(u32, Finder)>
+    letters: Vec<Letter>
+    /// Torrents that have yet to announce, and which of all the torrents is next after them.
+    queue: std.VecDeque<TorrentId>
+    turn: u64
+    next: u64
+    /// How many torrents there were when `next` was set.
+    counted: u64
+}
+
+fn DhtDesk.new(secret: [u8], move state: btorrent.dht.State, settings: Settings, outside: bool) -> DhtDesk {
+    DhtDesk {
+        on: false, node: new_node(secret, 0, btorrent.dht.State.empty(), settings), out: btorrent.dht.Output.new(), spare: btorrent.dht.Output.new(), state: move state, hooks: [], queries: [], outside, shelved: [], made: 0,
+        sockets: [], routers: [], names: [], waiting: [], calls: [], finders: [], letters: [], queue: std.VecDeque.new(), turn: 0, next: 0, counted: 0,
+    }
+}
+
+priv fn new_node(secret: [u8], count: u32, move state: btorrent.dht.State, settings: Settings) -> btorrent.dht.Node<btorrent.dht.Store> {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(secret)
+    input.push_bytes(std.bytes.of_str("dht $count"))
+    btorrent.dht.Node.new(move state, settings, std.crypto.sha256(input))
+}
+
+/// The settings with what no DHT can follow made to fit.
+fn fit_for_dht(mut s: Settings) { s.dht_upload_rate_limit = std.num.min(s.dht_upload_rate_limit, MOST_UPLOAD) }
+
+/// Starts or ends the DHT, as the settings and the way to the network ask.
+fn Session.switch_dht(mut s: Session) needs { std.sys.Clock } {
+    let on = s.config.settings.enable_dht && !s.offline
+    if on == s.dht.on { return }
+    if on { s.begin_dht() } else { s.end_dht() }
+}
+
+priv fn Session.begin_dht(mut s: Session) {
+    if s.logs() { s.log("starting DHT, running: false, router lookups: ${s.dht.names.count({ n => n.router })}") }
+    s.dht.on = true
+    s.dht.made += 1
+    if s.proxied(.Other) { s.dht.state.ids.clear() }
+    s.dht.node = new_node(s.secret, s.dht.made, s.dht.state.clone(), s.config.settings)
+    s.dht.node.set_hooks(s.dht.hooks.clone())
+    if s.dht.outside { s.dht.node.set_outside() }
+    s.dht.node.set_filter(s.trackers.filter.clone())
+    s.seek_routers()
+    for i in 0..s.dht.names.len() { s.ask_node_name(i) }
+    for i in 0..s.torrents.len() { if s.torrents[i].attached { s.queue_announce(i) } }
+}
+
+/// Ends the DHT at once: nothing it had begun goes on. It starts again from the nodes it knows now.
+priv fn Session.end_dht(mut s: Session) needs { std.sys.Clock } {
+    if s.logs() { s.log("about to stop DHT, running: true") }
+    if s.dht.node.is_running() { s.dht.state = s.dht.node.state() }
+    s.dht.node.count(mut s.counters)
+    for m in [Metric.DhtNodes, .DhtNodeCache, .DhtTorrents, .DhtPeers, .DhtImmutableData, .DhtMutableData, .DhtAllocatedObservers] { s.counters.set(m, 0) }
+    s.dht.on = false
+    s.dht.node = new_node(s.secret, 0, btorrent.dht.State.empty(), s.config.settings)
+    s.dht.out.clear()
+    s.dht.sockets.clear()
+    s.dht.routers.clear()
+    s.dht.names.retain(|n| !n.router)
+    for n in mut s.dht.names {
+        n.asked = false
+        n.tries = 0
+        n.at = 0
+    }
+    s.dht.calls.clear()
+    s.dht.finders.clear()
+    s.dht.letters.clear()
+    s.dht.queries.clear()
+    s.dht.shelved.clear()
+    s.dht.queue.clear()
+    s.dht.next = 0
+    s.dht.counted = 0
+    s.shape_all()
+}
+
+/// Ends the DHT, to start again under ids that nobody knows.
+fn Session.forget_dht_ids(mut s: Session) needs { std.sys.Clock } {
+    if s.dht.on { s.end_dht() }
+    s.dht.state.ids.clear()
+}
+
+/// Peers are told the port of our node.
+priv fn Session.shape_all(mut s: Session) needs { std.sys.Clock } { for i in 0..s.torrents.len() { if s.torrents[i].attached { s.shape(i) } } }
+
+/// The port other nodes reach ours at, or 0 while there is none. Behind a proxy nobody reaches it.
+fn Session.dht_port(s: Session) -> u16 {
+    if !s.dht.node.is_running() || s.proxied(.Other) { return 0 }
+    for l in s.listeners { if s.dht.sockets.any({ x => x.0 == l.id }) { return l.outer_port(true) } }
+    0
+}
+
+/// The settings changed.
+fn Session.configure_dht(mut s: Session, bootstrap_changed: bool) needs { std.sys.Clock } {
+    s.dht.node.set_settings(s.config.settings)
+    if bootstrap_changed && s.dht.on { s.seek_routers() }
+    for i in 0..s.dht.names.len() { s.ask_node_name(i) }
+    s.switch_dht()
+}
+
+/// The hosts and ports of a list like `a.example:1, [::1]:2`. What has no port is left out.
+priv fn hosts_and_ports(list: str) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = []
+    for part in list.split(",") {
+        let one = part.trim()
+        let .Ok(colon) = (try std.text.rfind(one, ":")) else { continue }
+        let port = std.num.parse_u64(one[colon + 1..].trim()) ?? 0
+        let host = one[..colon].trim().clone()
+        if host.starts_with("[") { host = host[1..].clone() }
+        if host.ends_with("]") { host = host[..host.len() - 1].clone() }
+        if port == 0 || port > 65535 || host.is_empty() { continue }
+        out.push((host, port.to_u16()))
+    }
+    out
+}
+
+priv fn Session.seek_routers(mut s: Session) { for n in hosts_and_ports(s.config.settings.dht_bootstrap_nodes) { s.seek_node(n.0, n.1, true) } }
+
+/// Has the DHT hear of a node once its address is known.
+fn Session.seek_node(mut s: Session, host: str, port: u16, router: bool) {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) {
+        s.found_node(std.sys.SocketAddr.from_ip(ip, port), router)
+        return
+    }
+    if s.dht.names.len() >= MOST_WAITING { return }
+    s.dht.names.push(NodeName { host: host.clone(), port, router })
+    s.ask_node_name(s.dht.names.len() - 1)
+}
+
+/// Whether only the proxy may look names up.
+priv fn Session.hides_dht_names(s: Session) -> bool { s.proxied(.Other) && s.config.settings.proxy_hostnames }
+
+priv fn Session.ask_node_name(mut s: Session, i: u64) {
+    if !s.dht.on || s.dht.names[i].asked || s.hides_dht_names() { return }
+    let host = s.dht.names[i].host.clone()
+    let under_way = s.dht.names.any({ n => n.asked && n.host == host })
+    s.dht.names[i].asked = true
+    if !under_way { s.fabric.with({ f => f.ask_name(host) }) }
+}
+
+/// Whether nobody is known to start from.
+priv fn Session.knows_no_node(s: Session) -> bool { s.dht.routers.is_empty() && s.dht.state.nodes.is_empty() && s.dht.state.known.is_empty() }
+
+/// Pings nodes by their names through the proxy, which looks them up. Bootstrap nodes only when nobody else is known.
+priv fn Session.ping_names(mut s: Session, now: u64) {
+    if s.dht.names.is_empty() || s.dht.sockets.is_empty() || !s.hides_dht_names() { return }
+    let alone = if s.dht.node.is_running() { s.dht.node.is_alone() } else { s.knows_no_node() }
+    let gone: Vec<u64> = []
+    for i in 0..s.dht.names.len() {
+        let n = s.dht.names[i].clone()
+        if n.asked || now < n.at || (n.router && !alone) { continue }
+        if n.tries == NAME_TRIES {
+            s.alerts.post(.DhtError { operation: .HostnameLookup, error: Fault.of(.TimedOut) })
+            s.dht.names[i].tries = 0
+            s.dht.names[i].at = now + NAME_REST
+            if !n.router { gone.push(i) }
+            continue
+        }
+        if n.mark == 0 { s.dht.names[i].mark = s.chance("node name ${n.host} ${n.port}") | 1 }
+        let (id, _) = s.dht.sockets[n.tries.to_u64() % s.dht.sockets.len()]
+        let .Some(k) = s.listeners.find_index({ l => l.id == id }) else { continue }
+        let .Some(bytes) = s.dht.node.ping_name(s.dht.names[i].mark) else { return }
+        s.links.outbox[0].push(.SendNamed { address: s.listeners[k].address, traffic: .Other, host: n.host.clone(), port: n.port, bytes })
+        s.dht.names[i].tries += 1
+        s.dht.names[i].at = now + NAME_WAIT
+    }
+    for k in 0..gone.len() { let _ = try s.dht.names.remove(gone[gone.len() - 1 - k]) }
+}
+
+/// A node that was pinged by its name answered.
+priv fn Session.name_answered(mut s: Session, mark: u64, address: std.sys.SocketAddr) {
+    // Some proxies do not say where an answer came from.
+    if address.port() == 0 { return }
+    let .Some(i) = s.dht.names.find_index({ n => n.mark == mark && mark != 0 }) else { return }
+    let router = s.dht.names[i].router
+    let _ = try s.dht.names.swap_remove(i)
+    s.found_node(address, router)
+}
+
+/// Takes the addresses of a host, if the DHT waits for them.
+fn Session.node_found(mut s: Session, x: btorrent.http.NameFound) {
+    if !s.dht.on || s.dht.names.is_empty() { return }
+    let names = std.mem.take(mut s.dht.names)
+    for n in move names {
+        if n.host != x.host {
+            s.dht.names.push(n)
+            continue
+        }
+        match x.result {
+            .Ok(all) => for ip in all { s.found_node(std.sys.SocketAddr.from_ip(ip, n.port), n.router) },
+            .Err(error) => s.alerts.post(.DhtError { operation: .HostnameLookup, error: error.clone() }),
+        }
+    }
+}
+
+priv fn Session.found_node(mut s: Session, address: std.sys.SocketAddr, router: bool) {
+    if !router {
+        s.greet_node(address)
+        return
+    }
+    if s.dht.routers.contains(address) { return }
+    s.dht.routers.push(address)
+    if s.dht.node.is_running() { s.dht.node.add_router(address, s.ticked, mut s.dht.out) }
+}
+
+/// Says hello to a node that something other than the DHT named, now or once the DHT runs.
+fn Session.greet_node(mut s: Session, address: std.sys.SocketAddr) {
+    if address.port() == 0 { return }
+    if s.dht.node.is_running() {
+        s.dht.node.add_node(address, s.ticked, mut s.dht.out)
+    } else if s.dht.waiting.len() < MOST_WAITING {
+        s.dht.waiting.push(address)
+    } else {
+        s.dht.waiting[s.chance("node $address") % MOST_WAITING] = address
+    }
+}
+
+/// Takes a datagram that came to the UDP port at `address`. False when it is not for the DHT.
+fn Session.dht_packet(mut s: Session, address: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: [u8], now: u64) -> bool {
+    if !s.dht.on { return false }
+    for l in s.listeners { if l.address == address { return s.dht.node.packet(l.id, from, bytes, now, mut s.dht.out) } }
+    false
+}
+
+/// How long the session may wait before the DHT needs it.
+fn Session.dht_wait(mut s: Session, now: u64) -> u64 {
+    if !s.dht.on { return TICK }
+    let at = s.dht.node.next_deadline() ?? std.u64.MAX
+    if s.dht.node.is_running() && !s.torrents.is_empty() { at = std.num.min(at, s.dht.next) }
+    std.num.clamp(at.saturating_sub(now), 1_000_000, TICK)
+}
+
+/// Does what the DHT has to do now, and carries out what follows.
+fn Session.run_dht(mut s: Session, now: u64) needs { std.sys.Clock } {
+    if !s.dht.on { return }
+    let log = s.alerts.wants(DHT_LOG)
+    s.dht.out.log = log
+    s.dht.out.datagrams = log
+    s.dht.spare.log = log
+    s.dht.spare.datagrams = log
+    s.follow_sockets(now)
+    s.ping_names(now)
+    s.start_dht(now)
+    s.make_calls(now)
+    if s.dht.node.is_running() { s.take_turns(now) }
+    if s.dht.node.next_deadline() is .Some(at) && at <= now { s.dht.node.tick(now, mut s.dht.out) }
+    s.hear_dht(now)
+}
+
+/// The category of `Alert.DhtLog` and `Alert.DhtPkt`.
+priv const DHT_LOG: i64 = 131072
+
+/// Gives the node the UDP ports that opened, and takes away those that closed. Behind a proxy a port is of use
+/// once it has a relay.
+priv fn Session.follow_sockets(mut s: Session, now: u64) {
+    for i in 0..s.listeners.len() {
+        let (id, address, seen) = (s.listeners[i].id, s.listeners[i].address, s.listeners[i].vote.address())
+        if s.listeners[i].udp != .Some(true) || s.listeners[i].ssl || (s.proxied(.Other) && s.proxy.relay(address) is .None) { continue }
+        // No node of the internet's DHT is behind it.
+        if s.listeners[i].asked is .Some(e) && e.local { continue }
+        match s.dht.sockets.find_index({ x => x.0 == id }) {
+            .None => {
+                s.dht.sockets.push((id, seen))
+                let _ = s.dht.node.add_socket(id, address, seen, now, mut s.dht.out)
+            },
+            .Some(k) => {
+                if seen == s.dht.sockets[k].1 { continue }
+                s.dht.sockets[k] = (id, seen)
+                if seen is .Some(ip) { s.dht.node.set_external(id, ip, now, mut s.dht.out) }
+            },
+        }
+    }
+    let k: u64 = 0
+    while k < s.dht.sockets.len() {
+        let id = s.dht.sockets[k].0
+        if s.listeners.any({ l => l.id == id }) {
+            k += 1
+            continue
+        }
+        s.dht.node.remove_socket(id, now, mut s.dht.out)
+        let _ = try s.dht.sockets.swap_remove(k)
+    }
+}
+
+/// Starts the node once it has a socket and someone to ask: a node from the last run, or a bootstrap node.
+/// When nothing names any, it waits for others to find it.
+priv fn Session.start_dht(mut s: Session, now: u64) needs { std.sys.Clock } {
+    if s.dht.node.is_running() || s.dht.sockets.is_empty() { return }
+    if s.knows_no_node() && s.dht.names.any({ n => n.router && (n.asked || (n.tries > 0 && n.mark != 0)) }) { return }
+    for r in s.dht.routers { s.dht.node.add_router(r, now, mut s.dht.out) }
+    s.dht.node.start(now, mut s.dht.out)
+    for a in std.mem.take(mut s.dht.waiting) { s.dht.node.add_node(a, now, mut s.dht.out) }
+    if !s.config.settings.dht_quick_start { s.dht.queue.clear() }
+    s.dht.counted = s.torrents.len()
+    s.dht.next = if s.dht.queue.is_empty() { now + s.dht_pace() } else { now }
+    s.shape_all()
+}
+
+/// The time between two torrents, so that each announces once in `dht_announce_interval`.
+priv fn Session.dht_pace(s: Session) -> u64 {
+    let all = std.num.max(s.config.settings.dht_announce_interval, 0).to_u64() * 1000 / std.num.max(s.torrents.len(), 1)
+    let pace = std.num.max(all, 1) * 1_000_000
+    if s.dht.queue.is_empty() { pace } else { std.num.min(pace, FIRST_PACE) }
+}
+
+/// A torrent started, so it announces soon unless it knows enough peers.
+fn Session.queue_announce(mut s: Session, i: u64) {
+    if !s.dht.on || s.torrents[i].peers.len() >= PEERS_ENOUGH { return }
+    s.dht.queue.push_back(s.torrents[i].id)
+    if s.dht.queue.len() == 1 { s.dht.next = 0 }
+}
+
+/// Has the torrent whose turn it is announce.
+priv fn Session.take_turns(mut s: Session, now: u64) {
+    if s.torrents.len() != s.dht.counted && s.dht.counted < STEADY {
+        s.dht.counted = s.torrents.len()
+        let at = now + s.dht_pace()
+        s.dht.next = if s.dht.queue.is_empty() { at } else { std.num.min(s.dht.next, at) }
+    }
+    if now < s.dht.next { return }
+    s.dht.counted = s.torrents.len()
+    s.dht.next = now + s.dht_pace()
+    while s.dht.queue.pop_front() is .Some(id) {
+        let .Some(i) = s.spot(id) else { continue }
+        s.announce_torrent(i, now)
+        return
+    }
+    if s.torrents.is_empty() { return }
+    if s.dht.turn >= s.torrents.len() { s.dht.turn = 0 }
+    s.announce_torrent(s.dht.turn, now)
+    s.dht.turn += 1
+}
+
+/// Whether the DHT may hear of the torrent now.
+priv fn Session.may_announce(s: Session, i: u64) -> bool {
+    let t = s.torrents[i]
+    // The lanes have a torrent while it runs and its files were checked, or its metadata is missing.
+    if !s.dht.node.is_running() || !t.attached || t.flags.paused || !t.announces.dht || t.flags.disable_dht { return false }
+    if t.flags.i2p_torrent && !s.config.settings.allow_i2p_mixed { return false }
+    if t.metainfo is .Some(m) && m.private { return false }
+    !s.config.settings.use_dht_as_fallback || !s.trackers.any_verified(t.id)
+}
+
+/// Looks for the torrent's peers and says that we are one, if it may.
+fn Session.announce_torrent(mut s: Session, i: u64, now: u64) {
+    if !s.may_announce(i) { return }
+    let t = s.torrents[i]
+    let set = s.config.settings
+    let port = std.num.clamp(set.announce_port, 0, 65535).to_u16()
+    let ssl = s.is_ssl(i)
+    // The DHT is not on the port that takes the peers of SSL torrents, so nodes have to be told that one.
+    let options = btorrent.dht.AnnounceOptions { seed: t.state == .Seeding, implied_port: !ssl && port == 0 && set.enable_incoming_utp }
+    if ssl && port == 0 { port = s.torrent_port(i) }
+    // Without such a port nobody could reach us, so it only looks.
+    let only_look = ssl && port == 0
+    let (torrent, hash) = (t.id, t.hash)
+    if s.follows() { s.log_torrent(i, "START DHT announce") }
+    let names: Vec<(Sha1Hash, bool)> = []
+    if hash.v1() is .Some(h) { names.push((h, false)) }
+    if hash.v2() is .Some(h) { names.push((h.truncated(), true)) }
+    for n in names {
+        let number = if only_look { s.dht.node.get_peers(n.0, now, mut s.dht.out) } else { s.dht.node.announce(n.0, port, options, now, mut s.dht.out) }
+        s.dht.finders.push((number, .Torrent { torrent, v2: n.1 }))
+    }
+}
+
+/// Begins what the program asked for since the last turn.
+priv fn Session.make_calls(mut s: Session, now: u64) {
+    if s.dht.node.is_running() { for c in std.mem.take(mut s.dht.calls) { s.make_call(c, now) } }
+}
+
+priv fn Session.make_call(mut s: Session, c: DhtCall, now: u64) {
+    match c {
+        .Peers(hash) => s.dht.finders.push((s.dht.node.get_peers(hash, now, mut s.dht.out), .Caller)),
+        .Announce { hash, port, options } => s.dht.finders.push((s.dht.node.announce(hash, port, options, now, mut s.dht.out), .Caller)),
+        .Get(target) => { let _ = s.dht.node.get_item(target, now, mut s.dht.out) },
+        .GetSigned { key, salt } => { let _ = s.dht.node.get_signed(key, salt, now, mut s.dht.out) },
+        .Put(value) => { let _ = s.dht.node.put_item(value, now, mut s.dht.out) },
+        .PutSigned { key, salt, value, by } => {
+            if s.dht.node.put_signed(key, salt, now, mut s.dht.out) is .Some(lookup) { s.dht.letters.push(Letter { lookup, value: value.clone(), by: by.clone() }) }
+        },
+        .Sample { address, target } => { let _ = s.dht.node.sample(address, target, now, mut s.dht.out) },
+        .Request { address, message, number } => {
+            match s.dht.node.request(address, message, now, mut s.dht.out) {
+                .Some(lookup) => s.dht.finders.push((lookup, .Request(number))),
+                .None => s.alerts.answer(.DhtDirectResponse { address, request: number, response: [] }),
+            }
+        },
+    }
+}
+
+/// Sends the node's packets and acts on what it reports, until it has no more.
+priv fn Session.hear_dht(mut s: Session, now: u64) {
+    while !s.dht.out.packets.is_empty() || !s.dht.out.events.is_empty() {
+        let out = std.mem.replace(mut s.dht.out, std.mem.replace(mut s.dht.spare, btorrent.dht.Output.new()))
+        s.post_packets(out)
+        let events = std.mem.take(mut out.events)
+        for e in move events { s.heed_dht(move e, now) }
+        out.clear()
+        s.dht.spare = move out
+    }
+}
+
+priv fn Session.post_packets(mut s: Session, out: btorrent.dht.Output) {
+    for l in s.listeners {
+        let datagrams: Vec<btorrent.lane.Datagram> = []
+        for i in 0..out.packets.len() { if out.packets[i].socket == l.id { datagrams.push(btorrent.lane.Datagram { peer: out.packets[i].to, bytes: out.packet(i).to_vec() }) } }
+        if !datagrams.is_empty() { s.links.outbox[0].push(.SendDatagrams { address: l.address, traffic: .Other, datagrams }) }
+    }
+}
+
+priv fn Session.heed_dht(mut s: Session, move e: btorrent.dht.Event, now: u64) {
+    match move e {
+        .Bootstrapped { .. } => s.alerts.post(.DhtBootstrap),
+        .Peers { lookup, hash, peers } => {
+            match s.finder(lookup) {
+                .Some(.Torrent { torrent, v2 }) => s.found_peers(torrent, v2, peers),
+                .Some(.Caller) => s.alerts.post(.DhtGetPeersReply { info_hash: hash, peers }),
+                _ => {},
+            }
+        },
+        .PeersDone { lookup, .. } => s.dht.finders.retain(|x| x.0 != lookup),
+        .ImmutableItem { target, value, .. } => s.alerts.answer(.DhtImmutableItem { target, item: value }),
+        .MutableItem { item, authoritative, .. } => if item.signed is .Some(x) {
+            s.alerts.answer(.DhtMutableItem { key: x.key, signature: x.signature, sequence: x.sequence, salt: x.salt.clone(), item: item.value.clone(), authoritative })
+        },
+        .ItemWanted { lookup, socket, item } => s.write_letter(lookup, socket, item, now),
+        .Put { lookup, target, signed, stored } => {
+            s.dht.letters.retain(|x| x.lookup != lookup)
+            let alert: Alert = .DhtPut { target, key: .None, signature: [0; 64], sequence: 0, salt: [], stored }
+            if signed is .Some(x) { alert = .DhtPut { target, key: .Some(x.key), signature: x.signature, sequence: x.sequence, salt: x.salt.clone(), stored } }
+            s.alerts.post(move alert)
+        },
+        .Samples { node, address, interval, total, samples, nodes, .. } => s.alerts.answer(.DhtSampleInfohashes { node, address, interval, total, samples, nodes }),
+        .Response { lookup, address, response } => if s.finder(lookup) is .Some(.Request(number)) {
+            s.dht.finders.retain(|x| x.0 != lookup)
+            s.alerts.answer(.DhtDirectResponse { address, request: number, response })
+        },
+        .Query { socket, address, message } => if s.dht.queries.len() < MOST_QUERIES { s.dht.queries.push(DhtQuery { socket, address, message }) },
+        .Storing { socket, address, message } => if s.dht.shelved.len() < MOST_QUERIES { s.dht.shelved.push(Shelved { socket, address, message }) },
+        .Named { mark, address } => s.name_answered(mark, address),
+        .ExternalAddress { socket, address, source } => {
+            let .Some(k) = s.listeners.find_index({ l => l.id == socket }) else { return }
+            s.seen_as(s.listeners[k].address.ip(), address, btorrent.nat.VOTE_DHT, source, now)
+        },
+        .Announced { hash, peer } => s.alerts.post(.DhtAnnounce { address: peer, info_hash: hash }),
+        .Asked { hash } => s.alerts.post(.DhtGetPeers { info_hash: hash }),
+        .Asking { hash, sent, to } => s.alerts.post(.DhtOutgoingGetPeers { info_hash: hash, sent, address: to }),
+        .Log { module, message } => s.alerts.post(.DhtLog { module, message }),
+        .Datagram { incoming, address, bytes } => s.alerts.post(.DhtPkt { incoming, address, packet: bytes }),
+    }
+}
+
+priv fn Session.finder(s: Session, lookup: u32) -> Option<Finder> {
+    for x in s.dht.finders { if x.0 == lookup { return .Some(x.1) } }
+    .None
+}
+
+priv fn Session.found_peers(mut s: Session, torrent: TorrentId, v2: bool, peers: Vec<std.sys.SocketAddr>) {
+    if peers.is_empty() { return }
+    let .Some(i) = s.spot(torrent) else { return }
+    if s.follows() { s.log_torrent(i, "DHT announce found ${peers.len()} peers") }
+    s.alerts.post(.DhtReply { torrent, peers: peers.len().to_u32() })
+    let t = s.torrents[i]
+    if t.flags.i2p_torrent && !s.config.settings.allow_i2p_mixed { return }
+    // The metadata may have come while the lookup ran.
+    if t.metainfo is .Some(m) && m.private { return }
+    for p in peers { let _ = s.meet(i, p, PeerSource { dht: true }, btorrent.policy.Hints { v2 }) }
+}
+
+/// Gives the version to store, now that the newest one that others have is known.
+priv fn Session.write_letter(mut s: Session, lookup: u32, socket: u32, found: btorrent.dht.Item, now: u64) {
+    let .Some(k) = s.dht.letters.find_index({ x => x.lookup == lookup }) else { return }
+    let .Some(old) = found.signed else { return }
+    let value = s.dht.letters[k].value.clone()
+    let next = old.sequence.saturating_add(1)
+    let (sequence, signature) = match s.dht.letters[k].by {
+        .Signed { sequence, signature } => (sequence, signature),
+        .Seed(seed) => (next, btorrent.dht.sign_item(seed, value, old.salt, next)),
+        .Key(key) => (next, key.sign(btorrent.dht.signed_bytes(value, old.salt, next))),
+    }
+    let _ = s.dht.node.write_item(lookup, socket, value, sequence, signature, now, mut s.dht.out)
+}
+
+/// Adds the DHT's counts to a copy of the session's.
+fn Session.count_dht(s: Session, mut c: Counters) { if s.dht.on { s.dht.node.peek(mut c) } }
+
+/// Whether the DHT has started. That takes an open UDP port and someone to ask.
+pub fn Session.is_dht_running(s: Session) -> bool { s.dht.node.is_running() }
+
+/// How many nodes the DHT's tables hold.
+pub fn Session.dht_nodes(s: Session) -> u32 {
+    let n: u64 = 0
+    for x in s.dht.node.status() { n += x.nodes }
+    n.to_u32()
+}
+
+/// Drops the DHT's nodes and starts from the bootstrap nodes again. Does nothing while `enable_dht` is off.
+pub fn Session.restart_dht(mut s: Session) needs { std.sys.Clock } fails { Error } {
+    if !s.dht.on { return }
+    s.end_dht()
+    s.dht.state = btorrent.dht.State.empty()
+    s.switch_dht()
+}
+
+/// Looks for the torrent's peers in the DHT now, and announces it there. A torrent that is paused or
+/// private or has `disable_dht` does not.
+pub fn Session.announce_to_dht(mut s: Session, id: TorrentId) fails { Error } {
+    let i = s.index(id)?
+    if s.dht.on { s.announce_torrent(i, s.ticked) }
+}
+
+/// Adds a node to the DHT, if it answers.
+pub fn Session.add_dht_node(mut s: Session, host: str, port: u16) { s.seek_node(host, port, false) }
+
+priv fn Session.ask_dht(mut s: Session, move c: DhtCall) fails { Error } {
+    if !s.dht.on { fail Error.invalid("the DHT is off") }
+    s.dht.calls.push(move c)
+}
+
+/// Looks for peers of any torrent. They come as `Alert.DhtGetPeersReply`, one for each node that knows some.
+pub fn Session.dht_get_peers(mut s: Session, hash: Sha1Hash) fails { Error } { s.ask_dht(.Peers(hash))? }
+
+/// Announces any torrent, and looks for its peers. `port` 0 is the port the session listens on.
+pub fn Session.dht_announce(mut s: Session, hash: Sha1Hash, port: u16, options: btorrent.dht.AnnounceOptions) fails { Error } { s.ask_dht(.Announce { hash, port, options })? }
+
+/// Fetches a value by its hash. It comes as `Alert.DhtImmutableItem`, empty when nobody has it.
+pub fn Session.dht_get_item(mut s: Session, target: Sha1Hash) fails { Error } { s.ask_dht(.Get(target))? }
+
+/// Fetches the newest value that a key signed, as `Alert.DhtMutableItem`. Newer versions may follow until one is
+/// `authoritative`.
+pub fn Session.dht_get_signed_item(mut s: Session, key: [u8; 32], salt: [u8]) fails { Error } { s.ask_dht(.GetSigned { key, salt: salt.to_vec() })? }
+
+/// Stores a bencoded value of at most 1000 bytes and answers the hash that finds it. `Alert.DhtPut` says how many
+/// nodes took it.
+pub fn Session.dht_put_item(mut s: Session, value: [u8]) -> Sha1Hash fails { Error } {
+    check_value(value, [])?
+    s.ask_dht(.Put(value.to_vec()))?
+    Sha1Hash { bytes: std.crypto.sha1(value) }
+}
+
+/// Stores the next version of a value under the key pair with this seed, and answers the public key.
+pub fn Session.dht_put_signed_item(mut s: Session, seed: [u8; 32], salt: [u8], value: [u8]) -> [u8; 32] fails { Error } {
+    check_value(value, salt)?
+    let key = btorrent.dht.SecretKey.of(seed).public()
+    s.ask_dht(.PutSigned { key, salt: salt.to_vec(), value: value.to_vec(), by: .Seed(seed) })?
+    key
+}
+
+/// Like `dht_put_signed_item` with a key as libtorrent keeps it, from which nobody gets the seed back.
+pub fn Session.dht_put_item_signed_with(mut s: Session, secret: btorrent.dht.SecretKey, salt: [u8], value: [u8]) -> [u8; 32] fails { Error } {
+    check_value(value, salt)?
+    let key = secret.public()
+    s.ask_dht(.PutSigned { key, salt: salt.to_vec(), value: value.to_vec(), by: .Key(btorrent.dht.SecretKey { bytes: secret.bytes }) })?
+    key
+}
+
+/// Stores a value that was signed elsewhere, over `dht.signed_bytes`. Nodes that have a higher `sequence` refuse it,
+/// so fetch the newest one first.
+pub fn Session.dht_put_presigned_item(mut s: Session, item: btorrent.dht.Item) fails { Error } {
+    let .Some(x) = item.signed else { fail Error.invalid("the item is not signed") }
+    check_value(item.value, x.salt)?
+    if x.sequence < 0 || !btorrent.dht.verify_item(x.key, x.signature, item.value, x.salt, x.sequence) { fail Error.invalid("the signature does not fit the item") }
+    s.ask_dht(.PutSigned { key: x.key, salt: x.salt.clone(), value: item.value.clone(), by: .Signed { sequence: x.sequence, signature: x.signature } })?
+}
+
+priv fn check_value(value: [u8], salt: [u8]) fails { Error } {
+    if !btorrent.dht.is_storable(value) { fail Error.invalid("the DHT takes bencoded values of at most 1000 bytes") }
+    if salt.len() > btorrent.dht.MAX_SALT { fail Error.invalid("a salt has at most 64 bytes") }
+}
+
+/// Asks a node which torrents it knows, as `Alert.DhtSampleInfohashes`. `target` picks the nodes it names with them.
+pub fn Session.dht_sample_infohashes(mut s: Session, address: std.sys.SocketAddr, target: Sha1Hash) fails { Error } { s.ask_dht(.Sample { address, target })? }
+
+/// Sends a node a query of your own: a bencoded dictionary with `q` and `a`. The answer is
+/// `Alert.DhtDirectResponse` with the same `number`.
+pub fn Session.dht_direct_request(mut s: Session, address: std.sys.SocketAddr, message: [u8], number: u64) fails { Error } { s.ask_dht(.Request { address, message: message.to_vec(), number })? }
+
+/// Posts `Alert.DhtLiveNodes` with the nodes in the table of the one of our nodes that has this id.
+pub fn Session.dht_live_nodes(mut s: Session, node: Sha1Hash) fails { Error } {
+    if !s.dht.on { fail Error.invalid("the DHT is off") }
+    s.make_calls(s.ticked)
+    s.alerts.answer(.DhtLiveNodes { node, nodes: s.dht.node.live_nodes(node) })
+}
+
+/// Posts `Alert.DhtStats` for each of our nodes, or an empty one when there is none.
+pub fn Session.post_dht_stats(mut s: Session) {
+    s.make_calls(s.ticked)
+    let all = s.dht.node.status()
+    for x in all { s.alerts.answer(.DhtStats { lookups: x.lookups.clone(), buckets: x.buckets.clone(), node: x.id, local: x.local }) }
+    if all.is_empty() { s.alerts.answer(.DhtStats { lookups: [], buckets: [], node: Sha1Hash.zero(), local: std.sys.SocketAddr.unspecified(0) }) }
+}
+
+/// Leaves queries of this name from other nodes to the program, built-in ones as well. False when there are
+/// 64 such names. `Session.wait_alerts` returns when a query is there.
+pub fn Session.add_dht_query(mut s: Session, name: str) -> bool {
+    if s.dht.hooks.contains(name) { return true }
+    if name.is_empty() || s.dht.hooks.len() >= 64 { return false }
+    s.dht.hooks.push(name.clone())
+    s.dht.node.set_hooks(s.dht.hooks.clone())
+    true
+}
+
+/// The queries that came since the last call.
+pub fn Session.take_dht_queries(mut s: Session) -> Vec<DhtQuery> { std.mem.take(mut s.dht.queries) }
+
+/// Answers a query. `answer` is a bencoded dictionary with `r`, a dictionary, or `e`, a list of a number and
+/// words. What every answer carries is filled in. False when it is none, or the DHT went off since.
+pub fn Session.answer_dht_query(mut s: Session, q: DhtQuery, answer: [u8]) -> bool { s.dht.on && s.dht.node.respond(q.socket, q.address, q.message, answer, mut s.dht.out) }
+
+/// Whether the program keeps what the DHT stores for others, from the DHT's next start on. `Config.own_dht_store`
+/// asks for it from the first start.
+pub fn Session.set_own_dht_store(mut s: Session, on: bool) { s.dht.outside = on }
+
+/// Lets the DHT use the program's store, any type with `btorrent.dht.Storage`. Call it after each
+/// `Session.wait_alerts`, which returns when there is something for the store. Until then nodes that ask for
+/// what is in it get no answer. Does nothing while the session keeps the store itself.
+pub fn Session.serve_dht_store<S: btorrent.dht.Storage>(mut s: Session, mut store: S) {
+    for q in std.mem.take(mut s.dht.shelved) { s.dht.node.answer_from(mut store, q.socket, q.address, q.message, s.ticked, mut s.dht.out) }
+    if s.dht.node.is_outside() { s.dht.node.tend(mut store, s.ticked) }
+}
+
+/// What to save of the DHT. An id used through a proxy must not come back without it.
+fn Session.dht_state(s: Session) -> btorrent.dht.State {
+    let state = if s.dht.node.is_running() { s.dht.node.state() } else { s.dht.state.clone() }
+    if s.proxied(.Other) { state.ids.clear() }
+    state
+}

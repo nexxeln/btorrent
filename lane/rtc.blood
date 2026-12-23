@@ -1,0 +1,232 @@
+/// WebRTC peers. Lane 0 has all of them, because their packets say nothing about which lane they are for.
+///
+/// `btorrent.rtc.Rtc` does the work. It uses the ports of uTP, and starts with the first request to a
+/// WebSocket tracker. The session opens the connections to those trackers and hands over what they say.
+/// A peer that got through is announced with `Event.WebPeer`, and joins the others once the session
+/// answers with `Command.AdmitWeb`. From then on both sides act as if they had connected out, as in
+/// libtorrent.
+namespace btorrent.lane
+
+/// A peer that waits for the session's word.
+@derive(Copy)
+priv struct Guest { peer: Peer, id: btorrent.rtc.Id, torrent: btorrent.TorrentId, address: std.sys.SocketAddr }
+
+priv struct Web {
+    rtc: btorrent.rtc.Rtc
+    out: btorrent.rtc.Output
+    tasks: Vec<btorrent.rtc.Task> = []
+    /// The lane's slot for each slot of `rtc.peers`.
+    slots: Vec<u64> = []
+    guests: Vec<Guest> = []
+}
+
+priv fn Web.end(move w: Web) {
+    let Web { rtc, .. } = move w
+    rtc.end()
+}
+
+fn close_web(move all: Vec<Web>) { all.drain_with({ move w => w.end() }) }
+
+/// Crosses a peer off that waits no longer.
+priv fn Web.dismiss(mut w: Web, peer: Peer) { w.guests.retain({ g => g.peer != peer }) }
+
+/// Why there may be no WebRTC. Its packets go straight to addresses that peers name and to STUN servers,
+/// so a proxy rules it out, whatever the proxy is for.
+priv fn Lane.no_web(l: Lane) -> Option<btorrent.Fault> {
+    if l.settings.proxy_type != .None { return .Some(btorrent.Fault.system(std.sys.io_of(std.os.ENETUNREACH, ""))) }
+    l.offline()
+}
+
+/// Asks a WebSocket tracker. `servers` are the STUN servers that tell our public address.
+fn Lane.signal(mut l: Lane, request: btorrent.tracker.Request, servers: Vec<std.sys.SocketAddr>) needs { std.sys.Random, btorrent.device.Device } {
+    let fault = l.no_web()
+    if fault is .None && l.web.len_linear() == 0 {
+        match (try std.sys.Random.bytes(32)) {
+            .Ok(b) if b.len() == 32 => {
+                let seed: [u8; 32] = [0; 32]
+                for i in 0u64..32 { seed[i] = b[i] }
+                let rtc = btorrent.rtc.Rtc.new(btorrent.rtc.Options.of(l.settings), btorrent.rtc.TrackerRules.of(l.settings), seed, l.unix_now(), l.b.now)
+                l.web.push_linear(Web { rtc, out: btorrent.rtc.Output.new() })
+            },
+            _ => { fault = .Some(btorrent.Fault.of(.NoEntropy)) },
+        }
+    }
+    if fault is .Some(f) {
+        l.b.events.push(.Signals { tasks: [.Failed { request: request.clone(), failure: btorrent.tracker.Failure { fault: f, operation: .GetInterface } }] })
+        return
+    }
+    l.web[0].rtc.peers.set_network(l.web_sockets(), servers)
+    l.web[0].rtc.ask(request.clone(), l.b.now, mut l.web[0].out, mut l.web[0].tasks)
+    l.idle = false
+}
+
+/// The ports WebRTC can use, with the addresses others may reach them at.
+priv fn Lane.web_sockets(l: Lane) -> Vec<btorrent.rtc.Local> needs { btorrent.device.Device } {
+    let found = (try btorrent.device.Device.interfaces()).ok() ?? []
+    let out: Vec<btorrent.rtc.Local> = []
+    for p in 0..l.ports.len() {
+        let port = l.ports[p]
+        if port.fd < 0 || port.transport != .Utp { continue }
+        let ip = port.address.ip()
+        if ip != .V4(std.sys.Ipv4Addr.UNSPECIFIED) && ip != .V6(std.sys.Ipv6Addr.UNSPECIFIED) {
+            out.push(btorrent.rtc.Local { id: p.to_u32(), address: port.address })
+            continue
+        }
+        for x in found {
+            // A link-local address means nothing on another machine.
+            if x.up && x.preferred && !x.loopback && x.scope == 0 && x.address.family() == ip.family() {
+                out.push(btorrent.rtc.Local { id: p.to_u32(), address: std.sys.SocketAddr.from_ip(x.address, port.address.port()) })
+            }
+        }
+    }
+    out
+}
+
+/// Hands over what the connection to a WebSocket tracker heard.
+fn Lane.signal_heard(mut l: Lane, number: u64, what: btorrent.http.Heard) {
+    if l.web.len_linear() == 0 { return }
+    l.web[0].rtc.heard(number, what.clone(), l.b.now, mut l.web[0].out, mut l.web[0].tasks)
+}
+
+/// Hands over the addresses of a name a peer gave.
+fn Lane.web_found(mut l: Lane, id: btorrent.rtc.Id, name: str, addresses: Vec<std.sys.SocketAddr>) { if l.web.len_linear() > 0 { l.web[0].rtc.peers.found(id, name, addresses, l.b.now) } }
+
+/// Takes new settings.
+fn Lane.configure_web(mut l: Lane, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if l.web.len_linear() == 0 { return }
+    if l.no_web() is .None {
+        l.web[0].rtc.set_rules(btorrent.rtc.TrackerRules.of(l.settings))
+        l.web[0].rtc.peers.set_options(btorrent.rtc.Options.of(l.settings))
+        return
+    }
+    for slot in 0..l.conns.len() { if l.conns[slot].live && l.conns[slot].rtc is .Some(_) { l.close(slot, btorrent.Fault.of(.SessionIsClosing), .Bittorrent, held, mut poller) } }
+    l.web[0].rtc.abort(l.b.now, mut l.web[0].tasks)
+    l.b.events.push(.Signals { tasks: std.mem.take(mut l.web[0].tasks) })
+    l.end_web()
+}
+
+/// Drops all of it without a word, and wipes the keys.
+fn Lane.end_web(mut l: Lane) {
+    if (try l.web.pop_linear()) is .Ok(w) { w.end() }
+}
+
+/// Lets go of what a torrent wanted. Its open connections are closed already.
+fn Lane.forget_web(mut l: Lane, torrent: btorrent.TorrentId) {
+    if l.web.len_linear() == 0 { return }
+    for g in std.mem.take(mut l.web[0].guests) {
+        if g.torrent == torrent { l.web[0].rtc.peers.close(g.id, l.b.now) } else { l.web[0].guests.push(g) }
+    }
+    l.web[0].rtc.forget(torrent, l.b.now, mut l.web[0].tasks)
+}
+
+/// Takes a datagram from port `p`. False when it is not WebRTC.
+fn Lane.web_packet(mut l: Lane, p: u64, from: std.sys.SocketAddr, b: [u8]) -> bool {
+    if l.web.len_linear() == 0 || !btorrent.rtc.is_rtc(b) { return false }
+    if l.ports[p].transport == .Utp { let _ = l.web[0].rtc.peers.packet(p.to_u32(), from, b, l.b.now, mut l.web[0].out) }
+    true
+}
+
+/// When WebRTC has something to do.
+fn Lane.web_deadline(l: Lane) -> Option<u64> { if l.web.len_linear() == 0 { .None } else { l.web[0].rtc.next_deadline() } }
+
+/// How many connections there are, with those that are still being made or closed.
+fn Lane.web_len(l: Lane) -> u64 { if l.web.len_linear() == 0 { 0 } else { l.web[0].rtc.peers.len() } }
+
+/// Runs WebRTC for one turn of the lane: timers, news, and packets, which go into the queues of the ports.
+fn Lane.run_web(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if l.web.len_linear() == 0 { return }
+    if l.web_deadline() is .Some(at) && at <= l.b.now { l.web[0].rtc.tick(l.b.now, mut l.web[0].out, mut l.web[0].tasks) }
+    loop {
+        // This also takes the offers and answers out that are for the trackers.
+        l.web[0].rtc.flush(l.b.now, mut l.web[0].out, mut l.web[0].tasks)
+        if l.web[0].out.events.is_empty() { break }
+        for e in std.mem.take(mut l.web[0].out.events) { l.heed_web(e, held, homes, mut poller) }
+    }
+    for r in l.web[0].out.runs {
+        let p = r.socket.to_u64()
+        if p >= l.ports.len() || l.ports[p].fd < 0 { continue }
+        let start = l.ports[p].out.packets.bytes.len()
+        l.ports[p].out.packets.bytes.push_bytes(l.web[0].out.bytes.view_range(r.start, r.start + r.len))
+        l.ports[p].out.packets.runs.push(btorrent.utp.Run { to: r.to, start, len: r.len, segment: r.segment, probe: false })
+    }
+    l.web[0].out.clear()
+    if !l.web[0].tasks.is_empty() { l.b.events.push(.Signals { tasks: std.mem.take(mut l.web[0].tasks) }) }
+}
+
+/// Acts on the news of one connection.
+priv fn Lane.heed_web(mut l: Lane, e: btorrent.rtc.Event, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    match e {
+        .Connected { socket, torrent, from, .. } => {
+            let peer = l.next_incoming()
+            l.web[0].guests.push(Guest { peer, id: socket, torrent, address: from })
+            l.b.events.push(.WebPeer { peer, torrent, address: from })
+        },
+        .Readable { socket } => if l.web_seat(socket) is .Some(slot) {
+            l.drink(slot, held, homes, mut poller)
+            l.push(slot, held, mut poller)
+        },
+        .Writable { socket } => if l.web_seat(socket) is .Some(slot) { l.push(slot, held, mut poller) },
+        .Failed { socket, fault, .. } => if l.web_seat(socket) is .Some(slot) {
+            // No more comes, so a rate limit has nothing left to slow down.
+            if l.conns[slot].stall.is_empty() && !l.conns[slot].paused { l.empty(slot, held, homes, mut poller) }
+            l.close(slot, fault, .SockRead, held, mut poller)
+        } else {
+            for g in l.web[0].guests.clone() { if g.id == socket { l.web[0].dismiss(g.peer) } }
+            l.web[0].rtc.peers.close(socket, l.b.now)
+        },
+        .Lookup { socket, name } => l.b.events.push(.WebName { id: socket, name: name.clone() }),
+        // The trackers take these themselves.
+        .Offers { .. } | .Answered { .. } => {},
+    }
+}
+
+/// The slot of a connection that is still open.
+priv fn Lane.web_seat(l: Lane, id: btorrent.rtc.Id) -> Option<u64> {
+    if id.slot >= l.web[0].slots.len() { return .None }
+    let slot = l.web[0].slots[id.slot.to_u64()]
+    if slot == NOBODY || !l.conns[slot].live || l.conns[slot].rtc != .Some(id) { return .None }
+    .Some(slot)
+}
+
+/// Lets a peer in or turns it away, as the session decided.
+fn Lane.admit_web(mut l: Lane, peer: Peer, yes: bool, mut held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let guest: Option<Guest> = .None
+    if l.web.len_linear() > 0 {
+        for g in l.web[0].guests { if g.peer == peer { guest = .Some(g) } }
+        l.web[0].dismiss(peer)
+    }
+    let .Some(g) = guest else {
+        // It left before the session answered.
+        if yes { l.b.events.push(.Closed { peer, id: .None, address: std.sys.SocketAddr.unspecified(0), transport: .Rtc, fault: btorrent.Fault.system(std.sys.io_of(std.os.ECONNRESET, "")), operation: .SockRead, reason: 0 }) }
+        return
+    }
+    if !yes {
+        l.web[0].rtc.peers.close(g.id, l.b.now)
+        return
+    }
+    l.hold(g.torrent, mut held, homes)
+    let slot = l.place(peer, g.address, .Rtc, true)
+    l.conns[slot].torrent = .Some(g.torrent)
+    l.conns[slot].rtc = .Some(g.id)
+    l.conns[slot].live = true
+    while l.web[0].slots.len() <= g.id.slot { l.web[0].slots.push(NOBODY) }
+    l.web[0].slots[g.id.slot.to_u64()] = slot
+    l.recount(slot)
+    if !l.greet(slot, held, mut poller) { return }
+    // What came in the meantime is not told again.
+    l.drink(slot, held, homes, mut poller)
+    l.push(slot, held, mut poller)
+}
+
+/// Closes a connection's channel. The peer still gets what was sent.
+fn Lane.leave_web(mut l: Lane, id: btorrent.rtc.Id) {
+    if l.web.len_linear() == 0 { return }
+    if id.slot < l.web[0].slots.len() { l.web[0].slots[id.slot.to_u64()] = NOBODY }
+    l.web[0].rtc.peers.close(id, l.b.now)
+}
+
+/// Whether the connection uses this port.
+fn Lane.web_over(l: Lane, slot: u64, p: u64) -> bool {
+    let .Some(id) = l.conns[slot].rtc else { return false }
+    l.web.len_linear() > 0 && l.web[0].rtc.peers.path(id) is .Some(x) && x.socket.to_u64() == p
+}

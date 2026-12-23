@@ -1,0 +1,163 @@
+/// Maps TCP and UDP port 6881 on a real router, waits for a line on standard input, and closes.
+/// `run.sh` starts the router and looks at what it did. Arguments: `natpmp`, `natpmp-only` or
+/// `upnp`, our address and the router's. This router speaks PCP, so for `natpmp-only` we tell
+/// ourselves that it doesn't.
+namespace btorrent.nat_check
+
+priv const NONE: i32 = -1
+
+/// The connection to the router, as a number. There is one router here.
+priv struct Web { fd: i32 = NONE, mapped: u64 = 0, closed: bool = false }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn send(fd: std.os.Fd, to: std.sys.SocketAddr, bytes: [u8]) needs { btorrent.device.Device, std.sys.Stdio } {
+    try { let _ = btorrent.device.Device.send_segments(fd, to, bytes, bytes.len().to_u32())? } catch { e => say("send: ${e.kind.message()}") }
+}
+
+priv fn hang_up(mut w: Web) needs { std.sys.Net } {
+    if w.fd != NONE { std.sys.Net.close_quiet(std.os.from_raw(w.fd)) }
+    w.fd = NONE
+}
+
+/// Connects from `local`, waiting until it stands.
+priv fn dial(mut w: Web, local: std.sys.SocketAddr, to: std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(local.family(), .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, local)?
+    std.sys.Net.connect_fd(fd, to)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    w.fd = std.os.into_raw(move fd)
+}
+
+priv fn hear(mut w: Web, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(w.fd)
+    let n = try std.sys.Net.recv_upto(fd, mut into, 4096)
+    let _ = std.os.into_raw(move fd)
+    match n { .Ok(x) => x, .Err(e) => fail e.clone() }
+}
+
+priv fn talk(mut w: Web, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(w.fd)
+    let sent = try std.sys.Net.send(fd, bytes)
+    let _ = std.os.into_raw(move fd)
+    if sent is .Err(e) { fail e.clone() }
+}
+
+priv fn packet_on(fd: std.os.Fd, mut into: [u8]) -> Option<btorrent.device.Received> needs { btorrent.device.Device } {
+    (try btorrent.device.Device.receive_segments(fd, mut into)).ok()
+}
+
+/// Carries out the steps, and the ones that follow from them at once.
+priv fn act(mut w: Web, plain: std.os.Fd, group: std.os.Fd, local: std.sys.SocketAddr, mut u: Option<btorrent.nat.Upnp>, mut out: Vec<btorrent.nat.MapStep>, now: u64) needs { std.sys.Net, btorrent.device.Device, std.sys.Stdio } {
+    while out.len() > 0 {
+        let steps: Vec<btorrent.nat.MapStep> = []
+        std.mem.swap(mut steps, mut out)
+        for s in steps {
+            match s {
+                .Send { to, bytes } => send(plain, to, bytes.view_of()),
+                .Search { to, bytes } => { send(plain, to, bytes.view_of()); send(group, to, bytes.view_of()) },
+                .Http { router, step } => {
+                    let failed: Option<btorrent.Fault> = .None
+                    match step {
+                        .Resolve(host) => say("  a name to look up: $host"),
+                        .Connect(d) => {
+                            hang_up(mut w)
+                            try {
+                                dial(mut w, local, .from_ip(d.address ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED), d.port))?
+                                if u.take() is .Some(x) { x.connected(router, now, mut out); u = .Some(move x) }
+                            } catch { e => { failed = .Some(btorrent.Fault.system(e)) } }
+                        },
+                        .Send(b) => try { talk(mut w, b.view_of())? } catch { e => { failed = .Some(btorrent.Fault.system(e)) } },
+                        .Close => hang_up(mut w),
+                        .Done(_) => {},
+                    }
+                    if failed is .Some(f) && u.take() is .Some(x) { x.connection_failed(router, f, now, mut out); u = .Some(move x) }
+                },
+                .Mapped { mapping, protocol, address, port } => {
+                    w.mapped += 1
+                    say("mapped $mapping ${protocol.text()} ${if address is .Some(a) { a.text() } else { "?" }} $port")
+                },
+                .Unmapped { mapping, protocol } => say("unmapped $mapping ${protocol.text()}"),
+                .Failed { mapping, protocol, fault } => say("failed $mapping ${protocol.text()} ${fault.message}"),
+                .Log(line) => say("  $line"),
+                .Closed => { w.closed = true },
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    let me = std.sys.IpAddr.parse(std.sys.Env.arg(1) ?? "")?
+    let router = std.sys.IpAddr.parse(std.sys.Env.arg(2) ?? "")?
+    let local = std.sys.SocketAddr.from_ip(me, 0)
+    provide { btorrent.device.System } {
+        let plain = std.sys.bind_udp(local)?
+        defer std.sys.Net.close_quiet(move plain)
+        let group = std.sys.Net.socket(local.family(), .Datagram)?
+        defer std.sys.Net.close_quiet(move group)
+        let out: Vec<btorrent.nat.MapStep> = []
+        let w = Web {}
+        let n: Option<btorrent.nat.Natpmp> = .None
+        let u: Option<btorrent.nat.Upnp> = .None
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0..12 { nonce[i] = std.rand.below(256)?.to_u8() }
+        let now = std.sys.Clock.now()
+        if mode != "upnp" {
+            let x = btorrent.nat.Natpmp.new(me, btorrent.nat.Scoped { ip: router }, 3600, true, mut out)
+            let _ = x.add(.Tcp, 6881, 6881, nonce, now, mut out)
+            let _ = x.add(.Udp, 6881, 6881, nonce, now, mut out)
+            if mode == "natpmp-only" { x.received(.from_ip(router, btorrent.nat.NATPMP_PORT), [0, 0x81, 0, 1], now, mut out) }
+            n = .Some(move x)
+        } else if me is .V4(ip) {
+            btorrent.device.Device.reuse_address(group, true)?
+            std.sys.Net.bind(group, .v4(ip, btorrent.nat.SSDP_PORT))?
+            btorrent.device.Device.join(group, .V4(btorrent.nat.SSDP_GROUP), me, 0, btorrent.nat.SSDP_HOPS)?
+            let x = btorrent.nat.Upnp.start(ip, std.sys.Ipv4Addr.from_octets([255, 255, 255, 0]), 3600, "btorrent", false, true, 7, now, mut out)
+            let _ = x.add(.Tcp, 6881, 6881, now, mut out)
+            let _ = x.add(.Udp, 6881, 6881, now, mut out)
+            u = .Some(move x)
+        }
+        let packet: [u8; 65535] = [0; 65535]
+        let page = std.bytes.Bytes.new()
+        let closing = false
+        let end = now + 20_000_000_000
+        while !w.closed && std.sys.Clock.now() < end {
+            let now = std.sys.Clock.now()
+            act(mut w, plain, group, local, mut u, mut out, now)
+            for i in 0..2 {
+                let got: Option<btorrent.device.Received> = if i == 0 { packet_on(plain, mut packet) } else { packet_on(group, mut packet) }
+                let .Some(got) = got else { continue }
+                if n.take() is .Some(x) { x.received(got.from, packet[0..got.len], now, mut out); n = .Some(move x) }
+                if u.take() is .Some(x) { x.received(got.from, packet[0..got.len], now, mut out); u = .Some(move x) }
+            }
+            if w.fd != NONE {
+                page.clear()
+                let heard = try hear(mut w, mut page)
+                if u.take() is .Some(x) {
+                    match heard {
+                        .Ok(0) => { hang_up(mut w); x.connection_closed(0, now, mut out) },
+                        .Ok(_) => x.feed(0, page.view_of(), now, mut out),
+                        .Err(e) => { if !(e.kind is .WouldBlock) { hang_up(mut w); x.connection_failed(0, btorrent.Fault.system(e), now, mut out) } },
+                    }
+                    u = .Some(move x)
+                }
+            }
+            if n.take() is .Some(x) { x.tick(now, mut out); n = .Some(move x) }
+            if u.take() is .Some(x) { x.tick(now, mut out); u = .Some(move x) }
+            if w.mapped >= 2 && !closing {
+                closing = true
+                say("ready")
+                page.clear()
+                let _ = std.sys.Stdio.read_in(mut page)?
+                let now = std.sys.Clock.now()
+                if n.take() is .Some(x) { x.close(now, mut out); n = .Some(move x) }
+                if u.take() is .Some(x) { x.close(now, mut out); u = .Some(move x) }
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        act(mut w, plain, group, local, mut u, mut out, now)
+    }
+    0
+}

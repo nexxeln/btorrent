@@ -1,0 +1,134 @@
+/// A TCP connection of the session's own that something else gives the words for: a relay's or an I2P bridge's.
+namespace btorrent.session
+
+struct Stream {
+    priv fd: i32 = -1
+    priv token: std.sys.Token
+    priv connecting: bool = false
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sent: u64 = 0
+}
+
+/// What an event of the poller meant.
+enum StreamNews { Nothing, Connected, Heard(std.bytes.Bytes) }
+
+fn Stream.new() -> Stream { Stream { token: std.sys.Token { raw: 0 } } }
+
+/// Whether the event is for this connection, and not for one it had before.
+fn Stream.owns(l: Stream, token: std.sys.Token) -> bool { l.fd >= 0 && l.token == token }
+
+/// Connects to `to` from the address `from` of ours, if that is a certain one of the same kind, and only by the
+/// `outgoing_interfaces` in the settings. `token` has to be new each time.
+fn Stream.dial(mut l: Stream, to: std.sys.SocketAddr, from: std.sys.IpAddr, s: btorrent.Settings, token: std.sys.Token, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } fails { std.sys.IoError } {
+    l.hang_up(mut poller)
+    let certain = from != std.sys.SocketAddr.unspecified(0).ip() && from != std.sys.SocketAddr.unspecified_v6(0).ip()
+    let exits = btorrent.carrier.Exits { names: btorrent.carrier.Exits.of(s).names }
+    let raw = if exits.is_open() { straight(to, if certain && from.family() == to.ip().family() { .Some(from) } else { .None })? } else {
+        // The other side may only listen to the address that our UDP port has.
+        if certain { exits.names = ["$from"] }
+        std.os.into_raw(exits.connect(to)?)
+    }
+    l.fd = raw
+    l.token = token
+    l.connecting = true
+    let own = std.os.from_raw(raw)
+    // Nothing is said for long times, so this is how the end of the other side is noticed.
+    let _ = try btorrent.device.Device.keep_alive(own, 30, 1)
+    let _ = std.os.into_raw(move own)
+    std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(.Writable))?
+}
+
+/// Starts to connect by whatever way the system takes.
+priv fn straight(to: std.sys.SocketAddr, from: Option<std.sys.IpAddr>) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(std.sys.Net.socket(to.ip().family(), .Stream)?)
+    let own = std.os.from_raw(raw)
+    let began: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(own, true)?
+        if from is .Some(ip) { std.sys.Net.bind(own, std.sys.SocketAddr.from_ip(ip, 0))? }
+        try { std.sys.Net.connect_fd(own, to)? } catch { e => if !(e.kind is .WouldBlock) && e != std.sys.io_of(std.os.EINPROGRESS, "") { fail e } }
+    }
+    let _ = std.os.into_raw(move own)
+    if began is .Err(e) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        fail e
+    }
+    raw
+}
+
+fn Stream.hang_up(mut l: Stream, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if l.fd >= 0 {
+        let _ = try { std.sys.Poll.deregister(mut poller, l.fd)? } catch { _ => () }
+        std.sys.Net.close_quiet(std.os.from_raw(l.fd))
+    }
+    l.fd = -1
+    l.connecting = false
+    l.out.clear()
+    l.sent = 0
+}
+
+fn Stream.say(mut l: Stream, bytes: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    l.out.push_bytes(bytes)
+    l.push(mut poller)?
+}
+
+/// Sends what waits. These are a few short lines, so there is hardly ever a rest.
+priv fn Stream.push(mut l: Stream, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if l.fd < 0 || l.connecting { return }
+    while l.sent < l.out.len() {
+        let own = std.os.from_raw(l.fd)
+        let went: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(own, l.out, l.sent)? }
+        let _ = std.os.into_raw(move own)
+        match went {
+            .Ok(n) => { l.sent += n },
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                fail e
+            },
+        }
+    }
+    let waits = l.sent < l.out.len()
+    if !waits {
+        l.out.clear()
+        l.sent = 0
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    if waits { interest = interest.with(.Writable) }
+    std.sys.Poll.modify(mut poller, l.fd, l.token, interest)?
+}
+
+/// Takes an event that it `owns`. Fails when the connection is over.
+fn Stream.ready(mut l: Stream, mut poller: std.sys.Poller) -> StreamNews needs { std.sys.Net, std.sys.Poll } fails { btorrent.Fault } {
+    let news: Result<StreamNews, std.sys.IoError> = try {
+        if l.connecting {
+            let own = std.os.from_raw(l.fd)
+            let done: Result<(), std.sys.IoError> = try { std.sys.Net.connect_finish(own)? }
+            let _ = std.os.into_raw(move own)
+            done?
+            l.connecting = false
+            StreamNews.Connected
+        } else {
+            l.push(mut poller)?
+            l.hear()?
+        }
+    }
+    match move news {
+        .Ok(.Heard(b)) if b.len() == 0 => fail btorrent.Fault { category: "asio.misc", code: 2, message: "End of file" },
+        .Ok(n) => move n,
+        .Err(e) => fail btorrent.Fault.system(e),
+    }
+}
+
+/// Reads once. Nothing at all means that the other side hung up.
+priv fn Stream.hear(l: Stream) -> StreamNews needs { std.sys.Net } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    let own = std.os.from_raw(l.fd)
+    let got: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(own, mut input, 4096)? }
+    let _ = std.os.into_raw(move own)
+    match got {
+        .Ok(_) => StreamNews.Heard(move input),
+        .Err(e) => {
+            if e.kind is .WouldBlock { return StreamNews.Nothing }
+            fail e
+        },
+    }
+}

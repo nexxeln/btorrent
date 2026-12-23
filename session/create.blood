@@ -1,0 +1,255 @@
+/// Making a torrent of files on disk.
+namespace btorrent
+
+/// Bytes a worker reads and hashes at a time, small enough to stay in its processor's cache.
+priv const HASH_CHUNK: u32 = 262144
+
+/// How far making a torrent is. Another task may read it, or stop the work.
+pub struct CreateProgress { priv done: std.sync.Atomic<u64>, priv total: std.sync.Atomic<u64>, priv stop: std.sync.Atomic<bool> }
+
+pub fn CreateProgress.new() -> CreateProgress { CreateProgress { done: std.sync.Atomic.new(0), total: std.sync.Atomic.new(0), stop: std.sync.Atomic.new(false) } }
+/// Bytes hashed.
+pub fn CreateProgress.done(p: CreateProgress) -> u64 { p.done.load(.Relaxed) }
+/// Bytes to hash, or 0 while the files are still being listed.
+pub fn CreateProgress.total(p: CreateProgress) -> u64 { p.total.load(.Relaxed) }
+/// Ends the work soon, with the system's error for a canceled operation.
+pub fn CreateProgress.stop(p: CreateProgress) { p.stop.store(true, .Relaxed) }
+
+@derive(Copy)
+pub struct ListOptions {
+    /// Keep symbolic links as links, and leave out those that lead outside the folder. Without this
+    /// they are followed.
+    pub links: bool = false
+    /// Note which files are hidden and which can be run.
+    pub attributes: bool = true
+}
+
+/// What stays the same while a folder is listed.
+priv struct Listing { base: str, name: str, options: ListOptions, files: Vec<FileEntry>, open: Vec<std.sys.FileId> }
+
+/// The file at `path`, or every file in the folder there and in those below, sorted by name. Their
+/// paths begin with the last part of `path`. `wanted` is asked about each path before it is looked at,
+/// and again about what a kept link leads to. A folder it does not want is left out with all that is in it.
+///
+/// Sockets and devices are left out, and so are links to nothing. A folder that cannot be read, or a
+/// name that is not UTF-8, is an error.
+pub fn list_files(path: str, options: ListOptions, wanted: |str| -> bool) -> Vec<FileEntry> needs { std.sys.Fs } fails { Error } {
+    let (base, name) = split_path(path)?
+    let l = Listing { base, name: name.clone(), options, files: [], open: [] }
+    let top = at_path(try btorrent.disk.Folder.open(l.base, !options.links), l.base)?
+    defer btorrent.disk.Folder.close(move top)
+    if at_path(try top.peek(name), path)?.is_none() { fail at_error(std.sys.io_of(std.os.ENOENT, path), path) }
+    visit(mut l, top, name, name, false, wanted)?
+    l.files.clone()
+}
+
+/// The folder something is in, as an absolute path, and its name there.
+priv fn split_path(path: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let p = btorrent.disk.slashed(path)
+    while p.len() > 1 && p.ends_with("/") { p = p[..p.len() - 1].clone() }
+    let parts = p.split("/")
+    let name = parts[parts.len() - 1].clone()
+    // A path that ends in no name has one all the same, which the system knows.
+    if name == "" || name == "." || name == ".." {
+        p = resolved(p, path)?
+        parts = p.split("/")
+        name = parts[parts.len() - 1].clone()
+    }
+    if name == "" { fail at_error(std.sys.io_of(std.os.EINVAL, path), path) }
+    let base = p[..p.len() - name.len()].clone()
+    if !btorrent.disk.is_whole(base) {
+        let here = resolved(".", path)?
+        base = if here.ends_with("/") { "$here$base" } else { "$here/$base" }
+    }
+    (base, name)
+}
+
+/// The absolute path the system has for `p`, with `/` between its parts. `path` is what to name in an error.
+priv fn resolved(p: str, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let own = btorrent.disk.slashed(at_path(try std.sys.Fs.resolve(p), path)?)
+    // Windows puts this before a drive, and then takes no `/` behind it.
+    if std.os.target() is .Windows && own.starts_with("//?/") && own.len() > 6 && own[5..6] == ":" { own[4..].clone() } else { own }
+}
+
+/// The error of work that was stopped, which is the system's own.
+priv fn stopped() -> Error {
+    Error.native(canceled())
+}
+
+priv fn at_error(e: std.sys.IoError, path: str) -> Error {
+    let f = Fault.system(e)
+    Error { kind: .Native, message: "$path: ${f.message}", fault: .Some(f.clone()) }
+}
+
+/// The value, or an error that names the path.
+priv fn at_path<T: ?Discard>(move r: Result<T, std.sys.IoError>, path: str) -> T fails { Error } {
+    match move r { .Ok(v) => move v, .Err(e) => fail at_error(e, path) }
+}
+
+/// Whether what a link leads to is not there, or leads back to the link.
+priv fn leads_nowhere(e: std.sys.IoError) -> bool {
+    let code = Fault.system(e).code
+    code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP
+}
+
+/// Nanoseconds since 1970 as the seconds the system gives.
+priv fn seconds(ns: i64) -> i64 { if ns < 0 { (ns + 1) / 1_000_000_000 - 1 } else { ns / 1_000_000_000 } }
+
+priv fn visit(mut l: Listing, folder: btorrent.disk.Folder, name: str, path: str, hidden: bool, wanted: |str| -> bool) needs { std.sys.Fs } fails { Error } {
+    let full = "${l.base}$path"
+    if !wanted(full) { return }
+    let found = try folder.look(name)
+    if found is .Err(e) && leads_nowhere(e) { return }
+    let .Some(st) = at_path(move found, full)? else { return }
+    let entry = FileEntry { path: path.clone(), size: 0, offset: 0, modified: seconds(st.modified.ns) }
+    match st.kind {
+        .Dir => {
+            if path.split("/").len() >= btorrent.disk.MAX_DEPTH { fail Error.of(.TorrentDirectoryTooDeep) }
+            // A followed link can lead back to a folder that is being listed.
+            let id = st.file_id()
+            if id is .Some(x) {
+                if l.open.contains(x) { return }
+                l.open.push(x)
+            }
+            let inside = at_path(try folder.enter(name, false), full)?
+            defer btorrent.disk.Folder.close(move inside)
+            let all = at_path(try inside.list(), full)?
+            if all.invalid.len() > 0 { fail at_error(std.sys.io_of(std.os.EINVAL, full), full) }
+            for e in all.entries { visit(mut l, inside, e.name, "$path/${e.name}", e.hidden, wanted)? }
+            if id.is_some() { let _ = try l.open.pop() }
+        }
+        .File => {
+            entry.size = st.len
+            entry.hidden = hidden && l.options.attributes
+            entry.executable = st.mode & 0x40 != 0 && l.options.attributes
+            l.files.push(move entry)
+        }
+        .Symlink => {
+            let to = at_path(try folder.read_link(name), full)?
+            let .Some(inside) = link_target(l.base, l.name, path, to) else { return }
+            if !wanted("${l.base}$inside") { return }
+            entry.symlink = .Some(inside)
+            // On Linux every link counts as one that can be run. libtorrent notes that, and it is in the
+            // info hash.
+            entry.executable = st.mode & 0x40 != 0 && l.options.attributes
+            l.files.push(move entry)
+        }
+        .Other => ()
+    }
+}
+
+/// What the link at `path` leads to, below `base` like `path` itself. `None` when that is not inside the
+/// torrent's folder `name`.
+priv fn link_target(base: str, name: str, path: str, target: str) -> Option<str> {
+    let to = btorrent.disk.slashed(target)
+    let whole = if btorrent.disk.is_whole(to) { to } else {
+        let own = path.split("/")
+        "$base${path[..path.len() - own[own.len() - 1].len()]}$to"
+    }
+    let parts: Vec<str> = []
+    for p in whole.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { let _ = try parts.pop() } else { parts.push(p.clone()) }
+    }
+    let root: Vec<str> = []
+    for p in "$base$name".split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { let _ = try root.pop() } else { root.push(p.clone()) }
+    }
+    if parts.len() <= root.len() { return .None }
+    for i in 0..root.len() { if parts[i] != root[i] { return .None } }
+    let out = name.clone()
+    for i in root.len()..parts.len() { out.push("/${parts[i]}") }
+    .Some(out)
+}
+
+/// Reads every piece from the files in the folder `base` and takes its hashes. The torrent's own folder,
+/// or its single file, is in `base`. Works on `workers` tasks, or on one for each processor when that is 0.
+pub fn NewTorrent.hash_files(mut t: NewTorrent, base: str, workers: u64, p: CreateProgress) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    p.total.store(t.layout.total, .Relaxed)
+    let disk = btorrent.disk.Disk.new(Settings {})
+    defer btorrent.disk.Disk.close(move disk)
+    let layout = t.layout.clone()
+    if !t.keeps_links() { for i in 0..layout.files.len() { layout.files[i].symlink = .None } }
+    let opened = try btorrent.disk.Store.open(disk, layout, base, btorrent.disk.Options { follow_links: !t.keeps_links() })
+    let store = match move opened { .Ok(s) => move s, .Err(e) => fail Error.native(e.fault) }
+    let hashed = try hash_all(t, store, if workers > 0 { workers } else { std.tasks.Tasks.width() }, p)
+    let _ = try store.finish()
+    for (piece, h) in hashed? {
+        let r = try t.set_piece(piece, h)
+        if r is .Err(e) { fail Error.native(e) }
+    }
+}
+
+priv fn hash_all(t: NewTorrent, s: btorrent.disk.Store, workers: u64, p: CreateProgress) -> Vec<(u32, PieceHashes)> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let pieces = t.layout.pieces().to_u64()
+    let next = std.sync.Atomic.new(0u64)
+    let found: std.sync.Mutex<Vec<(u32, PieceHashes)>> = std.sync.Mutex.new(Vec.with_capacity(pieces))
+    let first: std.sync.Mutex<Option<Error>> = std.sync.Mutex.new(.None)
+    std.tasks.parallel_for(workers, |_| {
+        let data = std.bytes.Bytes.with_capacity(HASH_CHUNK.to_u64())
+        let mine: Vec<(u32, PieceHashes)> = []
+        while !p.stop.load(.Relaxed) {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= pieces { break }
+            let h = try hash_one(t, s, i.to_u32(), mut data, p)
+            match h {
+                .Ok(x) => mine.push((i.to_u32(), x))
+                .Err(e) => {
+                    first_error(first, e)
+                    // Nothing else can save the torrent now.
+                    next.store(pieces, .Relaxed)
+                }
+            }
+        }
+        add_hashes(found, mine)
+    })
+    let all = std.sync.Mutex.into_inner(move found)
+    if std.sync.Mutex.into_inner(move first) is .Some(e) { fail e.clone() }
+    if all.len() < pieces { fail stopped() }
+    all
+}
+
+priv fn first_error(m: std.sync.Mutex<Option<Error>>, e: Error) { m.with { mut f => { if f.is_none() { f = .Some(e.clone()) } } } }
+priv fn add_hashes(m: std.sync.Mutex<Vec<(u32, PieceHashes)>>, list: Vec<(u32, PieceHashes)>) { m.with { mut all => { for x in list { all.push(x) } } } }
+
+priv fn hash_one(t: NewTorrent, s: btorrent.disk.Store, piece: u32, mut data: std.bytes.Bytes, p: CreateProgress) -> PieceHashes needs { std.sys.Fs } fails { Error } {
+    let h = t.hasher(piece)
+    let size = t.layout.piece_size(piece)
+    let at: u32 = 0
+    while at < size {
+        let n = if size - at < HASH_CHUNK { size - at } else { HASH_CHUNK }
+        data.clear()
+        let got = try s.read_back(piece, at, n, mut data)
+        if got is .Err(e) {
+            let name = if e.file is .Some(f) { "${s.path_of(f)}: " } else { "" }
+            fail Error { kind: .Native, message: "$name${e.fault.message}", fault: .Some(e.fault.clone()) }
+        }
+        h.add(data.view_of())
+        let _ = p.done.fetch_add(n.to_u64(), .Relaxed)
+        at += n
+        if p.stop.load(.Relaxed) { fail stopped() }
+    }
+    h.finish()
+}
+
+/// Makes a torrent of the file or folder at `path`, with all its hashes. Fill in its trackers and the
+/// rest, and [[NewTorrent.write]] gives the torrent file.
+///
+/// ```blood
+/// let t = btorrent.create_torrent("/films/night", btorrent.CreateOptions {}, btorrent.CreateProgress.new())?
+/// t.trackers.push(btorrent.Tracker { url: "udp://tracker.example:80" })
+/// std.sys.Fs.write_atomic("night.torrent", t.write()?)?
+/// ```
+pub fn create_torrent(path: str, options: CreateOptions, p: CreateProgress) -> NewTorrent needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let files = list_files(path, ListOptions { links: options.links }, { _ => !p.stop.load(.Relaxed) })?
+    if p.stop.load(.Relaxed) { fail stopped() }
+    let made = try NewTorrent.new(files, options)
+    let t = match move made { .Ok(t) => move t, .Err(e) => fail Error.native(e) }
+    let (base, _) = split_path(path)?
+    t.hash_files(base, 0, p)?
+    t
+}
+
+/// The system's error for an operation that was given up.
+fn canceled() -> Fault { Fault { category: "system", code: if std.os.linux() { 125 } else if std.os.windows() { 995 } else { 89 }, message: "Operation canceled" } }

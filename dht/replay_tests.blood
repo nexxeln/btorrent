@@ -1,0 +1,410 @@
+/// Plays scripts that a real libtorrent 2.1.2 node was played, and expects the same packets, results and
+/// counts. `docs/dht.md` describes the scripts.
+namespace btorrent.dht
+
+priv struct Player { node: Node<Store>, shelf: Store, out: Output, now: u64, hashes: Vec<Vec<u8>>, tokens: Vec<(str, Vec<u8>)>, asked: Vec<(str, Vec<u8>)>, seed: [u8; 32], salt: Vec<u8>, text: str, mine: str, said: Vec<str> }
+
+/// Bytes as the scripts write them: what is not a visible character is a backslash and two digits.
+priv fn shown(b: [u8]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c > 32 && c < 127 && c != '\\' { out.push_byte(c) } else {
+            out.push_byte('\\')
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn plain(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' {
+            out.push(digit(b[i + 1]) * 16 + digit(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn latest(all: [(str, Vec<u8>)], who: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in all { if a.0 == who { out = a.1.clone() } }
+    out
+}
+
+/// A message without the parts that are random.
+priv fn Player.tidy(p: Player, n: btorrent.codec.Node, key: str, top: bool) -> str {
+    if key == "token" { return "*" }
+    if n.int() is .Some(i) { return "$i" }
+    if n.text() is .Some(t) {
+        if (key == "info_hash" || key == "target") && p.hashes.find_index({ h => std.slice.eq(h, t) }) is .None { return "*" }
+        // In no order: libtorrent only finds the closest nodes, and samples are random.
+        let size: u64 = if key == "samples" { 20 } else if key == "nodes" { 26 } else if key == "nodes6" { 38 } else { 0 }
+        if size > 0 {
+            let all: Vec<str> = []
+            for i in 0..(t.len() + size - 1) / size { all.push(shown(t[i * size..std.num.min(t.len(), i * size + size)])) }
+            all.sort()
+            return std.text.join(all, "")
+        }
+        if key == "sig" || key == "k" || key == "BFsd" || key == "BFpe" { return "#${Id.at(std.crypto.sha1(t), 0).hex()}" }
+        return shown(t)
+    }
+    let parts: Vec<str> = []
+    if n.kind() == .Some(.List) {
+        let item = n.first()
+        while item is .Some(x) {
+            parts.push(p.tidy(x, "", false))
+            item = x.after()
+        }
+        if key == "values" { parts.sort() }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    let pair = n.first_pair()
+    while pair is .Some(x) {
+        let name = std.text.from_utf8_lossy(x.name())
+        if name != "t" && !(top && name == "v") { parts.push("$name=${p.tidy(x.value, name, false)}") }
+        pair = x.after()
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Turns what the node did into lines.
+priv fn Player.hear(mut p: Player) {
+    for i in 0..p.out.packets.len() {
+        let to = p.out.packets[i].to.text()
+        let b = p.out.packet(i).to_vec()
+        let d = read(b)
+        p.said.push("to $to ${p.tidy(d.root(), "", true)}")
+        if d.get_text("y") is .Some(y) { if std.slice.eq(y, b"q") { p.asked.push((to.clone(), (d.get_text("t") ?? b"").to_vec())) } }
+        if d.get_dict("r") is .Some(r) { if r.get_text("token") is .Some(t) { p.tokens.push((to.clone(), t.to_vec())) } }
+    }
+    let events = std.mem.replace(mut p.out.events, [])
+    for e in events {
+        match e {
+            .Bootstrapped { .. } => p.said.push("started"),
+            .ExternalAddress { address, source, .. } => p.said.push("seen as ${address.text()} by ${source.text()}"),
+            .Asked { hash } => p.said.push("asked for ${shown(hash.bytes)}"),
+            .Asking { hash, sent, to } => p.said.push("asking ${to.text()} for ${shown(hash.bytes)}${if sent == hash { "" } else { " with another" }}"),
+            .Announced { hash, peer } => p.said.push("announced ${shown(hash.bytes)} ${peer.text()}"),
+            .Peers { peers, .. } => {
+                let all: Vec<str> = []
+                for x in peers { all.push(x.text()) }
+                all.sort()
+                p.said.push("found ${std.text.join(all, " ")}")
+            },
+            .ImmutableItem { value, .. } => p.said.push("got ${shown(value)}"),
+            .Put { stored, signed, .. } => p.said.push(if signed is .Some(s) { "stored $stored of ${p.mine} number ${s.sequence} salt ${shown(s.salt)}" } else { "stored $stored" }),
+            .MutableItem { item, authoritative, .. } => p.said.push("item ${item_line(item)}${if authoritative { " sure" } else { "" }}"),
+            .ItemWanted { lookup, socket, item } => {
+                p.said.push("wanted after ${item_line(item)}")
+                let sequence: i64 = if item.signed is .Some(s) { s.sequence + 1 } else { 1 }
+                let value = text_of(p.text)
+                p.mine = shown(value)
+                assert p.node.write_item(lookup, socket, value, sequence, sign_item(p.seed, value, p.salt, sequence), p.now, mut p.out)
+                p.hear()
+            },
+            .Response { address, response, .. } => p.said.push("response from ${address.text()} ${if response.is_empty() { "none" } else { p.tidy(read(response).root(), "", true) }}"),
+            .Samples { node, interval, total, samples, nodes, .. } => {
+                let all = ""
+                for h in samples { all = "$all ${shown(h.bytes)}" }
+                p.said.push("samples ${shown(node.bytes)} ${interval / SECOND} $total$all nodes ${nodes.len()}")
+            },
+            _ => {},
+        }
+    }
+    p.out.clear()
+}
+
+priv fn item_line(i: Item) -> str {
+    let .Some(s) = i.signed else { return shown(i.value) }
+    "${shown(i.value)} number ${s.sequence} salt ${shown(s.salt)}"
+}
+
+priv fn Player.hash(mut p: Player, s: str) -> btorrent.Sha1Hash {
+    let b = plain(s)
+    p.hashes.push(b.clone())
+    Id.at(b, 0).hash()
+}
+
+priv fn begin_play(words: [str], bare: bool, outside: bool, like_them: bool) -> Player fails { std.Malformed } {
+    let s = btorrent.Settings {}
+    if like_them { s.like_libtorrent() }
+    for w in words[3..words.len()] {
+        let cut = w.split("=")
+        if bare || cut.len() != 2 { continue }
+        let (name, value) = (cut[0].clone(), cut[1].clone())
+        if s.flag(name) is .Some(_) { let _ = s.set_flag(name, value != "0") } else { let _ = s.set_number(name, std.num.parse_i64(value) ?? 0) }
+    }
+    let own = std.sys.SocketAddr.parse(words[1])?
+    let state = State.empty()
+    if words[2].len() == 40 { state.ids.push((own.ip(), hex_id(words[2]).hash())) }
+    let p = Player { node: Node.new(move state, s, [9; 32]), shelf: new_store(), out: Output.new(), now: START_TIME, hashes: [], tokens: [], asked: [], seed: [0; 32], salt: [], text: "", mine: "", said: [] }
+    if outside { p.node.set_outside() }
+    assert p.node.add_socket(0, own, .Some(own.ip()), p.now, mut p.out)
+    p
+}
+
+/// Lets the node use the store it does not have itself.
+priv fn Player.serve(mut p: Player) {
+    if !p.node.is_outside() { return }
+    for i in 0..p.out.events.len() { if p.out.events[i] is .Storing { address, message, .. } { p.node.answer_from(mut p.shelf, 0, address, message.clone(), p.now, mut p.out) } }
+    let kept: Vec<Event> = []
+    for e in std.mem.take(mut p.out.events) { if e is .Storing { .. } { continue } else { kept.push(e.clone()) } }
+    p.out.events = move kept
+    p.node.tend(mut p.shelf, p.now)
+}
+
+priv fn Player.play(mut p: Player, words: [str]) fails { std.Malformed } {
+    let what = words[0]
+    let arg = if words.len() > 1 { words[1].clone() } else { "" }
+    if what == "in" || what == "flood" {
+        let at: u64 = if what == "flood" { 2 } else { 1 }
+        let m = plain(words[at + 1])
+        let mark = b"{token}"
+        let i = 0u64
+        while i + 7 <= m.len() {
+            if std.slice.eq(m[i..i + 7], mark) {
+                let whole = m[0..i].to_vec()
+                whole.push_bytes(text_of(latest(p.tokens, words[at])))
+                whole.push_bytes(m[i + 7..m.len()])
+                m = move whole
+                break
+            }
+            i += 1
+        }
+        for _ in 0..(if at == 2 { std.num.parse_u64(arg) ?? 0 } else { 1 }) {
+            if !p.node.packet(0, std.sys.SocketAddr.parse(words[at])?, m, p.now, mut p.out) { p.said.push("not for us") }
+            p.serve()
+        }
+    } else if what == "answer" || what == "refuse" {
+        let m: Vec<u8> = []
+        if what == "answer" {
+            m.push_bytes(b"d1:r")
+            m.push_bytes(plain(words[2]))
+        } else { m.push_bytes(b"d1:eli201e4:oopse") }
+        m.push_bytes(b"1:t2:")
+        m.push_bytes(latest(p.asked, arg))
+        m.push_bytes(if what == "answer" { b"1:y1:re" } else { b"1:y1:ee" })
+        let _ = p.node.packet(0, std.sys.SocketAddr.parse(arg)?, m, p.now, mut p.out)
+    } else if what == "wait" {
+        p.now += (std.num.parse_u64(arg) ?? 0) * 1_000_000
+        p.node.tick(p.now, mut p.out)
+    } else if what == "filter" {
+        let f = btorrent.policy.IpFilter.new()
+        let a = std.sys.IpAddr.parse(arg)?
+        let _ = f.add_rule(a, a, btorrent.policy.BLOCKED)
+        p.node.set_filter(move f)
+    } else if what == "start" { p.node.start(p.now, mut p.out)
+    } else if what == "lost" { p.node.unreachable(std.sys.SocketAddr.parse(arg)?, p.now, mut p.out)
+    } else if what == "router" { p.node.add_router(std.sys.SocketAddr.parse(arg)?, p.now, mut p.out)
+    } else if what == "greet" { p.node.add_node(std.sys.SocketAddr.parse(arg)?, p.now, mut p.out)
+    } else if what == "look" { let _ = p.node.get_peers(p.hash(arg), p.now, mut p.out)
+    } else if what == "announce" { let _ = p.node.announce(p.hash(arg), (std.num.parse_u64(words[2]) ?? 0).to_u16(), AnnounceOptions { seed: words.find_index({ w => w == "seed" }) is .Some(_), implied_port: words.find_index({ w => w == "implied" }) is .Some(_) }, p.now, mut p.out)
+    } else if what == "get" { let _ = p.node.get_item(p.hash(arg), p.now, mut p.out)
+    } else if what == "put" {
+        let v = text_of(arg)
+        p.hashes.push(value_target(v).hash().bytes.to_vec())
+        let _ = p.node.put_item(v, p.now, mut p.out)
+    } else if what == "sample" { let _ = p.node.sample(std.sys.SocketAddr.parse(arg)?, p.hash(words[2]), p.now, mut p.out)
+    } else if what == "live" {
+        for x in p.node.live_nodes(p.hash(arg)) { p.said.push("live ${shown(x.0.bytes)} ${x.1.text()}") }
+    } else if what == "status" {
+        for s in p.node.status() {
+            p.said.push("node ${shown(s.id.bytes)} at ${s.local.text()}")
+            for l in s.lookups {
+                let target = if p.hashes.find_index({ h => std.slice.eq(h, l.target.bytes) }) is .None { "*" } else { shown(l.target.bytes) }
+                let sent = if l.last_sent == 0 { "never" } else { "${(p.now - l.last_sent) / SECOND}" }
+                p.said.push("lookup ${l.kind} for $target waiting ${l.outstanding} answered ${l.responses} failed ${l.timeouts} slots ${l.branch_factor} left ${l.nodes_left} late ${l.first_timeout} sent $sent")
+            }
+        }
+    } else if what == "direct" { let _ = p.node.request(std.sys.SocketAddr.parse(arg)?, plain(words[2]), p.now, mut p.out)
+    } else if what == "signed" || what == "sign" {
+        p.seed = [(std.num.parse_u64(arg) ?? 0).to_u8(); 32]
+        p.salt = if words[2] == "-" { [] } else { plain(words[2]) }
+        let key = std.crypto.ed25519_public(p.seed)
+        p.hashes.push(key_target(key, p.salt).hash().bytes.to_vec())
+        if what == "signed" { let _ = p.node.get_signed(key, p.salt, p.now, mut p.out) } else {
+            p.text = words[3].clone()
+            let _ = p.node.put_signed(key, p.salt, p.now, mut p.out)
+        }
+    } else if what == "count" {
+        let c = btorrent.Counters.new()
+        p.node.count(mut c)
+        for m in METRICS { p.node.core.told[m.index() - FIRST_METRIC] = 0 }
+        let names = btorrent.Metric.all()
+        for m in METRICS { if c.get(m) != 0 { p.said.push("${names[m.index()].name} ${c.get(m)}") } }
+    } else if what == "table" {
+        for s in p.node.status() {
+            let line = "table"
+            for b in s.buckets { line = "$line ${b.nodes}/${b.replacements}" }
+            p.said.push(line)
+        }
+    } else { assert what == "a command" }
+}
+
+/// The first thing that differs, or nothing. `bare` leaves the settings of the scripts out, and with `outside`
+/// the store is ours and not the node's. `like_them` turns on libtorrent's timing, and with `exact`
+/// a bootstrap may not be over sooner either.
+priv fn play_script(text: str, bare: bool, outside: bool, like_them: bool = false, exact: bool = false) -> str fails { std.Malformed } {
+    let lines = std.text.lines(text)
+    let p = begin_play(["node", "1.1.1.1:1", "", ""], true, outside, like_them)?
+    let i: u64 = 0
+    // Ours is over sooner when nodes are silent, by design.
+    let early = false
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let expected: Vec<str> = []
+        while i < lines.len() && lines[i].starts_with("> ") {
+            expected.push(lines[i][2..lines[i].len].clone())
+            i += 1
+        }
+        let words: Vec<str> = []
+        for w in std.text.split(line, " ") { if w.len() > 0 { words.push(w.clone()) } }
+        if words[0] == "node" { p = begin_play(words, bare, outside, like_them)? }
+        if words[0] != "node" { p.play(words)? }
+        p.serve()
+        p.now += 1000
+        p.hear()
+        p.said.sort()
+        let said = std.mem.replace(mut p.said, [])
+        let ours = said.find_index({ x => x == "started" })
+        let theirs = expected.find_index({ x => x == "started" })
+        if !exact && ours is .Some(k) && theirs is .None {
+            early = true
+            let _ = said.remove(k) ?? ""
+        }
+        if theirs is .Some(k) && ours is .None && early { let _ = expected.remove(k) ?? "" }
+        if said != expected { return "line $i: $line\n ours: ${std.text.join(said, "\n       ")}\n theirs: ${std.text.join(expected, "\n         ")}" }
+    }
+    ""
+}
+
+priv fn script(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.text.from_utf8(std.sys.Fs.read("dht/traces/$name.txt")?)? }
+
+priv fn plays_as_libtorrent(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for outside in [false, true] {
+        let bad = play_script(script(name)?, false, outside)?
+        if bad != "" {
+            let _ = dbg("$name, store outside $outside: $bad")
+            return false
+        }
+    }
+    true
+}
+
+/// The script plays with its settings and not without them, so it depends on them.
+priv fn setting_acts(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { plays_as_libtorrent("setting_$name")? && play_script(script("setting_$name")?, true, false)? != "" }
+
+test "an announce goes where libtorrent sends it" { provide { std.sys.Host } { assert plays_as_libtorrent("announce")? } }
+
+test "broken messages are dropped and counted as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("broken")? } }
+
+test "values and samples are fetched as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("fetch")? } }
+
+test "values are stored, refused and counted as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("items")? } }
+
+test "a peer lookup asks, reports and counts as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("lookup")? } }
+
+test "queries, good and bad, are answered and counted as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("queries")? } }
+
+test "routers are asked first and stay out of the table, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("routers")? } }
+
+test "apply_filter_to_dht does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("apply_filter_to_dht")? } }
+
+test "dht_aggressive_lookups does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_aggressive_lookups")? } }
+
+test "dht_block_ratelimit does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_block_ratelimit")? } }
+
+test "dht_block_timeout does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_block_timeout")? } }
+
+test "dht_enforce_node_id does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_enforce_node_id")? } }
+
+test "dht_extended_routing_table does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_extended_routing_table")? } }
+
+test "dht_ignore_dark_internet does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_ignore_dark_internet")? } }
+
+test "dht_max_dht_items does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_max_dht_items")? } }
+
+test "dht_max_fail_count does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_max_fail_count")? } }
+
+test "dht_max_infohashes_sample_count does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_max_infohashes_sample_count")? } }
+
+test "dht_max_peers does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_max_peers")? } }
+
+test "dht_max_peers_reply does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_max_peers_reply")? } }
+
+test "dht_max_torrents does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_max_torrents")? } }
+
+test "dht_prefer_verified_node_ids does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_prefer_verified_node_ids")? } }
+
+test "dht_privacy_lookups does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_privacy_lookups")? } }
+
+test "dht_read_only does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_read_only")? } }
+
+test "dht_restrict_routing_ips does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_restrict_routing_ips")? } }
+
+test "dht_restrict_search_ips does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_restrict_search_ips")? } }
+
+test "dht_sample_infohashes_interval does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_sample_infohashes_interval")? } }
+
+test "dht_search_branching does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_search_branching")? } }
+
+test "dht_upload_rate_limit does what it does in libtorrent" { provide { std.sys.Host } { assert setting_acts("dht_upload_rate_limit")? } }
+
+test "a put goes where libtorrent sends it" { provide { std.sys.Host } { assert plays_as_libtorrent("store")? } }
+
+test "signed values are fetched as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("signed")? } }
+
+test "a signed put asks for the newest version and writes the next, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("sign")? } }
+
+test "lookups, nodes and buckets are reported as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("status")? } }
+
+test "a request of the caller's own is sent and its answer handed over, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("direct")? } }
+
+test "an announce says that we seed and which port to use, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("announce_flags")? } }
+
+test "signed values are stored, replaced and refused as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("signed_items")? } }
+
+test "a node without IPv6 counts what it cannot send there, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("families")? } }
+
+test "a node in a full bucket is only pinged, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("refresh")? } }
+
+test "an IPv6 node asks, answers and counts as libtorrent does" { provide { std.sys.Host } { assert plays_as_libtorrent("ipv6")? } }
+
+test "each silent node makes room for one more request, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("silent")? } }
+
+test "a token is good until its secret has changed twice, as in libtorrent" { provide { std.sys.Host } { assert plays_as_libtorrent("tokens")? } }
+
+test "a bootstrap asks and greets when libtorrent's does" { provide { std.sys.Host } { assert plays_as_libtorrent("bootstrap")? } }
+
+/// The recordings that btorrent plays differently when nothing may come sooner than in libtorrent.
+priv fn differ_exactly(like_them: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    let all = std.sys.Fs.list("dht/traces")?
+    assert all.len() == 41
+    for e in all {
+        let name = e.name.split(".")[0].clone()
+        if play_script(script(name)?, false, false, like_them, true)? != "" { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+test "with like_libtorrent a node does everything when libtorrent does it, and by default some of it sooner" {
+    provide { std.sys.Host } {
+        assert differ_exactly(true)? == []
+        assert differ_exactly(false)?.len() > 0
+    }
+}

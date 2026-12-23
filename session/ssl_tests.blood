@@ -1,0 +1,641 @@
+/// libtorrent's `test_ssl`, with its certificates, its cases and what it expects of each.
+namespace btorrent
+
+@derive(Copy)
+priv struct Case { ssl_port: bool, seed_has_cert: bool, leech_has_cert: bool, leech_listens: bool = true, completes: bool = false, peer_errors: bool, ssl_disconnects: bool }
+
+priv const CASES: [Case; 9] = [
+    // Nobody has a certificate.
+    Case { ssl_port: false, seed_has_cert: false, leech_has_cert: false, peer_errors: false, ssl_disconnects: true }
+    Case { ssl_port: true, seed_has_cert: false, leech_has_cert: false, peer_errors: true, ssl_disconnects: true }
+    // The seed has one.
+    Case { ssl_port: false, seed_has_cert: true, leech_has_cert: false, peer_errors: false, ssl_disconnects: true }
+    Case { ssl_port: true, seed_has_cert: true, leech_has_cert: false, peer_errors: true, ssl_disconnects: true }
+    // The downloader has one.
+    Case { ssl_port: false, seed_has_cert: false, leech_has_cert: true, peer_errors: false, ssl_disconnects: true }
+    Case { ssl_port: true, seed_has_cert: false, leech_has_cert: true, peer_errors: true, ssl_disconnects: true }
+    // Both have one.
+    Case { ssl_port: false, seed_has_cert: true, leech_has_cert: true, peer_errors: false, ssl_disconnects: true }
+    Case { ssl_port: true, seed_has_cert: true, leech_has_cert: true, completes: true, peer_errors: false, ssl_disconnects: false }
+    // Both have one, and the downloader has no port for SSL torrents.
+    Case { ssl_port: true, seed_has_cert: true, leech_has_cert: true, leech_listens: false, peer_errors: false, ssl_disconnects: false }
+]
+
+priv fn pem(name: str) -> str { "tls/testdata/$name" }
+
+priv fn ssl_config(listen: str, utp: bool) -> Config {
+    let s = Settings { alert_mask: -1, enable_dht: false, listen_interfaces: listen.clone(), max_failcount: 1 }
+    s.enable_incoming_utp = utp
+    s.enable_outgoing_utp = utp
+    s.enable_incoming_tcp = !utp
+    s.enable_outgoing_tcp = !utp
+    Config { settings: s, lanes: 1 }
+}
+
+/// A torrent of 13 pieces that has to be signed for, written to `dir`.
+priv fn ssl_torrent(dir: str) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let data: Vec<u8> = [(i * 31 % 251).to_u8() for i in 0u64..13 * 16384]
+    std.sys.Fs.write(std.path.join(dir, "temporary"), data)?
+    let made = NewTorrent.new([FileEntry { path: "temporary", size: data.len(), offset: 0 }], CreateOptions { piece_length: 16384, format: .V1 })?
+    for piece in 0..made.layout.pieces() {
+        let at = piece.to_u64() * 16384
+        let h = made.hash_piece(piece, data.view_of()[at..at + 16384])
+        made.set_piece(piece, h)?
+    }
+    made.ssl_cert = std.bytes.Bytes.from_vec(std.sys.Fs.read(pem("root_ca_cert.pem"))?).into_str_lossy()
+    AddTorrent.from_torrent(made.write()?, dir)?
+}
+
+priv fn show_cert(mut s: Session, t: TorrentId) needs { std.sys.Fs } fails { Error } { s.set_ssl_certificate(t, pem("peer_certificate.pem"), pem("peer_private_key.pem"), pem("dhparams.pem"), "test")? }
+
+/// What both sessions said.
+priv struct SslNews { completed: bool = false, peer_errors: u32 = 0, ssl_disconnects: u32 = 0, disconnects: u32 = 0, needs: u32 = 0, listed: bool = false, wrong: Vec<str> = [], transports: Vec<Transport> = [] }
+
+priv fn SslNews.summary(s: SslNews) -> str { "${s.wrong} completed=${s.completed} needs=${s.needs} listed=${s.listed} ${[t.name() for t in s.transports]}" }
+
+priv fn SslNews.note(mut s: SslNews, all: Vec<Posted>) {
+    for a in all {
+        match a.alert {
+            .PeerDisconnected { error, .. } => {
+                s.disconnects += 1
+                if error.category == "asio.ssl" || error.category == "asio.ssl.stream" { s.ssl_disconnects += 1 }
+            },
+            .PeerError { error, .. } => {
+                s.disconnects += 1
+                s.peer_errors += 1
+                if error.category == "asio.ssl" || error.category == "asio.ssl.stream" { s.ssl_disconnects += 1 }
+            },
+            .TorrentNeedCert { .. } => { s.needs += 1 },
+            .TorrentError { error, .. } => s.wrong.push(error.message.clone()),
+            .PeerConnect { transport, .. } => s.transports.push(transport),
+            _ => {},
+        }
+    }
+}
+
+priv fn run_case(c: Case, utp: bool) -> SslNews needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = ssl_torrent(from.path())?
+    let said = SslNews {}
+    let (seed, lanes) = start(ssl_config("127.0.0.1:0s", utp))?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let (leech, others) = start(ssl_config(if c.leech_listens { "127.0.0.1:0,127.0.0.1:0s" } else { "127.0.0.1:0" }, utp))?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let q = p.clone()
+            q.save_path = to.path()
+            play_case(c, utp, mut seed, mut leech, p, q, mut said)?
+        }
+    }
+    said
+}
+
+priv fn play_case(c: Case, utp: bool, mut seed: Session, mut leech: Session, p: AddTorrent, q: AddTorrent, mut said: SslNews) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    if utp {
+    }
+    let a = seed.add(p.clone())?.torrent
+    let b = leech.add(q.clone())?.torrent
+    if c.seed_has_cert { show_cert(mut seed, a)? }
+    if c.leech_has_cert { show_cert(mut leech, b)? }
+    let end = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < end && (seed.status(a)?.state != .Seeding || leech.status(b)?.state != .Downloading || seed.ssl_listen_port() == 0 || leech.listen_port() == 0 || (c.leech_listens && leech.ssl_listen_port() == 0)) {
+        said.note(seed.wait_alerts(1_000_000)?)
+        said.note(leech.wait_alerts(1_000_000)?)
+    }
+    let port = if !c.ssl_port { leech.listen_port() } else if c.leech_listens { leech.ssl_listen_port() } else { 1 }
+    seed.connect_peer(a, std.sys.SocketAddr.localhost(port))?
+    // The last case is about nothing happening, and only that one waits to the end.
+    end = std.sys.Clock.now() + if c.leech_listens { 14_000_000_000 } else { 4_000_000_000 }
+    while std.sys.Clock.now() < end && !said.completed {
+        said.note(seed.wait_alerts(1_000_000)?)
+        said.note(leech.wait_alerts(1_000_000)?)
+        said.completed = leech.status(b)?.state == .Seeding
+        // Once all that has to come is here, anything else would come at once.
+        let all = (said.peer_errors > 0 || !c.peer_errors) && (said.ssl_disconnects > 0 || !c.ssl_disconnects)
+        if said.disconnects > 0 && all && end > std.sys.Clock.now() + 300_000_000 { end = std.sys.Clock.now() + 300_000_000 }
+    }
+}
+
+/// What of a case went otherwise than libtorrent expects.
+priv fn case_differs(n: u64, utp: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let c = CASES[n]
+    let s = run_case(c, utp)?
+    let wrong = s.wrong.clone()
+    if s.completed != c.completes { wrong.push("completed: ${s.completed}") }
+    // libtorrent looks at these over TCP alone.
+    if !utp && (s.peer_errors > 0) != c.peer_errors { wrong.push("peer errors: ${s.peer_errors}") }
+    if !utp && (s.ssl_disconnects > 0) != c.ssl_disconnects { wrong.push("ssl disconnects: ${s.ssl_disconnects}") }
+    if s.needs != 2 { wrong.push("certificates asked for: ${s.needs}") }
+    let way: Transport = if utp { .UtpSsl } else { .TcpSsl }
+    for t in s.transports { if t != way { wrong.push("came over ${t.name()}") } }
+    if c.completes != (s.transports.len() == 2) { wrong.push("${s.transports.len()} handshakes") }
+    wrong
+}
+
+test "SSL over TCP: nobody has a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(0, false)?}" == "[]" } }
+test "SSL over TCP: nobody has a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(1, false)?}" == "[]" } }
+test "SSL over TCP: only the seed has a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(2, false)?}" == "[]" } }
+test "SSL over TCP: only the seed has a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(3, false)?}" == "[]" } }
+test "SSL over TCP: only the downloader has a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(4, false)?}" == "[]" } }
+test "SSL over TCP: only the downloader has a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(5, false)?}" == "[]" } }
+test "SSL over TCP: both have a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(6, false)?}" == "[]" } }
+test "SSL over TCP: both have a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(7, false)?}" == "[]" } }
+test "SSL over TCP: both have a certificate, downloader without an SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(8, false)?}" == "[]" } }
+
+test "SSL over uTP: nobody has a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(0, true)?}" == "[]" } }
+test "SSL over uTP: nobody has a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(1, true)?}" == "[]" } }
+test "SSL over uTP: only the seed has a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(2, true)?}" == "[]" } }
+test "SSL over uTP: only the seed has a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(3, true)?}" == "[]" } }
+test "SSL over uTP: only the downloader has a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(4, true)?}" == "[]" } }
+test "SSL over uTP: only the downloader has a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(5, true)?}" == "[]" } }
+test "SSL over uTP: both have a certificate, plain port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(6, true)?}" == "[]" } }
+test "SSL over uTP: both have a certificate, SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(7, true)?}" == "[]" } }
+test "SSL over uTP: both have a certificate, downloader without an SSL port" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${case_differs(8, true)?}" == "[]" } }
+
+/// A stranger who comes to the seed's port, and whether libtorrent lets it in.
+priv struct Attack { cert: str, sni: Option<bool>, right_hash: bool, gets_in: bool = false }
+
+priv const ATTACKS: [Attack; 6] = [
+    Attack { cert: "", sni: .Some(true), right_hash: true, gets_in: true }
+    Attack { cert: "", sni: .Some(false), right_hash: true }
+    Attack { cert: "", sni: .None, right_hash: true }
+    Attack { cert: "none", sni: .Some(true), right_hash: true }
+    Attack { cert: "invalid_", sni: .Some(true), right_hash: true }
+    Attack { cert: "", sni: .Some(true), right_hash: false }
+]
+
+priv fn pem_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.bytes.Bytes.from_vec(std.sys.Fs.read(pem(name))?).into_str_lossy() }
+
+priv fn stranger_of(kind: str) -> btorrent.tls.Identity needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let (cert, key) = (pem_text("${kind}peer_certificate.pem")?, pem_text("${kind}peer_private_key.pem")?)
+    btorrent.tls.Identity.from_pem(std.bytes.of_str(cert), std.bytes.of_str(key), "test")?
+}
+
+/// Makes all attacks. The first comes again at the end, to show that the seed still lets members in.
+priv fn attack_all(port: u16, hash: Sha1Hash) -> Vec<bool> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    let good = stranger_of("")?
+    defer good.wipe()
+    let bad = stranger_of("invalid_")?
+    defer bad.wipe()
+    let all: Vec<bool> = []
+    for n in [0u64, 1, 2, 3, 4, 5, 0] {
+        let got: Option<bool> = try attack(ATTACKS[n], good, bad, port, hash)
+        all.push(got ?? false)
+    }
+    all
+}
+
+/// Makes the attack, and answers whether the seed shook hands for the torrent.
+priv fn attack(a: Attack, good: btorrent.tls.Identity, bad: btorrent.tls.Identity, port: u16, hash: Sha1Hash) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Fault, btorrent.tls.Broken } {
+    let club = btorrent.tls.Club.new(pem_text("root_ca_cert.pem")?, "temporary")?
+    let sni = if a.sni is .Some(right) { if right { "$hash" } else { "0123456789abcdef0123456789abcdef01234567" } } else { "" }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let hs = Vec.new_linear<btorrent.tls.Handshake>()
+    defer hs.drain_with({ move h => h.abort() })
+    if a.cert == "none" { hs.push_linear(btorrent.tls.Handshake.connect(club, .None, sni, [5; 32], now)) } else {
+        let own = if a.cert == "" { good.duplicate() } else { bad.duplicate() }
+        hs.push_linear(btorrent.tls.Handshake.connect(club, .Some(own), sni, [5; 32], now))
+    }
+    let conn = Vec.new_linear<btorrent.tls.Conn>()
+    defer conn.drain_with({ move c => c.end() })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(19)
+    hello.push_bytes(std.bytes.of_str("BitTorrent protocol"))
+    hello.push_u64_be(4)
+    let other: [u8; 20] = [77; 20]
+    hello.push_bytes(if a.right_hash { hash.bytes } else { other })
+    let id: [u8; 20] = [7; 20]
+    hello.push_bytes(id)
+    // Interested.
+    let interested: [u8; 5] = [0, 0, 0, 1, 2]
+    hello.push_bytes(interested)
+    let (rx, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let pause = std.sync.WaitFlag.new()
+    let stop = std.sys.Clock.now() + 4_000_000_000
+    let open = true
+    while open && plain.len() < 68 && std.sys.Clock.now() < stop {
+        let tx = std.bytes.Bytes.new()
+        match (try std.sys.Net.recv_upto(fd, mut rx, 65536)) {
+            .Ok(n) => { open = n > 0 },
+            .Err(e) => { open = e.kind is .WouldBlock },
+        }
+        if (try hs.pop_linear()) is .Ok(h) {
+            match move h.step(mut rx, mut tx)? {
+                .More { hs: next } => hs.push_linear(move next),
+                .Asked { hs: next, .. } => next.abort(),
+                .Check { hs: next } => next.abort(),
+                .Done { conn: c } => {
+                    conn.push_linear(move c)
+                    conn[0].seal(hello, mut tx)?
+                },
+            }
+        }
+        if conn.len_linear() > 0 { let _ = conn[0].open(mut rx, mut plain, mut tx)? }
+        if tx.len() > 0 { let _ = std.sys.Net.send(fd, tx)? }
+        let _ = pause.wait_timeout(1_000_000)
+    }
+    if plain.len() < 68 { return false }
+    let b = plain.view_of()
+    b[0] == 19 && b[1..20] == std.bytes.of_str("BitTorrent protocol") && b[28..48] == hash.bytes
+}
+
+/// Which attacks ended otherwise than libtorrent expects.
+priv fn attacks_differ() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let p = ssl_torrent(from.path())?
+    let wrong: Vec<str> = []
+    let (seed, lanes) = start(ssl_config("127.0.0.1:0s", false))?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let t = seed.add(p.clone())?.torrent
+        show_cert(mut seed, t)?
+        let end = std.sys.Clock.now() + 8_000_000_000
+        while std.sys.Clock.now() < end && (seed.status(t)?.state != .Seeding || seed.ssl_listen_port() == 0) { let _ = seed.wait_alerts(1_000_000)? }
+        let port = seed.ssl_listen_port()
+        let hash = if p.metainfo is .Some(m) { m.info_hash.best() } else { Sha1Hash { bytes: [0; 20] } }
+        let over = std.sync.Atomic.new(false)
+        scope {
+            let it = fork {
+                let all: Option<Vec<bool>> = try attack_all(port, hash)
+                over.store(true, .Release)
+                all ?? []
+            }
+            while !over.load(.Acquire) { let _: Option<Vec<Posted>> = try seed.wait_alerts(1_000_000) }
+            let all = std.tasks.Task.join_ok(move it)
+            if all.len() < 7 { wrong.push("no attack") }
+            for n in 0..all.len() { if all[n] != ATTACKS[n % 6].gets_in { wrong.push("attack $n: ${all[n]}") } }
+        }
+    }
+    wrong
+}
+
+test "strangers with a wrong name, certificate or hash get nowhere" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert "${attacks_differ()?}" == "[]" } }
+
+/// Starts the torrent from its hash and its root certificate alone, and connects to the seed.
+priv fn by_ssl_magnet(seed_has_cert: bool) -> SslNews needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = ssl_torrent(from.path())?
+    let q = AddTorrent.from_magnet(p.to_magnet(), to.path())?
+    q.root_certificate = pem_text("root_ca_cert.pem")?
+    let said = SslNews {}
+    // Slow enough that a busy machine sees the peer before it is done.
+    let slow = ssl_config("127.0.0.1:0s", false)
+    slow.settings.upload_rate_limit = 200_000
+    let (seed, lanes) = start(slow)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let (leech, others) = start(ssl_config("127.0.0.1:0s", false))?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let a = seed.add(p.clone())?.torrent
+            if seed_has_cert { show_cert(mut seed, a)? }
+            let b = leech.add(q.clone())?.torrent
+            show_cert(mut leech, b)?
+            let end = std.sys.Clock.now() + 12_000_000_000
+            while std.sys.Clock.now() < end && (seed.status(a)?.state != .Seeding || seed.ssl_listen_port() == 0) {
+                let _ = seed.wait_alerts(1_000_000)?
+                said.note(leech.wait_alerts(1_000_000)?)
+            }
+            leech.connect_peer(b, std.sys.SocketAddr.localhost(seed.ssl_listen_port()))?
+            end = std.sys.Clock.now() + 12_000_000_000
+            while std.sys.Clock.now() < end && !said.completed && said.disconnects == 0 {
+                for x in leech.peers(b)? { if x.transport == .TcpSsl { said.listed = true } }
+                let _ = seed.wait_alerts(1_000_000)?
+                said.note(leech.wait_alerts(1_000_000)?)
+                said.completed = leech.status(b)?.state == .Seeding
+            }
+            if said.completed && std.sys.Fs.read(to.join("temporary"))? != std.sys.Fs.read(from.join("temporary"))? { said.wrong.push("other bytes") }
+        }
+    }
+    said
+}
+
+test "an SSL torrent's magnet and root certificate are enough to download it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let s = by_ssl_magnet(true)?
+        assert s.summary() == "[] completed=true needs=1 listed=true [SSL/TCP]"
+    }
+}
+
+test "an SSL torrent's magnet gets nothing from a seed without a certificate" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let s = by_ssl_magnet(false)?
+        // `PeerConnect` comes when a connection starts, so there is one although TLS fails.
+        assert s.disconnects > 0 && s.summary() == "[] completed=false needs=1 listed=${s.listed} [SSL/TCP]"
+    }
+}
+
+/// What went wrong in the calls about certificates, on a session with an SSL torrent, one whose certificate
+/// can't be read, and one that is no SSL torrent.
+priv fn calls_differ() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let wrong: Vec<str> = []
+    let config = ssl_config("127.0.0.1:0,127.0.0.1:0s", true)
+    config.settings.enable_incoming_tcp = true
+    let (s, lanes) = start(config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let said: Vec<Alert> = []
+        let with_cert = ssl_torrent(from.path())?
+        let a = s.add(with_cert.clone())?.torrent
+        let bad = AddTorrent.from_magnet("magnet:?xt=urn:btih:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", to.path())?
+        let plain = AddTorrent.from_magnet("magnet:?xt=urn:btih:abababababababababababababababababababab", to.path())?
+        bad.root_certificate = "no certificate"
+        let b = s.add(bad)?.torrent
+        let c = s.add(plain)?.torrent
+        let st = s.status(b)?
+        if st.error_file != .Some(.SslContext) || st.error is .None || !st.paused { wrong.push("a torrent with a bad certificate goes on") }
+        let missing = to.join("nothing.pem")?
+        s.set_ssl_certificate(c, pem("peer_certificate.pem"), pem("peer_private_key.pem"), pem("dhparams.pem"), "test")?
+        s.set_ssl_certificate(a, missing, pem("peer_private_key.pem"), pem("dhparams.pem"), "test")?
+        s.set_ssl_certificate(a, pem("peer_certificate.pem"), pem("peer_private_key.pem"), pem("dhparams.pem"), "wrong")?
+        s.set_ssl_certificate(a, pem("peer_certificate.pem"), pem("peer_private_key.pem"), pem("root_ca_cert.pem"), "test")?
+        let junk = std.bytes.of_str("junk")
+        s.set_ssl_certificate_buffer(c, junk, junk, junk)?
+        s.set_ssl_certificate_buffer(a, junk, junk, junk)?
+        let end = std.sys.Clock.now() + 8_000_000_000
+        while std.sys.Clock.now() < end && !(s.ssl_listen_port() > 0 && s.listen_port() > 0 && said.count({ x => x is .ListenSucceeded { .. } }) >= 4) { for p in s.wait_alerts(1_000_000)? { said.push(p.alert.clone()) } }
+        if s.ssl_listen_port() == s.listen_port() || s.ssl_listen_port() == 0 { wrong.push("ports: ${s.listen_port()} ${s.ssl_listen_port()}") }
+        let (needs, errors): (Vec<TorrentId>, Vec<str>) = ([], [])
+        let ways: Vec<str> = []
+        for x in said {
+            match x {
+                .TorrentNeedCert { torrent } => needs.push(torrent),
+                .TorrentError { torrent, path, error } => errors.push("${torrent.number} ${std.path.file_name(path ?? "-") ?? "?"} ${error.category} ${error.code}"),
+                .ListenSucceeded { transport, .. } => ways.push(transport.name()),
+                _ => {},
+            }
+        }
+        if needs != [a] { wrong.push("asked for ${needs.len()} certificates") }
+        // The names and numbers are those libtorrent 2.1.2 gave for the same files.
+        let want = ["${b.number} SSL Context asio.ssl 75497580", "${c.number} - libtorrent 113", "${a.number} nothing.pem system 2", "${a.number} peer_private_key.pem asio.ssl 478150756"
+            "${a.number} root_ca_cert.pem asio.ssl 503841036", "${a.number} [certificate] asio.ssl 75497580", "${a.number} [private key] asio.ssl 503841036", "${a.number} [dh params] asio.ssl 503841036"]
+        if errors != want { wrong.push("errors: $errors") }
+        for w in [Transport.Tcp, .Utp, .TcpSsl, .UtpSsl] { if !ways.contains(w.name()) { wrong.push("nothing listens for ${w.name()}") } }
+    }
+    wrong
+}
+
+test "certificates that can't be used are reported and SSL ports are listed apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let wrong = calls_differ()?
+        std.dbg("$wrong", 0)
+        assert wrong.is_empty()
+    }
+}
+
+/// Answers one HTTPS client at a time, as a tracker without peers and as a web seed, until `over`. It lets in
+/// only clients that show a certificate of the torrent's. Notes the first line of each request.
+priv fn serve_club(door: std.os.Fd, cert: str, data: [u8], over: std.sync.Atomic<bool>, lines: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    let club = btorrent.tls.Club.new(pem_text("root_ca_cert.pem")?, "temporary")?
+    let (chain, key) = (pem_text("${cert}_certificate.pem")?, pem_text("${cert}_private_key.pem")?)
+    let own = btorrent.tls.Identity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(key), "test")?
+    defer own.wipe()
+    let pause = std.sync.WaitFlag.new()
+    while !over.load(.Acquire) {
+        match move (try std.sys.Net.accept_nonblocking(door)) {
+            .Err(_) => { let _ = pause.wait_timeout(1_000_000) },
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.set_nonblocking(fd, true)?
+                let _: Option<()> = try serve_member(fd, club, own, data, over, lines)
+            },
+        }
+    }
+}
+
+priv fn serve_member(fd: std.os.Fd, club: btorrent.tls.Club, own: btorrent.tls.Identity, data: [u8], over: std.sync.Atomic<bool>, lines: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, btorrent.tls.Broken } {
+    let hs = Vec.new_linear<btorrent.tls.Handshake>()
+    defer hs.drain_with({ move h => h.abort() })
+    hs.push_linear(btorrent.tls.Handshake.accept([6; 32], std.sys.Clock.wall().ns / 1_000_000_000))
+    let conn = Vec.new_linear<btorrent.tls.Conn>()
+    defer conn.drain_with({ move c => c.end() })
+    let (rx, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let pause = std.sync.WaitFlag.new()
+    let open = true
+    while open && !over.load(.Acquire) {
+        let tx = std.bytes.Bytes.new()
+        match (try std.sys.Net.recv_upto(fd, mut rx, 65536)) {
+            .Ok(n) => { open = n > 0 },
+            .Err(e) => { open = e.kind is .WouldBlock },
+        }
+        if (try hs.pop_linear()) is .Ok(h) {
+            match move h.step(mut rx, mut tx)? {
+                .More { hs: next } => hs.push_linear(move next),
+                .Asked { hs: next, .. } => {
+                    next.admit(club, .Some(own.duplicate()))
+                    hs.push_linear(move next)
+                    open = true
+                },
+                .Check { hs: next } => next.abort(),
+                .Done { conn: c } => conn.push_linear(move c),
+            }
+        }
+        if conn.len_linear() > 0 { let _ = conn[0].open(mut rx, mut plain, mut tx)? }
+        let text = std.text.from_utf8_lossy(plain.view_of())
+        if text.contains("\r\n\r\n") {
+            plain.clear()
+            let line = text.split("\r\n")[0].clone()
+            lines.with({ mut l => l.push(line.clone()) })
+            let answer = std.bytes.Bytes.new()
+            if line.contains("/announce") {
+                answer.push_str("HTTP/1.1 200 OK\r\nContent-Length: 28\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:ee")
+            } else {
+                let (from, to) = range_of(text, data.len)
+                answer.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to - from}\r\nContent-Range: bytes $from-${to - 1}/${data.len}\r\n\r\n")
+                answer.push_bytes(data[from..to])
+            }
+            conn[0].seal(answer, mut tx)?
+        }
+        let sent: u64 = 0
+        while sent < tx.len() && !over.load(.Acquire) {
+            match (try std.sys.Net.send_from(fd, tx, sent)) {
+                .Ok(n) => { sent += n },
+                .Err(e) => { if !(e.kind is .WouldBlock) { return }; let _ = pause.wait_timeout(1_000_000) },
+            }
+        }
+        let _ = pause.wait_timeout(500_000)
+    }
+}
+
+/// The bytes a request asks for with `Range: bytes=a-b`.
+priv fn range_of(request: str, size: u64) -> (u64, u64) {
+    for line in request.split("\r\n") {
+        let parts: Vec<str> = [w.clone() for w in line.split("bytes=")]
+        if parts.len() != 2 { continue }
+        let ends: Vec<str> = [w.clone() for w in parts[1].split("-")]
+        if ends.len() != 2 { continue }
+        let from = std.num.min(std.num.parse_u64(ends[0]) ?? 0, size)
+        return (from, std.num.clamp((std.num.parse_u64(ends[1]) ?? size) + 1, from, size))
+    }
+    (0, size)
+}
+
+/// Downloads an SSL torrent that has an HTTPS server for a tracker and a web seed, and no peers. Answers whether
+/// it is all here, what the server was asked, the port of ours that SSL peers reach and what was said.
+priv fn from_club_server(cert: str, checks: bool) -> (bool, Vec<str>, u16, Vec<Alert>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = ssl_torrent(from.path())?
+    let data = std.sys.Fs.read(from.join("temporary")?)?
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let port = std.sys.Net.local_port(door)?
+    p.save_path = to.path()
+    p.trackers = [Tracker { url: "https://127.0.0.1:$port/announce" }]
+    p.web_seeds = ["https://127.0.0.1:$port/temporary"]
+    let config = ssl_config("127.0.0.1:0,127.0.0.1:0s", false)
+    config.settings.ssrf_mitigation = false
+    config.settings.validate_https_trackers = checks
+    let over = std.sync.Atomic.new(false)
+    let lines = std.sync.Mutex.new(Vec<str>.new())
+    defer { let _ = std.sync.Mutex.into_inner(move lines) }
+    let said: Vec<Alert> = []
+    let done = false
+    let ours: u16 = 0
+    let (s, lanes) = start(config)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let server = fork { let _: Option<()> = try serve_club(door, cert, data, over, lines) }
+        defer server.join_ok()
+        defer over.store(true, .Release)
+        let t = s.add(p)?.torrent
+        show_cert(mut s, t)?
+        let end = std.sys.Clock.now() + if cert == "web" { 8_000_000_000 } else { 2_000_000_000 }
+        while std.sys.Clock.now() < end && !(done && said.any({ a => a is .TrackerReply { .. } })) {
+            for a in s.wait_alerts(5_000_000)? { said.push(a.alert.clone()) }
+            done = s.status(t)?.state == .Seeding
+        }
+        ours = s.ssl_listen_port()
+    }
+    if done && std.sys.Fs.read(to.join("temporary")?)? != data { done = false }
+    (done, lines.with({ l => l.clone() }), ours, said)
+}
+
+test "an SSL torrent's HTTPS tracker and web seed prove their host with the torrent's certificate" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The server lets nobody in without a certificate for the torrent, so ours was shown as well.
+        let (done, lines, port, said) = from_club_server("web", true)?
+        assert done && lines.any({ l => l.contains("/announce") }) && lines.any({ l => l.contains("/temporary") })
+        // Other peers can only reach an SSL torrent on the SSL port.
+        assert port != 0 && lines.any({ l => l.contains("/announce") && l.contains("&port=$port&") })
+        assert said.any({ a => a is .TrackerReply { .. } })
+    }
+}
+
+test "an SSL torrent asks nothing of an HTTPS server that is not signed for or names another host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The setting is about other torrents, as in libtorrent.
+        for (cert, checks) in [("invalid_peer", true), ("peer", true), ("invalid_peer", false)] {
+            let (done, lines, _, said) = from_club_server(cert, checks)?
+            assert !done && lines.is_empty()
+            // As in libtorrent, a tracker's failed TLS is a failed read.
+            assert said.any({ a => a is .TrackerError { operation, error, .. } && operation == .SockRead && error.category == "asio.ssl" && error.code == 167772294 })
+            assert said.any({ a => a is .PeerDisconnected { operation, .. } && operation == .SslHandshake })
+        }
+    }
+}
+
+/// Two sessions that have only an SSL torrent's hash meet without TLS, since neither knows better. Then one gets the
+/// metadata. Answers how its peer left, and what is wrong.
+priv fn turns_out_ssl(utp: bool) -> (Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let full = ssl_torrent(from.path())?
+    let info: Vec<u8> = []
+    let hash = InfoHash.V1(btorrent.Sha1Hash { bytes: [0; 20] })
+    if full.metainfo is .Some(m) {
+        info = m.info.clone()
+        hash = m.info_hash
+    }
+    let (left, wrong): (Vec<str>, Vec<str>) = ([], [])
+    let (one, lanes) = start(ssl_config("127.0.0.1:0,127.0.0.1:0s", utp))?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer one.stop()
+        let (two, others) = start(ssl_config("127.0.0.1:0,127.0.0.1:0s", utp))?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer two.stop()
+            let a = one.add(AddTorrent { info_hash: .Some(hash), save_path: from.path() })?.torrent
+            let b = two.add(AddTorrent { info_hash: .Some(hash), save_path: to.path() })?.torrent
+            let end = std.sys.Clock.now() + 20_000_000_000
+            let (called, told) = (false, false)
+            let quiet: u64 = std.u64.MAX
+            while std.sys.Clock.now() < std.num.min(end, quiet) {
+                if !called && two.listen_port() > 0 {
+                    called = true
+                    one.connect_peer(a, std.sys.SocketAddr.localhost(two.listen_port()))?
+                }
+                for x in one.wait_alerts(1_000_000)? {
+                    if x.alert is .PeerDisconnected { error, transport, .. } {
+                        left.push("${transport.name()} ${error.category} ${error.code}")
+                        if quiet == std.u64.MAX { quiet = std.sys.Clock.now() + 1_000_000_000 }
+                    }
+                }
+                let _ = two.wait_alerts(1_000_000)?
+                if !told && one.peers(a)?.len() == 1 && two.peers(b)?.len() == 1 {
+                    told = true
+                    if !one.set_metadata(a, info)? { wrong.push("the metadata is refused") }
+                }
+            }
+            if !told { wrong.push("they never met") }
+            if one.peers(a)?.len() > 0 { wrong.push("the peer without TLS stays") }
+        }
+    }
+    (left, wrong)
+}
+
+test "peers without TLS are closed once the metadata says that the torrent needs it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (utp, name) in [(false, "TCP"), (true, "uTP")] {
+            let (left, wrong) = turns_out_ssl(utp)?
+            assert wrong == []
+            assert left == ["$name libtorrent ${Fault.of(.RequiresSslConnection).code}"]
+        }
+    }
+}

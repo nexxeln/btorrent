@@ -1,0 +1,188 @@
+/// The alerts about requests and metadata, beside what libtorrent 2.1.2 posted for the same.
+namespace btorrent
+
+/// What the session says until nothing more comes, or until `most` lines are there.
+priv fn notices(mut s: Session, stage: str, wait: u64, mut out: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + wait
+    while std.sys.Clock.now() < end {
+        for a in s.wait_alerts(2_000_000)? { match a.alert {
+            .InvalidRequest { request, have, interested, withheld, .. } => out.push("$stage invalid_request ${with_sign(request.piece)} ${with_sign(request.start)} ${request.length} have=${bit(have)} interested=${bit(interested)} withheld=${bit(withheld)}"),
+            .IncomingRequest { request, .. } => out.push("$stage incoming_request ${request.piece} ${request.start} ${request.length}"),
+            .PeerInfo { peers, .. } => out.push("$stage peer_info ${peers.len()}"),
+            .MetadataFailed { error, .. } => out.push("$stage metadata_failed ${error.category}:${error.code}"),
+            .MetadataReceived { .. } => out.push("$stage metadata_received"),
+            .TorrentError { error, .. } => out.push("$stage torrent_error ${error.category}:${error.code}"),
+            _ => {}
+        } }
+    }
+}
+
+priv fn bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// libtorrent counts with a sign.
+priv fn with_sign(n: u32) -> i64 { if n > 2147483647 { n.to_i64() - 4294967296 } else { n.to_i64() } }
+
+priv fn asked_of(mode: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-notices")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    if mode == "seed" {
+        let data: Vec<u8> = []
+        for i in 0u64..650_360 { data.push((i * 7 % 251).to_u8()) }
+        std.sys.Fs.write(dir.join("data.bin"), data)?
+    }
+    let out: Vec<str> = []
+    let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        let want: State = if mode == "seed" { .Seeding } else { .Downloading }
+        while s.listen_port() == 0 || s.status(t)?.state != want { let _ = s.wait_alerts(1_000_000)? }
+        let (fd, _) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        btorrent.wire.write_have_none(mut bytes)
+        let first = true
+        for (piece, start, length) in [(0u32, 0u32, 16384u32), (1, 16384, 100), (20, 0, 16384), (0, 0, 0), (0, 0, 16385), (0, 32768, 1), (19, 16384, 16384), (19, 16384, 11384), (4294967295, 0, 1), (0, 4294967295, 1), (2, 5, 16384)] {
+            btorrent.wire.write_request(mut bytes, Request { piece, start, length })
+            std.sys.Net.send(fd, bytes)?
+            bytes.clear()
+            notices(mut s, mode, if first { 1_200_000_000 } else { 100_000_000 }, mut out)?
+            first = false
+        }
+        s.post_peers(t)?
+        notices(mut s, mode, 100_000_000, mut out)?
+    }
+    out
+}
+
+priv fn handed(limit: i64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let m = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, "/tmp")?.metainfo ?? Metainfo.parse([])?
+    let out: Vec<str> = []
+    let settings = direct()
+    if limit > 0 { settings.metadata_token_limit = limit }
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(m.info_hash), save_path: "/tmp/btorrent-notices" })?.torrent
+        notices(mut s, "start", 50_000_000, mut out)?
+        let wrong = m.info.clone()
+        wrong.push('e')
+        for (stage, right) in [("wrong", false), ("right", true), ("again", true), ("late", false)] {
+            if limit > 0 && stage != "right" { continue }
+            let set = s.set_metadata(t, if right { m.info } else { wrong })?
+            let said: Vec<str> = []
+            notices(mut s, if limit > 0 { "tokens-$limit" } else { stage }, 60_000_000, mut said)?
+            let st = s.status(t)?
+            out.push(if limit > 0 { "tokens $limit set=${bit(set)} has=${bit(st.has_metadata)} error=${fault_name(st.error)} paused=${bit(st.paused)}" } else { "$stage set ${bit(set)} has=${bit(st.has_metadata)} error=${if st.error is .Some(e) { e.code } else { 0 }}" })
+            for l in said { out.push(l.clone()) }
+        }
+    }
+    out
+}
+
+/// The recorded lines whose first word starts with `stage`.
+priv fn recorded_notices(stages: [str]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for l in std.sys.Fs.read("session/testdata/notices.txt")?.into_str()?.trim().split("\n") { if stages.any({ x => l.starts_with(x) }) { out.push(l.clone()) } }
+    out
+}
+
+/// The first line that differs, or "".
+priv fn parted_at(ours: Vec<str>, theirs: Vec<str>) -> str {
+    for i in 0..std.num.max(ours.len(), theirs.len()) {
+        let a = if i < ours.len() { ours[i].clone() } else { "nothing" }
+        let b = if i < theirs.len() { theirs[i].clone() } else { "nothing" }
+        if a != b { return "ours: $a, theirs: $b" }
+    }
+    ""
+}
+
+test "requests are told of as libtorrent tells of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for mode in ["seed", "empty"] { assert parted_at(asked_of(mode)?, recorded_notices(["$mode "])?) == "" }
+    }
+}
+
+test "metadata is taken and refused as libtorrent does it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert parted_at(handed(0)?, recorded_notices(["wrong ", "right ", "again ", "late "])?) == ""
+        for limit in 1i64..16 { assert parted_at(handed(limit)?, recorded_notices(["tokens $limit ", "tokens-$limit "])?) == "" }
+    }
+}
+
+/// The unwanted blocks a session tells of: when one comes that nobody asked for, when one comes that was asked
+/// for, and when that one comes again. The second list has the block that was asked for.
+priv fn unwanted() -> (Vec<str>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-unwanted")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let out: Vec<str> = []
+    let name: str = ""
+    let settings = direct()
+    settings.max_out_request_queue = 2
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let (fd, _) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        btorrent.wire.write_have_all(mut bytes)
+        std.sys.Net.send(fd, bytes)?
+        give(fd, Request { piece: 5, start: 0, length: BLOCK }, false)?
+        unwanted_of(mut s, "choked", 1, mut out)?
+        bytes.clear()
+        btorrent.wire.write_unchoke(mut bytes)
+        std.sys.Net.send(fd, bytes)?
+        let input = std.bytes.Bytes.new()
+        let asked: Vec<Request> = []
+        let end = std.sys.Clock.now() + PATIENCE
+        while asked.is_empty() && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(2_000_000)?
+            read_requests(fd, mut input, mut asked)
+        }
+        if asked.is_empty() { return (out, name) }
+        name = "${asked[0].piece}:${asked[0].start / BLOCK}"
+        give(fd, asked[0], false)?
+        give(fd, asked[0], false)?
+        unwanted_of(mut s, "twice", 1, mut out)?
+        // One more would have come by now.
+        let end = std.sys.Clock.now() + 200_000_000
+        while std.sys.Clock.now() < end { for a in s.wait_alerts(5_000_000)? { if a.alert is .UnwantedBlock { .. } { out.push("more") } } }
+    }
+    (out, name)
+}
+
+/// Waits for `count` alerts about unwanted blocks.
+priv fn unwanted_of(mut s: Session, stage: str, count: u32, mut out: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    let seen = 0u32
+    while seen < count && std.sys.Clock.now() < end {
+        for a in s.wait_alerts(5_000_000)? {
+            if a.alert is .UnwantedBlock { piece, block, .. } {
+                out.push("$stage $piece:$block")
+                seen += 1
+            }
+        }
+    }
+}
+
+test "a block that nobody waits for is told of as libtorrent does it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (told, name) = unwanted()?
+        assert told == ["choked 5:0", "twice $name"]
+    }
+}

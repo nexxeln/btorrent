@@ -1,0 +1,364 @@
+/// A hybrid torrent from a magnet link whose data is here before the v2 hashes of its pieces.
+namespace btorrent
+
+/// What a seed that is asked for hashes does once the data is through.
+@derive(Copy, Eq)
+priv enum Late { Gives, Refuses }
+
+/// What the seed saw before it answered, and how the session ended up.
+priv struct LateEnd { told: u64, upload_only: bool, open: bool, whole: bool }
+
+/// Plays a v2 seed that keeps every request for hashes until the session has all pieces.
+priv fn late(how: Late) -> LateEnd needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-late")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-late")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    let all: Vec<u8> = []
+    let trees: Vec<btorrent.codec.merkle.Tree> = []
+    for f in m.layout.files {
+        if f.pad { for _ in 0..f.size { all.push(0) } } else {
+            all.push_bytes(std.sys.Fs.read(from.join(f.path))?)
+            trees.push(whole_tree(from.join(f.path), m.layout.piece_length)?)
+        }
+    }
+    let o = LateEnd { told: 0, upload_only: false, open: true, whole: false }
+    let (s, lanes) = start(open_to_all())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent.from_magnet(p.to_magnet(), to.path())?)?.torrent
+        let _ = s.set_metadata(t, m.info)?
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100014 }, m.info_hash.best(), PeerId { bytes: [9; 20] })
+        btorrent.wire.write_extended(mut out, 0, b"d1:md11:upload_onlyi3eee")
+        btorrent.wire.write_have_all(mut out)
+        btorrent.wire.write_unchoke(mut out)
+        std.sys.Net.send(fd, out)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        out.clear()
+        let input = std.bytes.Bytes.new()
+        let greeted = false
+        let asks: Vec<btorrent.wire.HashRequest> = []
+        let told = Bitfield.new(m.layout.pieces().to_u64())
+        let since: u64 = 0
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            while o.open {
+                let n = (try std.sys.Net.recv_upto(fd, mut input, 262144)).ok() ?? 1_000_000
+                if n == 0 { o.open = false }
+                if n == 0 || n == 1_000_000 { break }
+            }
+            if !greeted && input.len() >= 68 {
+                input.consume(68)
+                greeted = true
+            }
+            while greeted && input.len() >= 4 {
+                let size = 4 + std.bytes.load_u32_be(input, 0).to_u64()
+                if input.len() < size { break }
+                if size > 4 {
+                    match input.byte(4) {
+                        4 => told.insert(std.bytes.load_u32_be(input, 5).to_u64()),
+                        6 => {
+                            let r = Request { piece: std.bytes.load_u32_be(input, 5), start: std.bytes.load_u32_be(input, 9), length: std.bytes.load_u32_be(input, 13) }
+                            let at = r.piece.to_u64() * m.layout.piece_length.to_u64() + r.start.to_u64()
+                            btorrent.wire.write_piece(mut out, r)
+                            out.push_bytes(all.view_of()[at..at + r.length.to_u64()])
+                        },
+                        20 => if size == 7 && input.byte(5) == 3 && since == 0 { o.upload_only = input.byte(6) != 0 },
+                        21 => if btorrent.wire.HashRequest.read(input.view_range(5, size)) is .Some(r) { asks.push(r) },
+                        _ => {},
+                    }
+                }
+                input.consume(size)
+            }
+            if since == 0 && s.status(t)?.state == .Seeding && !asks.is_empty() {
+                // Time enough to be told of the last piece, and to be left.
+                since = std.sys.Clock.now()
+            }
+            if since > 0 && std.sys.Clock.now() > since + 700_000_000 {
+                if o.told == 0 {
+                    o.told = told.count()
+                    if !o.open { break }
+                }
+                for r in asks {
+                    let hashes: Vec<Sha256Hash> = []
+                    if how == .Gives { for x in trees { if x.root() == r.root { hashes = x.hashes(r.base, r.index.to_u64(), r.count.to_u64(), r.proof_layers) } } }
+                    if hashes.is_empty() { btorrent.wire.write_hash_reject(mut out, r) } else { btorrent.wire.write_hashes(mut out, r, hashes) }
+                }
+                asks.clear()
+            }
+            if out.len() > 0 && o.open {
+                let n = (try std.sys.Net.send_from(fd, out, 0)).ok() ?? 0
+                out.consume(n)
+            }
+            o.whole = (try s.metainfo(t)).is_ok()
+            if since > 0 && !o.open { break }
+        }
+    }
+    o
+}
+
+test "a magnet link gets its v2 hashes even when the data is here first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The torrent has 70 pieces.
+        for how in [Late.Gives, .Refuses] {
+            let o = late(how)?
+            assert o.told == 69 && !o.upload_only && !o.open
+            assert o.whole == (how == .Gives)
+        }
+    }
+}
+
+/// How a seed that a finished torrent dials lets it down.
+@derive(Copy, Eq)
+priv enum Useless { Refuses, Leaves, OldProtocol }
+
+/// Offers a torrent that has everything but its v2 hashes three seeds that are of no use, for 14 seconds, and
+/// counts how often it calls each.
+priv fn calls_for_nothing() -> Vec<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-calls")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    let (v1, v2) = (m.info_hash.v1() ?? Sha1Hash.zero(), m.info_hash.best())
+    m.piece_layers = []
+    p.metainfo = .Some(move m)
+    let kinds = [Useless.Refuses, .Leaves, .OldProtocol]
+    let doors = [std.os.into_raw(door()?), std.os.into_raw(door()?), std.os.into_raw(door()?)]
+    let counts: Vec<u32> = [0, 0, 0]
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    settings.max_failcount = 3
+    settings.out_enc_policy = .Disabled
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        for raw in doors {
+            let fd = std.os.from_raw(raw)
+            p.peers.push(std.sys.SocketAddr.localhost((try std.sys.Net.local_port(fd)).ok() ?? 0))
+            let _ = std.os.into_raw(move fd)
+        }
+        let t = s.add(p)?.torrent
+        let open: Vec<(u64, i32)> = []
+        let inputs: Vec<std.bytes.Bytes> = []
+        let end = std.sys.Clock.now() + 14_000_000_000
+        while std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(10_000_000)?
+            for d in 0u64..3 {
+                let door = std.os.from_raw(doors[d])
+                let raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(door)?) } catch { _ => -1 }
+                let _ = std.os.into_raw(move door)
+                if raw < 0 { continue }
+                counts[d] += 1
+                open.push((d, raw))
+                inputs.push(std.bytes.Bytes.new())
+                let out = std.bytes.Bytes.new()
+                let old = kinds[d] == .OldProtocol
+                btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: if old { 0x100004 } else { 0x100014 } }, if old { v1 } else { v2 }, PeerId { bytes: [(d + 1).to_u8(); 20] })
+                btorrent.wire.write_have_all(mut out)
+                let fd = std.os.from_raw(raw)
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let _ = try std.sys.Net.send(fd, out)
+                let _ = std.os.into_raw(move fd)
+            }
+            for i in 0..open.len() {
+                if open[i].1 < 0 { continue }
+                let fd = std.os.from_raw(open[i].1)
+                let n = (try std.sys.Net.recv_upto(fd, mut inputs[i], 65536)).ok() ?? 1_000_000
+                let gone = n == 0
+                while inputs[i].len() >= 4 {
+                    let size = 4 + (if inputs[i].byte(0) == 19 { 64 } else { std.bytes.load_u32_be(inputs[i], 0).to_u64() })
+                    if inputs[i].len() < size { break }
+                    if size == 68 && kinds[open[i].0] == .Leaves { gone = true }
+                    if size == 53 && inputs[i].byte(4) == 21 && btorrent.wire.HashRequest.read(inputs[i].view_range(5, size)) is .Some(r) {
+                        let out = std.bytes.Bytes.new()
+                        btorrent.wire.write_hash_reject(mut out, r)
+                        let _ = try std.sys.Net.send(fd, out)
+                    }
+                    inputs[i].consume(size)
+                }
+                if gone {
+                    std.sys.Net.close_quiet(move fd)
+                    open[i].1 = -1
+                } else { let _ = std.os.into_raw(move fd) }
+            }
+        }
+        if s.status(t)?.state != .Seeding || (try s.metainfo(t)).is_ok() { counts.push(0) }
+        for x in open { if x.1 >= 0 { std.sys.Net.close_quiet(std.os.from_raw(x.1)) } }
+    }
+    for raw in doors { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    counts
+}
+
+test "a finished torrent without its v2 hashes calls seeds again, but not forever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let calls = calls_for_nothing()?
+        assert calls == [3, 3, 3]
+    }
+}
+
+/// How a session ends up that seeds a hybrid torrent without the v2 hashes of its pieces and without peers.
+priv struct Made { early: bool, whole: bool, same: bool, state: State, error: str, file: Option<ErrorFile>, missing: u64 }
+
+/// What is wrong with the second file.
+@derive(Copy, Eq)
+priv enum WrongFile { Nothing, Root, Data }
+
+priv fn make_own(flaw: WrongFile) -> Made needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-own")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    // The files are 3,000,001, 20,000 and 1,500,000 bytes long, so the second has no piece hashes.
+    // Padding comes after it.
+    let last = m.layout.files.len() - 2
+    if flaw == .Root {
+        let made = NewTorrent.new([FileEntry { path: "t/0", size: 3_000_001, offset: 0 }, FileEntry { path: "t/1", size: 20_000, offset: 0 }, FileEntry { path: "t/2", size: 1_500_000, offset: 0 }], CreateOptions { format: .Hybrid, piece_length: 65536 })?
+        for i in 0..m.layout.pieces() { if m.piece_hash(i) is .Some(h) { made.set_v1(i, h)? } }
+        for f in 0..m.layout.files.len() {
+            if m.layout.files[f].pad { continue }
+            for j in 0..m.piece_layers[f].len() { made.set_v2(f.to_u32(), j.to_u32(), if f == last && j == 3 { m.piece_layers[f][4] } else { m.piece_layers[f][j] })? }
+            if m.piece_layers[f].is_empty() { if m.layout.files[f].root is .Some(r) { made.set_v2(f.to_u32(), 0, r)? } }
+        }
+        p = AddTorrent.from_torrent(made.write()?, dir.path())?
+        p.have_pieces = .Some(Bitfield.full(m.layout.pieces().to_u64()))
+    }
+    let want = p.metainfo.clone() ?? Metainfo.parse([])?
+    let whole = want.write()?
+    want.piece_layers = []
+    p.metainfo = .Some(want.clone())
+    let o = Made { early: false, whole: false, same: false, state: .Seeding, error: "", file: .None, missing: 0 }
+    let (s, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        p.flags = no_flags()
+        let t = s.add(p)?.torrent
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+        if flaw == .Data {
+            let path = dir.join(m.layout.files[last].path)?
+            let b = std.sys.Fs.read(path)?
+            b[200_000] = b[200_000] ^ 1
+            std.sys.Fs.write(path, b)?
+        }
+        // For a minute it only asks peers.
+        let soon = std.sys.Clock.now() + 500_000_000
+        while std.sys.Clock.now() < soon { let _ = s.wait_alerts(10_000_000)? }
+        o.early = (try s.metainfo(t)).is_ok() || s.torrents[0].hashes_due is .None
+        s.torrents[0].hashes_due = .Some(0)
+        while !o.whole && s.status(t)?.error is .None && s.status(t)?.state != .Downloading && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            if (try s.metainfo(t)) is .Ok(b) {
+                o.whole = true
+                o.same = b == whole
+            }
+        }
+        let x = s.status(t)?
+        o.state = x.state
+        o.file = x.error_file
+        if x.error is .Some(e) { o.error = e.message }
+        o.missing = s.missing_pieces(t)?.missing.to_u64()
+    }
+    o
+}
+
+test "a torrent whose peers never gave the v2 hashes makes them from its files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = make_own(.Nothing)?
+        assert !o.early && o.whole && o.same && o.state == .Seeding && o.error == ""
+    }
+}
+
+test "a file that does not match its root never gets into the torrent file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The v1 hashes are right, so it is the torrent that is wrong, and the status names the file.
+        let o = make_own(.Root)?
+        assert "${o.early} ${o.whole} ${o.error} ${o.file} ${o.state}" == "false false ${Fault.of(.TorrentInconsistentHashes).message} ${Option<ErrorFile>.Some(.File(4))} State.CheckingFiles"
+        // Somebody changed the file. Only the piece with the change is missing.
+        let o = make_own(.Data)?
+        assert "${o.early} ${o.whole} ${o.error} ${o.state} ${o.missing}" == "false false  State.Downloading 1"
+    }
+}
+
+/// What happens to a session that is making the v2 hashes of a file.
+@derive(Copy, Eq)
+priv enum Midway { OldResult, Pause, Want, Remove }
+
+/// Seeds a hybrid torrent without v2 hashes, and disturbs it while a file is hashed. Answers whether the work went
+/// on, whether the torrent file was whole in the end, and which alerts told of an error.
+priv fn disturbed(how: Midway) -> (bool, bool, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-midway")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .Hybrid)?
+    let m = p.metainfo.clone() ?? Metainfo.parse([])?
+    let whole = m.write()?
+    m.piece_layers = []
+    p.metainfo = .Some(m)
+    p.flags = no_flags()
+    let going = false
+    let same = false
+    let errors: Vec<str> = []
+    let (s, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        let end = std.sys.Clock.now() + 20_000_000_000
+        while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(1_000_000)? }
+        let _ = s.wait_alerts(1_000_000)?
+        // As if the minute were over. The job is on its way after this, and its result has not been heard.
+        s.make_hashes(0, std.sys.Clock.now())
+        s.torrents[0].hashes_due = .Some(0)
+        s.make_hashes(0, std.sys.Clock.now())
+        going = s.torrents[0].making is .Some(_)
+        if how == .OldResult {
+            s.heed_made(t, .Pieces { first: 7, hashes: [] }, std.sys.Clock.now())
+            going = s.torrents[0].making is .Some(_)
+        }
+        if how == .Pause {
+            s.pause(t)?
+            s.resume(t)?
+        }
+        if how == .Want {
+            // It stops being a seed for a moment, and the first job is still out when the second starts.
+            s.torrents[0].state = .Downloading
+            s.make_hashes(0, std.sys.Clock.now())
+            s.torrents[0].state = .Seeding
+            s.torrents[0].hashes_due = .Some(0)
+            s.make_hashes(0, std.sys.Clock.now())
+        }
+        if how == .Remove { s.remove(t, false)? }
+        let until = std.sys.Clock.now() + if how == .Remove { 500_000_000u64 } else { 10_000_000_000 }
+        while !same && std.sys.Clock.now() < until {
+            for a in s.wait_alerts(1_000_000)? { if a.alert.name().contains("error") || a.alert.name().contains("failed") { errors.push(a.alert.name()) } }
+            if how != .Remove { if (try s.metainfo(t)) is .Ok(b) { same = b == whole } }
+        }
+    }
+    (going, same, errors)
+}
+
+test "a disturbance while the v2 hashes are made neither stops the work nor spoils it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert disturbed(.OldResult)? == (true, true, [])
+        assert disturbed(.Pause)? == (true, true, [])
+        assert disturbed(.Want)? == (true, true, [])
+        assert disturbed(.Remove)? == (true, false, [])
+    }
+}

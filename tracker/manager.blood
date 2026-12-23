@@ -1,0 +1,874 @@
+namespace btorrent.tracker
+
+/// Addresses of one host that are tried.
+priv const MAX_ADDRESSES: u64 = 16
+/// Nanoseconds between trying the addresses of one host.
+/// A connect older than this is sent again when another request needs it, in case it was lost.
+priv const STALE_CONNECT: u64 = SECOND
+/// When a packet without an answer is sent again, in delays from the first time.
+priv const AGAIN: [u64; 2] = [1, 3]
+/// UDP trackers that are remembered for not answering.
+priv const MOST_SILENT: u64 = 4096
+/// Seconds a UDP tracker is left alone after a failure, at least.
+priv const UDP_RETRY: u32 = 30
+/// UDP and IP headers, which libtorrent counts too.
+priv const UDP_OVERHEAD: u64 = 28
+
+/// An HTTP request for `b.http.Client` to make.
+pub struct Fetch {
+    pub job: u64
+    pub torrent: btorrent.TorrentId
+    pub request: btorrent.http.Request
+    /// Where to connect from. `None` goes through the SAM bridge.
+    pub socket: Option<Socket>
+    /// Check the server's certificate against the torrent's own.
+    pub ssl: bool
+    /// Look hosts up in the cache only, since we are saying goodbye.
+    pub cached_only: bool
+}
+
+/// What a `Manager` wants done.
+pub enum Action {
+    /// Look the host up and call `resolved`. `cached_only` means not to wait for a name server.
+    Resolve { job: u64, host: str, cached_only: bool }
+    /// Give the client's answer to `fetched`. Pass what each host resolves to through `screen`, and
+    /// the address of every `Connect` too: a host that is an address already is never looked up.
+    Fetch(Fetch)
+    /// Stop a fetch. Nothing more is expected for it.
+    Cancel { job: u64 }
+    /// Send a packet from the socket with this id.
+    Send { socket: u32, to: std.sys.SocketAddr, packet: Vec<u8> }
+    /// Send a packet through the SOCKS5 proxy, which looks the host up.
+    SendNamed { socket: u32, host: str, port: u16, packet: Vec<u8> }
+    /// Give it to the WebSocket trackers, which answer the `Announcer` themselves.
+    Signal(Request)
+    /// Give these to the `Announcer` of `request.torrent`.
+    Warned { request: Request, message: str }
+    Answered { request: Request, answer: Answer }
+    Scraped { request: Request, answer: Answer }
+    Failed { request: Request, failure: Failure }
+}
+
+/// Totals for the session's counters.
+@derive(Copy, Eq, Show)
+pub struct Totals { pub sent: u64 = 0, pub received: u64 = 0, pub queued: u64 = 0 }
+
+/// The settings a `Manager` follows.
+@derive(Eq)
+priv struct Limits {
+    completion: u64
+    receive: u64
+    resend: u64
+    next_address: u64
+    stop: u64
+    token_expiry: u64
+    least_interval: u32
+    most_http: u64
+    most_bytes: u64
+    user_agent: str
+    anonymous: bool
+    announce_ip: str
+    options: UrlOptions
+    idna: bool
+    by_name: bool
+    proxy: btorrent.http.Proxy
+    offers: u32
+    i2p_name: str
+}
+
+priv fn seconds_of(x: i64) -> u64 { at_most(at_least_0(x), 86_400) * SECOND }
+
+/// How long an HTTP answer may be, unpacked. libtorrent never reads `tracker_maximum_response_length`.
+priv fn most_bytes(s: btorrent.Settings) -> u64 {
+    let most = at_least_0(s.max_http_recv_buffer_size)
+    if s.tracker_maximum_response_length > 0 { std.num.min(most, s.tracker_maximum_response_length.to_u64()) } else { most }
+}
+
+priv fn Limits.of(s: btorrent.Settings) -> Limits {
+    Limits {
+        completion: seconds_of(s.tracker_completion_timeout),
+        receive: seconds_of(s.tracker_receive_timeout),
+        resend: at_most(at_least_0(s.udp_tracker_resend_delay), 3_600_000) * 1_000_000,
+        next_address: at_most(at_least_0(s.tracker_address_delay), 3_600_000) * 1_000_000,
+        stop: seconds_of(s.stop_tracker_timeout),
+        token_expiry: seconds_of(s.udp_tracker_token_expiry),
+        least_interval: at_most(at_least_0(s.min_announce_interval), 2147483647).to_u32(),
+        most_http: at_least_0(s.max_concurrent_http_announces),
+        most_bytes: most_bytes(s),
+        user_agent: s.user_agent.clone(),
+        anonymous: s.anonymous_mode,
+        announce_ip: s.announce_ip.clone(),
+        options: UrlOptions { ssrf_mitigation: s.ssrf_mitigation, crypto: !(s.in_enc_policy is .Disabled) && s.announce_crypto_support, redundant: s.report_redundant_bytes },
+        idna: s.allow_idna,
+        by_name: s.proxy_hostnames && s.proxy_tracker_connections && (s.proxy_type is .Socks5 || s.proxy_type is .Socks5Password),
+        proxy: if s.proxy_tracker_connections { btorrent.http.Proxy.of(s) } else { btorrent.http.Proxy {} },
+        offers: at_most(at_least_0(s.max_webtorrent_offers), 1000).to_u32(),
+        i2p_name: "",
+    }
+}
+
+/// Where a UDP tracker's packets go: an address, or a name for the proxy to look up.
+@derive(Eq)
+priv struct Target { address: Option<std.sys.SocketAddr>, host: str, port: u16 }
+
+priv fn Target.v6(t: Target) -> bool { if t.address is .Some(a) { a.is_v6() } else { false } }
+priv fn key_of(socket: u32, t: Target) -> str {
+    if t.address is .Some(a) { "$socket $a" } else { "$socket ${t.host} ${t.port}" }
+}
+
+/// An announce or scrape that is on its way to one address.
+priv struct Sent { target: Target, link: u64, transaction: u32, until: u64, reused: bool }
+
+/// When a packet goes out again if no answer comes.
+@derive(Copy)
+priv struct Again { first: u64, delay: u64, times: u64, at: Option<u64> }
+
+priv fn Again.never() -> Again { Again { first: 0, delay: 0, times: 0, at: .None } }
+/// A delay of 0 means never.
+priv fn Again.from(now: u64, delay: u64) -> Again { if delay == 0 { Again.never() } else { Again { first: now, delay, times: 0, at: .Some(now + AGAIN[0] * delay) } } }
+priv fn Again.is_due(a: Again, now: u64) -> bool { if a.at is .Some(t) { t <= now } else { false } }
+priv fn Again.next(a: Again) -> Again {
+    let n = a.times + 1
+    Again { times: n, at: if n < AGAIN.len() { .Some(a.first + AGAIN[n] * a.delay) } else { .None }, ..a }
+}
+
+/// A connection one job waits for.
+@derive(Copy)
+priv struct Wait { link: u64, until: u64 }
+
+@derive(Copy, Eq)
+priv enum Kind { Free, Queued, Http, Resolving, Udp }
+
+/// One request on its way. Its id names the slot it is in and never comes back.
+priv struct Job {
+    id: u64
+    kind: Kind
+    request: Request
+    /// The HTTP request that waits for a free connection.
+    fetch: Option<Fetch>
+    /// When the whole job is given up. `None` while it waits for a free connection.
+    until: Option<u64>
+    /// The last time it may take, once its host is known.
+    end: u64
+    /// The time its entry in `Manager.timers` has, 0 for none.
+    wake: u64
+    host: str
+    port: u16
+    path: str
+    targets: Vec<Target>
+    /// The next target to try, and when.
+    next: u64
+    next_at: Option<u64>
+    waits: Vec<Wait>
+    sent: Option<Sent>
+    /// What `sent` is about, to send it again.
+    packet: Vec<u8>
+    again: Again
+    /// A connection the tracker had forgotten was made again, which is done once.
+    renewed: bool
+}
+
+/// A connection to a UDP tracker, which every torrent shares.
+priv struct Link {
+    /// 0 for a free slot.
+    id: u64
+    key: str
+    target: Target
+    socket: u32
+    /// The number the tracker knows the connection by, once it gave one.
+    connection: Option<u64>
+    transaction: u32
+    sent_at: u64
+    again: Again
+    until: u64
+    waiting: Vec<u64>
+}
+
+/// Who a transaction number belongs to.
+@derive(Copy)
+priv enum Owner { Link(u64), Job(u64) }
+
+/// Carries out the requests of every torrent in the session.
+///
+/// UDP trackers give a connection that lasts a minute. All requests to one address share it, also
+/// while it is being asked for. When a host has several addresses, they are tried a quarter of a
+/// second apart, and the first that answers gets the request.
+pub struct Manager {
+    priv key: std.crypto.SipKey
+    priv limits: Limits
+    priv jobs: Vec<Job>
+    priv free_jobs: Vec<u64>
+    priv links: Vec<Link>
+    priv free_links: Vec<u64>
+    priv by_target: std.SecureMap<str, u64>
+    /// Trackers that let a request run out and have not answered since. They get every packet once.
+    priv silent: std.SecureMap<str, bool>
+    /// How many links there may be before old ones are cleared out.
+    priv most_links: u64
+    priv transactions: std.SecureMap<u32, Owner>
+    /// Counts everything that needs a number of its own.
+    priv drawn: u64
+    /// HTTP jobs that wait for a free connection, in order.
+    priv queue: Vec<u64>
+    priv running: u64
+    priv timers: std.BinaryHeap<std.Reverse<(u64, u64)>>
+    priv totals: Totals
+}
+
+/// `random` keeps others from guessing the numbers in our packets.
+pub fn Manager.new(random: [u8; 16], settings: btorrent.Settings) -> Manager {
+    let key = std.crypto.SipKey.from_bytes(random)
+    Manager {
+        key, limits: Limits.of(settings), jobs: [], free_jobs: [], links: [], free_links: [],
+        by_target: std.SecureMap.with_key(key), silent: std.SecureMap.with_key(key), most_links: 64, transactions: std.SecureMap.with_key(key), drawn: 0,
+        queue: [], running: 0, timers: std.BinaryHeap.new(), totals: Totals {},
+    }
+}
+
+pub fn Manager.configure(mut m: Manager, settings: btorrent.Settings) {
+    let name = m.limits.i2p_name.clone()
+    m.limits = Limits.of(settings)
+    m.limits.i2p_name = move name
+}
+
+/// Our own destination in I2P, with `.i2p` at the end, once the SAM bridge gave one. Empty for none.
+pub fn Manager.set_i2p_name(mut m: Manager, name: str) { m.limits.i2p_name = name.clone() }
+
+pub fn Manager.totals(m: Manager) -> Totals { Totals { queued: m.queue.len(), ..m.totals } }
+
+/// Nothing is running or waiting.
+pub fn Manager.is_idle(m: Manager) -> bool { m.jobs.len() == m.free_jobs.len() }
+
+pub fn Manager.next_deadline(m: Manager) -> Option<u64> {
+    if m.timers.peek_view() is .Some(t) { .Some(t.value.0) } else { .None }
+}
+
+/// Starts a request. Its end is one `Answered`, `Scraped`, `Signal` or `Failed`, now or later.
+pub fn Manager.ask(mut m: Manager, move r: Request, now: u64, mut out: Vec<Action>) {
+    let parsed = try btorrent.http.Url.parse(r.url)
+    match parsed {
+        .Ok(a) => {
+            if is_scheme(a, "udp") { m.ask_udp(move r, a, now, mut out) }
+            else if is_scheme(a, "http") || is_scheme(a, "https") { m.ask_http(move r, a, now, mut out) }
+            else if is_scheme(a, "ws") || is_scheme(a, "wss") { m.ask_socket(move r, mut out) }
+            else { refuse(move r, Failure.of(.UnsupportedUrlProtocol, .ParseAddress), mut out) }
+        },
+        .Err(f) => refuse(move r, Failure { fault: f.clone(), operation: .ParseAddress }, mut out),
+    }
+}
+
+/// What a UDP tracker's host name resolved to. `allowed` is the session's IP filter.
+pub fn Manager.resolved(mut m: Manager, job: u64, addresses: [std.sys.IpAddr], allowed: |std.sys.IpAddr| -> bool, now: u64, mut out: Vec<Action>) {
+    let .Some(s) = m.job(job) else { return }
+    if m.jobs[s].kind != .Resolving { return }
+    let .Some(socket) = m.jobs[s].request.socket else { return }
+    let filtered = m.jobs[s].request.filtered
+    let port = m.jobs[s].port
+    let targets: Vec<Target> = []
+    let reached = false
+    for a in addresses {
+        if !socket.reaches(a) { continue }
+        reached = true
+        if targets.len() < MAX_ADDRESSES && !(filtered && !allowed(a)) { targets.push(Target { address: .Some(std.sys.SocketAddr.from_ip(a, port)), host: "", port }) }
+    }
+    if targets.is_empty() {
+        let f = if addresses.len() == 0 { Failure { fault: btorrent.http.host_not_found(), operation: .HostnameLookup } }
+            else { Failure.of(if reached { .BannedByIpFilter } else { .AnnounceSkipped }, .HostnameLookup) }
+        m.fail(s, f, now, mut out)
+        return
+    }
+    m.begin(s, move targets, now, mut out)
+}
+
+/// A UDP tracker's host name could not be resolved.
+pub fn Manager.resolve_failed(mut m: Manager, job: u64, fault: btorrent.Fault, now: u64, mut out: Vec<Action>) {
+    if m.job(job) is .Some(s) && m.jobs[s].kind == .Resolving { m.fail(s, Failure { fault: fault.clone(), operation: .HostnameLookup }, now, mut out) }
+}
+
+/// The addresses a fetch may connect to, of those a host resolved to. Fails with what to give to
+/// `fetch_failed` when there are none.
+pub fn Manager.screen(m: Manager, job: u64, addresses: [std.sys.IpAddr], allowed: |std.sys.IpAddr| -> bool) -> Vec<std.sys.IpAddr> fails { Failure } {
+    let .Some(s) = m.job(job) else { fail Failure.of(.TorrentAborted, .Bittorrent) }
+    let out: Vec<std.sys.IpAddr> = []
+    let reached = false
+    for a in addresses {
+        if m.jobs[s].request.socket is .Some(k) && !k.reaches(a) { continue }
+        reached = true
+        if !m.jobs[s].request.filtered || allowed(a) { out.push(a) }
+    }
+    if !out.is_empty() { return out }
+    if reached { fail Failure.of(.BannedByIpFilter, .Bittorrent) }
+    fail Failure.of(.AnnounceSkipped, .GetInterface)
+}
+
+/// A fetch ended. `from` is the address that answered.
+pub fn Manager.fetched(mut m: Manager, job: u64, response: btorrent.http.Response, from: Option<std.sys.IpAddr>, now: u64, mut out: Vec<Action>) {
+    let .Some(s) = m.job(job) else { return }
+    if m.jobs[s].kind != .Http { return }
+    let status = response.head.status
+    if response.failure() is .Some(f) && (status == 0 || f != btorrent.http.end_of_file()) {
+        m.fail(s, Failure { fault: f.clone(), operation: .SockRead }, now, mut out)
+        return
+    }
+    if status != 200 {
+        m.fail(s, Failure { fault: btorrent.http.status_fault(status), operation: .Bittorrent, reason: response.head.reason.clone() }, now, mut out)
+        return
+    }
+    m.totals.received += head_size(response.head) + response.body.len()
+    let Reply { answer, failure } = read_reply(response.body, m.jobs[s].request.scrape, m.jobs[s].request.socket is .None, m.jobs[s].request.hash)
+    answer.interval = std.num.max(answer.interval, m.limits.least_interval)
+    answer.from = from
+    if !answer.warning.is_empty() { out.push(.Warned { request: m.jobs[s].request.clone(), message: answer.warning.clone() }) }
+    if failure is .Some(f) {
+        let known = f.clone()
+        if known.retry == 0 { known.retry = answer.interval }
+        m.fail(s, move known, now, mut out)
+        return
+    }
+    m.succeed(s, move answer, now, mut out)
+}
+
+/// A fetch cannot go on, because `screen` refused every address.
+pub fn Manager.fetch_failed(mut m: Manager, job: u64, move failure: Failure, now: u64, mut out: Vec<Action>) {
+    if m.job(job) is .Some(s) && m.jobs[s].kind == .Http { m.fail(s, move failure, now, mut out) }
+}
+
+/// How long a response was before its body: the status line, the headers and an empty line.
+priv fn head_size(h: btorrent.http.Head) -> u64 {
+    let n = h.protocol.len() + h.reason.len() + 9
+    for x in h.headers { n += x.name.len() + x.value.len() + 4 }
+    n
+}
+
+/// Takes a packet that came in on a listen socket. `from` is `None` when a proxy sent it on from a
+/// host it looked up. False when it is not an answer to anything we asked, so it may be meant for
+/// somebody else.
+pub fn Manager.packet(mut m: Manager, socket: u32, from: Option<std.sys.SocketAddr>, p: [u8], now: u64, mut out: Vec<Action>) -> bool {
+    let .Some(h) = btorrent.tracker.udp.Header.read(p) else { return false }
+    let .Some(owner) = m.transactions.get_cloned(h.transaction) else { return false }
+    match owner {
+        .Link(id) => m.link_packet(id, h.action, socket, from, p, now, mut out),
+        .Job(id) => m.job_packet(id, h.action, socket, from, p, now, mut out),
+    }
+}
+
+/// A packet from `Send` or `SendNamed` could not be sent.
+pub fn Manager.send_failed(mut m: Manager, packet: [u8], fault: btorrent.Fault, now: u64, mut out: Vec<Action>) {
+    if packet.len() < 16 { return }
+    let .Some(owner) = m.transactions.get_cloned(std.bytes.load_u32_be(packet, 12)) else { return }
+    let f = Failure { fault: fault.clone(), operation: .SockWrite }
+    match owner {
+        .Link(id) => m.link_failed(id, f, now, mut out),
+        .Job(id) => if m.job(id) is .Some(s) { m.target_failed(s, f, now, mut out) },
+    }
+}
+
+/// Fails every request but the ones that say goodbye, as when the session is paused.
+pub fn Manager.abort(mut m: Manager, now: u64, mut out: Vec<Action>) { m.give_up(.None, false, now, mut out) }
+
+/// Fails every request, as when nothing may be contacted any more.
+pub fn Manager.abort_all(mut m: Manager, now: u64, mut out: Vec<Action>) { m.give_up(.None, true, now, mut out) }
+
+/// Fails every request of one torrent, goodbyes included.
+pub fn Manager.abort_torrent(mut m: Manager, torrent: btorrent.TorrentId, now: u64, mut out: Vec<Action>) { m.give_up(.Some(torrent), true, now, mut out) }
+
+priv fn Manager.give_up(mut m: Manager, only: Option<btorrent.TorrentId>, goodbyes: bool, now: u64, mut out: Vec<Action>) {
+    let ids: Vec<u64> = []
+    for j in m.jobs { if j.kind != .Free && (goodbyes || !(j.request.event is .Stopped)) && (only is .None || only == .Some(j.request.torrent)) { ids.push(j.id) } }
+    for queued in [true, false] {
+        for id in ids {
+            let .Some(s) = m.job(id) else { continue }
+            if (m.jobs[s].kind == .Queued) != queued { continue }
+            if m.jobs[s].kind == .Http { out.push(.Cancel { job: id }) }
+            m.fail(s, Failure.of(.AnnounceSkipped, .Bittorrent), now, mut out)
+        }
+    }
+}
+
+/// Does what has to happen by now: giving up, and trying a host's next address.
+pub fn Manager.tick(mut m: Manager, now: u64, mut out: Vec<Action>) {
+    while m.next_deadline() is .Some(at) && at <= now {
+        let .Some(top) = m.timers.pop() else { break }
+        let .Some(s) = m.job(top.value.1) else { continue }
+        if m.jobs[s].wake != at { continue }
+        m.jobs[s].wake = 0
+        m.look_at(s, now, mut out)
+    }
+}
+
+priv fn forget(mut ids: Vec<u64>, id: u64) { ids.retain(|x| x != id) }
+priv fn stop_waiting(mut waits: Vec<Wait>, link: u64) { waits.retain(|w| w.link != link) }
+
+priv fn is_scheme(u: btorrent.http.Url, name: str) -> bool { u.scheme.len() == name.len() && std.bytes.eq_ignore_ascii_case(u.scheme, 0, name.len(), name) }
+
+/// Whether the text has the word, in any case.
+priv fn mentions(text: str, word: str) -> bool {
+    let at: u64 = 0
+    while at + word.len() <= text.len() {
+        if std.bytes.eq_ignore_ascii_case(text, at, at + word.len(), word) { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn refuse(move r: Request, move failure: Failure, mut out: Vec<Action>) { out.push(.Failed { request: move r, failure: move failure }) }
+
+priv fn is_stop(r: Request) -> bool { r.event is .Stopped }
+
+/// The slot of a job that is still there. An id is its slot, and above that a count that sets it
+/// apart from every job that had the slot before.
+priv fn Manager.job(m: Manager, id: u64) -> Option<u64> {
+    let s = id & 0xffffff
+    if s < m.jobs.len() && m.jobs[s].id == id && m.jobs[s].kind != .Free { .Some(s) } else { .None }
+}
+
+priv fn Manager.link(m: Manager, id: u64) -> Option<u64> {
+    let s = id & 0xffffff
+    if s < m.links.len() && m.links[s].id == id { .Some(s) } else { .None }
+}
+
+priv fn Manager.draw(mut m: Manager) -> u64 {
+    m.drawn += 1
+    m.drawn
+}
+
+/// A number nobody can guess, for a packet. 0 is never used.
+priv fn Manager.transaction(mut m: Manager, owner: Owner) -> u32 {
+    while true {
+        let n = m.key.hash13_le(m.draw(), 8).to_u32()
+        if n != 0 && !m.transactions.contains(n) {
+            m.transactions.insert(n, owner)
+            return n
+        }
+    }
+    0
+}
+
+priv fn Manager.add(mut m: Manager, move job: Job) -> u64 {
+    let n = m.draw() << 24
+    if (try m.free_jobs.pop()) is .Ok(s) {
+        job.id = n | s
+        m.jobs[s] = move job
+        return s
+    }
+    let s = m.jobs.len()
+    job.id = n | s
+    m.jobs.push(move job)
+    s
+}
+
+priv fn new_job(move request: Request, kind: Kind) -> Job {
+    Job {
+        id: 0, kind, request: move request, fetch: .None, until: .None, end: 0, wake: 0, host: "", port: 0, path: "",
+        targets: [], next: 0, next_at: .None, waits: [], sent: .None, packet: [], again: Again.never(), renewed: false,
+    }
+}
+
+/// Ends the job and gives its request back. A waiting HTTP job takes its place.
+priv fn Manager.end(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) -> Request {
+    m.leave_links(s)
+    let http = m.jobs[s].kind == .Http
+    if m.jobs[s].kind == .Queued {
+        let id = m.jobs[s].id
+        m.queue.retain(|q| q != id)
+    }
+    let blank = new_job(empty_request(), .Free)
+    let old = std.mem.replace(mut m.jobs[s], move blank)
+    m.free_jobs.push(s)
+    if http {
+        m.running -= 1
+        m.start_queued(now, mut out)
+    }
+    let Job { request, .. } = move old
+    request
+}
+
+priv fn empty_request() -> Request {
+    Request { torrent: btorrent.TorrentId { number: 0 }, url: "", socket: .None, hash: btorrent.Sha1Hash.zero(), peer: btorrent.PeerId { bytes: [0; 20] } }
+}
+
+priv fn Manager.fail(mut m: Manager, s: u64, move failure: Failure, now: u64, mut out: Vec<Action>) {
+    if m.jobs[s].kind is .Udp | .Resolving && failure.retry == 0 { failure.retry = UDP_RETRY }
+    let request = m.end(s, now, mut out)
+    refuse(move request, move failure, mut out)
+}
+
+priv fn Manager.succeed(mut m: Manager, s: u64, move answer: Answer, now: u64, mut out: Vec<Action>) {
+    let request = m.end(s, now, mut out)
+    if request.scrape { out.push(.Scraped { request: move request, answer: move answer }) } else { out.push(.Answered { request: move request, answer: move answer }) }
+}
+
+priv fn Manager.ask_socket(mut m: Manager, move r: Request, mut out: Vec<Action>) {
+    r.want = std.num.min(r.want, m.limits.offers)
+    if r.want == 0 { refuse(move r, Failure.of(.TorrentAborted, .Connect), mut out) } else { out.push(.Signal(move r)) }
+}
+
+/// A time limit from the settings, where 0 means none.
+priv fn limit(t: u64) -> u64 { if t == 0 { 86_400 * SECOND } else { t } }
+
+priv fn Manager.whole(m: Manager, r: Request) -> u64 { limit(if is_stop(r) { m.limits.stop } else { m.limits.completion }) }
+
+priv fn Manager.ask_http(mut m: Manager, move r: Request, to: btorrent.http.Url, now: u64, mut out: Vec<Action>) {
+    let i2p = to.host.ends_with(".i2p")
+    let name = if i2p { m.limits.i2p_name.clone() } else if m.limits.anonymous { "" } else { m.limits.announce_ip.clone() }
+    if i2p && name.is_empty() {
+        refuse(move r, Failure { fault: btorrent.Fault.of(.NoI2pEndpoint), operation: .Bittorrent, reason: "Waiting for i2p acceptor from SAM bridge", retry: 5 }, mut out)
+        return
+    }
+    let built = try build_url(r, name, m.limits.options)
+    let url = match built {
+        .Ok(u) => u.clone(),
+        .Err(f) => {
+            refuse(move r, f.clone(), mut out)
+            return
+        },
+    }
+    if !i2p && r.socket is .None {
+        refuse(move r, Failure { fault: btorrent.Fault.of(.InvalidListenSocket), operation: .GetInterface, reason: "outgoing socket was closed" }, mut out)
+        return
+    }
+    let request = btorrent.http.Request {
+        url: move url, auth: r.auth.clone(), user_agent: if m.limits.anonymous && !r.private { "curl/7.81.0" } else { m.limits.user_agent.clone() },
+        timeout: m.whole(r), max_size: m.limits.most_bytes, proxy: m.limits.proxy.clone(),
+        allow_idna: m.limits.idna, guard_loopback: m.limits.options.ssrf_mitigation,
+    }
+    let fetch = Fetch { job: 0, torrent: r.torrent, request: move request, socket: r.socket, ssl: r.ssl, cached_only: is_stop(r) }
+    let urgent = r.urgent
+    let s = m.add(new_job(move r, .Queued))
+    fetch.job = m.jobs[s].id
+    let id = fetch.job
+    m.jobs[s].fetch = .Some(move fetch)
+    if urgent { let _ = try m.queue.insert(0, id) } else { m.queue.push(id) }
+    m.start_queued(now, mut out)
+}
+
+priv fn Manager.start_queued(mut m: Manager, now: u64, mut out: Vec<Action>) {
+    while m.running < m.limits.most_http && !m.queue.is_empty() {
+        let first = try m.queue.remove(0)
+        let id = first.unwrap_or(0)
+        let .Some(s) = m.job(id) else { continue }
+        let fetch = std.mem.replace(mut m.jobs[s].fetch, .None)
+        let .Some(f) = move fetch else { continue }
+        m.running += 1
+        m.jobs[s].kind = .Http
+        m.jobs[s].until = .Some(now + f.request.timeout * 8)
+        m.totals.sent += f.request.url.len() + 100
+        out.push(.Fetch(move f))
+        m.schedule(s)
+    }
+}
+
+priv fn Manager.ask_udp(mut m: Manager, move r: Request, to: btorrent.http.Url, now: u64, mut out: Vec<Action>) {
+    if to.host.ends_with(".i2p") {
+        refuse(move r, Failure.of(.UnsupportedUrlProtocol, .HostnameLookup), mut out)
+        return
+    }
+    let .Some(socket) = r.socket else {
+        refuse(move r, Failure.of(.InvalidListenSocket, .HostnameLookup), mut out)
+        return
+    }
+    let stop = is_stop(r)
+    let whole = m.whole(r)
+    let s = m.add(new_job(move r, .Resolving))
+    m.jobs[s].port = to.port ?? 443
+    m.jobs[s].path = to.path.clone()
+    m.jobs[s].end = now + whole
+    if m.limits.by_name && socket.proxy {
+        let named: Vec<Target> = [Target { address: .None, host: to.host.clone(), port: m.jobs[s].port }]
+        m.begin(s, move named, now, mut out)
+        return
+    }
+    m.jobs[s].until = .Some(now + std.num.min(whole, limit(m.limits.receive)))
+    m.schedule(s)
+    let id = m.jobs[s].id
+    out.push(.Resolve { job: id, host: to.host.clone(), cached_only: stop })
+}
+
+priv fn Manager.begin(mut m: Manager, s: u64, move targets: Vec<Target>, now: u64, mut out: Vec<Action>) {
+    m.jobs[s].kind = .Udp
+    m.jobs[s].until = .Some(m.jobs[s].end)
+    m.jobs[s].targets = move targets
+    m.advance(s, now, mut out)
+}
+
+/// Tries the job's next address, and plans the one after it.
+priv fn Manager.advance(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) {
+    let i = m.jobs[s].next
+    m.jobs[s].next = i + 1
+    m.jobs[s].next_at = if m.limits.next_address > 0 && i + 1 < m.jobs[s].targets.len() { .Some(now + m.limits.next_address) } else { .None }
+    let target = m.jobs[s].targets[i].clone()
+    m.connect(s, target, now, mut out)
+    m.schedule(s)
+}
+
+/// Sends the request if there is a connection to the target, and asks for a connection if not.
+priv fn Manager.connect(mut m: Manager, s: u64, target: Target, now: u64, mut out: Vec<Action>) {
+    let .Some(socket) = m.jobs[s].request.socket else { return }
+    let receive = limit(m.limits.receive)
+    let key = key_of(socket.id, target)
+    let old: Option<u64> = if m.by_target.get_cloned(key) is .Some(id) { m.link(id) } else { .None }
+    if old is .Some(l) && now >= m.links[l].until {
+        m.drop_link(l)
+        old = .None
+    }
+    if old is .Some(l) && m.links[l].connection is .Some(_) {
+        m.send_request(s, l, true, now, mut out)
+        return
+    }
+    let l = old ?? m.new_link(move key, socket.id, target)
+    let fresh = old is .None
+    let id = m.jobs[s].id
+    m.links[l].waiting.push(id)
+    m.links[l].until = std.num.max(m.links[l].until, now + receive)
+    let link_id = m.links[l].id
+    m.jobs[s].waits.push(Wait { link: link_id, until: now + receive })
+    if fresh || now - m.links[l].sent_at >= STALE_CONNECT {
+        m.links[l].sent_at = now
+        if fresh && !m.silent.contains(m.links[l].key) { m.links[l].again = Again.from(now, m.limits.resend) }
+        let b = std.bytes.Bytes.with_capacity(16)
+        btorrent.tracker.udp.write_connect(mut b, m.links[l].transaction)
+        m.send(socket.id, target, move b, mut out)
+    }
+}
+
+priv fn Manager.new_link(mut m: Manager, move key: str, socket: u32, target: Target) -> u64 {
+    let n = m.draw() << 24
+    let taken = try m.free_links.pop()
+    let s = taken.unwrap_or(m.links.len())
+    let transaction = m.transaction(.Link(n | s))
+    let link = Link { id: n | s, key: key.clone(), target: target.clone(), socket, connection: .None, transaction, sent_at: 0, again: Again.never(), until: 0, waiting: [] }
+    m.by_target.insert(move key, n | s)
+    if s == m.links.len() { m.links.push(move link) } else { m.links[s] = move link }
+    s
+}
+
+priv fn Manager.drop_link(mut m: Manager, l: u64) {
+    let _ = m.transactions.remove(m.links[l].transaction)
+    let _ = m.by_target.remove(m.links[l].key)
+    m.links[l].id = 0
+    m.links[l].key = ""
+    m.links[l].waiting = []
+    m.free_links.push(l)
+}
+
+/// Forgets connections that ran out, now and then.
+priv fn Manager.clear_links(mut m: Manager, now: u64) {
+    if m.by_target.len() < m.most_links { return }
+    for l in 0..m.links.len() { if m.links[l].id != 0 && m.links[l].until <= now { m.drop_link(l) } }
+    m.most_links = std.num.max(64, m.by_target.len() * 2)
+}
+
+priv fn Manager.send(mut m: Manager, socket: u32, target: Target, move b: std.bytes.Bytes, mut out: Vec<Action>) {
+    m.send_packet(socket, target, std.bytes.Bytes.into_vec(move b), mut out)
+}
+
+priv fn Manager.send_packet(mut m: Manager, socket: u32, target: Target, move packet: Vec<u8>, mut out: Vec<Action>) {
+    m.totals.sent += packet.len() + UDP_OVERHEAD
+    if target.address is .Some(to) { out.push(.Send { socket, to, packet: move packet }) }
+    else { out.push(.SendNamed { socket, host: target.host.clone(), port: target.port, packet: move packet }) }
+}
+
+/// Whether a connect for the job goes out again when no answer comes. Scrapes and goodbyes can do without.
+priv fn Manager.insists(m: Manager, s: u64) -> bool { !m.jobs[s].request.scrape && !is_stop(m.jobs[s].request) }
+
+/// Whether the job's announce does. `completed` does not: when only the answer got lost, a tracker that
+/// does not compare the two could count two downloads.
+priv fn Manager.repeats(m: Manager, s: u64) -> bool { m.insists(s) && !(m.jobs[s].request.event is .Completed) }
+
+/// Sends what may have been lost once more: the same packet, so that the tracker can tell.
+priv fn Manager.send_again(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) {
+    if !m.insists(s) { return }
+    let sent = m.jobs[s].sent.clone()
+    if sent is .Some(x) && m.repeats(s) && m.jobs[s].again.is_due(now) && m.jobs[s].request.socket is .Some(socket) {
+        m.jobs[s].again = m.jobs[s].again.next()
+        let packet = m.jobs[s].packet.clone()
+        m.send_packet(socket.id, x.target, move packet, mut out)
+    }
+    for i in 0..m.jobs[s].waits.len() {
+        let .Some(l) = m.link(m.jobs[s].waits[i].link) else { continue }
+        if m.links[l].connection is .Some(_) || !m.links[l].again.is_due(now) { continue }
+        m.links[l].again = m.links[l].again.next()
+        m.links[l].sent_at = now
+        let b = std.bytes.Bytes.with_capacity(16)
+        btorrent.tracker.udp.write_connect(mut b, m.links[l].transaction)
+        let target = m.links[l].target.clone()
+        m.send(m.links[l].socket, target, move b, mut out)
+    }
+}
+
+/// Remembers that a tracker did not answer in time.
+priv fn Manager.note_silent(mut m: Manager, key: str) {
+    if m.silent.len() >= MOST_SILENT { m.silent = std.SecureMap.with_key(m.key) }
+    m.silent.insert(key.clone(), true)
+}
+
+/// Stops waiting for connections and answers.
+priv fn Manager.leave_links(mut m: Manager, s: u64) {
+    let id = m.jobs[s].id
+    for i in 0..m.jobs[s].waits.len() {
+        if m.link(m.jobs[s].waits[i].link) is .Some(l) { forget(mut m.links[l].waiting, id) }
+    }
+    m.jobs[s].waits = []
+    if m.jobs[s].sent is .Some(sent) { let _ = m.transactions.remove(sent.transaction) }
+    m.jobs[s].sent = .None
+}
+
+priv fn Manager.send_request(mut m: Manager, s: u64, l: u64, reused: bool, now: u64, mut out: Vec<Action>) {
+    let .Some(connection) = m.links[l].connection else { return }
+    m.leave_links(s)
+    m.jobs[s].next_at = .None
+    let id = m.jobs[s].id
+    let transaction = m.transaction(.Job(id))
+    let target = m.links[l].target.clone()
+    let b = std.bytes.Bytes.with_capacity(128)
+    if m.jobs[s].request.scrape { btorrent.tracker.udp.write_scrape(mut b, connection, transaction, m.jobs[s].request.hash) }
+    else {
+        let ip: u32 = 0
+        if !m.limits.anonymous && (try std.sys.Ipv4Addr.parse(m.limits.announce_ip)) is .Ok(a) { ip = a.addr }
+        btorrent.tracker.udp.write_announce(mut b, connection, transaction, m.jobs[s].request, m.jobs[s].path, ip)
+    }
+    let packet = std.bytes.Bytes.into_vec(move b)
+    m.send_packet(m.links[l].socket, target, packet.clone(), mut out)
+    m.jobs[s].packet = move packet
+    m.jobs[s].again = if m.silent.contains(m.links[l].key) { Again.never() } else { Again.from(now, m.limits.resend) }
+    let link = m.links[l].id
+    m.jobs[s].sent = .Some(Sent { target: move target, link, transaction, until: now + limit(m.limits.receive), reused })
+    m.schedule(s)
+}
+
+priv fn came_from(t: Target, from: Option<std.sys.SocketAddr>) -> bool { t.address is .None || t.address == from }
+
+priv fn Manager.link_packet(mut m: Manager, id: u64, action: u32, socket: u32, from: Option<std.sys.SocketAddr>, p: [u8], now: u64, mut out: Vec<Action>) -> bool {
+    let .Some(l) = m.link(id) else { return false }
+    if m.links[l].socket != socket || !came_from(m.links[l].target, from) { return false }
+    if action == btorrent.tracker.udp.ERROR {
+        m.link_failed(id, Failure { fault: btorrent.Fault.of(.TrackerFailure), operation: .Bittorrent, reason: btorrent.tracker.udp.read_error(p) }, now, mut out)
+        return true
+    }
+    if action != btorrent.tracker.udp.CONNECT { return false }
+    let .Some(connection) = btorrent.tracker.udp.read_connect(p) else { return false }
+    let _ = m.transactions.remove(m.links[l].transaction)
+    let _ = m.silent.remove(m.links[l].key)
+    m.links[l].connection = .Some(connection)
+    m.links[l].until = now + m.limits.token_expiry
+    let waiting = std.mem.replace(mut m.links[l].waiting, [])
+    for w in waiting { if m.job(w) is .Some(s) { m.send_request(s, l, false, now, mut out) } }
+    m.clear_links(now)
+    true
+}
+
+/// A connection was refused, so everyone who waits for it has to try something else.
+priv fn Manager.link_failed(mut m: Manager, id: u64, failure: Failure, now: u64, mut out: Vec<Action>) {
+    let .Some(l) = m.link(id) else { return }
+    let waiting = std.mem.replace(mut m.links[l].waiting, [])
+    m.drop_link(l)
+    for w in waiting {
+        if m.job(w) is .Some(s) {
+            stop_waiting(mut m.jobs[s].waits, id)
+            m.target_failed(s, failure, now, mut out)
+        }
+    }
+}
+
+/// One address did not work out. The job ends when it has no other to hope for.
+priv fn Manager.target_failed(mut m: Manager, s: u64, failure: Failure, now: u64, mut out: Vec<Action>) {
+    if m.jobs[s].sent is .Some(sent) { let _ = m.transactions.remove(sent.transaction) }
+    m.jobs[s].sent = .None
+    if !m.jobs[s].waits.is_empty() { return }
+    if m.jobs[s].next < m.jobs[s].targets.len() { m.advance(s, now, mut out) } else { m.fail(s, failure.clone(), now, mut out) }
+}
+
+priv fn Manager.job_packet(mut m: Manager, id: u64, action: u32, socket: u32, from: Option<std.sys.SocketAddr>, p: [u8], now: u64, mut out: Vec<Action>) -> bool {
+    let .Some(s) = m.job(id) else { return false }
+    let held = m.jobs[s].sent.clone()
+    let .Some(sent) = held else { return false }
+    if !(m.jobs[s].request.socket is .Some(k) && k.id == socket) || !came_from(sent.target, from) { return false }
+    if action == btorrent.tracker.udp.ERROR {
+        let reason = btorrent.tracker.udp.read_error(p)
+        if sent.reused && !m.jobs[s].renewed && mentions(reason, "connection") {
+            m.jobs[s].renewed = true
+            m.leave_links(s)
+            if m.link(sent.link) is .Some(l) { m.drop_link(l) }
+            m.connect(s, sent.target, now, mut out)
+            m.schedule(s)
+            return true
+        }
+        m.target_failed(s, Failure { fault: btorrent.Fault.of(.TrackerFailure), operation: .Bittorrent, reason: move reason }, now, mut out)
+        return true
+    }
+    let scrape = m.jobs[s].request.scrape
+    if action != (if scrape { btorrent.tracker.udp.SCRAPE } else { btorrent.tracker.udp.ANNOUNCE }) { return false }
+    if scrape {
+        let read = try btorrent.tracker.udp.read_scrape(p)
+        match read {
+            .Ok(a) => m.succeed(s, a.clone(), now, mut out),
+            .Err(f) => m.target_failed(s, Failure { fault: f.clone(), operation: .Bittorrent }, now, mut out),
+        }
+        return true
+    }
+    let read = try btorrent.tracker.udp.read_announce(p, sent.target.v6())
+    match read {
+        .Ok(got) => {
+            let .Some(a) = got.clone() else { return false }
+            a.interval = std.num.max(a.interval, m.limits.least_interval)
+            if sent.target.address is .Some(at) { a.from = .Some(at.ip()) }
+            m.succeed(s, move a, now, mut out)
+        },
+        .Err(f) => m.target_failed(s, Failure { fault: f.clone(), operation: .Bittorrent }, now, mut out),
+    }
+    true
+}
+
+/// Plans when to look at the job again.
+priv fn Manager.schedule(mut m: Manager, s: u64) {
+    if m.jobs[s].kind == .Free { return }
+    let at = m.jobs[s].until ?? std.u64.MAX
+    if m.jobs[s].next_at is .Some(t) { at = std.num.min(at, t) }
+    let insists = m.insists(s)
+    if m.jobs[s].sent is .Some(x) {
+        at = std.num.min(at, x.until)
+        if m.repeats(s) && m.jobs[s].again.at is .Some(t) { at = std.num.min(at, t) }
+    }
+    for w in m.jobs[s].waits {
+        at = std.num.min(at, w.until)
+        if insists && m.link(w.link) is .Some(l) && m.links[l].again.at is .Some(t) { at = std.num.min(at, t) }
+    }
+    if at == std.u64.MAX || (m.jobs[s].wake != 0 && m.jobs[s].wake <= at) { return }
+    m.jobs[s].wake = at
+    m.timers.push(std.Reverse.new((at, m.jobs[s].id)))
+}
+
+priv fn Manager.look_at(mut m: Manager, s: u64, now: u64, mut out: Vec<Action>) {
+    let id = m.jobs[s].id
+    let late = Failure.of(.TimedOut, .Timer)
+    if m.jobs[s].until is .Some(t) && t <= now {
+        if m.jobs[s].kind == .Http { out.push(.Cancel { job: id }) }
+        m.fail(s, late, now, mut out)
+        return
+    }
+    let expired = false
+    if m.jobs[s].sent is .Some(x) && x.until <= now {
+        expired = true
+        if m.jobs[s].request.socket is .Some(k) { m.note_silent(key_of(k.id, x.target)) }
+        if m.link(x.link) is .Some(l) { m.drop_link(l) }
+    }
+    let i: u64 = 0
+    while i < m.jobs[s].waits.len() {
+        let w = m.jobs[s].waits[i]
+        if w.until > now {
+            i += 1
+            continue
+        }
+        expired = true
+        if m.link(w.link) is .Some(l) {
+            forget(mut m.links[l].waiting, id)
+            let key = m.links[l].key.clone()
+            m.note_silent(key)
+        }
+        let _ = try m.jobs[s].waits.remove(i)
+    }
+    m.send_again(s, now, mut out)
+    if expired && m.jobs[s].next_at is .None { m.target_failed(s, late, now, mut out) }
+    else if m.jobs[s].next_at is .Some(t) && t <= now { m.advance(s, now, mut out) }
+    if m.job(id) is .Some(k) { m.schedule(k) }
+}

@@ -1,0 +1,170 @@
+/// `test_torrent.cpp` of libtorrent, except for its queue and what stands beside the calls it tests.
+namespace btorrent
+
+/// Files of these sizes, whose pieces all have the hash of nothing in particular.
+priv fn unknown_files(sizes: [u64], piece_length: u32) -> Metainfo fails { Fault } {
+    let files: Vec<FileEntry> = []
+    for i in 0..sizes.len() { files.push(FileEntry { path: "dir/tmp$i", size: sizes[i], offset: 0 }) }
+    let t = NewTorrent.new(files, CreateOptions { format: .V1, piece_length })?
+    for p in 0..t.layout.pieces() { t.set_v1(p, Sha1Hash { bytes: [255; 20] })? }
+    Metainfo.parse(t.write()?)?
+}
+
+test "a torrent file with long names in two encodings is read" {
+    let short = "slightly shorter name, it's kind of sad that people started the trend of incorrectly encoding the regular name field and then adding another one with correct encoding"
+    let long = "this is a long ass name in order to try to make make_magnet_uri overflow and hopefully crash. Although, by the time you read this that particular bug should have been fixed"
+    let file = "d4:infod6:lengthi3245e4:name${short.len()}:${short}10:name.utf-8${long.len()}:${long}12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"
+    let p = AddTorrent.from_torrent(std.bytes.of_str(file), "/tmp")?
+    let .Some(m) = p.metainfo else { assert false; return }
+    assert m.layout.name == long
+    assert AddTorrent.from_magnet(std.bytes.of_str(p.to_magnet()), "/tmp")?.info_hash == .Some(m.info_hash)
+}
+
+test "pieces of half a GiB and more are refused" {
+    for size in [32768u64 * 16 * 1024, 65535 * 16 * 1024] {
+        let file = "d4:infod6:lengthi${size}e4:name4:test12:piece lengthi${size}e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"
+        assert (try AddTorrent.from_torrent(std.bytes.of_str(file), "/tmp")).err() == .Some(Fault.of(.TorrentMissingPieceLength))
+    }
+}
+
+/// Bytes that count as here with these pieces of a file of 99,999,999,999 bytes, of which the last `pad` are padding.
+priv fn here_with(pieces: [u32], all: bool, pad: u64) -> u64 {
+    let l = FileLayout.new("temp", 2097152)
+    l.push(FileEntry { path: "temp", size: 99_999_999_999 - pad, offset: 0 })
+    if pad > 0 { l.push(FileEntry { path: ".pad/$pad", size: pad, offset: 0, pad: true }) }
+    let p = btorrent.session.sample_params()
+    let .Some(m) = p.metainfo.clone() else { return 1 }
+    m.layout = move l
+    p.metainfo = .Some(move m)
+    let t = btorrent.session.Torrent.new(TorrentId { number: 1 }, .V1(Sha1Hash { bytes: [7; 20] }), move p)
+    if all { t.done = Bitfield.full(47684) }
+    for x in pieces { t.done.insert(x.to_u64()) }
+    t.status().total_done
+}
+
+test "whole pieces, a short last piece and padding are counted to the byte" {
+    let (piece, total) = (2097152u64, 99_999_999_999u64)
+    assert here_with([3, 4], false, 0) == 2 * piece
+    assert here_with([3, 47683], false, 0) == piece + total % piece
+    assert here_with([], false, 0) == 0
+    assert here_with([], true, 0) == total
+    assert here_with([], true, 0x4000) == total - 0x4000
+    assert here_with([], true, 0x8000) == total - 0x8000
+}
+
+test "a torrent wants the files that are chosen, however many priorities it is given" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-wanted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = AddTorrent { metainfo: .Some(unknown_files([16384, 16384, 16384, 16384], 16384)?), save_path: dir.path(), file_priorities: Vec.filled(8, Priority.SKIP) }
+            p.file_priorities[2] = Priority.LOW
+            let t = s.add(p)?.torrent
+            assert (s.status(t)?.total_wanted, s.status(t)?.total_wanted_done) == (16384, 0)
+            // The last of two quick changes counts.
+            s.set_file_priority(t, 2, Priority.NORMAL)?
+            s.set_file_priority(t, 2, Priority.SKIP)?
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while std.sys.Clock.now() < end && s.file_priorities(t)? != Vec.filled(4, Priority.SKIP) { let _ = s.wait_alerts(1_000_000)? }
+            assert s.file_priorities(t)? == Vec.filled(4, Priority.SKIP)
+            assert s.status(t)?.total_wanted == 0
+            // More priorities than there are files or pieces.
+            let one = s.add(AddTorrent { metainfo: .Some(unknown_files([1024], 16384)?), save_path: dir.path(), file_priorities: Vec.filled(9999, Priority.LOW) })?.torrent
+            assert s.file_priorities(one)? == [Priority.LOW]
+            let two = s.add(AddTorrent { metainfo: .Some(unknown_files([1025], 16384)?), save_path: dir.path(), piece_priorities: Vec.filled(9999, Priority.LOW) })?.torrent
+            assert s.piece_priorities(two)? == [Priority.LOW]
+        }
+    }
+}
+
+test "a session keeps the peers of a magnet link, one of two same torrents, and no pieces that can't be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-peers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = local()
+        // The peers stay strangers.
+        config.settings.connection_speed = 0
+        let (s, lanes) = start(move config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = AddTorrent.from_magnet("magnet:?xt=urn:btih:abababababababababababababababababababab&x.pe=127.0.0.1:48081&x.pe=127.0.0.2:48082", dir.path())?
+            p.metainfo = .Some(unknown_files([1024], 16384)?)
+            p.info_hash = .None
+            let t = s.add(p.clone())?.torrent
+            s.save_resume_data(t, .Always, true)?
+            let .Some(.SaveResumeData { data, .. }) = until(mut s, "save_resume_data")? else { assert false; return }
+            assert AddTorrent.from_resume_data(data)?.peers.len() == 2
+            let again = s.add(move p)?
+            assert again.torrent == t && again.existed && s.torrents().len() == 1
+            s.remove(t, false)?
+            assert (try s.status(t)).is_err()
+            let magnet = s.add(AddTorrent.from_magnet("magnet:?xt=urn:btih:abababababababababababababababababababab", dir.path())?)?.torrent
+            for x in [4294967295u64, 0, 100] { assert !s.status(magnet)?.pieces.has(x) }
+            std.sys.Fs.make_dir_all(dir.join("dir")?)?
+            for i in 0u32..2 { std.sys.Fs.write(dir.join("dir/tmp$i")?, Vec.filled(100000, 0u8))? }
+            let seed = s.add(AddTorrent { metainfo: .Some(unknown_files([100000, 100000], 32768)?), save_path: dir.path(), flags: TorrentFlags { seed_mode: true } })?.torrent
+            while s.status(seed)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+            assert [s.status(seed)?.pieces.has(x) for x in [4294967295u64, 0, 100]] == [false, true, false]
+        }
+    }
+}
+
+test "a chosen file is wanted, its piece is taken from the program, and reads back the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-running")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bytes: Vec<u8> = []
+        for i in 0u64..16384 { bytes.push((i % 26).to_u8() + 'A') }
+        let made = NewTorrent.new([FileEntry { path: "dir/tmp1", size: 16384, offset: 0 }], CreateOptions { piece_length: 16384 })?
+        made.set_piece(0, made.hash_piece(0, bytes))?
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { metainfo: .Some(Metainfo.parse(made.write()?)?), save_path: dir.path(), file_priorities: Vec.filled(1000, Priority.SKIP) })?.torrent
+            for (choice, wanted) in [(Priority.LOW, 16384u64), (Priority.SKIP, 0)] {
+                s.set_file_priorities(t, [choice])?
+                let end = std.sys.Clock.now() + 5_000_000_000
+                while std.sys.Clock.now() < end && s.file_priorities(t)? != [choice] { let _ = s.wait_alerts(1_000_000)? }
+                let now = s.status(t)?
+                assert (now.total_wanted, now.total_wanted_done) == (wanted, 0) && s.file_priorities(t)? == [choice]
+            }
+            while s.status(t)?.state is .CheckingFiles | .CheckingResumeData { let _ = s.wait_alerts(1_000_000)? }
+            s.set_piece_priorities(t, [(0, Priority.LOW)])?
+            assert !s.status(t)?.pieces.has(0)
+            s.add_piece(t, 0, bytes.clone(), true)?
+            assert until(mut s, "piece_finished")? is .Some(_)
+            assert s.status(t)?.pieces.has(0)
+            s.read_piece(t, 0)?
+            let .Some(.ReadPiece { piece, data, error, .. }) = until(mut s, "read_piece")? else { assert false; return }
+            assert piece == 0 && data == bytes && error is .None
+        }
+    }
+}
+
+test "a check puts the links of a torrent in their place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-links")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let _ = s.add(AddTorrent.from_torrent(std.sys.Fs.read("codec/testdata/symlink2.torrent")?, dir.path())?)?
+            assert until(mut s, "torrent_checked")? is .Some(_)
+            assert std.sys.Fs.read_link(dir.join("Some.framework/SDL2")?)? == "Versions/A/SDL2"
+        }
+    }
+}

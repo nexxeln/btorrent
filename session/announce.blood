@@ -1,0 +1,188 @@
+/// What the session does for its trackers: which sockets they hear about, and what becomes of their answers.
+namespace btorrent
+
+/// `voter` sees us at `address` through the socket bound to `local`.
+fn Session.seen_as(mut s: Session, local: std.sys.IpAddr, address: std.sys.IpAddr, kind: u8, voter: std.sys.IpAddr, now: u64) {
+    let random = s.chance("address")
+    for l in mut s.listeners {
+        let own = l.address.ip()
+        let any = own == std.sys.SocketAddr.unspecified(0).ip() || own == std.sys.SocketAddr.unspecified_v6(0).ip()
+        if own != local && !(any && own.family() == local.family()) { continue }
+        if l.vote.cast(address, kind, voter, random, now) {
+            let device = if l.asked is .Some(e) { e.device.clone() } else { "" }
+            if s.alerts.wants(LOG) { s.alerts.post(.Log { message: "external address updated for ${if device == "" { "${l.address}" } else { device }} [ new-ip: $address type: $kind last-voter: $voter ]" }) }
+            s.alerts.post(.ExternalIp { address })
+        }
+        return
+    }
+}
+
+/// Whether this kind of traffic goes through a proxy.
+fn Session.proxied(s: Session, traffic: btorrent.carrier.Traffic) -> bool { btorrent.carrier.proxied(s.config.settings, traffic) }
+
+fn which_tracker(place: Option<u32>) -> btorrent.tracker.Which { match place { .Some(n) => .Index(n), .None => .All } }
+
+/// A number that stays with the torrent, so that a tracker knows us after our address changed.
+fn Session.tracker_key(s: Session, torrent: TorrentId) -> u32 {
+    let input = s.secret.clone()
+    input.push_bytes(std.bytes.of_str("key ${torrent.number}"))
+    std.bytes.load_u32_be(std.crypto.sha1(input), 0)
+}
+
+/// How long the session may wait before a tracker needs it.
+fn Session.tracker_wait(s: Session, now: u64) -> u64 {
+    let at = std.num.min(s.trackers.next_deadline() ?? std.u64.MAX, s.proxy.next_deadline() ?? std.u64.MAX)
+    at = std.num.min(at, s.i2p.next_deadline() ?? std.u64.MAX)
+    std.num.clamp(at.saturating_sub(now), 1_000_000, TICK)
+}
+
+fn Session.run_trackers(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    s.trackers.scrape_in_turn(s.torrents, s.config.settings, now)
+    s.converse(now)
+}
+
+/// Hears and answers trackers.
+priv fn Session.converse(mut s: Session, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, btorrent.device.Device } {
+    let news: Vec<btorrent.session.TrackerNews> = []
+    let way: Vec<btorrent.session.ProxyNews> = []
+    let i2p: Vec<btorrent.session.I2pNews> = []
+    for e in std.mem.take(mut s.ready) {
+        if e.token.raw == WATCH { s.addresses_moved() }
+        if btorrent.session.is_gate(e.token) {
+            let said: Vec<btorrent.session.GateNews> = []
+            s.gates.ready(e.token, now, mut s.poller, mut said)
+            s.hear_gates(move said, now)
+        }
+        if btorrent.session.is_relay(e.token) { s.proxy.ready(e, now, mut s.poller, mut way) }
+        if btorrent.session.is_bridge(e.token) { s.i2p.ready(e, now, mut s.poller, mut i2p) }
+        if btorrent.http.is_fetch(e.token) { s.trackers.ready(e, s.torrents, now, mut s.poller, mut news) }
+    }
+    // At the end the ports outlive the list, to say goodbye.
+    if !s.listeners.is_empty() {
+        let ports: Vec<(u32, std.sys.SocketAddr)> = []
+        for l in s.listeners { if l.udp == .Some(true) { ports.push((l.id, l.address)) } }
+        s.proxy.follow(ports, now, mut s.poller, mut way)
+    }
+    for x in s.fabric.with({ f => f.found_names() }) {
+        s.proxy.found(x, now, mut s.poller, mut way)
+        s.i2p.found(x, now, mut s.poller, mut i2p)
+        s.trackers.found(x, s.torrents, now, mut s.poller, mut news)
+        s.seed_found(x, now)
+        s.node_found(x)
+    }
+    s.proxy.run(now, mut s.poller, mut way)
+    s.heed_proxy(move way)
+    s.i2p.run(now, mut s.poller, mut i2p)
+    s.ask_i2p_names(now, mut i2p)
+    s.heed_i2p(move i2p)
+    s.trackers.run(s.torrents, now, mut s.poller, mut news)
+    for n in move news {
+        match move n {
+            .LookUp(host) => s.fabric.with({ f => f.ask_name(host) }),
+            .LookUpI2p(name) => {
+                let found: Vec<btorrent.session.I2pNews> = []
+                s.i2p.look_up(name, now, mut s.poller, mut found)
+                s.heed_i2p(move found)
+            },
+            .Send { address, to, packet } => {
+                if s.tracker_route(address) is .Refused { s.trackers.unsent(packet, now) } else {
+                    s.links.outbox[0].push(.SendDatagrams { address, traffic: .Trackers, datagrams: [btorrent.lane.Datagram { peer: to, bytes: move packet }] })
+                }
+            },
+            .SendNamed { address, host, port, packet } => {
+                if s.tracker_route(address) is .Relayed(_) { s.links.outbox[0].push(.SendNamed { address, traffic: .Trackers, host, port, bytes: move packet }) } else { s.trackers.unsent(packet, now) }
+            },
+            .Post(a) => {
+                s.log_tracker(a)
+                s.alerts.post(move a)
+            },
+            .Answer(a) => {
+                s.log_tracker(a)
+                s.alerts.answer(move a)
+            },
+            .Router { id, what } => {
+                let said: Vec<btorrent.session.GateNews> = []
+                s.gates.heard(id, move what, now, mut s.poller, mut said)
+                s.hear_gates(move said, now)
+            },
+            .Peers { torrent, peers, v2 } => if s.spot(torrent) is .Some(i) {
+                for p in peers { let _ = s.meet(i, p, PeerSource { tracker: true }, btorrent.policy.Hints { v2 }) }
+                if !peers.is_empty() { s.boost(torrent, now) }
+            },
+            .I2pPeers { torrent, peers, v2 } => if s.spot(torrent) is .Some(i) { for h in peers { s.seek_i2p(i, btorrent.carrier.i2p_name(Sha256Hash { bytes: h }), PeerSource { tracker: true }, v2) } },
+            .I2pNamed { torrent, host, v2 } => if s.spot(torrent) is .Some(i) { s.seek_i2p(i, host, PeerSource { tracker: true }, v2) },
+            .Counts { torrent, complete, incomplete, downloaded } => if s.spot(torrent) is .Some(i) {
+                s.torrents[i].origin.tracker_complete = saved_count(complete)
+                s.torrents[i].origin.tracker_incomplete = saved_count(incomplete)
+                s.torrents[i].origin.tracker_downloaded = saved_count(downloaded)
+                s.torrents[i].unsaved.counters = true
+            },
+            .Signal { request, servers } => s.links.outbox[0].push(.Signal { request: std.Box.new(move request), servers: move servers }),
+            .SignalHeard { number, what } => s.links.outbox[0].push(.SignalHeard { number, what: std.Box.new(move what) }),
+            .WebFound { id, name, addresses } => s.links.outbox[0].push(.WebFound { id, name: move name, addresses: move addresses }),
+            .External { local, address, from } => s.seen_as(local.ip(), address, btorrent.nat.VOTE_TRACKER, from, now),
+        }
+    }
+}
+
+/// Where a packet to a tracker may go from the UDP port at `address`.
+priv fn Session.tracker_route(s: Session, address: std.sys.SocketAddr) -> btorrent.carrier.UdpRoute { btorrent.carrier.UdpRoute.out(s.config.settings, .Trackers, s.proxy.relay(address)) }
+
+/// Hands on what is new about the way to the proxy.
+fn Session.heed_proxy(mut s: Session, move news: Vec<btorrent.session.ProxyNews>) {
+    if news.is_empty() { return }
+    let opened = false
+    for n in move news {
+        match move n {
+            .LookUp(host) => s.fabric.with({ f => f.ask_name(host) }),
+            .At(address) => s.links.all(.Proxy { address }),
+            .Relay { address, to } => {
+                if to is .Some(_) { opened = true }
+                s.links.all(.Relay { address, to })
+            },
+            .Post(a) => s.alerts.post(move a),
+        }
+    }
+    s.show_outlets()
+    if opened { s.trackers.retry_unsent(s.torrents, s.ticked) }
+}
+
+/// Gives datagrams that came to one of our UDP ports to the DHT and the trackers. Each takes only what came
+/// the way it sends, by the relay or directly.
+fn Session.sort_datagrams(mut s: Session, address: std.sys.SocketAddr, relayed: bool, datagrams: Vec<btorrent.lane.Datagram>, now: u64) {
+    for d in datagrams {
+        if relayed == s.proxied(.Other) && s.dht_packet(address, d.peer, d.bytes, now) { continue }
+        if relayed != s.proxied(.Trackers) { continue }
+        // A proxy that gives a name for the sender leaves its address open.
+        let from: Option<std.sys.SocketAddr> = if relayed && d.peer.with_port(0) == std.sys.SocketAddr.unspecified(0) { .None } else { .Some(d.peer) }
+        let _ = s.trackers.packet(address, from, d.bytes, now)
+    }
+}
+
+/// Resume data writes "nobody said" as -1.
+priv fn saved_count(n: Option<u32>) -> i32 { if n is .Some(x) { std.num.min(x, 2147483647).to_i32() } else { -1 } }
+
+/// Closes every connection to a peer and tells the trackers that we stop, for as long as the settings allow.
+fn Session.say_goodbye(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } {
+    s.unwatch()
+    if s.offline { return }
+    let now = std.sys.Clock.now()
+    let end = now + std.num.clamp(s.config.settings.stop_tracker_timeout, 0, 3600).to_u64() * 1_000_000_000
+    s.trackers.finish(s.torrents, now)
+    for t in s.torrents { if t.attached { let _ = s.links.detach(t.id, .TorrentRemoved) } }
+    s.torrents.clear()
+    // Routers have to drop our ports.
+    s.listeners.clear()
+    s.follow_gates(now)
+    loop {
+        for batch in s.fabric.with({ f => f.reports() }) {
+            for e in batch { if e is .Datagrams { address, relayed, datagrams } { s.sort_datagrams(address, relayed, datagrams, now) } }
+        }
+        s.converse(now)
+        s.flush()
+        s.run_gates(now)
+        if (s.trackers.is_idle() && s.gates.is_idle()) || now >= end { return }
+        let _ = try { std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(std.num.min(end - now, s.tracker_wait(now))))? } catch { _ => return }
+        now = std.sys.Clock.now()
+    }
+}

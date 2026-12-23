@@ -1,0 +1,131 @@
+/// What a session does with the addresses of peers it is told of.
+namespace btorrent
+
+test "a program hears of every address a torrent is told of, and whether it was new" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [3; 20] })), save_path: "/tmp", flags: TorrentFlags { apply_ip_filter: true, ..no_flags() } })?.torrent
+            let (one, two) = (std.sys.SocketAddr.parse("127.0.0.2:4001")?, std.sys.SocketAddr.parse("127.0.0.3:4002")?)
+            s.connect_peer(t, one)?
+            assert s.take_addresses().is_empty()
+            s.note_addresses(true)
+            let (from_tracker, from_pex) = (PeerSource { tracker: true }, PeerSource { pex: true })
+            s.connect_peer(t, one, from_tracker)?
+            s.connect_peer(t, two, from_pex, btorrent.policy.Hints { seed: true })?
+            assert s.status(t)?.known_peers == 2
+            let f = btorrent.policy.IpFilter.new()
+            let _ = f.add_rule(two.ip(), two.ip(), btorrent.policy.BLOCKED)
+            s.set_ip_filter(f)
+            s.connect_peer(t, two)?
+            // No peer has this port.
+            s.connect_peer(t, one.with_port(0))?
+            assert s.take_addresses() == [
+                MetAddress { torrent: t, peer: one, source: from_tracker, known: true, refused: false }
+                MetAddress { torrent: t, peer: two, source: from_pex, known: false, refused: false }
+                MetAddress { torrent: t, peer: two, source: PeerSource {}, known: false, refused: true }
+                MetAddress { torrent: t, peer: one.with_port(0), source: PeerSource {}, known: false, refused: true }
+            ]
+            s.note_addresses(false)
+            s.connect_peer(t, one)?
+            assert s.take_addresses().is_empty()
+        }
+    }
+}
+
+test "a peer that was added by hand says where it is from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?)
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [3; 20] })), save_path: "/tmp", flags: no_flags() })?.torrent
+            s.connect_peer(t, at, PeerSource { dht: true, lsd: true })?
+            let end = std.sys.Clock.now() + PATIENCE
+            while s.peers(t)?.is_empty() && std.sys.Clock.now() < end { let _ = s.wait_alerts(2_000_000)? }
+            assert s.peers(t)?.len() == 1 && s.peers(t)?[0].source == PeerSource { dht: true, lsd: true }
+        }
+    }
+}
+
+/// A seed of a hybrid torrent calls a session that only has the v2 hash. Whether that one gets the files.
+priv fn calls_v2(hints: btorrent.policy.Hints) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-v2")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-v2")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .Hybrid)?
+    let v2: Option<InfoHash> = if p.metainfo is .Some(m) && m.info_hash.v2() is .Some(h) { .Some(.V2(h)) } else { .None }
+    let (seed, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let t = seed.add(p.clone())?.torrent
+        while seed.status(t)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        called_by(mut seed, t, AddTorrent { info_hash: v2, save_path: to.path().clone(), flags: no_flags() }, hints)?
+    }
+}
+
+priv fn called_by(mut seed: Session, t: TorrentId, move p: AddTorrent, hints: btorrent.policy.Hints) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let (leech, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer leech.stop()
+        let mine = leech.add(move p)?.torrent
+        while leech.listen_port() == 0 { let _ = leech.wait_alerts(1_000_000)? }
+        seed.connect_peer(t, std.sys.SocketAddr.localhost(leech.listen_port()), PeerSource {}, hints)?
+        let end = std.sys.Clock.now() + (if hints.v2 { PATIENCE } else { 1_500_000_000 })
+        while leech.status(mine)?.state != .Seeding && std.sys.Clock.now() < end {
+            let _ = seed.wait_alerts(1_000_000)?
+            let _ = leech.wait_alerts(1_000_000)?
+        }
+        leech.status(mine)?.state == .Seeding
+    }
+}
+
+test "a peer from the v2 swarm of a hybrid torrent is greeted with the v2 hash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert calls_v2(btorrent.policy.Hints { v2: true })?
+        // It does not know the v1 hash yet.
+        assert !calls_v2(btorrent.policy.Hints {})?
+    }
+}
+
+test "a peer is turned away when too many wait for their torrent to be checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let from = std.r#test.TempDir.with_prefix("btorrent-early")?
+        defer std.r#test.TempDir.close_quiet(move from)
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = sample_torrent(from.path(), .V1)?
+            p.flags = no_flags()
+            let hash = if p.info_hash is .Some(h) { h.best() } else { Sha1Hash.zero() }
+            let t = s.add(p)?.torrent
+            s.config.settings.connections_limit = 3
+            let ended: Vec<Fault> = []
+            for n in 0u32..4 {
+                let peer = btorrent.lane.Peer { number: 1000 + n }
+                s.came_in(peer, std.sys.SocketAddr.localhost(5000), .None, .Tcp, hash, "", false, 0)
+                for x in s.links.list { if x.peer == peer && x.torrent == .Some(t) && x.parted is .Some(f) { ended.push(f.clone()) } }
+            }
+            assert ended == [Fault.of(.TorrentNotReady)] && s.early.len() == 3
+        }
+    }
+}

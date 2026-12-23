@@ -1,0 +1,342 @@
+/// libtorrent's `test_webtorrent_transfer`: whole sessions that meet over WebRTC, through a WebSocket
+/// tracker played by the test.
+namespace btorrent
+
+/// One client of the tracker.
+priv struct Caller { fd: i32, rx: std.bytes.Bytes, tx: std.bytes.Bytes, greeted: bool, peer: str, late: Vec<(u64, str)> }
+
+/// What the tracker was told, in short, the seconds it asks clients to wait between announces, and how long
+/// it keeps answers to offers back.
+priv struct Desk { interval: u32, hold: u64, said: std.sync.Mutex<Vec<str>>, over: std.sync.Atomic<bool> }
+
+/// A frame of text as a server sends it.
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(0x81)
+    if text.len < 126 { out.push_byte(text.len.to_u8()) } else if text.len < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(text.len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(text.len)
+    }
+    out.push_str(text)
+}
+
+/// Takes one whole frame of a client out of `rx`, without its mask.
+priv fn take_frame(mut rx: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> {
+    if rx.len() < 6 { return .None }
+    let len = (rx.byte(1) & 0x7f).to_u64()
+    let from: u64 = 2
+    if len == 126 { len = std.bytes.load_u16_be(rx, 2).to_u64(); from = 4 } else if len == 127 {
+        if rx.len() < 14 { return .None }
+        len = std.bytes.load_u64_be(rx, 2)
+        from = 10
+    }
+    if rx.len() < from + 4 + len { return .None }
+    let key = rx.view_range(from, from + 4).to_vec()
+    let kind = rx.byte(0) & 15
+    let body: Vec<u8> = [rx.byte(from + 4 + i) ^ key[i & 3] for i in 0..len]
+    rx.consume(from + 4 + len)
+    .Some((kind, body))
+}
+
+/// Answers the request that opens a WebSocket, once it is all here.
+priv fn open_socket(mut c: Caller) {
+    let text = std.text.from_utf8_lossy(c.rx.view_of())
+    if !text.contains("\r\n\r\n") { return }
+    for line in text.split("\r\n") {
+        if !line.starts_with("Sec-WebSocket-Key: ") { continue }
+        let key = line.split(": ")[1].clone()
+        let answer = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+        c.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $answer\r\n\r\n")
+        c.greeted = true
+    }
+    c.rx.clear()
+}
+
+/// Does what a WebTorrent tracker does with a message: it answers an announce, hands its first offer to the
+/// other client, and brings an answer back.
+priv fn relay(mut all: Vec<Caller>, i: u64, message: [u8], desk: Desk, now: u64) {
+    let v = try { std.json.Value.parse_bytes(message)? } catch { _ => return }
+    let hash = (v.get_view("info_hash") ?? return).encode()
+    let peer = (v.get_view("peer_id") ?? return).encode()
+    all[i].peer = peer.clone()
+    let other = all.len()
+    for k in 0..all.len() { if k != i && all[k].greeted && !all[k].peer.is_empty() { other = k } }
+    if v.get_view("offers") is .Some(offers) {
+        desk.said.with({ mut s => s.push("announce ${offers.len()}") })
+        push_text(mut all[i].tx, "{\"action\":\"announce\",\"interval\":${desk.interval},\"min_interval\":${desk.interval},\"info_hash\":$hash,\"complete\":1,\"incomplete\":1}")
+        if other < all.len() && offers.at_view(0) is .Some(o) {
+            let (id, offer) = ((o.get_view("offer_id") ?? return).encode(), (o.get_view("offer") ?? return).encode())
+            push_text(mut all[other].tx, "{\"action\":\"announce\",\"info_hash\":$hash,\"peer_id\":$peer,\"offer_id\":$id,\"offer\":$offer}")
+        }
+    }
+    if v.get_view("answer") is .Some(answer) && other < all.len() {
+        desk.said.with({ mut s => s.push("answer") })
+        all[other].late.push((now + desk.hold, "{\"action\":\"announce\",\"info_hash\":$hash,\"peer_id\":$peer,\"offer_id\":${(v.get_view("offer_id") ?? return).encode()},\"answer\":${answer.encode()}}"))
+    }
+}
+
+/// Runs the tracker until `over`.
+priv fn run_tracker(door: std.os.Fd, desk: Desk) needs { std.sys.Net, std.sys.Clock } {
+    let all: Vec<Caller> = []
+    let pause = std.sync.WaitFlag.new()
+    while !desk.over.load(.Acquire) {
+        if (try std.sys.Net.accept_nonblocking(door)) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            all.push(Caller { fd: std.os.into_raw(move fd), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), greeted: false, peer: "", late: [] })
+        }
+        for i in 0..all.len() {
+            if all[i].fd < 0 { continue }
+            let own = std.os.from_raw(all[i].fd)
+            let got = try std.sys.Net.recv_upto(own, mut all[i].rx, 65536)
+            if !all[i].greeted { open_socket(mut all[i]) }
+            while all[i].greeted && take_frame(mut all[i].rx) is .Some((kind, body)) { if kind == 1 { relay(mut all, i, body, desk, std.sys.Clock.now()) } }
+            let _ = std.os.into_raw(move own)
+            if got is .Ok(n) && n == 0 {
+                std.sys.Net.close_quiet(std.os.from_raw(all[i].fd))
+                all[i].fd = -1
+                all[i].greeted = false
+            }
+        }
+        for i in 0..all.len() {
+            while all[i].late.len() > 0 && all[i].late[0].0 <= std.sys.Clock.now() { if (try all[i].late.remove(0)) is .Ok((_, text)) { push_text(mut all[i].tx, text) } }
+            if all[i].fd < 0 || all[i].tx.len() == 0 { continue }
+            let own = std.os.from_raw(all[i].fd)
+            if (try std.sys.Net.send_from(own, all[i].tx, 0)) is .Ok(n) { all[i].tx.consume(n) }
+            let _ = std.os.into_raw(move own)
+        }
+        let _ = pause.wait_timeout(1_000_000)
+    }
+    for c in all { if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
+}
+
+/// What came of two sessions that can only meet through the tracker.
+priv struct RtcMeeting { done: bool, right: bool, rtc: u32, others: u32, said: Vec<str>, up: i64, seen: Vec<Transport>, alerts: Vec<str>, left: str = "" }
+
+/// How two sessions meet. With `magnet` one has no metadata yet. `timeout` is `webtorrent_connection_timeout`,
+/// and the tracker keeps an answer back for `hold`. With `reroute` the downloading one is given a proxy as soon as
+/// they are connected. With `club` neither has metadata, and then the downloading one learns that it is an SSL torrent.
+priv struct RtcCase { magnet: bool = false, lanes: u32 = 1, timeout: i64 = 120, hold: u64 = 0, patience: u64 = 15_000_000_000, reroute: bool = false, club: bool = false }
+
+/// Downloads a torrent of 9 pieces from another session over WebRTC.
+priv fn meet_over_rtc(c: RtcCase) -> RtcMeeting needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let size: u64 = 9 * 16384
+    let data: Vec<u8> = [(i * 31 % 251).to_u8() for i in 0u64..size]
+    std.sys.Fs.write(from.join("temporary")?, data)?
+    let made = NewTorrent.new([FileEntry { path: "temporary", size, offset: 0 }], CreateOptions { piece_length: 16384, format: .V1 })?
+    for piece in 0..made.layout.pieces() {
+        let at = piece.to_u64() * 16384
+        let h = made.hash_piece(piece, data.view_of()[at..std.num.min(at + 16384, size)])
+        made.set_piece(piece, h)?
+    }
+    if c.club { made.ssl_cert = std.bytes.Bytes.from_vec(std.sys.Fs.read("tls/testdata/root_ca_cert.pem")?).into_str_lossy() }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let url = "ws://127.0.0.1:${std.sys.Net.local_port(door)?}/announce"
+    let p = AddTorrent.from_torrent(made.write()?, from.path())?
+    let made_hash = InfoHash.V1(btorrent.Sha1Hash { bytes: [0; 20] })
+    let info: Vec<u8> = []
+    if p.metainfo is .Some(x) {
+        made_hash = x.info_hash
+        info = x.info.clone()
+    }
+    p.trackers = [Tracker { url: url.clone() }]
+    let q = p.clone()
+    if c.magnet || c.club {
+        q = AddTorrent { info_hash: .Some(made_hash), save_path: to.path() }
+        q.trackers = [Tracker { url: url.clone() }]
+    }
+    if c.club { p = q.clone() }
+    q.save_path = to.path()
+    let config = Config { settings: Settings { alert_mask: -1, enable_dht: false, enable_lsd: false, listen_interfaces: "127.0.0.1:0", webtorrent_stun_server: "", webtorrent_connection_timeout: c.timeout }, lanes: c.lanes }
+    let desk = Desk { interval: 120, hold: c.hold, said: std.sync.Mutex.new(Vec<str>.new()), over: std.sync.Atomic.new(false) }
+    defer { let _ = std.sync.Mutex.into_inner(move desk.said) }
+    let m = RtcMeeting { done: false, right: false, rtc: 0, others: 0, said: [], up: 0, seen: [], alerts: [] }
+    let (seed, seed_lanes) = start(config.clone())?
+    defer seed_lanes.close()
+    scope {
+        let tracker = fork { run_tracker(door, desk) }
+        defer tracker.join_ok()
+        defer desk.over.store(true, .Release)
+        let a = fork { seed_lanes.run() }
+        defer a.join_ok()
+        defer seed.stop()
+        let (leech, leech_lanes) = start(config)?
+        defer leech_lanes.close()
+        scope {
+            let b = fork { leech_lanes.run() }
+            defer b.join_ok()
+            defer leech.stop()
+            download_over_rtc(mut seed, mut leech, p, q, c, desk, info, mut m)?
+        }
+    }
+    if m.done { m.right = std.sys.Fs.read(to.join("temporary")?)? == data }
+    m.said = desk.said.with({ s => s.clone() })
+    m
+}
+
+priv fn download_over_rtc(mut seed: Session, mut leech: Session, p: AddTorrent, q: AddTorrent, c: RtcCase, desk: Desk, info: [u8], mut m: RtcMeeting) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let up = seed.add(p.clone())?.torrent
+    let down = leech.add(q.clone())?.torrent
+    if c.reroute { leech.set_limits(down, 20_000, 0)? }
+    let end = std.sys.Clock.now() + c.patience
+    while std.sys.Clock.now() < end && !m.done {
+        for x in seed.wait_alerts(1_000_000)? { m.note(x.alert) }
+        for x in leech.wait_alerts(1_000_000)? { m.note(x.alert) }
+        for x in leech.peers(down)? { if !m.seen.contains(x.transport) { m.seen.push(x.transport) } }
+        m.done = leech.status(down)?.state == .Seeding
+        if c.reroute && !m.done && m.seen.len() > 0 {
+            m.left = reroute(mut seed, mut leech, down, desk)?
+            return
+        }
+        if c.club && m.seen.len() > 0 {
+            if !leech.set_metadata(down, info)? { m.left = "the metadata is refused" }
+            let stop = std.sys.Clock.now() + 5_000_000_000
+            while m.left.is_empty() && std.sys.Clock.now() < stop {
+                let _ = seed.wait_alerts(1_000_000)?
+                for x in leech.wait_alerts(1_000_000)? { if x.alert is .PeerDisconnected { error, transport, .. } { m.left = "${transport.name()} ${error.category} ${error.code}" } }
+            }
+            if leech.peers(down)?.len() > 0 { m.left = "it keeps its peer" }
+            return
+        }
+    }
+    m.up = seed.status(up)?.total_payload_upload.to_i64()
+}
+
+/// Gives a session with a WebRTC peer a proxy that nobody runs. Answers what it still does without it.
+priv fn reroute(mut seed: Session, mut leech: Session, down: TorrentId, desk: Desk) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let set = leech.settings()
+    set.proxy_type = .Socks5
+    set.proxy_hostname = "127.0.0.1"
+    set.proxy_port = 1
+    leech.apply(set)?
+    let start = std.sys.Clock.now()
+    while leech.peers(down)?.len() > 0 && std.sys.Clock.now() - start < 5_000_000_000 {
+        let _ = seed.wait_alerts(1_000_000)?
+        let _ = leech.wait_alerts(1_000_000)?
+    }
+    if leech.peers(down)?.len() > 0 { return "it keeps its peer" }
+    // The other side is not told, because that would go past the proxy. It notices by itself.
+    let said = desk.said.with({ s => s.len() })
+    leech.reannounce(down, .None, true)?
+    let (refused, met) = (false, false)
+    start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 2_000_000_000 {
+        let _ = seed.wait_alerts(1_000_000)?
+        for x in leech.wait_alerts(1_000_000)? {
+            if x.alert is .TrackerError { .. } { refused = true }
+            if x.alert is .PeerConnect { .. } { met = true }
+        }
+    }
+    if met { return "it connects again" }
+    if desk.said.with({ s => s.len() }) != said { return "it asks the tracker again" }
+    if refused { "" } else { "nobody is told that the tracker can't be asked" }
+}
+
+priv fn RtcMeeting.note(mut m: RtcMeeting, a: Alert) {
+    if a is .PeerConnect { transport, .. } { if transport == .Rtc { m.rtc += 1 } else { m.others += 1 } }
+    m.alerts.push(a.name())
+}
+
+test "two sessions meet through a WebSocket tracker and one downloads from the other over WebRTC" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let m = meet_over_rtc(RtcCase {})?
+        assert m.done && m.right && m.rtc == 2 && m.others == 0
+        assert m.seen == [Transport.Rtc]
+    }
+}
+
+test "a proxy ends WebRTC that already runs, and nothing goes past it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let m = meet_over_rtc(RtcCase { reroute: true })?
+        assert m.seen == [Transport.Rtc]
+        assert m.left == ""
+    }
+}
+
+test "a WebRTC peer is closed once the metadata says that the torrent needs TLS" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let m = meet_over_rtc(RtcCase { club: true })?
+        assert m.seen == [Transport.Rtc]
+        let want = Fault.of(.RequiresSslConnection)
+        assert m.left == "${Transport.Rtc.name()} ${want.category} ${want.code}"
+    }
+}
+
+test "a magnet link gets its metadata and its data over WebRTC, whatever the number of lanes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for lanes in [1u32, 3] {
+            let m = meet_over_rtc(RtcCase { magnet: true, lanes })?
+            assert m.done && m.right && m.rtc == 2 && m.others == 0
+            assert m.alerts.contains("metadata_received")
+        }
+    }
+}
+
+test "an answer that comes after webtorrent_connection_timeout connects nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let late = meet_over_rtc(RtcCase { timeout: 1, hold: 2_000_000_000, patience: 4_000_000_000 })?
+        assert late.said.contains("answer") && !late.done && late.rtc == 0 && late.others == 0
+        let slow = meet_over_rtc(RtcCase { hold: 2_000_000_000 })?
+        assert slow.done && slow.rtc == 2
+    }
+}
+
+/// Announces a seed to the tracker for `time`. Answers what the tracker was told, and the status's tracker
+/// with whether it is the right one.
+priv fn announce_over_ws(settings: Settings, interval: u32, time: u64) -> (Vec<str>, bool, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let url = "ws://127.0.0.1:${std.sys.Net.local_port(door)?}/announce"
+    let desk = Desk { interval, hold: 0, said: std.sync.Mutex.new(Vec<str>.new()), over: std.sync.Atomic.new(false) }
+    defer { let _ = std.sync.Mutex.into_inner(move desk.said) }
+    let config = Config { settings: settings.clone(), lanes: 1 }
+    config.settings.alert_mask = -1
+    config.settings.enable_dht = false
+    config.settings.enable_lsd = false
+    config.settings.listen_interfaces = "127.0.0.1:0"
+    config.settings.webtorrent_stun_server = ""
+    let known = false
+    let alerts: Vec<str> = []
+    let (s, lanes) = start(config)?
+    defer lanes.close()
+    scope {
+        let tracker = fork { run_tracker(door, desk) }
+        defer tracker.join_ok()
+        defer desk.over.store(true, .Release)
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let p = AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [7; 20] })), save_path: "/tmp", trackers: [Tracker { url: url.clone() }] }
+        let t = s.add(p)?.torrent
+        let fresh = s.status(t)?.current_tracker.is_empty()
+        let end = std.sys.Clock.now() + time
+        while std.sys.Clock.now() < end { for a in s.wait_alerts(10_000_000)? { alerts.push(a.alert.name()) } }
+        known = fresh && s.status(t)?.current_tracker == url
+    }
+    (desk.said.with({ x => x.clone() }), known, alerts)
+}
+
+test "websocket_tracker: a WebSocket tracker answers and becomes the current one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (said, known, alerts) = announce_over_ws(Settings { announce_to_all_trackers: true, max_webtorrent_offers: 3 }, 120, 3_000_000_000)?
+        assert said == ["announce 3"]
+        assert known && alerts.contains("tracker_reply")
+    }
+}
+
+test "min_websocket_announce_interval holds announces back that a tracker wants sooner" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (often, _, _) = announce_over_ws(Settings { min_websocket_announce_interval: 2, min_announce_interval: 1 }, 1, 6_000_000_000)?
+        let (seldom, _, _) = announce_over_ws(Settings { min_announce_interval: 1 }, 1, 6_000_000_000)?
+        assert often.len() >= 2 && often.len() <= 4
+        assert seldom.len() == 1
+    }
+}

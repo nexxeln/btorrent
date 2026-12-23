@@ -1,0 +1,644 @@
+/// Bencoding: a parser that borrows its input, and a writer.
+///
+/// `Node.parse` checks a whole message once and builds a table with 8 bytes for each token. A `Node`
+/// is a place in that table. Reading one never fails or traps: a value of another kind is `None`.
+namespace btorrent.codec
+
+/// How much of a message to accept. The defaults are the ones of libtorrent's `bdecode`.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub depth: u32 = 100, pub tokens: u32 = 2_000_000 }
+
+@derive(Copy, Eq, Show)
+pub enum BencodeError { ExpectedDigit, ExpectedColon, UnexpectedEof, ExpectedValue, DepthExceeded, LimitExceeded, Overflow }
+
+/// The number libtorrent gives the error in its `bdecode` category.
+pub fn BencodeError.number(e: BencodeError) -> i32 {
+    match e {
+        .ExpectedDigit => 1,
+        .ExpectedColon => 2,
+        .UnexpectedEof => 3,
+        .ExpectedValue => 4,
+        .DepthExceeded => 5,
+        .LimitExceeded => 6,
+        .Overflow => 7,
+    }
+}
+
+pub fn BencodeError.message(e: BencodeError) -> str {
+    match e {
+        .ExpectedDigit => "expected digit in bencoded string",
+        .ExpectedColon => "expected colon in bencoded string",
+        .UnexpectedEof => "unexpected end of file in bencoded string",
+        .ExpectedValue => "expected value (list, dict, int or string) in bencoded string",
+        .DepthExceeded => "bencoded nesting depth exceeded",
+        .LimitExceeded => "bencoded item count limit exceeded",
+        .Overflow => "integer overflow",
+    }
+}
+
+pub fn BencodeError.fault(e: BencodeError) -> btorrent.Fault {
+    btorrent.Fault { category: "bdecode", code: e.number(), message: e.message() }
+}
+
+/// What is wrong with a message, and the byte where it went wrong.
+@derive(Copy, Eq, Show)
+pub struct BencodeStop { pub error: BencodeError, pub at: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Dict, List, Text, Int }
+
+/// The longest message, which is what 29 bits can point into.
+pub const MAX_MESSAGE: u64 = 536870911
+
+priv const LOW: u32 = 536870911
+priv const DICT: u32 = 0
+priv const LIST: u32 = 1
+priv const TEXT: u32 = 2
+/// A string whose length has more digits than three bits can count.
+priv const LONG_TEXT: u32 = 3
+priv const INT: u32 = 4
+priv const END: u32 = 5
+
+/// `place` is the first byte, with the kind in the top 3 bits. `step` is how many tokens on the
+/// next value is, and for a string the top 3 bits count the bytes before its text.
+@derive(Copy)
+priv struct Token { place: u32, step: u32 }
+
+@inline(always)
+priv fn Token.kind(t: Token) -> u32 { t.place >> 29 }
+@inline(always)
+priv fn Token.start(t: Token) -> u64 { (t.place & LOW).to_u64() }
+@inline(always)
+priv fn Token.next(t: Token) -> u64 { (t.step & LOW).to_u64() }
+/// Where a string's text starts.
+@inline(always)
+priv fn Token.body(t: Token) -> u64 {
+    let extra: u64 = if t.kind() == LONG_TEXT { 10 } else { 2 }
+    t.start() + (t.step >> 29).to_u64() + extra
+}
+
+/// The table of a parsed message. Keep one to parse many messages without allocating.
+pub struct Table { priv tokens: Vec<Token> }
+pub fn Table.new() -> Table { Table { tokens: [] } }
+
+/// A parsed message that owns its table. It reads like the `Node` at its root.
+pub struct Doc { priv data: [u8], priv table: Table }
+
+/// One value of a parsed message.
+@derive(Copy)
+pub struct Node { priv data: [u8], priv tokens: [Token], priv at: u64 }
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Reads digits up to `stop` or the end and adds them to `value`. Answers where it stopped.
+@overflow(wrap)
+priv fn read_digits(data: [u8], from: u64, stop: u8, mut value: u64) -> (u64, Option<BencodeError>) {
+    let most: u64 = 9223372036854775807
+    let at = from
+    while at < data.len() {
+        let c = data[at]
+        if c == stop { break }
+        if !is_digit(c) { return (at, .Some(.ExpectedDigit)) }
+        if value > most / 10 { return (at, .Some(.Overflow)) }
+        let digit = (c - '0').to_u64()
+        value *= 10
+        if value > most - digit { return (at, .Some(.Overflow)) }
+        value += digit
+        at += 1
+    }
+    (at, .None)
+}
+
+/// Checks the digits of an integer and answers where its `e` is.
+@overflow(wrap)
+priv fn check_int(data: [u8], from: u64) -> (u64, Option<BencodeError>) {
+    let at = from
+    let end = data.len()
+    if at == end { return (at, .Some(.UnexpectedEof)) }
+    if data[at] == '-' {
+        at += 1
+        if at == end { return (at, .Some(.UnexpectedEof)) }
+    }
+    let first = at
+    let error: Option<BencodeError> = .None
+    while true {
+        if !is_digit(data[at]) {
+            error = .Some(.ExpectedDigit)
+            break
+        }
+        at += 1
+        if at == end {
+            error = .Some(.UnexpectedEof)
+            break
+        }
+        if data[at] == 'e' { break }
+    }
+    if at - first > 20 { error = .Some(.Overflow) }
+    (at, error)
+}
+
+/// Parses into `table`, whatever it held before. When the message is broken the table still holds
+/// everything up to the break, closed as if the message ended there.
+@overflow(wrap)
+priv fn fill(data: [u8], limits: Limits, mut table: Table) -> Option<BencodeStop> {
+    table.tokens.clear()
+    let end = data.len()
+    if end > MAX_MESSAGE { return .Some(BencodeStop { error: .LimitExceeded, at: 0 }) }
+    let at: u64 = 0
+    let depth: u32 = 0
+    let left = limits.tokens
+    // The open container. Until it closes, its token's `step` holds the container around it.
+    let open: u64 = 0
+    let in_dict = false
+    let want_key = false
+    let stop: Option<BencodeStop> = .None
+    while true {
+        if at >= end {
+            stop = .Some(BencodeStop { error: .UnexpectedEof, at })
+            break
+        }
+        if depth >= limits.depth {
+            stop = .Some(BencodeStop { error: .DepthExceeded, at })
+            break
+        }
+        if left == 0 {
+            stop = .Some(BencodeStop { error: .LimitExceeded, at })
+            break
+        }
+        left -= 1
+        let c = data[at]
+        if is_digit(c) {
+            let size = (c - '0').to_u64()
+            let from = at
+            at += 1
+            if at < end && data[at] != ':' {
+                let (stopped, error) = read_digits(data, at, ':', mut size)
+                at = stopped
+                if error is .Some(e) {
+                    stop = .Some(BencodeStop { error: e, at })
+                    break
+                }
+                if at == end {
+                    stop = .Some(BencodeStop { error: .ExpectedColon, at })
+                    break
+                }
+            }
+            if at >= end || size > end - at - 1 {
+                stop = .Some(BencodeStop { error: .UnexpectedEof, at })
+                break
+            }
+            at += 1
+            let header = (at - from).to_u32()
+            if header < 10 {
+                table.tokens.push(Token { place: from.to_u32() | TEXT << 29, step: 1 | (header - 2) << 29 })
+            } else if header < 18 {
+                table.tokens.push(Token { place: from.to_u32() | LONG_TEXT << 29, step: 1 | (header - 10) << 29 })
+            } else {
+                stop = .Some(BencodeStop { error: .LimitExceeded, at })
+                break
+            }
+            at += size
+            if in_dict { want_key = !want_key }
+        } else if want_key && c != 'e' {
+            stop = .Some(BencodeStop { error: .ExpectedDigit, at })
+            break
+        } else if c == 'i' {
+            let (stopped, error) = check_int(data, at + 1)
+            if error is .Some(e) {
+                stop = .Some(BencodeStop { error: e, at: stopped })
+                break
+            }
+            table.tokens.push(Token { place: at.to_u32() | INT << 29, step: 1 })
+            at = stopped + 1
+            if in_dict { want_key = true }
+        } else if c == 'd' || c == 'l' {
+            let me = table.tokens.len()
+            in_dict = c == 'd'
+            want_key = in_dict
+            table.tokens.push(Token { place: at.to_u32() | (if in_dict { DICT } else { LIST }) << 29, step: open.to_u32() })
+            open = me
+            depth += 1
+            at += 1
+            continue
+        } else if c == 'e' {
+            if depth == 0 {
+                stop = .Some(BencodeStop { error: .UnexpectedEof, at })
+                break
+            }
+            if in_dict && !want_key {
+                stop = .Some(BencodeStop { error: .ExpectedValue, at })
+                break
+            }
+            table.tokens.push(Token { place: at.to_u32() | END << 29, step: 1 })
+            let outer = table.tokens[open].step.to_u64()
+            table.tokens[open].step = (table.tokens.len() - open).to_u32()
+            open = outer
+            depth -= 1
+            at += 1
+            in_dict = depth > 0 && table.tokens[open].kind() == DICT
+            want_key = in_dict
+        } else {
+            stop = .Some(BencodeStop { error: .ExpectedValue, at })
+            break
+        }
+        if depth == 0 { break }
+    }
+    let place = at.to_u32()
+    // A key whose value is broken gets an empty one.
+    let orphan = in_dict && !want_key
+    while depth > 0 {
+        if orphan {
+            table.tokens.push(Token { place: place | DICT << 29, step: 2 })
+            table.tokens.push(Token { place: place | END << 29, step: 1 })
+        }
+        let outer = table.tokens[open].step.to_u64()
+        table.tokens[open].step = (table.tokens.len() - open).to_u32()
+        table.tokens.push(Token { place: place | END << 29, step: 1 })
+        open = outer
+        depth -= 1
+        orphan = depth > 0 && table.tokens[open].kind() == DICT
+    }
+    table.tokens.push(Token { place: place | END << 29, step: 0 })
+    stop
+}
+
+/// Parses a message that takes up the start of `data`. Bytes after it are ignored; `raw` of the
+/// answer says how many it took.
+pub fn Node.parse(data: [u8], limits: Limits) -> Doc fails { btorrent.Fault } {
+    let (doc, stop) = Node.parse_partly(data, limits)
+    if stop is .Some(s) { fail s.error.fault() }
+    doc
+}
+
+/// Like `Node.parse`, but a broken message still gives what came before the break.
+pub fn Node.parse_partly(data: [u8], limits: Limits) -> (Doc, Option<BencodeStop>) {
+    let table = Table.new()
+    let stop = fill(data, limits, mut table)
+    (Doc { data, table: move table }, stop)
+}
+
+/// Like `Node.parse` with a table the caller keeps, so that parsing allocates nothing once the
+/// table has grown.
+pub fn Node.parse_with(data: [u8], limits: Limits, mut table: Table) -> Node fails { btorrent.Fault } {
+    if fill(data, limits, mut table) is .Some(s) { fail s.error.fault() }
+    Node { data, tokens: table.tokens, at: 0 }
+}
+
+/// The value the whole message holds.
+@inline
+pub fn Doc.root(d: Doc) -> Node { Node { data: d.data, tokens: d.table.tokens, at: 0 } }
+pub fn Doc.kind(d: Doc) -> Option<Kind> { d.root().kind() }
+pub fn Doc.get(d: Doc, key: [u8]) -> Option<Node> { d.root().get(key) }
+pub fn Doc.get_int(d: Doc, key: [u8]) -> Option<i64> { d.root().get_int(key) }
+pub fn Doc.get_text(d: Doc, key: [u8]) -> Option<[u8]> { d.root().get_text(key) }
+pub fn Doc.get_list(d: Doc, key: [u8]) -> Option<Node> { d.root().get_list(key) }
+pub fn Doc.get_dict(d: Doc, key: [u8]) -> Option<Node> { d.root().get_dict(key) }
+pub fn Doc.int(d: Doc) -> Option<i64> { d.root().int() }
+pub fn Doc.text(d: Doc) -> Option<[u8]> { d.root().text() }
+pub fn Doc.list(d: Doc, i: u64) -> Option<Node> { d.root().list(i) }
+pub fn Doc.count(d: Doc) -> u64 { d.root().count() }
+pub fn Doc.first(d: Doc) -> Option<Node> { d.root().first() }
+pub fn Doc.first_pair(d: Doc) -> Option<Pair> { d.root().first_pair() }
+pub fn Doc.raw(d: Doc) -> [u8] { d.root().raw() }
+pub fn Doc.flaw(d: Doc) -> Option<Flaw> { d.root().flaw() }
+pub fn Doc.show(d: Doc, single_line: bool) -> str { d.root().show(single_line) }
+
+/// `None` only for a message that broke before its first value.
+pub fn Node.kind(n: Node) -> Option<Kind> {
+    match n.tokens[n.at].kind() {
+        DICT => .Some(.Dict),
+        LIST => .Some(.List),
+        TEXT | LONG_TEXT => .Some(.Text),
+        INT => .Some(.Int),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn Node.moved(n: Node, at: u64) -> Node { Node { data: n.data, tokens: n.tokens, at } }
+
+@inline(always)
+priv fn Node.is(n: Node, kind: u32) -> bool { n.tokens[n.at].kind() == kind }
+
+/// The bytes of the value as they are in the message.
+@inline
+pub fn Node.raw(n: Node) -> [u8] {
+    let t = n.tokens[n.at]
+    n.data[t.start()..n.tokens[n.at + t.next()].start()]
+}
+
+/// The byte of the message where the value starts.
+pub fn Node.offset(n: Node) -> u64 { n.tokens[n.at].start() }
+
+/// The byte of the message where a string's text starts.
+pub fn Node.text_offset(n: Node) -> Option<u64> { if n.is_text() { .Some(n.tokens[n.at].body()) } else { .None } }
+
+@inline(always)
+priv fn Node.is_text(n: Node) -> bool {
+    let k = n.tokens[n.at].kind()
+    k == TEXT || k == LONG_TEXT
+}
+
+@inline
+pub fn Node.text(n: Node) -> Option<[u8]> {
+    if n.is_text() { .Some(n.data[n.tokens[n.at].body()..n.tokens[n.at + 1].start()]) } else { .None }
+}
+
+/// An integer that does not fit in 64 bits reads as 0, as in libtorrent.
+@overflow(wrap)
+pub fn Node.int(n: Node) -> Option<i64> {
+    if !n.is(INT) { return .None }
+    let at = n.tokens[n.at].start() + 1
+    let negative = n.data[at] == '-'
+    if negative { at += 1 }
+    let value: u64 = 0
+    let (_, error) = read_digits(n.data, at, 'e', mut value)
+    if error.is_some() { return .Some(0) }
+    let signed = value.to_i64()
+    .Some(if negative { 0 - signed } else { signed })
+}
+
+/// The value of a key, the first one when a key is there twice.
+@overflow(wrap)
+pub fn Node.get(n: Node, key: [u8]) -> Option<Node> {
+    if !n.is(DICT) { return .None }
+    let at = n.at + 1
+    while true {
+        let t = n.tokens[at]
+        if t.kind() == END { return .None }
+        let value = n.tokens[at + 1]
+        let from = t.body()
+        if value.start() - from == key.len() && n.data[from..value.start()] == key {
+            return .Some(Node { data: n.data, tokens: n.tokens, at: at + 1 })
+        }
+        at += 1 + value.next()
+    }
+    .None
+}
+
+pub fn Node.get_int(n: Node, key: [u8]) -> Option<i64> { if n.get(key) is .Some(v) { v.int() } else { .None } }
+pub fn Node.get_text(n: Node, key: [u8]) -> Option<[u8]> { if n.get(key) is .Some(v) { v.text() } else { .None } }
+pub fn Node.get_list(n: Node, key: [u8]) -> Option<Node> {
+    if n.get(key) is .Some(v) && v.is(LIST) { .Some(v) } else { .None }
+}
+pub fn Node.get_dict(n: Node, key: [u8]) -> Option<Node> {
+    if n.get(key) is .Some(v) && v.is(DICT) { .Some(v) } else { .None }
+}
+
+/// Item `i` of a list. It walks past the items before it, so read a whole list with `first` and `after`.
+pub fn Node.list(n: Node, i: u64) -> Option<Node> {
+    if !n.is(LIST) { return .None }
+    let at = n.at + 1
+    let skip = i
+    while n.tokens[at].kind() != END {
+        if skip == 0 { return .Some(Node { data: n.data, tokens: n.tokens, at }) }
+        skip -= 1
+        at += n.tokens[at].next()
+    }
+    .None
+}
+
+/// How many items a list has, or keys a dictionary. 0 for anything else.
+pub fn Node.count(n: Node) -> u64 {
+    let total: u64 = 0
+    let dict = n.is(DICT)
+    if !dict && !n.is(LIST) { return 0 }
+    let at = n.at + 1
+    while n.tokens[at].kind() != END {
+        if dict { at += 1 }
+        at += n.tokens[at].next()
+        total += 1
+    }
+    total
+}
+
+/// The first item of a list. Walk one with `after`:
+///
+///     let item = list.first()
+///     while item is .Some(n) { item = n.after() }
+@inline
+pub fn Node.first(n: Node) -> Option<Node> {
+    if n.is(LIST) && !n.moved(n.at + 1).is(END) { .Some(n.moved(n.at + 1)) } else { .None }
+}
+
+/// The value that follows this one in its list.
+@inline
+pub fn Node.after(n: Node) -> Option<Node> {
+    let next = n.moved(n.at + n.tokens[n.at].next())
+    if next.is(END) { .None } else { .Some(next) }
+}
+
+/// A key of a dictionary and its value.
+@derive(Copy)
+pub struct Pair { pub key: Node, pub value: Node }
+
+/// The first key of a dictionary, in the order of the message. Walk one with `after`, like a list.
+@inline
+pub fn Node.first_pair(n: Node) -> Option<Pair> {
+    if n.is(DICT) && !n.moved(n.at + 1).is(END) {
+        .Some(Pair { key: n.moved(n.at + 1), value: n.moved(n.at + 2) })
+    } else { .None }
+}
+
+@inline
+pub fn Pair.after(p: Pair) -> Option<Pair> {
+    if p.value.after() is .Some(key) { .Some(Pair { key, value: key.moved(key.at + 1) }) } else { .None }
+}
+
+/// The text of the key.
+@inline
+pub fn Pair.name(p: Pair) -> [u8] { p.key.text() ?? [] }
+
+/// Bencoding that every parser accepts but that no careful writer makes.
+@derive(Copy, Eq, Show)
+pub enum Flaw { LeadingZeroInInteger, LeadingZeroInLength, UnsortedKey, DuplicateKey }
+
+pub fn Flaw.message(f: Flaw) -> str {
+    match f {
+        .LeadingZeroInInteger => "leading zero in integer",
+        .LeadingZeroInLength => "leading zero in string length",
+        .UnsortedKey => "unsorted dictionary key",
+        .DuplicateKey => "duplicate dictionary key",
+    }
+}
+
+/// The first flaw inside the value. A v2 torrent with one is refused, because two parsers could
+/// read it differently.
+pub fn Node.flaw(n: Node) -> Option<Flaw> {
+    let at = n.at
+    let end = n.at + n.tokens[n.at].next()
+    if n.tokens[n.at].kind() == END { return .None }
+    while at < end {
+        let t = n.tokens[at]
+        let from = t.start()
+        match t.kind() {
+            INT => {
+                if n.data[from + 1] == '0' && n.data[from + 2] != 'e' { return .Some(.LeadingZeroInInteger) }
+            },
+            TEXT | LONG_TEXT => {
+                if n.data[from] == '0' && n.data[from + 1] != ':' { return .Some(.LeadingZeroInLength) }
+            },
+            _ => {},
+        }
+        at += 1
+    }
+    at = n.at
+    while at < end {
+        if n.tokens[at].kind() == DICT {
+            let last: Option<[u8]> = .None
+            let pair = n.moved(at).first_pair()
+            while pair is .Some(p) {
+                let key = p.name()
+                if last is .Some(before) {
+                    match std.bytes.cmp(before, key) {
+                        .Less => {},
+                        .Equal => return .Some(.DuplicateKey),
+                        .Greater => return .Some(.UnsortedKey),
+                    }
+                }
+                last = .Some(key)
+                pair = p.after()
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// The bytes as text when all of them can be printed, else as hexadecimal.
+priv fn put_escaped(mut out: str, t: [u8]) {
+    for c in t { if c < 32 || c >= 127 { out.push(std.enc.hex_str(t)); return } }
+    out.push(std.text.from_utf8_lossy(t))
+}
+
+priv fn put_text(mut out: str, t: [u8], single_line: bool) {
+    let printable = true
+    for c in t { if c < 32 || c >= 127 { printable = false } }
+    out.push("'")
+    let n = t.len()
+    let most: u64 = if printable { 30 } else { 32 }
+    let head: u64 = if printable { 14 } else { 25 }
+    let tail: u64 = if printable { 14 } else { 4 }
+    if single_line && n > most {
+        put_escaped(mut out, t[..head])
+        out.push("...")
+        put_escaped(mut out, t[n - tail..])
+    } else { put_escaped(mut out, t) }
+    out.push("'")
+}
+
+/// The length of the value on one line, or `None` when that is over `limit`.
+priv fn line_length(n: Node, limit: i64) -> Option<i64> {
+    let total: i64 = 0
+    match n.kind() {
+        .Some(.List) => {
+            total = 4
+            let item = n.first()
+            while item is .Some(v) {
+                total += line_length(v, limit - total)? + 2
+                item = v.after()
+            }
+        },
+        .Some(.Dict) => {
+            total = 4
+            let pair = n.first_pair()
+            while pair is .Some(p) {
+                total += 4 + p.name().len().to_i64()
+                if total > limit { return .None }
+                total += line_length(p.value, limit - total)? + 1
+                pair = p.after()
+            }
+        },
+        .Some(.Text) => { total = 3 + (n.text() ?? []).len().to_i64() },
+        .Some(.Int) => {
+            let v = n.int() ?? 0
+            while v > 0 {
+                total += 1
+                v /= 10
+            }
+            total += 2
+        },
+        .None => { total = 4 },
+    }
+    if total > limit { .None } else { .Some(total) }
+}
+
+priv fn put_gap(mut out: str, comma: bool, flat: bool, indent: u64) {
+    if flat {
+        out.push(if comma { ", " } else { " " })
+        return
+    }
+    out.push(if comma { ",\n" } else { "\n" })
+    // libtorrent stops here too.
+    for _ in 0..(if indent < 197 { indent } else { 197 }) { out.push(" ") }
+}
+
+priv fn put_node(mut out: str, n: Node, single_line: bool, indent: u64) {
+    match n.kind() {
+        .Some(.Int) => out.push_i64(n.int() ?? 0),
+        .Some(.Text) => put_text(mut out, n.text() ?? [], single_line),
+        .Some(.List) => {
+            let flat = single_line || line_length(n, 200).is_some()
+            out.push("[")
+            let item = n.first()
+            if item.is_some() || !flat { put_gap(mut out, false, flat, indent) }
+            while item is .Some(v) {
+                put_node(mut out, v, single_line, indent + 2)
+                item = v.after()
+                put_gap(mut out, item.is_some(), flat, indent)
+            }
+            out.push("]")
+        },
+        .Some(.Dict) => {
+            let flat = single_line || line_length(n, 200).is_some()
+            out.push("{")
+            let pair = n.first_pair()
+            if pair.is_some() || !flat { put_gap(mut out, false, flat, indent) }
+            while pair is .Some(p) {
+                put_text(mut out, p.name(), true)
+                out.push(": ")
+                put_node(mut out, p.value, single_line, indent + 2)
+                pair = p.after()
+                put_gap(mut out, pair.is_some(), flat, indent)
+            }
+            out.push("}")
+        },
+        .None => out.push("none"),
+    }
+}
+
+/// The value for people to read, laid out like libtorrent's `print_entry`.
+pub fn Node.show(n: Node, single_line: bool) -> str {
+    let out: str = ""
+    put_node(mut out, n, single_line, 0)
+    out
+}
+
+/// Writes bencoding at the end of `out`. Keys must be written in the order of their bytes.
+pub struct Writer { pub out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+pub fn Writer.with_capacity(bytes: u64) -> Writer { Writer { out: std.bytes.Bytes.with_capacity(bytes) } }
+pub fn Writer.begin_dict(mut w: Writer) { w.out.push_byte('d') }
+pub fn Writer.begin_list(mut w: Writer) { w.out.push_byte('l') }
+pub fn Writer.end(mut w: Writer) { w.out.push_byte('e') }
+pub fn Writer.key(mut w: Writer, k: [u8]) { w.text(k) }
+pub fn Writer.text(mut w: Writer, t: [u8]) {
+    w.out.push_u64(t.len())
+    w.out.push_byte(':')
+    w.out.push_bytes(t)
+}
+pub fn Writer.int(mut w: Writer, i: i64) {
+    w.out.push_byte('i')
+    w.out.push_i64(i)
+    w.out.push_byte('e')
+}
+pub fn Writer.flag(mut w: Writer, on: bool) { w.int(if on { 1 } else { 0 }) }
+
+/// Writes bytes that are bencoded already.
+pub fn Writer.raw(mut w: Writer, r: [u8]) { w.out.push_bytes(r) }
+pub fn Writer.key_int(mut w: Writer, k: [u8], i: i64) { w.text(k); w.int(i) }
+pub fn Writer.key_text(mut w: Writer, k: [u8], t: [u8]) { w.text(k); w.text(t) }
+pub fn Writer.key_flag(mut w: Writer, k: [u8], on: bool) { w.text(k); w.flag(on) }
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> { let Writer { out } = move w; out.into_vec() }

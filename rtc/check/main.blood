@@ -1,0 +1,154 @@
+/// One WebRTC peer over a real UDP socket, to run against another implementation or itself.
+///   main offer|answer echo|sink|flood PORT [BYTES]
+/// `echo` sends back what it hears, `sink` and `flood` take or send BYTES as fast as they can. The
+/// descriptions go over standard input and output in base64, one on a line. News goes to standard error.
+/// It spins instead of waiting. `run.sh` uses it.
+namespace btorrent.rtc_check
+
+priv struct End { fd: std.os.Fd, peers: btorrent.rtc.Peers, out: btorrent.rtc.Output, buffer: Vec<u8>, waiting: u64, calls: u64 }
+
+priv const TORRENT: btorrent.TorrentId = btorrent.TorrentId { number: 1 }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 3 { std.sys.Stdio.eprintln("usage: main offer|answer echo|sink|flood PORT [BYTES]"); return 2 }
+    try {
+        provide { btorrent.device.System } {
+            run(args[0] == "offer", args[1], std.num.parse_u64(args[2])?.to_u16(), if args.len() > 3 { std.num.parse_u64(args[3])? } else { 0 })?
+        }
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("failed on $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad arguments"); 2 }
+    }
+}
+
+/// Reads what waits, at most 16 calls.
+priv fn read(mut e: End, now: u64) needs { btorrent.device.Device } {
+    for _ in 0u64..16 {
+        let tried = try btorrent.device.Device.receive_segments(e.fd, mut e.buffer)
+        let .Ok(got) = tried else { break }
+        let at: u64 = 0
+        let segment: u64 = std.num.max<u64>(1, got.segment.to_u64())
+        while at < got.len {
+            let end: u64 = std.num.min<u64>(at + segment, got.len)
+            let _ = e.peers.packet(1, got.from, e.buffer.view_of()[at..end], now, mut e.out)
+            at = end
+        }
+    }
+}
+
+priv fn write(mut e: End) needs { btorrent.device.Device } {
+    while e.waiting < e.out.runs.len() {
+        let r: btorrent.rtc.Run = e.out.runs[e.waiting]
+        let went = try btorrent.device.Device.send_segments(e.fd, r.to, e.out.bytes.view_range(r.start, r.start + r.len), r.segment.to_u32())
+        if went is .Err(x) && x.kind is .WouldBlock { return }
+        e.calls += 1
+        e.waiting += 1
+    }
+    e.out.clear()
+    e.waiting = 0
+}
+
+priv fn read_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(line, '\n') is .None { if std.sys.Stdio.read_in(mut line)? == 0 { break } }
+    std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.to_str(line)?.trim(), .Standard)?)
+}
+
+priv fn say(sdp: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${std.enc.base64_str(sdp, .Standard)}\n")? }
+
+priv fn run(offers: bool, mode: str, port: u16, total: u64) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, btorrent.device.Device } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, std.sys.Random.bytes(32)?)
+    let own: std.sys.SocketAddr = std.sys.SocketAddr.parse("127.0.0.1:$port")?
+    let fd = std.sys.bind_udp(own)?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = try btorrent.device.Device.buffers(fd, 4 << 20, 4 << 20)
+    let _ = btorrent.device.Device.coalesce(fd, true)
+    let start: u64 = std.sys.Clock.now()
+    let e = End { fd: move fd, peers: btorrent.rtc.Peers.new(btorrent.rtc.Options { connection_timeout: 15 }, seed, std.time.wall_ns() / 1000000000, start), out: btorrent.rtc.Output.new(), buffer: Vec.filled(65535, 0), waiting: 0, calls: 0 }
+    e.peers.set_network([btorrent.rtc.Local { id: 1, address: own }], [])
+    let code: u8 = try { talk(mut e, offers, mode, total)? } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("failed on $path"); 1 }
+        _ => { std.sys.Stdio.eprintln("no description on standard input"); 2 }
+    }
+    let End { fd: socket, peers, .. } = e
+    peers.end()
+    std.sys.Net.close_quiet(move socket)
+    code
+}
+
+priv fn talk(mut e: End, offers: bool, mode: str, total: u64) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, btorrent.device.Device } fails { std.sys.IoError, std.Malformed } {
+    let id: [u8; 20] = [1; 20]
+    let peer = btorrent.PeerId { bytes: [2; 20] }
+    if offers { e.peers.invite(TORRENT, 1, std.sys.Clock.now(), mut e.out) } else {
+        let sdp: str = read_line()?
+        e.peers.offered(TORRENT, 1, btorrent.rtc.Offer { id, peer, sdp }, std.sys.Clock.now(), mut e.out)
+    }
+    let begun: u64 = std.sys.Clock.now()
+    let socket: Option<btorrent.rtc.Id> = .None
+    let block: Vec<u8> = Vec.filled<u8>(1 << 18, 7)
+    let into = std.bytes.Bytes.new()
+    let back = std.bytes.Bytes.new()
+    let (heard, sent, first): (u64, u64, u64) = (0, 0, 0)
+    let closed: bool = false
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        read(mut e, now)
+        for x in std.mem.replace<Vec<btorrent.rtc.Event>>(mut e.out.events, []) {
+            match x {
+                .Offers { offers: made, .. } => {
+                    say(made[0].sdp)?
+                    let sdp: str = read_line()?
+                    begun = std.sys.Clock.now()
+                    e.peers.answered(btorrent.rtc.Answer { offer: made[0].id, peer, sdp }, begun, mut e.out)
+                }
+                .Answered { answer, .. } => say(answer.sdp)?
+                .Connected { socket: s, from, .. } => {
+                    socket = .Some(s)
+                    first = now
+                    std.sys.Stdio.eprintln("open to $from after ${(now - begun) / 1000} us")
+                }
+                .Failed { fault, .. } => {
+                    std.sys.Stdio.eprintln("over: ${fault.message}, heard $heard, sent $sent")
+                    return if socket is .Some(_) && heard + sent > 0 { 0 } else { 1 }
+                }
+                _ => {}
+            }
+        }
+        if socket is .Some(s) {
+            into.clear()
+            let n: u64 = e.peers.receive(s, mut into)
+            if n > 0 && heard == 0 { first = now }
+            heard += n
+            if mode == "echo" {
+                back.push_bytes(into)
+                let took: u64 = e.peers.send(s, back)
+                back.consume(took)
+                sent += took
+            }
+            if mode == "flood" {
+                while sent < total {
+                    let n: u64 = e.peers.send(s, block.view_of()[0..std.num.min<u64>(total - sent, block.len())])
+                    sent += n
+                    if n == 0 { break }
+                }
+            }
+            if !closed && ((mode == "sink" && heard >= total) || (mode == "flood" && sent >= total)) {
+                closed = true
+                e.peers.close(s, now)
+                if mode == "sink" { std.sys.Stdio.eprintln("sank $heard bytes, ${heard * 1000 / std.num.max<u64>(now - first, 1)} MB/s") }
+            }
+        }
+        if e.waiting == 0 { e.peers.flush(now, mut e.out) }
+        if e.peers.next_deadline() is .Some(t) && t <= now && e.waiting == 0 { e.peers.tick(now, mut e.out) }
+        write(mut e)
+        if closed && e.peers.len() == 0 {
+            write(mut e)
+            if mode == "flood" { std.sys.Stdio.eprintln("flooded $sent bytes, ${sent * 1000 / std.num.max<u64>(now - first, 1)} MB/s, ${e.calls} calls") }
+            return 0
+        }
+    }
+}

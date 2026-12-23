@@ -1,0 +1,306 @@
+/// Unpacks gzip bodies, with an upper limit on what comes out.
+namespace btorrent.http
+
+/// libtorrent's gzip errors, with its numbers and words.
+@derive(Copy, Eq, Show)
+pub enum GzipError {
+    InvalidHeader
+    TooLarge
+    DidNotTerminate
+    SpaceExhausted
+    InvalidBlockType
+    InvalidStoredLength
+    TooManyCodes
+    CodeLengthsIncomplete
+    RepeatWithNoLength
+    RepeatTooMany
+    InvalidLiteralLengths
+    InvalidDistanceLengths
+    InvalidCode
+    DistanceTooFar
+    Unknown
+}
+
+pub fn GzipError.number(e: GzipError) -> i32 {
+    match e {
+        .InvalidHeader => 1,
+        .TooLarge => 2,
+        .DidNotTerminate => 3,
+        .SpaceExhausted => 4,
+        .InvalidBlockType => 5,
+        .InvalidStoredLength => 6,
+        .TooManyCodes => 7,
+        .CodeLengthsIncomplete => 8,
+        .RepeatWithNoLength => 9,
+        .RepeatTooMany => 10,
+        .InvalidLiteralLengths => 11,
+        .InvalidDistanceLengths => 12,
+        .InvalidCode => 13,
+        .DistanceTooFar => 14,
+        .Unknown => 15,
+    }
+}
+
+pub fn GzipError.message(e: GzipError) -> str {
+    match e {
+        .InvalidHeader => "invalid gzip header",
+        .TooLarge => "inflated data too large",
+        .DidNotTerminate => "available inflate data did not terminate",
+        .SpaceExhausted => "output space exhausted before completing inflate",
+        .InvalidBlockType => "invalid block type (type == 3)",
+        .InvalidStoredLength => "stored block length did not match one's complement",
+        .TooManyCodes => "dynamic block code description: too many length or distance codes",
+        .CodeLengthsIncomplete => "dynamic block code description: code lengths codes incomplete",
+        .RepeatWithNoLength => "dynamic block code description: repeat lengths with no first length",
+        .RepeatTooMany => "dynamic block code description: repeat more than specified lengths",
+        .InvalidLiteralLengths => "dynamic block code description: invalid literal/length code lengths",
+        .InvalidDistanceLengths => "dynamic block code description: invalid distance code lengths",
+        .InvalidCode => "invalid literal/length or distance code in fixed or dynamic block",
+        .DistanceTooFar => "distance is too far back in fixed or dynamic block",
+        .Unknown => "unknown gzip error",
+    }
+}
+
+pub fn gzip_fault(e: GzipError) -> btorrent.Fault {
+    btorrent.Fault { category: "gzip", code: e.number(), message: e.message() }
+}
+
+/// Unpacks a gzip file. Fails when more than `max` bytes would come out. Like libtorrent, it reads
+/// the first member only and leaves the checksum alone.
+pub fn gunzip(data: [u8], max: u64) -> std.bytes.Bytes fails { btorrent.Fault } {
+    inflate(data, header_size(data)?, max)?
+}
+
+/// Bytes in the header of a gzip file.
+priv fn header_size(d: [u8]) -> u64 fails { btorrent.Fault } {
+    if d.len() < 10 || d[0] != 0x1f || d[1] != 0x8b || d[2] != 8 || d[3] & 0xe0 != 0 { fail gzip_fault(.InvalidHeader) }
+    let flags = d[3]
+    let at: u64 = 10
+    if flags & 4 != 0 {
+        if at + 2 > d.len() { fail gzip_fault(.InvalidHeader) }
+        at += 2 + d[at].to_u64() + d[at + 1].to_u64() * 256
+    }
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            if at >= d.len() { fail gzip_fault(.InvalidHeader) }
+            at = std.bytes.find_byte(d, at, d.len(), 0) + 1
+        }
+    }
+    if flags & 2 != 0 { at += 2 }
+    if at > d.len() { fail gzip_fault(.InvalidHeader) }
+    at
+}
+
+priv const FAST: u64 = 10
+
+/// A Huffman code. Codes up to `FAST` bits are looked up at once, longer ones bit by bit.
+priv struct Codes {
+    count: [u16; 16]
+    symbol: [u16; 288]
+    /// `symbol << 4 | bits`, or 0.
+    fast: [u16; 1024]
+}
+
+priv fn Codes.new() -> Codes { Codes { count: [0u16; 16], symbol: [0u16; 288], fast: [0u16; 1024] } }
+
+/// Builds the code from the bits each symbol takes. Answers how many codes are left over, or
+/// `None` when there are too many.
+priv fn Codes.build(mut c: Codes, lengths: [u8]) -> Option<u64> {
+    c.count = [0u16; 16]
+    c.fast = [0u16; 1024]
+    for n in lengths { c.count[n.to_u64()] += 1 }
+    if c.count[0].to_u64() == lengths.len() { return .Some(0) }
+    let left: u64 = 1
+    let offset = [0u16; 16]
+    let next = [0u32; 16]
+    let code: u32 = 0
+    for bits in 1..16 {
+        left *= 2
+        let n = c.count[bits].to_u64()
+        if n > left { return .None }
+        left -= n
+        if bits < 15 { offset[bits + 1] = offset[bits] + c.count[bits] }
+        next[bits] = code
+        code = (code + c.count[bits].to_u32()) << 1
+    }
+    for symbol in 0..lengths.len() {
+        let bits = lengths[symbol].to_u64()
+        if bits == 0 { continue }
+        c.symbol[offset[bits].to_u64()] = symbol.to_u16()
+        offset[bits] += 1
+        if bits <= FAST {
+            let at = (next[bits].reverse_bits() >> (32 - bits).to_u32()).to_u64()
+            let entry = (symbol << 4 | bits).to_u16()
+            while at < 1024 { c.fast[at] = entry; at += 1u64 << bits }
+        }
+        next[bits] += 1
+    }
+    .Some(left)
+}
+
+/// The compressed bytes, read from the low bit up.
+priv struct Bits { at: u64, held: u64 = 0, count: u64 = 0 }
+
+priv fn Bits.fill(mut b: Bits, d: [u8]) {
+    while b.count <= 56 && b.at < d.len() {
+        b.held |= d[b.at].to_u64() << b.count
+        b.at += 1
+        b.count += 8
+    }
+}
+
+priv fn Bits.take(mut b: Bits, d: [u8], n: u64) -> u64 fails { btorrent.Fault } {
+    if b.count < n {
+        b.fill(d)
+        if b.count < n { fail gzip_fault(.DidNotTerminate) }
+    }
+    let x = b.held & ((1u64 << n) - 1)
+    b.held >>= n
+    b.count -= n
+    x
+}
+
+priv fn Bits.symbol(mut b: Bits, d: [u8], c: Codes) -> u64 fails { btorrent.Fault } {
+    if b.count < 15 { b.fill(d) }
+    let e = c.fast[b.held & 1023].to_u64()
+    if e != 0 && e & 15 <= b.count {
+        b.held >>= e & 15
+        b.count -= e & 15
+        return e >> 4
+    }
+    let code: u64 = 0
+    let start: u64 = 0
+    let index: u64 = 0
+    for bits in 1..16 {
+        if bits > b.count { fail gzip_fault(.DidNotTerminate) }
+        code = code << 1 | (b.held >> (bits - 1) & 1)
+        let n = c.count[bits].to_u64()
+        if code < start + n {
+            b.held >>= bits
+            b.count -= bits
+            return c.symbol[index + code - start].to_u64()
+        }
+        index += n
+        start = (start + n) << 1
+    }
+    fail gzip_fault(.DistanceTooFar)
+}
+
+priv const LENGTHS: [u16; 29] = [3u16, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_BITS: [u8; 29] = [0u8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DISTANCES: [u16; 30] = [1u16, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const DISTANCE_BITS: [u8; 30] = [0u8, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const ORDER: [u8; 19] = [16u8, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Unpacks a deflate stream that starts at `from`. A code that is not in the table fails with
+/// `DistanceTooFar` and a distance that is too far fails with `Unknown`, as they do in libtorrent.
+priv fn inflate(d: [u8], from: u64, max: u64) -> std.bytes.Bytes fails { btorrent.Fault } {
+    let out = std.bytes.Bytes.new()
+    let b = Bits { at: from }
+    let literals = Codes.new()
+    let distances = Codes.new()
+    loop {
+        let last = b.take(d, 1)? == 1
+        match b.take(d, 2)? {
+            0 => stored(d, mut b, max, mut out)?,
+            1 => {
+                let lengths = [8u8; 288]
+                for i in 144..256 { lengths[i] = 9 }
+                for i in 256..280 { lengths[i] = 7 }
+                let _ = literals.build(lengths)
+                let _ = distances.build([5u8; 30])
+                block(d, mut b, literals, distances, max, mut out)?
+            },
+            2 => {
+                read_codes(d, mut b, mut literals, mut distances)?
+                block(d, mut b, literals, distances, max, mut out)?
+            },
+            _ => fail gzip_fault(.InvalidBlockType),
+        }
+        if last { break }
+    }
+    out
+}
+
+priv fn stored(d: [u8], mut b: Bits, max: u64, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    let at = b.at - b.count / 8
+    b.held = 0
+    b.count = 0
+    if at + 4 > d.len() { fail gzip_fault(.DidNotTerminate) }
+    let n = std.bytes.load_u16_le(d, at)
+    if std.bytes.load_u16_le(d, at + 2) != ~n { fail gzip_fault(.InvalidStoredLength) }
+    let end = at + 4 + n.to_u64()
+    if end > d.len() { fail gzip_fault(.DidNotTerminate) }
+    if out.len() + n.to_u64() > max { fail gzip_fault(.TooLarge) }
+    out.push_bytes(d[at + 4..end])
+    b.at = end
+}
+
+/// Reads the two codes a dynamic block starts with.
+priv fn read_codes(d: [u8], mut b: Bits, mut literals: Codes, mut distances: Codes) fails { btorrent.Fault } {
+    let n_literal = b.take(d, 5)? + 257
+    let n_distance = b.take(d, 5)? + 1
+    let n_code = b.take(d, 4)? + 4
+    if n_literal > 286 || n_distance > 30 { fail gzip_fault(.TooManyCodes) }
+    let lengths = [0u8; 316]
+    for i in 0..n_code { lengths[ORDER[i].to_u64()] = b.take(d, 3)?.to_u8() }
+    if literals.build(lengths[0..19]) != .Some(0) { fail gzip_fault(.CodeLengthsIncomplete) }
+    lengths = [0u8; 316]
+    let all = n_literal + n_distance
+    let i: u64 = 0
+    while i < all {
+        let symbol = b.symbol(d, literals)?
+        if symbol < 16 {
+            lengths[i] = symbol.to_u8()
+            i += 1
+            continue
+        }
+        if symbol == 16 && i == 0 { fail gzip_fault(.RepeatWithNoLength) }
+        let value = if symbol == 16 { lengths[i - 1] } else { 0 }
+        let times = match symbol {
+            16 => 3 + b.take(d, 2)?,
+            17 => 3 + b.take(d, 3)?,
+            _ => 11 + b.take(d, 7)?,
+        }
+        if i + times > all { fail gzip_fault(.RepeatTooMany) }
+        for _ in 0..times { lengths[i] = value; i += 1 }
+    }
+    if lengths[256] == 0 { fail gzip_fault(.InvalidCode) }
+    if !usable(literals.build(lengths[0..n_literal]), literals, n_literal) { fail gzip_fault(.InvalidLiteralLengths) }
+    if !usable(distances.build(lengths[n_literal..all]), distances, n_distance) { fail gzip_fault(.InvalidDistanceLengths) }
+}
+
+/// A code may have codes left over only when it has a single one of one bit.
+priv fn usable(left: Option<u64>, c: Codes, n: u64) -> bool {
+    match left {
+        .Some(0) => true,
+        .Some(_) => c.count[0].to_u64() + c.count[1].to_u64() == n,
+        .None => false,
+    }
+}
+
+priv fn block(d: [u8], mut b: Bits, literals: Codes, distances: Codes, max: u64, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    loop {
+        let symbol = b.symbol(d, literals)?
+        if symbol < 256 {
+            if out.len() == max { fail gzip_fault(.TooLarge) }
+            out.push_byte(symbol.to_u8())
+            continue
+        }
+        if symbol == 256 { break }
+        if symbol > 285 { fail gzip_fault(.DistanceTooFar) }
+        let length = LENGTHS[symbol - 257].to_u64() + b.take(d, LENGTH_BITS[symbol - 257].to_u64())?
+        let far = b.symbol(d, distances)?
+        let distance = DISTANCES[far].to_u64() + b.take(d, DISTANCE_BITS[far].to_u64())?
+        let at = out.len()
+        if distance > at { fail gzip_fault(.Unknown) }
+        if at + length > max { fail gzip_fault(.TooLarge) }
+        out.resize(at + length, 0)
+        let done: u64 = 0
+        while done < length {
+            let n = std.num.min(distance + done, length - done)
+            out.copy_within(at + done, at - distance, n)
+            done += n
+        }
+    }
+}

@@ -1,0 +1,301 @@
+/// What the session and its lanes say to each other.
+///
+/// A lane is a task that owns some of the peer connections. It alone reads and writes their
+/// sockets, decrypts, parses, hashes and writes pieces to disk. The session decides: which peers to
+/// connect to, which pieces to ask whom for, whom to unchoke. Payload never passes through the
+/// session. Both sides send whole batches, one `Vec` for each turn of their loop.
+namespace btorrent.lane
+
+/// A connection. `number % lanes` is the lane that owns it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Peer { pub number: u32 }
+
+/// The number for the `count`th peer that connected in to a lane. The session numbers the peers it
+/// connects to from 0 up, and these start at half the range, so the two never meet.
+pub fn Peer.incoming(lane: u32, lanes: u32, count: u32) -> Peer {
+    let half: u32 = 2147483648
+    let base = (half + lanes - 1) / lanes * lanes
+    Peer { number: base + count * lanes + lane }
+}
+
+/// Whether the peer connected to us.
+pub fn Peer.is_incoming(p: Peer) -> bool { p.number >= 2147483648 }
+
+test "an incoming peer belongs to the lane that took it" {
+    for lanes in 1u32..9 {
+        for lane in 0u32..lanes {
+            let p = Peer.incoming(lane, lanes, 1000)
+            assert p.number % lanes == lane
+            assert p.is_incoming()
+        }
+    }
+}
+
+/// Blocks `first` to `first + count - 1` of a piece, which the lane requests as its queue allows.
+/// A fast peer gets whole pieces, which one lane can hash as they arrive.
+@derive(Copy, Eq, Show)
+pub struct Lease { pub piece: u32, pub first: u32, pub count: u32 }
+
+/// What the session decides about a torrent that its peers are told or that shapes the connections.
+pub struct Profile {
+    /// Our extension handshake. It goes to peers that connect from now on.
+    pub hello: btorrent.wire.Hello = btorrent.wire.Hello {}
+    /// Our listening port, and the one of our DHT node. 0 for none.
+    pub port: u16 = 0
+    pub dht_port: u16 = 0
+    /// Nothing is downloaded now: it is finished, in upload mode, or its disk is full.
+    pub upload_only: bool = false
+    /// Nothing is left to download.
+    pub finished: bool = false
+    pub super_seeding: bool = false
+    pub sharing: bool = false
+    /// The v2 hashes of some pieces are not here yet, though the pieces may be.
+    pub lacks_hashes: bool = false
+    /// Connections run out, so peers without any interest leave.
+    pub crowded: bool = false
+    /// See `wire.Swarm`.
+    pub asks: u32 = 0
+    pub spares: u16 = 0
+}
+
+pub enum Command {
+    /// The settings from now on. Lanes start with the default ones.
+    Configure { settings: std.Box<btorrent.Settings> }
+    /// The torrent has a new `Home` in the table the lanes share, or starts over. A lane with peers for
+    /// it goes on with that. Others take it from the table at their first peer. `done` holds the
+    /// pieces that may be uploaded.
+    Attach { torrent: btorrent.TorrentId, done: btorrent.Bitfield }
+    /// Comes after `Attach`, and again whenever it changes. Call `Homes.shape` first.
+    Shape { torrent: btorrent.TorrentId, profile: Profile }
+    /// Close the torrent's peers with `why`, finish its writes and let go of its `Home`, then answer `Detached`.
+    Detach { torrent: btorrent.TorrentId, why: btorrent.Code }
+    /// Connect out and shake hands for the torrent. `encrypt` starts with a key exchange.
+    /// `fallback` is for uTP: how many nanoseconds it has before TCP tries as well. TCP starts at once when
+    /// uTP fails earlier, and the first to connect is kept. None never tries TCP.
+    /// `patience` is how many nanoseconds the peer has to take the connection. With `v2` a hybrid torrent
+    /// asks for its v2 hash, as a peer from the v2 swarm may know no other.
+    Connect { peer: Peer, torrent: btorrent.TorrentId, address: std.sys.SocketAddr, transport: btorrent.Transport, encrypt: bool, fallback: Option<u64>, patience: u64, v2: bool = false }
+    /// Where the SAM bridge of an I2P router is, and the id of our session there. Without one, connections over I2P
+    /// fail, and those there are close. Lane 0 takes the peers in that connect to our destination.
+    I2p { router: Option<(std.sys.SocketAddr, str)> }
+    /// Connect to a peer by its destination on I2P. The rest is as in `Connect`.
+    ConnectI2p { peer: Peer, torrent: btorrent.TorrentId, destination: str, encrypt: bool, patience: u64, v2: bool = false }
+    /// Connect to a web seed of the torrent, whose metadata has to be here. `Hungry` says when it can be
+    /// asked. `Request`, `Wake`, `Close`, `Meter` and `Grant` work as for peers, and other commands do
+    /// nothing. Send it no request for pieces the server does not have.
+    ConnectSeed { peer: Peer, torrent: btorrent.TorrentId, dial: std.Box<btorrent.http.Dial>, source: std.Box<btorrent.http.SeedSource> }
+    /// The web seed keeps this file at another path.
+    SeedMoved { peer: Peer, file: u32, path: str }
+    /// The torrent an incoming connection asked for exists, or does not.
+    Accept { peer: Peer, torrent: Option<btorrent.TorrentId> }
+    Close { peer: Peer, fault: btorrent.Fault, operation: btorrent.Operation }
+    /// Ask the peer for these blocks after the ones it already has to send.
+    Request { peer: Peer, leases: Vec<Lease> }
+    /// Ask for these before everything else. Used for pieces with a deadline.
+    RequestNow { peer: Peer, leases: Vec<Lease> }
+    /// New pieces became interesting, so `Hungry` may come again without a lease in between.
+    Wake { peer: Peer }
+    Cancel { peer: Peer, lease: Lease }
+    /// Give back, in `Returned`, the blocks the peer was not asked for yet.
+    Unlease { peer: Peer }
+    Interested { peer: Peer, on: bool }
+    /// None of the `pieces` that the peer has told of is wanted. Its connection ends if it wants nothing either.
+    Useless { peer: Peer, pieces: u32 }
+    Choke { peer: Peer, on: bool }
+    /// These pieces passed. They may be uploaded from now on, and every peer of the torrent is told.
+    Have { torrent: btorrent.TorrentId, pieces: Vec<u32> }
+    /// The piece will be whole soon, and every peer of the torrent is told of it already. Requests for it wait for
+    /// `Have`. Without `coming` it failed after all: the requests are refused and the peers told so.
+    Soon { torrent: btorrent.TorrentId, piece: u32, coming: bool }
+    Suggest { peer: Peer, piece: u32 }
+    /// See `wire.Peer.super_seed`.
+    SuperSeed { peer: Peer, done: Option<u32>, piece: Option<u32> }
+    /// Send an extension message (BEP 10), if the peer knows the extension.
+    Extend { peer: Peer, extension: btorrent.wire.Extension, payload: Vec<u8> }
+    AskHashes { peer: Peer, request: btorrent.wire.HashRequest }
+    /// Send these bytes: whole messages that `wire.write_*` wrote, such as hashes.
+    Send { peer: Peer, messages: std.bytes.Bytes }
+    /// Go on after `Asked`. Without `counts` it is as if the message had not come.
+    Decide { peer: Peer, counts: bool }
+    /// From here on the program decrypts what comes from the peer, or encrypts what goes to it.
+    HandOver { peer: Peer, incoming: bool }
+    /// What became of the first `size` bytes that the program still had of this direction.
+    PassOn { peer: Peer, incoming: bool, size: u64, bytes: Vec<u8> }
+    /// The program lets a request of ours go out.
+    AskNow { peer: Peer, request: btorrent.Request }
+    /// These faults do not end the connection, by `wire.spared_set`. None is what holds for the torrent.
+    Spare { peer: Peer, set: Option<u16> }
+    /// Whether each direction is metered. An unmetered one, which is how a peer starts, never waits.
+    /// A metered one moves only the bytes it was granted.
+    Meter { peer: Peer, down: bool, up: bool }
+    /// Bytes the peer may move, on top of what is left of earlier grants.
+    Grant { peer: Peer, down: u64, up: u64 }
+    /// Take incoming peers at this address. Tell every lane: the system spreads the peers over them.
+    /// `Utp` opens the UDP port, which outgoing uTP connections and the DHT need too.
+    Listen { address: std.sys.SocketAddr, transport: btorrent.Transport, post: btorrent.carrier.Post = btorrent.carrier.Post {} }
+    /// Every lane answers with `Unlistened`, whether it listened or not.
+    Unlisten { address: std.sys.SocketAddr, transport: btorrent.Transport }
+    /// Where the proxy is. Until this comes, and after `None`, connections through it fail. None goes around it.
+    Proxy { address: Option<std.sys.SocketAddr> }
+    /// The UDP port at `address` may use the SOCKS 5 relay at `to`, or has none. Without one, what the settings
+    /// send through the proxy stays here.
+    Relay { address: std.sys.SocketAddr, to: Option<std.sys.SocketAddr> }
+    /// Send these from the UDP port at `address`, for the DHT and trackers. Give them to lane 0. `traffic` decides
+    /// whether they go through the relay.
+    SendDatagrams { address: std.sys.SocketAddr, traffic: btorrent.carrier.Traffic, datagrams: Vec<Datagram> }
+    /// The same to a host whose name the proxy looks up. It goes nowhere without a relay.
+    SendNamed { address: std.sys.SocketAddr, traffic: btorrent.carrier.Traffic, host: str, port: u16, bytes: Vec<u8> }
+    /// Ask a WebSocket tracker, with these STUN servers. This and the next three are for lane 0. The end of
+    /// it comes in a `Signals`.
+    Signal { request: std.Box<btorrent.tracker.Request>, servers: Vec<std.sys.SocketAddr> }
+    /// What the connection to a WebSocket tracker heard, by the number in its `rtc.Task`.
+    SignalHeard { number: u64, what: std.Box<btorrent.http.Heard> }
+    /// What a `WebName` stands for.
+    WebFound { id: btorrent.rtc.Id, name: str, addresses: Vec<std.sys.SocketAddr> }
+    /// Whether the peer of a `WebPeer` may join its torrent.
+    AdmitWeb { peer: Peer, yes: bool }
+    Stop
+}
+
+/// How a connection does.
+@derive(Copy)
+pub struct Report {
+    pub peer: Peer
+    pub vitals: btorrent.wire.Vitals
+    /// Bytes that wait to be sent, and the room there is for them.
+    pub unsent: u32
+    pub room: u32
+    pub reading: btorrent.Waiting
+    pub writing: btorrent.Waiting
+    pub read_quota: Option<u64>
+    pub write_quota: Option<u64>
+}
+
+pub enum Event {
+    Listening { address: std.sys.SocketAddr, transport: btorrent.Transport }
+    /// The lane has closed its sockets there.
+    Unlistened { address: std.sys.SocketAddr, transport: btorrent.Transport }
+    /// Nothing could be read from a UDP port, though the system said that there was something.
+    PortFailed { address: std.sys.SocketAddr, fault: btorrent.Fault }
+    ListenFailed { address: std.sys.SocketAddr, transport: btorrent.Transport, operation: btorrent.Operation, fault: btorrent.Fault }
+    /// A peer could not be taken in. The listener rests for a moment, and then tries again.
+    AcceptFailed { address: std.sys.SocketAddr, transport: btorrent.Transport, fault: btorrent.Fault }
+    /// Something slows the torrent down. It only comes while the alert mask asks for performance warnings.
+    Warned { torrent: btorrent.TorrentId, warning: btorrent.PerformanceWarning }
+    /// The lane holds nothing of the torrent any more. Its files can close once every lane says so.
+    Detached { torrent: btorrent.TorrentId }
+    /// A peer connected in and named this torrent by a 20-byte hash. `local` is our address on the
+    /// connection, if the system can say. A peer on I2P has a `destination` and the address 0.0.0.0.
+    Incoming { peer: Peer, address: std.sys.SocketAddr, local: Option<std.sys.SocketAddr>, transport: btorrent.Transport, hash: btorrent.Sha1Hash, destination: str }
+    /// A peer we connect to took the connection. The handshake follows.
+    Connected { peer: Peer, local: Option<std.sys.SocketAddr> }
+    /// The peer was reached over TCP instead of uTP. `failed` says that uTP failed, or got no answer for as
+    /// long as it tries. Otherwise TCP was only faster. It comes before `Ready`.
+    FellBack { peer: Peer, failed: bool }
+    /// A peer connected in to the port for SSL torrents and did not get through TLS. No `Closed` follows, as
+    /// nobody knows of it.
+    Unproven { address: std.sys.SocketAddr, fault: btorrent.Fault }
+    /// Comes before `Closed` when the proxy could not be reached or turned us away, which says nothing about
+    /// the peer.
+    NoProxy { peer: Peer }
+    /// The handshake is done. `encrypted` says that keys were exchanged first, `rc4` that the
+    /// connection goes on encrypted, `v2` that the peer can be asked for hashes.
+    Ready { peer: Peer, id: btorrent.PeerId, reserved: u64, encrypted: bool, rc4: bool, v2: bool }
+    /// Everything the peer has. Sent only once the torrent's metadata is here. A peer that never
+    /// sends it has nothing until `PeerHas`.
+    Pieces { peer: Peer, pieces: btorrent.Bitfield }
+    PeerHas { peer: Peer, pieces: Vec<u32> }
+    /// The peer no longer has a piece it had.
+    PeerLost { peer: Peer, piece: u32 }
+    Choked { peer: Peer, on: bool }
+    /// The peer keeps us waiting for a block, or sends again. It comes before the block's `Returned`.
+    Snubbed { peer: Peer, on: bool }
+    PeerInterested { peer: Peer, on: bool }
+    /// The peer serves this piece even while it chokes us.
+    AllowedFast { peer: Peer, piece: u32 }
+    Suggested { peer: Peer, piece: u32 }
+    /// A request was refused, or came from a peer that never said it is interested, or both.
+    BadRequest { peer: Peer, request: btorrent.Request, interested: bool, super_seeding: bool, end: btorrent.wire.RequestEnd }
+    /// A request was taken. Told only when the settings ask for `incoming_request` alerts.
+    Requested { peer: Peer, request: btorrent.Request }
+    /// What the peer said in its extension handshake.
+    Hello { peer: Peer, extensions: btorrent.wire.Extensions }
+    UploadOnly { peer: Peer, on: bool }
+    /// The body of a metadata, peer exchange or holepunch message. Requests for metadata are answered
+    /// in the lane.
+    Extended { peer: Peer, extension: btorrent.wire.Extension, body: Vec<u8> }
+    /// One of the session's own extensions, by its place in `Hello.own`.
+    Own { peer: Peer, index: u64, body: Vec<u8> }
+    /// Bytes that the program decrypts or encrypts. `PassOn` brings them back.
+    Handed { peer: Peer, incoming: bool, bytes: Vec<u8> }
+    /// A message that the program decides about. Nothing more is read from the peer until `Decide` comes. Of a
+    /// `Piece` the body is the block.
+    Asked { peer: Peer, kind: btorrent.wire.MessageKind, message: btorrent.wire.Message, body: Vec<u8> }
+    DhtPort { peer: Peer, port: u16 }
+    HashRequest { peer: Peer, request: btorrent.wire.HashRequest }
+    /// The hashes follow the first 48 bytes of the body.
+    Hashes { peer: Peer, request: btorrent.wire.HashRequest, body: Vec<u8> }
+    HashReject { peer: Peer, request: btorrent.wire.HashRequest }
+    /// These blocks came in and the lane keeps them. Joined into runs, and sent at most once for each
+    /// turn of the lane's loop. It comes before any `Returned` or `Closed` for the same peer.
+    Arrived { peer: Peer, lease: Lease }
+    /// A block came in that the lane has no use for: nobody asked for it, or another peer was first.
+    Wasted { peer: Peer, request: btorrent.Request, asked: btorrent.wire.Asked }
+    /// The peer left in the middle of a block, of which so many bytes were here.
+    Dropped { peer: Peer, bytes: u32 }
+    /// The lane needs more leases to keep the peer busy: `want` blocks now. `rate` is bytes per second
+    /// and `round_trip` is nanoseconds from one block to the next.
+    Hungry { peer: Peer, queued: u32, want: u32, rate: u64, round_trip: u64 }
+    /// Bytes a metered peer would like to move. The lane asks before its grant runs out, so a peer
+    /// under its limit does not stop to wait.
+    Asks { peer: Peer, down: u64, up: u64 }
+    /// This block went into the peer's buffer. Only sent when `alert_mask` has the category `upload`, or with `suggest_mode`.
+    Uploaded { peer: Peer, piece: u32, block: u32 }
+    /// The peer takes too long for these blocks and may still send them. They come in a `Returned` too.
+    TimedOut { peer: Peer, lease: Lease }
+    /// The peer refused, or dropped them by choking. They are free to give to someone else.
+    Returned { peer: Peer, lease: Lease }
+    /// The piece passed its hash check and is written. `from` lists who sent it.
+    Passed { torrent: btorrent.TorrentId, piece: u32, from: Vec<Peer> }
+    Failed { torrent: btorrent.TorrentId, piece: u32, from: Vec<Peer> }
+    /// The v1 and v2 hashes of a hybrid torrent describe different data. It can't be downloaded.
+    Inconsistent { torrent: btorrent.TorrentId, piece: u32 }
+    /// A piece of a torrent that was added as a seed matched its hash, just before a peer got it.
+    /// `Failed` comes instead when it did not.
+    Proven { torrent: btorrent.TorrentId, piece: u32 }
+    /// Blocks the program gave itself are written.
+    Put { torrent: btorrent.TorrentId, lease: Lease }
+    /// The program gave wrong data for a piece that is done. Nothing was written.
+    Spoiled { torrent: btorrent.TorrentId, piece: u32 }
+    /// The disk could not take or give data. The piece starts over: none of its blocks are here any more.
+    DiskError { torrent: btorrent.TorrentId, piece: u32, file: Option<u32>, operation: btorrent.Operation, fault: btorrent.Fault }
+    /// A peer connected in, and got through TLS where that is needed. `Incoming` follows if it names a torrent.
+    CameIn { peer: Peer, address: std.sys.SocketAddr, local: Option<std.sys.SocketAddr>, transport: btorrent.Transport }
+    /// The connection is gone. `id` is there when a peer that connected
+    /// in told it, `reason` is the number the peer closed uTP with, or 0. Blocks the peer was asked for that neither arrived nor were returned
+    /// are free again.
+    Closed { peer: Peer, id: Option<btorrent.PeerId>, address: std.sys.SocketAddr, transport: btorrent.Transport, fault: btorrent.Fault, operation: btorrent.Operation, reason: u16 }
+    /// The same for a web seed. `operation` is `Connect` when the way there never opened.
+    SeedClosed { peer: Peer, fault: btorrent.Fault, operation: btorrent.Operation, report: std.Box<btorrent.http.SeedReport> }
+    /// Bytes since the last one, payload and all.
+    Moved { peer: Peer, down: u64, up: u64, payload_down: u64, payload_up: u64 }
+    /// What a peer and we said to each other, while the settings ask for `peer_log` alerts.
+    Said { peer: Peer, lines: Vec<btorrent.wire.Line> }
+    /// A TCP socket for the peer was opened, and `peer_dscp` set on it before it connects, unless that failed. Comes
+    /// while the settings ask for `peer_log` alerts.
+    Opened { peer: Peer, v4: bool, unmarked: Option<btorrent.Fault> }
+    /// How each peer that moved bytes does, at most ten times a second.
+    Reports { list: Vec<Report> }
+    /// These came to the UDP port at `address` and are not uTP. Sent at most once for each turn of the loop and
+    /// each way. `relayed` says that they came through the relay; a sender the proxy only gave a name for has
+    /// the address 0.0.0.0.
+    Datagrams { address: std.sys.SocketAddr, relayed: bool, datagrams: Vec<Datagram> }
+    /// What to do for the WebSocket trackers.
+    Signals { tasks: Vec<btorrent.rtc.Task> }
+    /// A peer is connected over WebRTC. Answer with `AdmitWeb`.
+    WebPeer { peer: Peer, torrent: btorrent.TorrentId, address: std.sys.SocketAddr }
+    /// A peer gave this name for its address. Look it up and answer with `WebFound`.
+    WebName { id: btorrent.rtc.Id, name: str }
+    /// What this lane adds to the session's counters since the last one, about once a second.
+    Counted { counters: btorrent.Counters }
+}

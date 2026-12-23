@@ -1,0 +1,296 @@
+/// What every part of the DHT works on: our nodes, one for each socket, and the requests under way.
+namespace btorrent.dht
+
+/// How long until a silent node counts as a failure and another takes its place in a lookup, and how
+/// long until its answer is not taken any more.
+priv const FAIL_TIME: u64 = 1_000_000_000
+priv const LAST_TIME: u64 = 15_000_000_000
+
+priv const KEY_TIME: u64 = 300_000_000_000
+priv const REFRESH_TIME: u64 = 5_000_000_000
+priv const STORE_TIME: u64 = 120_000_000_000
+priv const SELF_REFRESH_TIME: u64 = 600_000_000_000
+/// How long a caller may take to answer `Event.ItemWanted`.
+priv const WAIT_TIME: u64 = 60_000_000_000
+
+/// No slot.
+priv const NONE: u32 = 0xffffffff
+/// More requests than this at once and new ones fail.
+priv const MAX_REQUESTS: u64 = 30000
+
+/// Our node on one socket. A closed one keeps its place until another socket takes it.
+priv struct Part {
+    open: bool
+    socket: u32
+    local: std.sys.SocketAddr
+    external: Option<Ip>
+    v6: bool
+    table: Table
+    refreshed_at: u64
+    /// Nodes from the last run, for lookups that start before the table fills.
+    known: Vec<(Id, Endpoint)>
+    /// How many bootstrap lookups run.
+    bootstraps: u32
+}
+
+@derive(Copy, Eq)
+priv enum What { Lookup, Refresh, Announce, Direct, Sample }
+
+/// A query that waits for its answer.
+@derive(Copy)
+priv struct Pending {
+    live: bool
+    what: What
+    tid: u16
+    part: u32
+    /// The slot of its lookup, or `NONE` when that is over.
+    lookup: u32
+    /// What the caller knows a direct request by.
+    number: u32
+    serial: u32
+    id: Id
+    to: Endpoint
+    sent: u64
+}
+
+/// A time at which to look at a request again.
+@derive(Copy)
+priv struct Due { at: u64, slot: u32, serial: u32 }
+
+/// What a store that the caller keeps has yet to hear, and what it last said is in it.
+priv struct Outside { on: bool, ids: Vec<Id>, due: bool, counts: StoreCounts }
+
+/// A target of a mutable put, while the caller makes up its mind about the value.
+priv struct Waiting { number: u32, part: u32, until: u64, targets: Vec<Target> }
+priv struct Target { id: Id, to: Endpoint, token: Vec<u8> }
+
+priv struct Core {
+    options: Options
+    filter: btorrent.policy.IpFilter
+    random: Random
+    parts: Vec<Part>
+    routers: Vec<Endpoint>
+    blocker: Blocker
+    running: bool
+    /// Queries the caller answers itself.
+    hooks: Vec<str>
+    /// For a store that the caller keeps. See `Node.set_outside`.
+    outside: Outside
+
+    /// Bytes we may still send in answers, and when that was last topped up.
+    quota: i64
+    quota_at: u64
+    secrets: [[u8; 32]; 2]
+    key_at: u64
+    refresh_at: u64
+
+    lookups: Vec<Lookup>
+    free_lookups: Vec<u32>
+    calls: Vec<Call>
+    free_calls: Vec<u32>
+    waiting: Vec<Waiting>
+    next_number: u32
+
+    pending: Vec<Pending>
+    free_pending: Vec<u32>
+    by_tid: std.SecureMap<u32, u32>
+    next_serial: u32
+    /// Requests by the time they fail and the time they end.
+    fails: std.VecDeque<Due>
+    /// When a silent node stops holding up its lookup.
+    quiets: std.VecDeque<Due>
+    ends: std.VecDeque<Due>
+    counts: [i64; 35]
+    told: [i64; 35]
+    /// Room that is used again and again.
+    near: Vec<Entry>
+    found: Vec<Endpoint>
+    answer: PeersAnswer
+}
+
+/// The first DHT metric, and how many follow it. The last two counts are IP overhead, in and out.
+priv const FIRST_METRIC: u64 = 230
+priv const OVERHEAD_IN: u64 = 33
+priv const OVERHEAD_OUT: u64 = 34
+
+priv fn count(mut c: Core, m: btorrent.Metric) { c.counts[m.index() - FIRST_METRIC] += 1 }
+
+priv fn new_secret(mut r: Random) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..4 {
+        let w = r.word()
+        for j in 0u64..8 { out[i * 8 + j] = (w >> (j * 8)).to_u8() }
+    }
+    out
+}
+
+priv fn part_of(c: Core, socket: u32) -> Option<u64> { c.parts.find_index({ p => p.open && p.socket == socket }) }
+priv fn part_for(c: Core, v6: bool) -> Option<u64> { c.parts.find_index({ p => p.open && p.v6 == v6 }) }
+
+/// Whether the caller's filter keeps us from talking to this address.
+priv fn filtered(c: Core, ip: Ip) -> bool { c.options.filter && c.filter.blocks(ip.address()) }
+
+/// What gives the holder the right to store something at `target`.
+priv fn write_token(c: Core, which: u64, from: Ip, target: Id) -> u32 {
+    let b = std.bytes.Bytes.with_capacity(72)
+    from.push(mut b)
+    b.push_bytes(c.secrets[which])
+    target.push(mut b)
+    std.bytes.load_u32_be(std.crypto.sha1(b), 0)
+}
+
+priv fn token_fits(c: Core, token: [u8], from: Ip, target: Id) -> bool {
+    if token.len() != 4 { return false }
+    let t = std.bytes.load_u32_be(token, 0)
+    t == write_token(c, 0, from, target) || t == write_token(c, 1, from, target)
+}
+
+/// Whether there is room to answer a query. Three seconds of quota can pile up.
+priv fn has_quota(mut c: Core, now: u64) -> bool {
+    let passed = if c.quota_at == 0 { 0 } else { now - std.num.min(c.quota_at, now) }
+    c.quota_at = now
+    let rate = c.options.upload_rate
+    if rate == 0 {
+        c.quota = 0
+        return false
+    }
+    let most = std.num.min(3 * rate, std.i32.MAX.to_u64()).to_i64()
+    if passed >= 3 * SECOND {
+        c.quota = most
+    } else {
+        c.quota = std.num.min(most, c.quota + (rate * (passed / 1000) / 1_000_000).to_i64())
+    }
+    c.quota > 0
+}
+
+/// Ends a message with the version and its kind, then hands it out from the socket that can reach
+/// `to`. `start` is where the message begins in `out.bytes`.
+priv fn send(mut c: Core, at: u64, to: Endpoint, start: u64, kind: str, mut out: Output) -> bool {
+    out.bytes.push_str("1:v4:BL")
+    out.bytes.push_byte(0)
+    out.bytes.push_byte(0x10)
+    out.bytes.push_str("1:y1:")
+    out.bytes.push_str(kind)
+    out.bytes.push_byte('e')
+    let size = out.bytes.len() - start
+    c.quota -= size.to_i64()
+    let from = if c.parts[at].v6 == to.v6 { Option.Some(at) } else { part_for(c, to.v6) }
+    let .Some(p) = from else {
+        count(mut c, .DhtMessagesOutDropped)
+        out.bytes.truncate(start)
+        return false
+    }
+    out.packets.push(Packet { socket: c.parts[p].socket, to: to.socket(), start: start.to_u32(), length: size.to_u32() })
+    count(mut c, .DhtMessagesOut)
+    c.counts[btorrent.Metric.DhtBytesOut.index() - FIRST_METRIC] += size.to_i64()
+    c.counts[OVERHEAD_OUT] += if to.v6 { 48 } else { 28 }
+    if out.datagrams { out.events.push(.Datagram { incoming: false, address: to.socket(), bytes: out.bytes.view_range(start, start + size).to_vec() }) }
+    true
+}
+
+/// Starts a query. The caller writes the arguments, sorted by name, up to but not including `want`.
+priv fn open_query(mut out: Output) -> u64 {
+    let start = out.bytes.len()
+    out.bytes.push_str("d1:ad")
+    start
+}
+
+priv fn put_our_id(c: Core, at: u64, mut out: Output) {
+    out.bytes.push_str("2:id")
+    put_id(mut out.bytes, c.parts[at].table.id())
+}
+
+/// A transaction id no request under way has.
+priv fn fresh_tid(mut c: Core) -> u16 {
+    loop {
+        let t = (c.random.word() & 0xffff).to_u16()
+        if !c.by_tid.contains(t.to_u32()) { return t }
+    }
+}
+
+/// Sends the query begun at `start` and waits for its answer. Answers the slot of the request.
+priv fn close_query(mut c: Core, start: u64, name: str, p: Pending, now: u64, mut out: Output) -> Option<u32> {
+    let at = p.part.to_u64()
+    if c.pending.len() - c.free_pending.len() >= MAX_REQUESTS {
+        out.bytes.truncate(start)
+        return .None
+    }
+    if p.to.v6 != c.parts[at].v6 {
+        out.bytes.push_str("4:wantl2:")
+        out.bytes.push_str(family_name(c.parts[at].v6))
+        out.bytes.push_byte('e')
+    }
+    out.bytes.push_str("e1:q")
+    put_text(mut out.bytes, name)
+    let tid = fresh_tid(mut c)
+    if c.options.read_only { out.bytes.push_str("2:roi1e") }
+    out.bytes.push_str("1:t2:")
+    out.bytes.push_u16_be(tid)
+    if out.log { say(mut out, "rpc_manager", "invoking $name -> ${p.to.text()}") }
+    if !send(mut c, at, p.to, start, "q", mut out) { return .None }
+    .Some(keep(mut c, p, tid, now))
+}
+
+/// Remembers a request that was sent.
+priv fn keep(mut c: Core, p: Pending, tid: u16, now: u64) -> u32 {
+    let r = p
+    r.live = true
+    r.tid = tid
+    r.sent = now
+    r.serial = c.next_serial
+    c.next_serial = c.next_serial.wrapping_add(1)
+    let slot = c.free_pending.pop() ?? NONE
+    if slot == NONE {
+        slot = c.pending.len().to_u32()
+        c.pending.push(r)
+    } else {
+        c.pending[slot.to_u64()] = r
+    }
+    c.by_tid.insert(tid.to_u32(), slot)
+    wait_until(mut c.fails, now + FAIL_TIME, slot, r.serial)
+    if r.lookup != NONE && c.options.silent > 0 && c.options.silent < LAST_TIME { wait_until(mut c.quiets, now + c.options.silent, slot, r.serial) }
+    wait_until(mut c.ends, now + LAST_TIME, slot, r.serial)
+    slot
+}
+
+/// The times in a queue only grow, so its front is always the next.
+priv fn wait_until(mut q: std.VecDeque<Due>, at: u64, slot: u32, serial: u32) {
+    let last = if q.back() is .Some(d) { d.at } else { 0 }
+    q.push_back(Due { at: std.num.max(at, last), slot, serial })
+}
+
+priv fn drop_pending(mut c: Core, slot: u32) {
+    let _ = c.by_tid.remove(c.pending[slot.to_u64()].tid.to_u32())
+    c.pending[slot.to_u64()].live = false
+    c.free_pending.push(slot)
+}
+
+/// Whether the request a time was set for is still under way.
+priv fn stands(c: Core, d: Due) -> bool {
+    let p = c.pending[d.slot.to_u64()]
+    p.live && p.serial == d.serial
+}
+
+/// The front of a queue once its time has come, passing over requests that are done.
+priv fn next_due(mut q: std.VecDeque<Due>, now: u64) -> Option<Due> {
+    let .Some(d) = q.front() else { return .None }
+    if d.at > now { return .None }
+    q.pop_front()
+}
+
+priv fn front_of(q: std.VecDeque<Due>) -> Option<Due> {
+    let .Some(d) = q.front() else { return .None }
+    .Some(Due { at: d.at, slot: d.slot, serial: d.serial })
+}
+
+/// The queues of times that requests wait for.
+priv enum Wait { Fail, Quiet, End }
+
+/// When the first request of a queue that is still under way is due.
+priv fn front_time(mut c: Core, which: Wait) -> u64 {
+    loop {
+        let .Some(d) = (match which { .Fail => front_of(c.fails), .Quiet => front_of(c.quiets), .End => front_of(c.ends) }) else { return std.u64.MAX }
+        if stands(c, d) { return d.at }
+        let _ = match which { .Fail => c.fails.pop_front(), .Quiet => c.quiets.pop_front(), .End => c.ends.pop_front() }
+    }
+}

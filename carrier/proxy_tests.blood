@@ -1,0 +1,320 @@
+namespace btorrent.carrier
+
+/// Bytes from hex, with spaces between the fields.
+priv fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s.replace(" ", "")) ?? [] }
+priv fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> std.sys.SocketAddr { .V4 { ip: std.sys.Ipv4Addr.from_octets([a, b, c, d]), port } }
+priv fn some_v6(port: u16) -> std.sys.SocketAddr {
+    let ip: [u8; 16] = [0; 16]
+    ip[0] = 0x20
+    ip[1] = 1
+    ip[15] = 9
+    .V6 { ip: std.sys.Ipv6Addr.from_octets(ip), port }
+}
+priv fn proxy(kind: btorrent.ProxyType) -> btorrent.http.Proxy { btorrent.http.Proxy { kind, host: "p", port: 1080, user: "me", password: "pw" } }
+
+/// Everything a layer said and did when the proxy sent `answers`, `step` bytes at a time, each as
+/// soon as we had written something.
+priv struct Talk { sent: str, plain: str, fault: Option<btorrent.Fault>, done: bool }
+
+priv fn talk(p: btorrent.http.Proxy, target: Target, answer: [u8], step: u64) -> Talk {
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let t = Talk { sent: "", plain: "", fault: .None, done: false }
+    try {
+        let .Some(tunnel) = Tunnel.start(p, target, mut out)? else { return t }
+        let at: u64 = 0
+        while at < answer.len() {
+            let to = if at + step > answer.len() { answer.len() } else { at + step }
+            t.done = tunnel.feed(answer[at..to], mut out, mut plain)? == .Done
+            at = to
+        }
+    } catch { btorrent.Fault { category, code, message } => { t.fault = .Some(btorrent.Fault { category, code, message }) } }
+    t.sent = if p.kind is .Http | .HttpPassword { std.text.from_utf8_lossy(out) } else { std.enc.hex_str(out) }
+    t.plain = std.text.from_utf8_lossy(plain)
+    t
+}
+
+test "SOCKS 5 connects without a password, with one, and by name" {
+    let ok = "05000001010203041f90"
+    for step in [1u64, 3, 100] {
+        let a = talk(proxy(.Socks5), .Address(v4(9, 8, 7, 6, 6881)), hex("0500${ok}6869"), step)
+        assert a.sent == "05010005010001090807061ae1"
+        assert a.plain == "hi"
+        assert a.done
+        let b = talk(proxy(.Socks5Password), .Address(some_v6(80)), hex("05020100$ok"), step)
+        assert b.sent == "0502000201026d6502707705010004200100000000000000000000000000090050"
+        assert b.done
+        // Two ways of saying where it is bound, and a password it did not want.
+        let c = talk(proxy(.Socks5Password), .Name { host: "tracker.example", port: 80 }, hex("0500 0500000304686f73741f90 68"), step)
+        assert c.sent == "05020002050100030f747261636b65722e6578616d706c650050"
+        assert c.plain == "h"
+        let d = talk(proxy(.Socks5), .Address(v4(9, 8, 7, 6, 1)), hex("0500 05000004 00000000000000000000000000000001 0001 68"), step)
+        assert d.plain == "h"
+    }
+}
+
+test "each refusal of a SOCKS 5 proxy has libtorrent's error" {
+    let to: Target = .Address(v4(9, 8, 7, 6, 1))
+    let socks = proxy(.Socks5)
+    assert talk(socks, to, hex("0400"), 9).fault == .Some(SocksError.UnsupportedVersion.fault())
+    assert talk(socks, to, hex("05ff"), 9).fault == .Some(SocksError.UnsupportedAuthenticationMethod.fault())
+    assert talk(socks, to, hex("0502"), 9).fault == .Some(SocksError.UsernameRequired.fault())
+    assert talk(proxy(.Socks5Password), to, hex("05020200"), 9).fault == .Some(SocksError.UnsupportedAuthenticationVersion.fault())
+    assert talk(proxy(.Socks5Password), to, hex("05020101"), 9).fault == .Some(SocksError.AuthenticationError.fault())
+    assert talk(socks, to, hex("05000400"), 9).fault == .Some(SocksError.UnsupportedVersion.fault())
+    let faults: Vec<btorrent.Fault> = [
+        SocksError.GeneralFailure.fault(), system(std.os.EPERM), system(std.os.ENETUNREACH), system(std.os.EHOSTUNREACH), system(std.os.ECONNREFUSED)
+        system(std.os.ETIMEDOUT), SocksError.CommandNotSupported.fault(), system(std.os.EAFNOSUPPORT), SocksError.GeneralFailure.fault()
+    ]
+    for i in 0u64..9 { assert talk(socks, to, hex("0500050${i + 1}0001"), 9).fault == .Some(faults[i].clone()) }
+    assert talk(socks, to, hex("050005000002"), 9).fault == .Some(system(std.os.EAFNOSUPPORT))
+    assert system(std.os.ECONNREFUSED).message == "Connection refused"
+    assert talk(socks, .Address(std.sys.SocketAddr.unspecified(5)), hex(""), 9).fault == .Some(system(std.os.EINVAL))
+}
+
+test "a host name too long for SOCKS 5 is refused, not cut" {
+    for (size, fails) in [(255u64, false), (256, true)] {
+        assert talk(proxy(.Socks5), .Name { host: "a".repeat(size), port: 80 }, "", 1).fault.is_some() == fails
+    }
+}
+
+test "SOCKS 4 connects to IPv4 addresses" {
+    let to: Target = .Address(v4(9, 8, 7, 6, 80))
+    let p = proxy(.Socks4)
+    let a = talk(p, to, hex("005a00000000000068"), 1)
+    assert a.sent == "040100500908070600"
+    assert a.plain == "h"
+    assert talk(p, to, hex("005b000000000000"), 9).fault == .Some(system(std.os.ECONNREFUSED))
+    assert talk(p, to, hex("005c000000000000"), 9).fault == .Some(SocksError.NoIdentd.fault())
+    assert talk(p, to, hex("005d000000000000"), 9).fault == .Some(SocksError.IdentdError.fault())
+    assert talk(p, to, hex("0400000000000000"), 9).fault == .Some(SocksError.GeneralFailure.fault())
+    assert talk(p, .Address(some_v6(80)), hex(""), 9).fault == .Some(system(std.os.EAFNOSUPPORT))
+}
+
+test "CONNECT opens a tunnel through an HTTP proxy" {
+    for step in [1u64, 5, 1000] {
+        let a = talk(proxy(.Http), .Address(v4(9, 8, 7, 6, 80)), "HTTP/1.0 200 OK\r\nVia: x\r\n\r\nhello", step)
+        assert a.sent == "CONNECT 9.8.7.6:80 HTTP/1.0\r\nHost: 9.8.7.6:80\r\n\r\n"
+        assert a.plain == "hello"
+        assert a.done
+        let b = talk(proxy(.HttpPassword), .Name { host: "a.example", port: 443 }, "HTTP/1.1 200\n\nx", step)
+        assert b.sent == "CONNECT a.example:443 HTTP/1.0\r\nHost: a.example:443\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n"
+        assert b.plain == "x"
+        assert talk(proxy(.Http), .Address(some_v6(80)), "HTTP/1.1 407 No\r\n\r\n", step).fault == .Some(system(std.os.ENOTSUP))
+        assert !talk(proxy(.Http), .Address(some_v6(80)), "HTTP/1.1 200 OK\r\n", step).done
+    }
+    assert talk(proxy(.Http), .Address(some_v6(80)), "", 1).sent.starts_with("CONNECT [2001::9]:80 ")
+    assert talk(proxy(.Http), .Name { host: "a\r\nX: y", port: 1 }, "", 1).fault.is_some()
+    assert talk(proxy(.Http), .Address(some_v6(80)), std.Vec.zeroed_u8(70000), 1000).fault == .Some(system(std.os.EMSGSIZE))
+}
+
+/// A packet from a proxy, and libtorrent's test of `socks5_unwrap` for each.
+priv fn unwrapped(s: str) -> Option<(Target, str)> {
+    let b = hex(s)
+    let (from, at) = unwrap_udp(b)?
+    .Some((from, std.enc.hex_str(b[at..])))
+}
+
+test "UDP packets from a proxy say who sent them" {
+    assert unwrapped("00000001010203041ae161626364") == .Some((.Address(v4(1, 2, 3, 4, 6881)), "61626364"))
+    assert unwrapped("000000042001000000000000000000000000000904d278797a") == .Some((.Address(some_v6(1234)), "78797a"))
+    assert unwrapped("00000003 07352e362e372e38 23286869") == .Some((.Address(v4(5, 6, 7, 8, 9000)), "6869"))
+    assert unwrapped("00000003 0b6578616d706c652e6f7267 00506869") == .Some((.Name { host: "example.org", port: 80 }, "6869"))
+}
+
+test "broken UDP packets from a proxy are ignored" {
+    assert unwrapped("00000101010203040001 21") == .None
+    assert unwrapped("00000001000000000000") == .None
+    assert unwrapped("0000000400000000000000") == .None
+    assert unwrapped("00000004 000000000000000000000000000000000000") == .None
+    assert unwrapped("00000003 0568656c6c6f 00") == .None
+    assert unwrapped("00000003 32 00000000000000") == .None
+}
+
+test "a wrapped packet unwraps to the same address" {
+    for to in [Target.Address(v4(1, 2, 3, 4, 5)), Target.Address(some_v6(5)), Target.Name { host: "a.example", port: 7 }] {
+        let b = std.bytes.Bytes.new()
+        assert wrap_udp(to, mut b)
+        let n = b.len()
+        b.push_bytes("x")
+        assert unwrap_udp(b) == .Some((to.clone(), n))
+    }
+    let b = std.bytes.Bytes.new()
+    assert !wrap_udp(.Name { host: std.text.from_utf8_lossy(std.Vec.zeroed_u8(256)), port: 1 }, mut b)
+}
+
+priv fn show(steps: Vec<Step>) -> str {
+    let s = ""
+    for x in steps {
+        match x {
+            .Resolve(h) => s.push("resolve $h;"),
+            .Connect(a) => s.push("connect ${a.text()};"),
+            .Send(b) => s.push(if b.len() > 0 && b.byte(0) < 32 { "send ${std.enc.hex_str(b)};" } else { "send ${std.text.from_utf8_lossy(b)};" }),
+            .Close => s.push("close;"),
+            .Report { operation, fault, .. } => s.push("report ${operation.name()} ${fault.message};"),
+            .Up => s.push("up;"),
+            .Named { name, destination, fault } => s.push("named $name '$destination' ${if fault is .Some(f) { f.message.clone() } else { "" }};"),
+        }
+    }
+    s
+}
+
+priv fn relay_settings() -> btorrent.Settings {
+    let s = btorrent.Settings {}
+    s.proxy_type = .Socks5
+    s.proxy_hostname = "proxy"
+    s.proxy_port = 5555
+    s
+}
+
+/// Runs a relay up to where the proxy's answer comes, and gives it `reply`.
+priv fn relay_with(s: btorrent.Settings, reply: str, now: u64, mut out: Vec<Step>) -> Relay fails { std.NotFound } {
+    let r = Relay.start(s, v4(10, 0, 0, 1, 6881), mut out).get()?
+    r.resolved([(v4(50, 50, 50, 50, 0)).ip()], now, mut out)
+    out.push(.Send(r.connected()))
+    r.received(hex(reply), now, mut out)
+    r
+}
+
+test "a relay opens over UDP ASSOCIATE" {
+    let out: Vec<Step> = []
+    let r = relay_with(relay_settings(), "0500 0500000102030405 1000", 0, mut out)?
+    assert show(out) == "resolve proxy;connect 50.50.50.50:5555;send 050100;send 05030001000000000000;"
+    assert r.target() == .Some(v4(2, 3, 4, 5, 4096))
+    assert r.next_deadline() == .None
+}
+
+test "a relay may be on IPv6" {
+    let out: Vec<Step> = []
+    let r = relay_with(relay_settings(), "0500 05000004 20010000000000000000000000000009 1000", 0, mut out)?
+    assert r.target() == .Some(some_v6(4096))
+}
+
+test "a relay that names no address is the proxy itself" {
+    for reply in ["0500000300 1000", "0500000100000000 1000", "05000003017a 1000"] {
+        let out: Vec<Step> = []
+        assert relay_with(relay_settings(), "0500$reply", 0, mut out)?.target() == .Some(v4(50, 50, 50, 50, 4096))
+    }
+}
+
+test "socks5_udp_send_local_ep names our socket" {
+    let s = relay_settings()
+    s.socks5_udp_send_local_ep = true
+    let out: Vec<Step> = []
+    let _ = relay_with(s, "0500", 0, mut out)?
+    assert show(out).ends_with("send 050300010a0000011ae1;")
+}
+
+test "a relay the proxy closes comes back every 5 seconds" {
+    let now: u64 = 0
+    let out: Vec<Step> = []
+    let r = relay_with(relay_settings(), "0500 0500000102030405 1000", now, mut out)?
+    let opened: u64 = 1
+    loop {
+        r.failed(btorrent.http.end_of_file(), now, mut out)
+        assert r.target() == .None
+        assert r.next_deadline() == .Some(now + 5 * SECOND)
+        now += 5 * SECOND
+        if now >= 60 * SECOND { break }
+        r.tick(now - 1, mut out)
+        assert r.phase == .Waiting
+        r.tick(now, mut out)
+        r.resolved([(v4(50, 50, 50, 50, 0)).ip()], now, mut out)
+        let _ = r.connected()
+        r.received(hex("0500 0500000102030405 1000"), now, mut out)
+        assert r.target().is_some()
+        opened += 1
+    }
+    assert opened == 12
+}
+
+test "a proxy that cannot be reached is tried less and less often" {
+    let out: Vec<Step> = []
+    let r = Relay.start(relay_settings(), v4(10, 0, 0, 1, 6881), mut out).get()?
+    let now: u64 = 0
+    let waits: Vec<u64> = []
+    for _ in 0..18 {
+        r.resolved([(v4(50, 50, 50, 50, 0)).ip()], now, mut out)
+        assert r.next_deadline() == .Some(now + 10 * SECOND)
+        now += 10 * SECOND
+        r.tick(now, mut out)
+        waits.push(((r.next_deadline() ?? 0) - now) / SECOND)
+        now = r.next_deadline() ?? 0
+        r.tick(now, mut out)
+    }
+    assert waits == [5, 7, 9, 13, 17, 23, 29, 37, 45, 55, 65, 77, 89, 103, 117, 125, 125, 125]
+    assert show(out).contains("report connect timed out;close;")
+}
+
+test "a relay with a wrong password stops, and one that is refused goes on" {
+    let s = relay_settings()
+    s.proxy_type = .Socks5Password
+    s.proxy_username = "me"
+    let out: Vec<Step> = []
+    let a = relay_with(s, "0502 0101", 0, mut out)?
+    assert show(out).ends_with("report handshake SOCKS authentication error;close;")
+    assert a.next_deadline() == .None
+    let b = relay_with(relay_settings(), "0500 0502", 0, mut out)?
+    assert b.next_deadline() == .Some(5 * SECOND)
+    let c = Relay.start(relay_settings(), v4(10, 0, 0, 1, 1), mut out)
+    let d = c.get()?
+    d.resolved([], 0, mut out)
+    assert show(out).ends_with("report hostname_lookup No route to host;close;")
+}
+
+test "nothing leaves past a proxy that is not ready" {
+    let s = relay_settings()
+    let at = v4(2, 3, 4, 5, 6)
+    let other = v4(9, 9, 9, 9, 9)
+    assert UdpRoute.out(s, .Peers, .None) == .Refused
+    assert UdpRoute.out(s, .Other, .Some(at)) == .Relayed(at)
+    assert UdpRoute.into(s, other, .None) == .Refused
+    assert UdpRoute.into(s, other, .Some(at)) == .Refused
+    assert UdpRoute.into(s, at, .Some(at)) == .Relayed(at)
+    assert !accepts_directly(s)
+    s.proxy_peer_connections = false
+    assert UdpRoute.out(s, .Peers, .None) == .Direct
+    assert UdpRoute.out(s, .Trackers, .None) == .Refused
+    assert UdpRoute.out(s, .Other, .None) == .Refused
+    assert UdpRoute.into(s, other, .None) == .Direct
+    assert accepts_directly(s)
+    s.proxy_tracker_connections = false
+    assert UdpRoute.out(s, .Trackers, .None) == .Direct
+    s.proxy_tracker_connections = true
+    s.proxy_type = .Http
+    assert UdpRoute.out(s, .Trackers, .Some(at)) == .Refused
+    s.proxy_type = .None
+    assert UdpRoute.out(s, .Trackers, .None) == .Direct
+    assert UdpRoute.into(s, other, .None) == .Direct
+}
+
+test "a name goes to the proxy only when the HTTP client says so" {
+    let d = btorrent.http.Dial { host: "a.example", port: 443, address: .Some((v4(1, 2, 3, 4, 0)).ip()), tls: true, tunnel: true, name_host: false }
+    assert Target.of(d) == .Address(v4(1, 2, 3, 4, 443))
+    d.name_host = true
+    assert Target.of(d) == .Name { host: "a.example", port: 443 }
+    d.host = "5.6.7.8"
+    assert Target.of(d) == .Address(v4(5, 6, 7, 8, 443))
+    d.address = .None
+    d.name_host = false
+    d.host = "b.example"
+    assert Target.of(d) == .Name { host: "b.example", port: 443 }
+}
+
+test "kinds of connection have libtorrent's numbers and names" {
+    let all: Vec<btorrent.Transport> = [.Tcp, .Socks5, .Http, .Utp, .I2p, .Rtc, .TcpSsl, .Socks5Ssl, .HttpSsl, .UtpSsl]
+    let names = ["TCP", "Socks5", "HTTP", "uTP", "I2P", "RTC", "SSL/TCP", "SSL/Socks5", "SSL/HTTP", "SSL/uTP"]
+    for i in 0u64..10 {
+        assert all[i].number().to_u64() == i
+        assert all[i].name() == names[i]
+    }
+}
+
+test "the errors have libtorrent's numbers and words" {
+    let socks: Vec<SocksError> = [.UnsupportedVersion, .UnsupportedAuthenticationMethod, .UnsupportedAuthenticationVersion, .AuthenticationError, .UsernameRequired, .GeneralFailure, .CommandNotSupported, .NoIdentd, .IdentdError]
+    let words = ["unsupported version", "unsupported authentication method", "unsupported authentication version", "authentication error", "username required", "general failure", "command not supported", "no identd running", "identd could not identify username"]
+    for i in 0u64..9 { assert socks[i].fault() == btorrent.Fault { category: "socks", code: i.to_i32() + 1, message: "SOCKS ${words[i]}" } }
+    let i2p: Vec<I2pError> = [.ParseFailed, .CantReachPeer, .I2pError, .InvalidKey, .InvalidId, .Timeout, .KeyNotFound, .DuplicatedId, .Unknown]
+    let said = ["parse failed", "cannot reach peer", "i2p error", "invalid key", "invalid id", "timeout", "key not found", "duplicated id", "unknown error"]
+    for i in 0u64..9 { assert i2p[i].fault() == btorrent.Fault { category: "i2p error", code: i.to_i32() + 1, message: said[i].clone() } }
+}

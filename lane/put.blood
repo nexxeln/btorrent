@@ -1,0 +1,76 @@
+/// Pieces that the program has, and gives to a torrent itself.
+namespace btorrent.lane
+
+/// Who sent the blocks that no peer sent. It counts among a failed piece's senders, so that a peer that
+/// sent the rest does not get all the blame.
+pub const OURSELVES: Peer = Peer { number: std.u32.MAX }
+
+/// Writes a piece the program gave, as if peers had sent it, and checks it like any other. What came of
+/// it is in `events`. `data` has the size of the piece.
+///
+/// Blocks that are here or on their way from a peer are left alone. With `overwrite` those that are here
+/// are written again, unless some are on their way. A piece that is done is only written over with the
+/// right data: libtorrent takes any, and then gives peers whatever that was.
+pub fn Content.put(c: Content, torrent: btorrent.TorrentId, piece: u32, data: [u8], overwrite: bool, mut events: Vec<Event>) needs { std.sys.Fs, btorrent.device.Device } {
+    if piece >= c.store.layout().pieces() || data.len() != c.size(piece).to_u64() { return }
+    if c.pieces.with({ p => p.is_done(piece) }) {
+        if !overwrite { return }
+        if !c.is_right(piece, data) {
+            events.push(.Spoiled { torrent, piece })
+            return
+        }
+        if (try c.store.write(piece, 0, data)) is .Err(x) { events.push(.DiskError { torrent, piece, file: x.file, operation: x.operation, fault: x.fault.clone() }) }
+        return
+    }
+    if overwrite { c.pieces.with({ mut p => p.start_over(piece) }) }
+    let shape = c.shape(piece)
+    let b = Bench { now: 0, desk: btorrent.wire.Desk.new(), scratch: std.bytes.Bytes.new(), events: [], owed: [], hands: false, segs: [], head: std.bytes.Bytes.new() }
+    for block in 0u32..shape.data {
+        let claim = c.pieces.with({ mut p =>
+            p.trusts = c.store.trusts()
+            p.take(piece, block, OURSELVES, shape, false)
+        })
+        let .Ours { turn, .. } = claim else { continue }
+        let start = block * btorrent.BLOCK
+        let bytes = data[start.to_u64()..std.num.min(start.to_u64() + btorrent.BLOCK.to_u64(), data.len())]
+        let a = Arriving { piece, block, turn, sha: .None, leaf: .None, covers: 0 }
+        let went = try {
+            c.store.write(piece, start, bytes)?
+            let leaf: Option<btorrent.Sha256Hash> = if c.v2 && start < c.data_size(piece) { .Some(btorrent.Sha256Hash { bytes: std.crypto.sha256(bytes[..std.num.min(bytes.len(), (c.data_size(piece) - start).to_u64())]) }) } else { .None }
+            if leaf.is_some() { c.hashed(piece, 1) }
+            let step = c.pieces.with({ mut p => p.wrote_run(piece, turn, block, [leaf]) })
+            // Said before the verdict, which only counts for blocks that are known to be here.
+            b.events.push(.Put { torrent, lease: Lease { piece, first: block, count: 1 } })
+            finish(c, torrent, a, move step, mut b)?
+        }
+        if went is .Err(x) {
+            c.pieces.with({ mut p =>
+                p.reset(piece, turn)
+                p.release(piece, turn, block, false)
+            })
+            // Padding that isn't zero is wrong data, not a fault of the disk.
+            b.events.push(if x.fault == btorrent.Fault.of(.FailedHashCheck) { .Failed { torrent, piece, from: [] } } else { .DiskError { torrent, piece, file: x.file, operation: x.operation, fault: x.fault.clone() } })
+            break
+        }
+    }
+    for e in move std.mem.take(mut b.events) { events.push(move e) }
+}
+
+/// Whether these bytes are the piece, as far as its hashes are known.
+priv fn Content.is_right(c: Content, piece: u32, data: [u8]) -> bool {
+    if c.store.trusts() { return true }
+    c.hashed(piece, blocks_in(data.len().to_u32()))
+    if c.use_v1 && !std.slice.eq(std.crypto.sha1(data), c.v1_hash(piece)) { return false }
+    let shape = c.shape(piece)
+    if shape.width == 0 { return true }
+    let leaves: Vec<btorrent.Sha256Hash> = []
+    let size = c.data_size(piece).to_u64()
+    let at: u64 = 0
+    while at < size {
+        let end = std.num.min(at + btorrent.BLOCK.to_u64(), size)
+        leaves.push(btorrent.Sha256Hash { bytes: std.crypto.sha256(data[at..end]) })
+        at = end
+    }
+    let root = btorrent.codec.merkle.root(leaves, shape.width.to_u64(), btorrent.Sha256Hash.zero())
+    c.pieces.with({ p => p.expects(piece, root) }) ?? c.use_v1
+}

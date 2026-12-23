@@ -1,0 +1,142 @@
+/// TLS towards web servers for a table of connections. It moves bytes and knows no sockets.
+namespace btorrent.http
+
+/// TLS on the connection in one slot. One of the lists holds one item.
+priv struct Shield {
+    slot: u64
+    handshake: Vec<btorrent.tls.Handshake>
+    conn: Vec<btorrent.tls.Conn>
+    /// What the server is checked against, when that is not what `Shields` has.
+    roots: Option<tls.TrustStore>
+    /// Whether the server has to prove itself at all.
+    checks: bool
+    /// Received, and not opened yet.
+    sealed: std.bytes.Bytes
+}
+
+/// What `Shields.take` found out.
+@derive(Copy, Eq, Show)
+pub struct Unsealed {
+    /// The server just proved itself. From now on `seal` works.
+    pub ready: bool = false
+    /// The server said goodbye. No more will come, whether or not it closes the connection.
+    pub closed: bool = false
+}
+
+/// The connections of one owner that speak TLS. End it with `close`, which wipes their keys.
+pub struct Shields {
+    priv all: Vec<Shield>
+    priv roots: std.sync.Shared<tls.TrustStore>
+    priv secret: [u8; 32]
+    /// Counts what is drawn from `secret`.
+    priv drawn: u64 = 0
+    /// Whether servers have to prove themselves, which is `validate_https_trackers`. New connections go by it, but
+    /// never those of SSL torrents, whose servers always have to.
+    pub checks: bool = true
+}
+
+/// `secret` is 32 random bytes. `roots` are the certificates servers are checked against.
+pub fn Shields.new(secret: [u8; 32], move roots: std.sync.Shared<tls.TrustStore>) -> Shields { Shields { all: Vec.new_linear<Shield>(), roots: move roots, secret } }
+
+/// What `new` does, for one that has no connections yet.
+pub fn Shields.trust(mut s: Shields, secret: [u8; 32], move roots: std.sync.Shared<tls.TrustStore>) {
+    s.secret = secret
+    std.sync.Shared.release(std.mem.replace(mut s.roots, move roots))
+}
+
+pub fn Shields.close(move s: Shields) {
+    let Shields { all, roots, .. } = move s
+    std.sync.Shared.release(move roots)
+    all.drain_with({ move x => x.end() })
+}
+
+/// 32 bytes nobody can guess, others on every call.
+pub fn Shields.draw(mut s: Shields) -> [u8; 32] {
+    s.drawn += 1
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_bytes(s.secret)
+    b.push_u64_le(s.drawn)
+    std.crypto.sha256(b)
+}
+
+priv fn Shield.end(move x: Shield) {
+    let Shield { handshake, conn, .. } = move x
+    handshake.drain_with({ move h => h.abort() })
+    conn.drain_with({ move c => c.end() })
+}
+
+priv fn Shields.at(s: Shields, slot: u64) -> Option<u64> {
+    let all = s.all.view_linear()
+    for k in 0..all.len() { if all[k].slot == slot { return .Some(k) } }
+    .None
+}
+
+/// Whether the connection in this slot speaks TLS.
+pub fn Shields.has(s: Shields, slot: u64) -> bool { s.at(slot).is_some() }
+
+/// Begins TLS to `host` on a new connection. `unix` is the time in seconds. Send what it writes.
+pub fn Shields.start(mut s: Shields, slot: u64, host: str, unix: i64, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    s.begin(slot, btorrent.tls.Handshake.web(host, s.draw(), unix)?, .None, s.checks, mut out)?
+}
+
+/// The same with a server of an SSL torrent. It has to be signed for by the torrent's certificate and by no
+/// other, and gets ours if it asks. Fails when `badges` doesn't have the torrent.
+pub fn Shields.start_member(mut s: Shields, slot: u64, badges: std.sync.Shared<btorrent.tls.Badges>, torrent: btorrent.TorrentId, host: str, unix: i64, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    let .Some(roots) = badges.with({ b => b.roots(torrent) }) else { fail btorrent.Fault.of(.InvalidSslCert) }
+    let hs = btorrent.tls.Handshake.web(host, s.draw(), unix)?
+    if move badges.with({ b => b.identity(torrent) }) is .Some(own) { hs.show(move own) }
+    s.begin(slot, move hs, .Some(roots), true, mut out)?
+}
+
+priv fn Shields.begin(mut s: Shields, slot: u64, move hs: btorrent.tls.Handshake, move roots: Option<tls.TrustStore>, checks: bool, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    s.drop(slot)
+    let handshake = Vec.new_linear<btorrent.tls.Handshake>()
+    handshake.push_linear(move hs)
+    s.all.push_linear(Shield { slot, handshake: move handshake, conn: Vec.new_linear<btorrent.tls.Conn>(), roots: move roots, checks, sealed: std.bytes.Bytes.new() })
+    let none = std.bytes.Bytes.new()
+    let _ = s.take(slot, [], mut none, mut out)?
+}
+
+/// Takes received bytes and appends what they say to `plain`. Send what it writes to `out`, also when
+/// it fails, because that tells the server why. `plain` is good even then, as far as it goes.
+pub fn Shields.take(mut s: Shields, slot: u64, bytes: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Unsealed fails { btorrent.Fault } {
+    let .Some(k) = s.at(slot) else { return Unsealed {} }
+    let found = Unsealed {}
+    s.all[k].sealed.push_bytes(bytes)
+    while (try s.all[k].handshake.pop_linear()) is .Ok(hs) {
+        let went = try { hs.step(mut s.all[k].sealed, mut out)? }
+        match move went {
+            .Ok(.More { hs: next }) => { s.all[k].handshake.push_linear(move next); return found },
+            .Ok(.Check { hs: next }) => { if !s.all[k].checks { next.believe() } else if s.all[k].roots is .Some(own) { next.check(own) } else { s.roots.with({ r => next.check(r) }) }; s.all[k].handshake.push_linear(move next) },
+            .Ok(.Asked { hs: next, .. }) => { next.abort(); fail btorrent.Fault.of(.InvalidSslCert) },
+            .Ok(.Done { conn }) => { s.all[k].conn.push_linear(move conn); found.ready = true },
+            .Err(e) => fail e.reason.fault(),
+        }
+    }
+    if s.all[k].conn.len_linear() == 0 { return found }
+    let opened = try { s.all[k].conn[0].open(mut s.all[k].sealed, mut plain, mut out)? }
+    if opened is .Err(e) { fail e.reason.fault() }
+    found.closed = s.all[k].conn[0].is_closed()
+    found
+}
+
+/// Appends `bytes` to `out`, sealed. Before the server is `ready` nothing can be sent.
+pub fn Shields.seal(mut s: Shields, slot: u64, bytes: [u8], mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    let .Some(k) = s.at(slot) else { return }
+    if s.all[k].conn.len_linear() == 0 { return }
+    try { s.all[k].conn[0].seal(bytes, mut out)? } catch { e => fail e.reason.fault() }
+}
+
+/// What it means that the connection in this slot ended without a goodbye from TLS: somebody may
+/// have cut it short. `None` when it does not speak TLS.
+pub fn Shields.cut(s: Shields, slot: u64) -> Option<btorrent.Fault> {
+    if !s.has(slot) { return .None }
+    .Some(btorrent.Fault { category: "asio.ssl.stream", code: 1, message: "stream truncated" })
+}
+
+/// Forgets the connection in this slot, and its keys.
+pub fn Shields.drop(mut s: Shields, slot: u64) {
+    let .Some(k) = s.at(slot) else { return }
+    let taken = try { s.all.swap_remove(k)? }
+    match move taken { .Ok(x) => x.end(), .Err(_) => {} }
+}

@@ -1,0 +1,880 @@
+/// Whole sessions that use the DHT, over loopback only. A bootstrap node here is always another session.
+namespace btorrent
+
+/// A session at an address of its own, since a table takes one node for each network. `bootstrap` names its
+/// bootstrap nodes.
+priv fn dht_config(address: str, bootstrap: str) -> Config {
+    let s = Settings { alert_mask: -1 & ~DHT_LOG, listen_interfaces: "$address:0", dht_bootstrap_nodes: bootstrap.clone(), dht_ignore_dark_internet: false }
+    Config { settings: s, lanes: 1 }
+}
+
+/// Runs a session until `over`. Its port goes to `port` once its DHT runs, or 0 when that does not happen, and
+/// all it says to `said`.
+priv fn keep_session(c: Config, torrents: Vec<AddTorrent>, over: std.sync.Atomic<bool>, port: std.sync.Channel<u16>, said: std.sync.Channel<Alert>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    match move (try start(c.clone())) {
+        .Err(_) => { let _ = port.send(0) },
+        .Ok((s, lanes)) => {
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                for t in torrents { let _ = try s.add(t.clone()) }
+                let told = false
+                while !over.load(.Acquire) {
+                    let all = (try s.wait_alerts(20_000_000)).ok() ?? []
+                    for a in all { let _ = said.send(a.alert.clone()) }
+                    if !told && s.is_dht_running() {
+                        told = true
+                        let _ = port.send(s.listen_port())
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Runs the session until `enough` of what it said, for ten seconds at most. Answers all it said.
+priv fn hear_until(mut s: Session, enough: |[Alert]| -> bool) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let said: Vec<Alert> = []
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while !enough(said) && std.sys.Clock.now() < end { for a in s.wait_alerts(20_000_000)? { said.push(a.alert.clone()) } }
+    said
+}
+
+/// Waits for another session to say something, for ten seconds at most.
+priv fn overhears(said: std.sync.Channel<Alert>, what: |Alert| -> bool) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let some: Vec<Alert> = []
+        let _ = said.drain(mut some)
+        if some.any({ a => what(a) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// Has a leech find a seed through a third session that has no torrents. Answers what went wrong.
+priv fn meet_through_dht(format: TorrentFormat) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let hashes: u64 = if format == .Hybrid { 2 } else { 1 }
+    let wrong: Vec<str> = []
+    let hub = ""
+    let over = std.sync.Atomic.new(false)
+    let port = std.sync.Channel.unbounded<u16>()
+    defer std.sync.Channel.release(move port)
+    let hub_said = std.sync.Channel.unbounded<Alert>()
+    defer std.sync.Channel.release(move hub_said)
+    let seed_said = std.sync.Channel.unbounded<Alert>()
+    defer std.sync.Channel.release(move seed_said)
+    scope {
+        let one = fork { keep_session(dht_config("127.0.1.1", ""), [], over, port, hub_said) }
+        defer one.join_ok()
+        defer over.store(true, .Release)
+        hub = "127.0.1.1:${port.recv_timeout(10_000_000_000).ok() ?? 0}"
+        let two = fork { keep_session(dht_config("127.0.2.1", hub), [p.clone()], over, port, seed_said) }
+        defer two.join_ok()
+        defer over.store(true, .Release)
+        for _ in 0..hashes { if !overhears(hub_said, { a => a is .DhtAnnounce { .. } }) { wrong.push("the seed did not announce") } }
+        let (leech, lanes) = start(dht_config("127.0.3.1", hub))?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer leech.stop()
+            let t = leech.add(AddTorrent.from_magnet(p.to_magnet(), to.path())?)?.torrent
+            let said = hear_until(mut leech, { all => all.any({ a => a is .TorrentFinished { .. } }) })?
+            if !said.any({ a => a is .TorrentFinished { .. } }) { wrong.push("not finished") }
+            if !said.any({ a => a is .DhtReply { torrent, peers } && torrent == t && peers == 1 }) { wrong.push("no reply with one peer") }
+            if !said.any({ a => a is .DhtBootstrap }) { wrong.push("no end of the bootstrap") }
+            for x in leech.peers(t)? { if !x.source.dht { wrong.push("the peer came from elsewhere") } }
+        }
+    }
+    for i in 0u64..3 {
+        let got = try { std.sys.Fs.read(to.join("t/$i"))? } catch { _ => [] }
+        if got != std.sys.Fs.read(from.join("t/$i"))? { wrong.push("file $i differs") }
+    }
+    wrong
+}
+
+test "sessions find each other through one that both know" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert meet_through_dht(.V1)? == []
+        assert meet_through_dht(.Hybrid)? == []
+    }
+}
+
+/// Runs a session beside another one, and has `act` use it. The other is its bootstrap node, or with `known`
+/// a node it was told of, since bootstrap nodes stay out of the table. `act` gets the
+/// session, the address of the other, what that says, and a list for what is wrong, which is the answer.
+priv fn beside_hub(move c: Config, known: bool, act: (mut Session, std.sys.SocketAddr, std.sync.Channel<Alert>, mut Vec<str>) -> ()) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    let wrong: Vec<str> = []
+    let over = std.sync.Atomic.new(false)
+    let port = std.sync.Channel.unbounded<u16>()
+    defer std.sync.Channel.release(move port)
+    let hub_said = std.sync.Channel.unbounded<Alert>()
+    defer std.sync.Channel.release(move hub_said)
+    scope {
+        let one = fork { keep_session(dht_config("127.0.1.1", ""), [], over, port, hub_said) }
+        defer one.join_ok()
+        defer over.store(true, .Release)
+        let hub = std.sys.SocketAddr.from_ip(ip_at("127.0.1.1"), port.recv_timeout(10_000_000_000).ok() ?? 0)
+        if !known { c.settings.dht_bootstrap_nodes = hub.text() }
+        match move (try start(move c)) {
+            .Err(_) => wrong.push("the session did not start"),
+            .Ok((s, lanes)) => {
+                defer lanes.close()
+                scope {
+                    let work = fork { lanes.run() }
+                    defer work.join_ok()
+                    defer s.stop()
+                    if known {
+                        s.add_dht_node("127.0.1.1", hub.port())
+                        let end = std.sys.Clock.now() + 10_000_000_000
+                        while s.dht_nodes() == 0 && std.sys.Clock.now() < end { let _ = try s.wait_alerts(20_000_000) }
+                    }
+                    act(mut s, hub, hub_said, mut wrong)
+                }
+            },
+        }
+    }
+    wrong
+}
+
+priv fn must(mut wrong: Vec<str>, ok: bool, what: str) { if !ok { wrong.push(what.clone()) } }
+
+priv fn wanted_one(n: u8) -> AddTorrent { AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [n; 20] })), save_path: "/tmp/btorrent-dht" } }
+
+/// The torrents that others announced to a session, in order.
+priv fn announced(said: [Alert]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in said { if a is .DhtAnnounce { info_hash, .. } { out.push(info_hash.bytes[0]) } }
+    out
+}
+
+priv fn take_turns_on(mut s: Session, hub: std.sys.SocketAddr, hub_said: std.sync.Channel<Alert>, mut w: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let quiet_one = wanted_one(1)
+    quiet_one.flags.disable_dht = true
+    let paused = wanted_one(2)
+    paused.flags.paused = true
+    paused.flags.auto_managed = false
+    let private = one_piece()
+    if private.metainfo is .Some(m) {
+        let n = m.clone()
+        n.private = true
+        private.metainfo = .Some(move n)
+    }
+    let ids: Vec<TorrentId> = []
+    for p in [quiet_one.clone(), paused, private, wanted_one(3), wanted_one(4)] { ids.push(s.add(p.clone())?.torrent) }
+    let heard: Vec<Alert> = []
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end && announced(heard).len() < 8 {
+        let _ = s.wait_alerts(20_000_000)?
+        let _ = hub_said.drain(mut heard)
+    }
+    let all = announced(heard)
+    must(mut w, all.len() >= 8, "too few announces")
+    for k in 1..all.len() { must(mut w, (all[k] == 3 || all[k] == 4) && all[k] != all[k - 1], "a torrent announced out of turn, or one that may not") }
+
+    // Calling it by hand changes nothing about who may.
+    for id in ids[..3] { s.announce_to_dht(id)? }
+    quiet_one.flags.disable_dht = false
+    quiet_one.flags.paused = false
+    s.set_flags(ids[0], quiet_one.flags)?
+    heard.clear()
+    end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end && !announced(heard).contains(1) {
+        let _ = s.wait_alerts(20_000_000)?
+        let _ = hub_said.drain(mut heard)
+    }
+    must(mut w, announced(heard).contains(1) && !announced(heard).contains(2) && !announced(heard).contains(7), "the wrong torrents announced after the change")
+}
+
+test "every torrent announces in its turn, but not one that is private, paused or told not to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let c = dht_config("127.0.2.1", "")
+        c.settings.dht_announce_interval = 1
+        c.settings.active_downloads = -1
+        let wrong = beside_hub(move c, false, { mut s, hub, said, mut w => if (try take_turns_on(mut s, hub, said, mut w)).is_err() { w.push("a call failed") } })
+        assert wrong == []
+    }
+}
+
+priv fn fall_back(mut s: Session, hub: std.sys.SocketAddr, hub_said: std.sync.Channel<Alert>, mut w: Vec<str>, web_at: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let tracked = wanted_one(1)
+    tracked.trackers = [Tracker { url: "http://127.0.0.1:$web_at/announce" }]
+    let t = s.add(tracked)?.torrent
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while !s.trackers(t)?[0].verified && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+    let heard: Vec<Alert> = []
+    // An announce from before the tracker answered may still be under way.
+    run_for(mut s, 500_000_000)?
+    let _ = hub_said.drain(mut heard)
+    heard.clear()
+    let _ = s.add(wanted_one(2))?
+    while std.sys.Clock.now() < end && announced(heard).len() < 3 {
+        let _ = s.wait_alerts(20_000_000)?
+        let _ = hub_said.drain(mut heard)
+    }
+    must(mut w, announced(heard).len() >= 3 && announced(heard).all({ x => x == 2 }), "a torrent with a working tracker announced")
+    let set = s.settings()
+    set.use_dht_as_fallback = false
+    s.apply(move set)?
+    while std.sys.Clock.now() < end && !announced(heard).contains(1) {
+        let _ = s.wait_alerts(20_000_000)?
+        let _ = hub_said.drain(mut heard)
+    }
+    must(mut w, announced(heard).contains(1), "it did not announce once the setting was off")
+}
+
+test "with the DHT as a fallback, a torrent whose tracker answers stays out of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let web = door()?
+        defer std.sys.Net.close_quiet(move web)
+        let udp = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp)
+        std.sys.Net.set_nonblocking(udp, true)?
+        let web_at = std.sys.Net.local_port(web)?
+        let over = std.sync.Atomic.new(false)
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        scope {
+            let tracker = fork { keep_tracker(web, udp, over, log) }
+            defer tracker.join_ok()
+            defer over.store(true, .Release)
+            let c = dht_config("127.0.2.1", "")
+            c.settings.dht_announce_interval = 1
+            c.settings.use_dht_as_fallback = true
+            let wrong = beside_hub(move c, false, { mut s, hub, said, mut w => if (try fall_back(mut s, hub, said, mut w, web_at)).is_err() { w.push("a call failed") } })
+            assert wrong == []
+        }
+    }
+}
+
+priv fn use_calls(mut s: Session, hub: std.sys.SocketAddr, _hub_said: std.sync.Channel<Alert>, mut w: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    must(mut w, s.is_dht_running() && s.dht_nodes() == 1, "the DHT does not run")
+
+    let target = s.dht_put_item(b"5:hello")?
+    let put = hear_until(mut s, { all => all.any({ a => a is .DhtPut { .. } }) })?
+    must(mut w, put.any({ a => a is .DhtPut { target: t, key: .None, stored, .. } && t == target && stored >= 1 }), "the value was not stored")
+    s.dht_get_item(target)?
+    let got = hear_until(mut s, { all => all.any({ a => a is .DhtImmutableItem { .. } }) })?
+    must(mut w, got.any({ a => a is .DhtImmutableItem { target: t, item } && t == target && std.slice.eq(item, b"5:hello") }), "the value was not found")
+
+    // Each put of a signed value makes the next version.
+    let seed: [u8; 32] = [5; 32]
+    let key: [u8; 32] = [0; 32]
+    for n in 1i64..3 {
+        key = s.dht_put_signed_item(seed, b"salt", std.bytes.of_str("i${n}e"))?
+        let said = hear_until(mut s, { all => all.any({ a => a is .DhtPut { .. } }) })?
+        must(mut w, said.any({ a => a is .DhtPut { key: k, sequence, stored, .. } && k == .Some(key) && sequence == n && stored >= 1 }), "a signed value was not stored")
+    }
+    s.dht_get_signed_item(key, b"salt")?
+    let signed = hear_until(mut s, { all => all.any({ a => a is .DhtMutableItem { authoritative, .. } && authoritative }) })?
+    must(mut w, signed.any({ a => a is .DhtMutableItem { key: k, sequence, item, .. } && k == key && sequence == 2 && std.slice.eq(item, b"i2e") }), "the newest signed value was not found")
+    let same = s.dht_put_item_signed_with(btorrent.dht.SecretKey.of(seed), b"salt", b"i3e")?
+    let third = hear_until(mut s, { all => all.any({ a => a is .DhtPut { .. } }) })?
+    must(mut w, same == key && third.any({ a => a is .DhtPut { sequence, stored, .. } && sequence == 3 && stored >= 1 }), "a value signed with the long key was not stored")
+    // A version signed elsewhere is stored as it is, and only when its signature fits.
+    let other = btorrent.dht.Item { value: b"i9e".to_vec(), signed: .Some(btorrent.dht.Signed { key, signature: btorrent.dht.sign_item(seed, b"i9e", b"salt", 9), sequence: 9, salt: b"salt".to_vec() }) }
+    s.dht_put_presigned_item(other)?
+    let nine = hear_until(mut s, { all => all.any({ a => a is .DhtPut { .. } }) })?
+    must(mut w, nine.any({ a => a is .DhtPut { sequence, stored, .. } && sequence == 9 && stored >= 1 }), "a value signed elsewhere was not stored")
+    other.value = b"i8e".to_vec()
+    must(mut w, (try s.dht_put_presigned_item(other)).is_err(), "a wrong signature was taken")
+    must(mut w, (try s.dht_put_item(b"no bencoding")).is_err(), "a value that is no bencoding was taken")
+    must(mut w, (try s.dht_put_signed_item(seed, Vec.filled(65, 1u8), b"i1e")).is_err(), "a long salt was taken")
+
+    s.dht_announce(Sha1Hash { bytes: [8; 20] }, 4000, btorrent.dht.AnnounceOptions {})?
+    let _ = hear_until(mut s, { all => all.any({ a => a is .DhtOutgoingGetPeers { .. } }) })?
+    let mine: Vec<Alert> = []
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while mine.is_empty() && std.sys.Clock.now() < end {
+        s.dht_get_peers(Sha1Hash { bytes: [8; 20] })?
+        let step = std.sys.Clock.now() + 200_000_000
+        while mine.is_empty() && std.sys.Clock.now() < step { for a in s.wait_alerts(20_000_000)? { if a.alert is .DhtGetPeersReply { .. } { mine.push(a.alert.clone()) } } }
+    }
+    must(mut w, mine.any({ a => a is .DhtGetPeersReply { info_hash, peers } && info_hash.bytes[0] == 8 && peers.len() == 1 && peers[0].port() == 4000 }), "no peer was found")
+
+    s.dht_sample_infohashes(hub, target)?
+    let samples = hear_until(mut s, { all => all.any({ a => a is .DhtSampleInfohashes { .. } }) })?
+    must(mut w, samples.any({ a => a is .DhtSampleInfohashes { address, total, samples: list, .. } && address == hub && total == 1 && list.len() == 1 }), "no sample came")
+
+    s.dht_direct_request(hub, b"d1:ade1:q4:pinge", 77)?
+    let answered = hear_until(mut s, { all => all.any({ a => a is .DhtDirectResponse { .. } }) })?
+    must(mut w, answered.any({ a => a is .DhtDirectResponse { address, request, response } && address == hub && request == 77 && !response.is_empty() }), "no answer came")
+
+    s.post_dht_stats()
+    let stats = hear_until(mut s, { all => all.any({ a => a is .DhtStats { .. } }) })?
+    let node = Sha1Hash.zero()
+    for a in stats { if a is .DhtStats { node: x, buckets, local, .. } {
+        node = x
+        must(mut w, buckets.len() >= 1 && local.port() == s.listen_port(), "the stats are wrong")
+    } }
+    s.dht_live_nodes(node)?
+    let live = hear_until(mut s, { all => all.any({ a => a is .DhtLiveNodes { .. } }) })?
+    must(mut w, live.any({ a => a is .DhtLiveNodes { node: x, nodes } && x == node && nodes.len() == 1 && nodes[0].1 == hub }), "the live nodes are wrong")
+    must(mut w, s.counters().get(.DhtNodes) == 1 && s.counters().get(.DhtMessagesOut) > 5, "the counters are wrong")
+    must(mut w, s.counters().get(.DhtMessagesOut) == s.counters().get(.DhtMessagesOut), "the counters change by being read")
+}
+
+test "a session stores, fetches and asks around in the DHT for the caller" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let wrong = beside_hub(dht_config("127.0.2.1", ""), true, { mut s, hub, said, mut w => if (try use_calls(mut s, hub, said, mut w)).is_err() { w.push("a call failed") } })
+        assert wrong == []
+    }
+}
+
+priv fn go_on_from_state(mut s: Session, hub: std.sys.SocketAddr, _hub_said: std.sync.Channel<Alert>, mut w: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    must(mut w, s.trackers.filter.add_rule(ip_at("9.9.9.9"), ip_at("9.9.9.9"), btorrent.policy.BLOCKED), "the filter took no rule")
+    s.extensions = [(b"mine".to_vec(), b"i1e".to_vec())]
+    let state = s.save_state()?
+    let id = s.dht.node.status()[0].id
+    let c = dht_config("127.0.2.1", "")
+    c.state = state.clone()
+    let (t, lanes) = start(move c)?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer t.stop()
+        // It has no bootstrap node, so what it knows is from the state.
+        let _ = hear_until(mut t, { all => all.any({ a => a is .DhtBootstrap }) })?
+        must(mut w, t.dht_nodes() == 1 && t.dht.node.status()[0].id == id, "the nodes are not from the state")
+        must(mut w, t.trackers.filter.blocks(ip_at("9.9.9.9")) && t.extensions.len() == 1, "the filter or the extensions are lost")
+        must(mut w, (try SessionState.read(t.save_state()?, StateParts {})).ok() is .Some(x) && x.dht.nodes == [hub], "the second state is wrong")
+        t.restart_dht()?
+        must(mut w, t.dht_nodes() == 0 && !t.is_dht_running(), "the nodes are still there")
+        let end = std.sys.Clock.now() + 5_000_000_000
+        while !t.is_dht_running() && std.sys.Clock.now() < end { let _ = t.wait_alerts(20_000_000)? }
+        must(mut w, t.is_dht_running(), "it did not start again")
+    }
+}
+
+test "the DHT goes on from saved state, and starts anew when told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let wrong = beside_hub(dht_config("127.0.2.1", ""), true, { mut s, hub, said, mut w => if (try go_on_from_state(mut s, hub, said, mut w)).is_err() { w.push("a call failed") } })
+        assert wrong == []
+        let c = dht_config("127.0.2.1", "")
+        c.state = b"this is no state".to_vec()
+        assert match move (try start(move c)) {
+            .Ok((s, lanes)) => {
+                s.stop()
+                lanes.close()
+                false
+            },
+            .Err(_) => true,
+        }
+    }
+}
+
+test "a session with the DHT off sends no node a word and refuses its calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let decoy = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move decoy)
+        std.sys.Net.set_nonblocking(decoy, true)?
+        let c = dht_config("127.0.0.1", "127.0.0.1:${std.sys.Net.local_port(decoy)?}")
+        c.settings.enable_dht = false
+        let on = c.settings.clone()
+        on.enable_dht = true
+        let off = c.settings.clone()
+        let (s, lanes) = start(move c)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let _ = s.add(wanted_one(1))?
+            run_for(mut s, 500_000_000)?
+            assert s.listen_port() != 0 && !heard(decoy) && !s.is_dht_running() && s.dht_nodes() == 0
+            assert (try s.dht_get_peers(Sha1Hash.zero())).is_err() && (try s.dht_put_item(b"i1e")).is_err()
+            s.apply(move on)?
+            run_for(mut s, 500_000_000)?
+            assert heard(decoy) && s.is_dht_running()
+            s.apply(move off)?
+            while heard(decoy) {}
+            run_for(mut s, 1_500_000_000)?
+            assert !heard(decoy) && !s.is_dht_running()
+        }
+    }
+}
+
+/// Whether a session looks for a torrent in the DHT soon that was added before the DHT ran.
+priv fn looks_soon(quick: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Error } {
+    let node = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move node)
+    std.sys.Net.set_nonblocking(node, true)?
+    let c = dht_config("127.0.0.1", "127.0.0.1:${std.sys.Net.local_port(node)?}")
+    c.settings.dht_quick_start = quick
+    let (s, lanes) = start(move c)?
+    defer lanes.close()
+    let (before, asked, looked) = (false, false, false)
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let _ = s.add(wanted_one(7))?
+        before = !s.is_dht_running()
+        let packet = std.bytes.Bytes.new()
+        for _ in 0..75 {
+            let _ = s.wait_alerts(20_000_000)?
+            loop {
+                packet.clear()
+                if (try std.sys.Net.recv_from(node, mut packet, 2048)).is_err() { break }
+                asked = true
+                if std.text.from_utf8_lossy(packet.view_of()).contains("info_hash20:${"\u{7}".repeat(20)}") { looked = true }
+            }
+        }
+    }
+    before && asked && looked
+}
+
+test "a torrent added before the DHT runs is looked for at once, or in its turn without dht_quick_start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert looks_soon(true)? && !looks_soon(false)? }
+}
+
+/// The names a session asked for before its DHT ran, or nothing when that did not happen. No name is found.
+priv fn names_asked(bootstrap: str) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots } fails { Error } {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let ran = false
+    provide { Named(asked) } {
+        let (s, lanes) = start(dht_config("127.0.0.1", bootstrap))?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+            ran = s.is_dht_running()
+        }
+    }
+    if ran { .Some(std.sync.Shared.with_mutex(asked, { a => a.clone() })) } else { .None }
+}
+
+test "the DHT starts with bootstrap nodes that nobody finds, or without any" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert names_asked(Settings {}.dht_bootstrap_nodes)? == .Some(["dht.libtorrent.org"])
+        assert names_asked("test.libtorrent.org:25401:8888")? == .Some(["test.libtorrent.org:25401"])
+        assert names_asked("")? == .Some([]) && names_asked("nowhere, [::1]:x,a:0")? == .Some([])
+    }
+}
+
+test "a list of bootstrap nodes is read as libtorrent reads it" {
+    assert hosts_and_ports(" a.example:1 , [::1]:2,b:70000, c , [fe80::1]: 3") == [("a.example", 1), ("::1", 2), ("fe80::1", 3)]
+}
+
+test "a session keeps the DHT's upload limit where three seconds of it fit in 32 bits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let c = dht_config("127.0.0.1", "")
+        c.settings.dht_upload_rate_limit = 2147483647
+        let (s, lanes) = start(move c)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            assert s.settings().dht_upload_rate_limit == 715827882
+            let set = s.settings()
+            set.dht_upload_rate_limit = 5000
+            s.apply(set.clone())?
+            assert s.settings().dht_upload_rate_limit == 5000
+            set.dht_upload_rate_limit = 2147483647
+            s.apply(move set)?
+            assert s.settings().dht_upload_rate_limit == 715827882
+        }
+    }
+}
+
+test "peers tell each other the ports of their nodes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // The DHT bit is the last one. libtorrent takes the port of a peer without it as well.
+        for bits in [0x100005u64, 0x100004] {
+            let decoy = std.sys.bind_udp(.localhost(0))?
+            defer std.sys.Net.close_quiet(move decoy)
+            std.sys.Net.set_nonblocking(decoy, true)?
+            let (s, lanes) = start(dht_config("127.0.0.1", ""))?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let _ = s.add(one_piece())?
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.set_nonblocking(fd, true)?
+                let out = std.bytes.Bytes.new()
+                btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits }, Sha1Hash { bytes: [7; 20] }, PeerId { bytes: [9; 20] })
+                out.push_bytes([0, 0, 0, 3, 9])
+                out.push_u16_be(std.sys.Net.local_port(decoy)?)
+                let _ = std.sys.Net.send(fd, out)?
+                let told = std.bytes.Bytes.new()
+                told.push_bytes([0, 0, 0, 3, 9])
+                told.push_u16_be(s.listen_port())
+                let input = std.bytes.Bytes.new()
+                let (named, greeted) = (false, false)
+                while !(named && greeted) && std.sys.Clock.now() < end {
+                    let _ = s.wait_alerts(20_000_000)?
+                    let _ = try std.sys.Net.recv_upto(fd, mut input, 4096)
+                    named = contains(input, told)
+                    greeted = greeted || heard(decoy)
+                }
+                assert named && greeted
+            }
+        }
+    }
+}
+
+priv fn read_log(mut s: Session, hub: std.sys.SocketAddr, _hub_said: std.sync.Channel<Alert>, mut w: Vec<str>, wanted: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let said = hear_until(mut s, { all => all.any({ a => a is .DhtBootstrap }) })?
+    must(mut w, said.any({ a => a is .DhtLog { .. } }) == wanted, "DhtLog is wrong")
+    must(mut w, said.any({ a => a is .DhtPkt { incoming, address, .. } && incoming && address == hub }) == wanted, "no incoming packet, or one too many")
+    must(mut w, said.any({ a => a is .DhtPkt { incoming, .. } && !incoming }) == wanted, "no outgoing packet, or one too many")
+}
+
+test "the DHT writes a log only for those who read it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for wanted in [true, false] {
+            let c = dht_config("127.0.2.1", "")
+            if wanted { c.settings.alert_mask = -1 }
+            let wrong = beside_hub(move c, false, { mut s, hub, said, mut w => if (try read_log(mut s, hub, said, mut w, wanted)).is_err() { w.push("a call failed") } })
+            assert wrong == []
+        }
+    }
+}
+
+/// The seconds at which some of this many torrents had their turn, in a session that starts with all of them.
+priv fn turns(torrents: u8, interval: i64, until: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots } fails { Error } {
+    let c = dht_config("127.0.0.1", "")
+    c.settings.dht_announce_interval = interval
+    let (s, lanes) = start(move c)?
+    defer lanes.close()
+    defer s.stop()
+    s.listeners.push(Listener { id: 900, address: std.sys.SocketAddr.localhost(1), udp: .Some(true), vote: btorrent.nat.AddressVote.new(0) })
+    for i in 0..torrents {
+        let _ = s.add(wanted_one(i + 1))?
+        s.torrents[i.to_u64()].attached = true
+        s.queue_announce(i.to_u64())
+    }
+    let out: Vec<u64> = []
+    let from = std.sys.Clock.now()
+    for tenth in 0..until * 10 {
+        let before = s.dht.next
+        s.run_dht(from + tenth * 100_000_000)
+        if s.dht.next != before { out.push(tenth / 10) }
+    }
+    out
+}
+
+test "torrents that start announce four seconds apart, and then in turns that fill the interval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert turns(3, 900, 700)? == [0, 4, 8, 12, 312, 612]
+        // No slower than the interval asks for.
+        assert turns(3, 6, 13)? == [0, 2, 4, 6, 8, 10, 12]
+        // As in libtorrent, the turn after the last new torrent also comes after four seconds.
+        assert turns(1, 900, 1000)? == [0, 4, 904]
+    }
+}
+
+/// Runs a session until this many datagrams with `part` in them came to `node`, for five seconds at most.
+/// Every query gets a token, and the asker itself as the only other node. Answers those datagrams, and the ports they came from.
+priv fn told_node(mut s: Session, node: std.os.Fd, part: [u8], count: u64) -> Vec<(Vec<u8>, u16)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let out: Vec<(Vec<u8>, u16)> = []
+    let into = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while out.len() < count && std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(10_000_000)?
+        into.clear()
+        while (try std.sys.Net.recv_from(node, mut into, 2048)) is .Ok(d) {
+            let bytes = into.view_of().to_vec()
+            into.clear()
+            if contains(bytes, part) { out.push((bytes.clone(), d.addr.port())) }
+            let (doc, _) = btorrent.codec.Node.parse_partly(bytes, btorrent.codec.Limits {})
+            let .Some(tid) = doc.root().get_text("t") else { continue }
+            if !contains(bytes, b"1:y1:q") { continue }
+            let answer = std.bytes.Bytes.new()
+            answer.push_str("d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa5:nodes26:")
+            if doc.root().get("a") is .Some(a) { answer.push_bytes(a.get_text("id") ?? b"") }
+            answer.push_bytes([127, 0, 0, 1, (d.addr.port() >> 8).to_u8(), (d.addr.port() & 255).to_u8()])
+            answer.push_str("5:token4:tokne1:t${tid.len()}:")
+            answer.push_bytes(tid)
+            answer.push_str("1:y1:re")
+            let _ = try std.sys.Net.send_to(node, d.addr, answer)
+        }
+    }
+    out
+}
+
+test "nodes are told the port that peers reach the torrent on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-dht")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let node = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        std.sys.Net.set_nonblocking(node, true)?
+        for (n, name) in [(0u64, "plain"), (1, "port"), (2, "no uTP"), (3, "SSL"), (4, "SSL without a port"), (5, "seed")] {
+            let c = dht_config("127.0.0.1", "127.0.0.1:${std.sys.Net.local_port(node)?}")
+            if n == 1 { c.settings.announce_port = 4242 }
+            if n == 2 { c.settings.enable_incoming_utp = false }
+            if n == 3 { c.settings.listen_interfaces = "127.0.0.1:0,127.0.0.1:0s" }
+            let p = if n == 3 || n == 4 { ssl_torrent(dir.path())? } else if n == 5 { sample_torrent(dir.path(), .V1)? } else { wanted_one(1) }
+            let (s, lanes) = start(move c)?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let t = s.add(move p)?.torrent
+                if n == 4 {
+                    let looked = told_node(mut s, node, s.info_hash(t)?.best().bytes, 1)?
+                    run_for(mut s, 300_000_000)?
+                    assert "$name ${looked.len()}" == "$name 1" && !contains(looked[0].0, b"announce_peer")
+                    continue
+                }
+                let got = told_node(mut s, node, b"13:announce_peer", 1)?
+                assert "$name ${got.len()}" == "$name 1"
+                let (doc, _) = btorrent.codec.Node.parse_partly(got[0].0, btorrent.codec.Limits {})
+                let .Some(a) = doc.root().get("a") else { fail Error.invalid("no arguments") }
+                let port = a.get_int("port") ?? 0
+                let own = got[0].1.to_i64()
+                let right = if n == 1 { port == 4242 } else if n == 3 { port == s.torrent_port(0).to_i64() && port != own } else { port == own }
+                let implied = (a.get_int("implied_port") ?? 0) == 1
+                let seed = (a.get_int("seed") ?? 0) == 1
+                assert "$name $right $implied $seed" == "$name true ${n == 0 || n == 5} ${n == 3 || n == 5}"
+            }
+        }
+    }
+}
+
+test "a program answers queries of other nodes itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let node = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        std.sys.Net.set_nonblocking(node, true)?
+        let (s, lanes) = start(dht_config("127.0.0.1", ""))?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            assert s.add_dht_query("weather") && s.add_dht_query("weather") && !s.add_dht_query("")
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+            let _ = std.sys.Net.send_to(node, std.sys.SocketAddr.localhost(s.listen_port()), b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaae1:q7:weather1:t2:xy1:y1:qe")?
+            let queries: Vec<DhtQuery> = []
+            while queries.is_empty() && std.sys.Clock.now() < end {
+                let _ = s.wait_alerts(20_000_000)?
+                queries = s.take_dht_queries()
+            }
+            assert queries.len() == 1 && queries[0].address.port() == std.sys.Net.local_port(node)?
+            assert s.answer_dht_query(queries[0], b"d1:rd3:sun3:yesee") && !s.answer_dht_query(queries[0], b"rain")
+            let got = told_node(mut s, node, b"3:sun3:yes", 1)?
+            assert got.len() == 1 && contains(got[0].0, b"1:t2:xy")
+        }
+    }
+}
+
+test "a session that another node names asks itself, and keeps its own announce" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let node = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        std.sys.Net.set_nonblocking(node, true)?
+        let (s, lanes) = start(dht_config("127.0.0.1", "127.0.0.1:${std.sys.Net.local_port(node)?}"))?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(wanted_one(1))?.torrent
+            let hash = s.info_hash(t)?.best()
+            let got = told_node(mut s, node, b"13:announce_peer", 1)?
+            assert got.len() == 1
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while s.dht.node.stored().peers == 0 && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+            assert s.dht.node.stored().peers == 1
+        }
+    }
+}
+
+test "a session's state has the settings of its DHT, and an id of its own instead of one that does not fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let c = dht_config("127.0.0.1", "")
+        c.settings.dht_max_dht_items = 10000
+        c.settings.dht_max_peers = 20000
+        let given = SessionState.new()
+        let fake = Sha1Hash.zero()
+        fake.bytes[19] = 1
+        given.dht.ids.push((ip_at("0.0.0.0"), fake))
+        fake.bytes[19] = 2
+        given.dht.ids.push((ip_at("::"), fake))
+        given.dht.nodes = [std.sys.SocketAddr.from_ip(ip_at("1.1.1.1"), 1), std.sys.SocketAddr.from_ip(ip_at("2.2.2.2"), 2)]
+        c.state = given.write(StateParts { settings: false })
+        let (s, lanes) = start(move c)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+            assert s.is_dht_running()
+            let saved = SessionState.read(s.save_state()?, StateParts {})?
+            assert saved.settings.dht_max_dht_items == 10000 && saved.settings.dht_max_peers == 20000
+            assert saved.dht.ids.len() == 1 && saved.dht.ids[0].1 != given.dht.ids[0].1
+        }
+    }
+}
+
+/// Notes what it is told, and has one peer for every torrent.
+priv struct Notes { ids: u64, announced: Vec<(Sha1Hash, std.sys.SocketAddr, bool)>, ticks: u64 }
+
+impl btorrent.dht.Storage for Notes {
+    fn set_ids(mut s: Notes, ids: [btorrent.dht.Id]) { s.ids = ids.len() }
+    fn peers(s: Notes, q: btorrent.dht.PeersQuery, options: btorrent.dht.Options, dice: u64, mut out: btorrent.dht.PeersAnswer) {
+        out.found = true
+        out.peers.push(btorrent.dht.Endpoint.of(std.sys.SocketAddr.localhost(4660)))
+    }
+    fn announce(mut s: Notes, hash: btorrent.dht.Id, peer: btorrent.dht.Endpoint, name: [u8], seed: bool, options: btorrent.dht.Options, now: u64) { s.announced.push((hash.hash(), peer.socket(), seed)) }
+    fn immutable(s: Notes, target: btorrent.dht.Id) -> Option<view btorrent.dht.StoredItem> { .None }
+    fn put_immutable(mut s: Notes, target: btorrent.dht.Id, value: [u8], from: btorrent.dht.Ip, options: btorrent.dht.Options, now: u64) {}
+    fn mutable(s: Notes, target: btorrent.dht.Id) -> Option<view btorrent.dht.StoredItem> { .None }
+    fn put_mutable(mut s: Notes, move item: btorrent.dht.StoredItem, from: btorrent.dht.Ip, options: btorrent.dht.Options, now: u64) {}
+    fn sample(mut s: Notes, options: btorrent.dht.Options, dice: u64, now: u64, mut out: Vec<btorrent.dht.Id>) {}
+    fn tick(mut s: Notes, options: btorrent.dht.Options, now: u64) { s.ticks += 1 }
+    fn counts(s: Notes) -> btorrent.dht.StoreCounts { btorrent.dht.StoreCounts { peers: s.announced.len() } }
+}
+
+/// Sends a query to the session, which has the program's store at hand. Answers what came back.
+priv fn ask_with(mut s: Session, mut store: Notes, node: std.os.Fd, query: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error, std.sys.IoError } {
+    let _ = std.sys.Net.send_to(node, std.sys.SocketAddr.localhost(s.listen_port()), query)?
+    let into = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(10_000_000)?
+        s.serve_dht_store(mut store)
+        into.clear()
+        while (try std.sys.Net.recv_from(node, mut into, 2048)) is .Ok(_) {
+            if contains(into, b"1:y1:r") { return into.view_of().to_vec() }
+            into.clear()
+        }
+    }
+    []
+}
+
+test "a program keeps what the DHT stores in a store of its own, from the next start on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let node = std.sys.bind_udp(.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        std.sys.Net.set_nonblocking(node, true)?
+        // Asked for while the DHT is off, while it runs, and before the session starts.
+        for (n, name) in [(0u64, "off"), (1, "running"), (2, "from the start")] {
+            let c = dht_config("127.0.0.1", "")
+            c.settings.enable_dht = n != 0
+            c.own_dht_store = n == 2
+            let (on, off) = (c.settings.clone(), c.settings.clone())
+            on.enable_dht = true
+            off.enable_dht = false
+            let (s, lanes) = start(move c)?
+            defer lanes.close()
+            scope {
+                let work = fork { lanes.run() }
+                defer work.join_ok()
+                defer s.stop()
+                let store = Notes { ids: 0, announced: [], ticks: 0 }
+                let end = std.sys.Clock.now() + 5_000_000_000
+                if n == 1 {
+                    while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+                    s.set_own_dht_store(true)
+                    let own = ask_with(mut s, mut store, node, b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaa9:info_hash20:hhhhhhhhhhhhhhhhhhhhe1:q9:get_peers1:t2:001:y1:qe")?
+                    assert !contains(own, b"6:values") && store.ids == 0
+                    s.apply(move off)?
+                    run_for(mut s, 100_000_000)?
+                }
+                if n == 0 {
+                    s.set_own_dht_store(true)
+                    s.serve_dht_store(mut store)
+                    assert store.ids == 0
+                }
+                if n != 2 { s.apply(move on)? }
+                while !s.is_dht_running() && std.sys.Clock.now() < end { let _ = s.wait_alerts(20_000_000)? }
+                let r = ask_with(mut s, mut store, node, b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaa9:info_hash20:hhhhhhhhhhhhhhhhhhhhe1:q9:get_peers1:t2:011:y1:qe")?
+                assert "$name ${contains(r, b"6:valuesl6:\x7f\x00\x00\x01\x124e")} ${store.ids} ${store.ticks > 0}" == "$name true 1 true"
+                let (doc, _) = btorrent.codec.Node.parse_partly(r, btorrent.codec.Limits {})
+                let .Some(body) = doc.root().get("r") else { fail Error.invalid("no answer") }
+                let .Some(token) = body.get_text("token") else { fail Error.invalid("no token") }
+                let q = b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaa9:info_hash20:hhhhhhhhhhhhhhhhhhhh4:porti7e4:seedi1e5:token4:".to_vec()
+                q.push_bytes(token)
+                q.push_bytes(b"e1:q13:announce_peer1:t2:021:y1:qe")
+                assert !ask_with(mut s, mut store, node, q)?.is_empty()
+                assert store.announced == [(Sha1Hash { bytes: ['h'; 20] }, std.sys.SocketAddr.localhost(7), true)]
+                assert s.counters().get(.DhtPeers) == 1
+            }
+        }
+    }
+}
+
+/// Runs a session behind a proxy that looks names up, with a DHT node on this machine to find by name, until `enough`
+/// or for twenty seconds. Answers whether that came, the names the proxy was given, and the names looked up here.
+priv fn through_proxy(bootstrap: str, known: str, enough: (Session, [Alert]) -> bool) -> (bool, Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots } fails { Error, std.sys.IoError } {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let over = std.sync.Atomic.new(false)
+    let hang_up = std.sync.Atomic.new(false)
+    let port = std.sync.Channel.unbounded<u16>()
+    defer std.sync.Channel.release(move port)
+    let hub_said = std.sync.Channel.unbounded<Alert>()
+    defer std.sync.Channel.release(move hub_said)
+    let gate = proxy_door()?
+    defer std.sys.Net.close_quiet(move gate)
+    let fine = false
+    let log: Vec<str> = []
+    provide { Named(asked) } {
+        scope {
+            let hub = fork { keep_session(dht_config("127.0.0.1", ""), [], over, port, hub_said) }
+            defer hub.join_ok()
+            let proxy = fork { serve_proxy(gate, .Socks5, false, hang_up, over) }
+            let went: Result<(), Error> = try {
+                let there = port.recv_timeout(10_000_000_000).ok() ?? 0
+                let c = dht_config("127.0.0.1", if bootstrap.is_empty() { "" } else { "$bootstrap:$there" })
+                c.settings.proxy_type = .Socks5
+                c.settings.proxy_hostname = "127.0.0.2"
+                c.settings.proxy_port = ((try std.sys.Net.local_port(gate)).ok() ?? 0).to_i64()
+                let (s, lanes) = start(c)?
+                defer lanes.close()
+                scope {
+                    let work = fork { lanes.run() }
+                    defer work.join_ok()
+                    defer s.stop()
+                    if !known.is_empty() { s.add_dht_node(known, there) }
+                    let said: Vec<Alert> = []
+                    let end = std.sys.Clock.now() + 20_000_000_000
+                    while !fine && std.sys.Clock.now() < end {
+                        for a in s.wait_alerts(20_000_000)? { said.push(a.alert.clone()) }
+                        fine = enough(s, said)
+                    }
+                }
+            }
+            over.store(true, .Release)
+            log = proxy.join_ok()
+            went?
+        }
+    }
+    log.retain(|x| x.starts_with("name "))
+    log.sort()
+    log.dedup()
+    (fine, log, std.sync.Shared.with_mutex(asked, { a => a.clone() }))
+}
+
+test "behind a proxy, DHT nodes are found by the names that the proxy looks up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert through_proxy("first.test", "", { s, said => s.dht.routers.len() == 1 && said.any({ a => a is .DhtBootstrap }) })? == (true, ["name first.test"], [])
+        assert through_proxy("", "second.test", { s, _ => s.dht_nodes() == 1 })? == (true, ["name second.test"], [])
+    }
+}

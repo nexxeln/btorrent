@@ -1,0 +1,419 @@
+/// Finding a path between two peers (ICE, RFC 8445). Each tells the other the addresses it might be
+/// reached at. Both then try every pairing of them at once, which also opens the way through routers,
+/// and agree on the best that works.
+namespace btorrent.rtc
+
+pub const SECOND: u64 = 1_000_000_000
+priv const MILLI: u64 = 1_000_000
+
+/// Pairs one connection may try (RFC 8445 §6.1.2.5 asks for 100).
+priv const MAX_PAIRS: u64 = 100
+/// Time between the first tries of two pairs, so that a router is not flooded.
+priv const PACE: u64 = 20 * MILLI
+/// The wait before a request is sent again, which doubles each time up to `MAX_WAIT`.
+priv const FIRST_WAIT: u64 = 250 * MILLI
+priv const MAX_WAIT: u64 = 2 * SECOND
+/// Requests on one pair before it counts as dead.
+priv const MAX_TRIES: u8 = 9
+/// Requests to a STUN server, one after each `FIRST_WAIT`, before it is given up after 1.75 s. They are
+/// as many as RFC 8489 §6.2.1 has: a peer that doesn't learn its address may be out of reach.
+priv const MAX_ASKS: u8 = 7
+/// How long a better pair may keep the controlling peer waiting once one works.
+priv const SETTLE: u64 = 200 * MILLI
+/// A path in use is checked this often, and given up after this long without an answer (RFC 7675).
+priv const CONSENT_EVERY: u64 = 5 * SECOND
+priv const CONSENT_LIMIT: u64 = 30 * SECOND
+
+/// A packet to send.
+pub struct Packet { pub socket: u32, pub to: std.sys.SocketAddr, pub data: Vec<u8> }
+
+/// A socket this side can use, and an address it has. `id` is the caller's name for the socket. One with
+/// several addresses is listed once for each.
+@derive(Copy, Eq)
+pub struct Local { pub id: u32, pub address: std.sys.SocketAddr }
+
+/// A way to reach the other peer.
+@derive(Copy, Eq, Show)
+pub struct Path { pub socket: u32, pub to: std.sys.SocketAddr }
+
+@derive(Copy, Eq)
+priv enum PairState { Waiting, Trying, Works, Dead }
+
+@derive(Copy)
+priv struct Pair {
+    path: Path
+    /// This side's and the other's priority for their end.
+    ours: u32
+    theirs: u32
+    state: PairState = .Waiting
+    /// The request in flight.
+    id: [u8; 12] = [0; 12]
+    tries: u8 = 0
+    next: u64 = 0
+    /// The request in flight, or the next one, picks this pair.
+    picks: bool = false
+    /// The other peer picked this pair before it was known to work.
+    picked: bool = false
+}
+
+/// A question to a STUN server.
+@derive(Copy)
+priv struct Ask { socket: u32, server: std.sys.SocketAddr, id: [u8; 12], tries: u8, next: u64, done: bool }
+
+/// One peer's side of the search. The peer that made the offer is the controlling one, which decides.
+pub struct Agent {
+    priv user: str
+    priv password: str
+    priv peer: Option<(str, str)> = .None
+    priv controlling: bool
+    priv tie: u64
+    priv seed: [u8; 32]
+    priv drawn: u64 = 0
+    priv mark: u16
+    priv locals: Vec<Local>
+    priv candidates: Vec<Candidate> = []
+    priv asks: Vec<Ask> = []
+    priv pairs: Vec<Pair> = []
+    /// Peers that tried us before their description came: where, their priority, and whether they picked.
+    priv early: Vec<(Path, u32, bool)> = []
+    priv first_worked: Option<u64> = .None
+    priv chosen: Option<u64> = .None
+    priv heard: u64 = 0
+    priv paced: u64 = 0
+    priv rtt: u64 = 0
+}
+
+priv fn agent_text(seed: [u8; 32], label: str, len: u64) -> str {
+    let bytes: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, seed, label, mut bytes)
+    let text: str = std.enc.base64_str(bytes, .Standard)
+    std.bytes.Bytes.from_vec(std.bytes.of_str(text)[0..len].to_vec()).into_str_lossy()
+}
+
+/// Starts a side with the sockets it has, and asks `servers` for its public addresses. `seed` must be
+/// 32 fresh random bytes. The ids of its requests begin with `mark`, so that the answers tell which of
+/// many agents they are for.
+pub fn Agent.new(controlling: bool, locals: Vec<Local>, servers: Vec<std.sys.SocketAddr>, seed: [u8; 32], mark: u16, now: u64) -> Agent {
+    let numbers: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, seed, "ice tie", mut numbers)
+    let a = Agent {
+        user: agent_text(seed, "ice user", 8), password: agent_text(seed, "ice password", 32),
+        controlling, tie: std.bytes.load_u64_be(numbers, 0), seed, mark, locals: locals.clone()
+    }
+    for i in 0..locals.len() { a.add_candidate(locals[i].address, .Host, i) }
+    for l in locals {
+        for s in servers {
+            // A socket with several addresses asks once.
+            if s.is_v6() == l.address.is_v6() && !a.asks.any({ q => q.socket == l.id && q.server == s }) {
+                a.asks.push(Ask { socket: l.id, server: s, id: a.draw_id(), tries: 0, next: now, done: false })
+            }
+        }
+    }
+    a
+}
+
+pub fn Agent.user(a: Agent) -> str { a.user.clone() }
+pub fn Agent.password(a: Agent) -> str { a.password.clone() }
+
+/// Both peers' names, the same on either side.
+fn Agent.both_names(a: Agent) -> str {
+    let theirs: str = match a.peer { .Some((user, _)) => user.clone(), .None => "" }
+    if theirs < a.user { "$theirs ${a.user}" } else { "${a.user} $theirs" }
+}
+
+/// Adds an address of this side that a STUN server told another agent on the same sockets.
+pub fn Agent.add_public(mut a: Agent, c: Candidate) { a.add_candidate(c.address, .Server, 0) }
+
+/// The addresses to tell the other peer, complete once `is_gathered`.
+pub fn Agent.candidates(a: Agent) -> Vec<Candidate> { a.candidates.clone() }
+
+/// Whether every STUN server has answered or been given up.
+pub fn Agent.is_gathered(a: Agent) -> bool { a.asks.all { q => q.done } }
+
+/// The path to send on, once there is one.
+pub fn Agent.path(a: Agent) -> Option<Path> {
+    match a.chosen {
+        .Some(i) => .Some(a.pairs[i].path)
+        .None => .None
+    }
+}
+
+/// The round trip in nanoseconds as the last check saw it, or 0.
+pub fn Agent.round_trip(a: Agent) -> u64 { a.rtt }
+
+/// Whether the path that was in use stopped answering, or no pair is left that could work.
+pub fn Agent.is_dead(a: Agent, now: u64) -> bool {
+    if a.chosen is .Some(_) { return now > a.heard + CONSENT_LIMIT }
+    a.peer is .Some(_) && !a.pairs.is_empty() && a.pairs.all { p => p.state == .Dead }
+}
+
+priv fn Agent.draw_id(mut a: Agent) -> [u8; 12] {
+    a.drawn += 1
+    let out: [u8; 12] = [0; 12]
+    tls.hkdf_expand(.Sha256, a.seed, "ice id ${a.drawn}", mut out)
+    out[0] = (a.mark >> 8).to_u8()
+    out[1] = (a.mark & 0xff).to_u8()
+    out
+}
+
+/// The priority of an address (RFC 8445 §5.1.2.1): the machine's own first, and IPv6 before IPv4.
+priv fn priority_of(origin: Origin, v6: bool, index: u64) -> u32 {
+    let kind: u64 = match origin { .Host => 126, .Peer => 110, .Server => 100, .Relay => 0 }
+    let own: u64 = (if v6 { 65535 } else { 32767 }) - std.num.min<u64>(index, 32767)
+    ((kind << 24) | (own << 8) | 255).to_u32()
+}
+
+priv fn Agent.add_candidate(mut a: Agent, address: std.sys.SocketAddr, origin: Origin, index: u64) {
+    if a.candidates.len() == MAX_CANDIDATES { return }
+    for c in a.candidates { if c.address == address { return } }
+    a.candidates.push(Candidate { address, origin, priority: priority_of(origin, address.is_v6(), index) })
+}
+
+/// The order pairs are tried in, the same on both sides (RFC 8445 §6.1.2.3).
+priv fn Agent.rank(a: Agent, p: Pair) -> u64 {
+    let g: u64 = (if a.controlling { p.ours } else { p.theirs }).to_u64()
+    let d: u64 = (if a.controlling { p.theirs } else { p.ours }).to_u64()
+    let low: u64 = std.num.min<u64>(g, d)
+    let high: u64 = std.num.max<u64>(g, d)
+    // One less than the RFC's sum would overflow only for priorities it forbids.
+    (std.num.min<u64>(low, 0x7fffffff) << 32) + 2 * std.num.min<u64>(high, 0x7fffffff) + (if g > d { 1 } else { 0 })
+}
+
+/// Tells this side what the other peer's description says.
+pub fn Agent.connect(mut a: Agent, user: str, password: str, candidates: Vec<Candidate>, now: u64) {
+    if a.peer is .Some(_) { return }
+    a.peer = .Some((user.clone(), password.clone()))
+    for c in candidates { a.add_remote(c.address, c.priority, now) }
+    let early = std.mem.replace<Vec<(Path, u32, bool)>>(mut a.early, [])
+    for (path, priority, picks) in early { a.asked(path, priority, picks, now) }
+}
+
+/// Adds an address of the other peer that became known later.
+pub fn Agent.add_remote(mut a: Agent, to: std.sys.SocketAddr, priority: u32, now: u64) {
+    for i in 0..a.locals.len() {
+        if a.locals[i].address.is_v6() == to.is_v6() { let _ = a.add_pair(Path { socket: a.locals[i].id, to }, priority, now) }
+    }
+}
+
+priv fn Agent.add_pair(mut a: Agent, path: Path, priority: u32, now: u64) -> Option<u64> {
+    for i in 0..a.pairs.len() { if a.pairs[i].path == path { return .Some(i) } }
+    if a.pairs.len() == MAX_PAIRS { return .None }
+    let index: u64 = 0
+    for i in 0..a.locals.len() { if a.locals[i].id == path.socket { index = i } }
+    a.pairs.push(Pair { path, ours: priority_of(.Host, path.to.is_v6(), index), theirs: priority, next: now })
+    .Some(a.pairs.len() - 1)
+}
+
+/// The other peer tried a path, so this side tries it right away as well (RFC 8445 §7.3.1.4).
+priv fn Agent.asked(mut a: Agent, path: Path, priority: u32, picks: bool, now: u64) {
+    let .Some(i) = a.add_pair(path, priority, now) else { return }
+    if picks && !a.controlling {
+        a.pairs[i].picked = true
+        if a.pairs[i].state == .Works { a.choose(i, now) }
+    }
+    if a.pairs[i].state == .Works || a.pairs[i].state == .Trying { return }
+    a.pairs[i].state = .Waiting
+    a.pairs[i].tries = 0
+    a.pairs[i].next = now
+    a.paced = now
+}
+
+priv fn Agent.choose(mut a: Agent, i: u64, now: u64) {
+    // The controlling peer may pick more than once. The best of its picks counts.
+    if a.chosen is .Some(old) && (old == i || a.rank(a.pairs[old]) >= a.rank(a.pairs[i])) { return }
+    a.chosen = .Some(i)
+    a.heard = now
+    a.pairs[i].next = now + CONSENT_EVERY
+}
+
+/// Takes a STUN packet that arrived at `socket`. Others are not for the agent (`is_stun`). `true` means
+/// that the other peer sent it, which its password proves.
+pub fn Agent.receive(mut a: Agent, socket: u32, from: std.sys.SocketAddr, packet: [u8], now: u64, mut out: Vec<Packet>) -> bool {
+    let .Some(m) = Stun.read(packet) else { return false }
+    match m.kind {
+        .Request => a.request(m, packet, Path { socket, to: from }, now, mut out)
+        .Success | .Failure => a.response(m, packet, Path { socket, to: from }, now)
+        .Indication => false
+    }
+}
+
+priv fn Agent.request(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64, mut out: Vec<Packet>) -> bool {
+    // The name is ours, a colon, and theirs.
+    if !m.user.starts_with("${a.user}:") || !m.proves(packet, a.password) { return false }
+    let answer = Stun { kind: .Success, id: m.id }
+    if m.unknown != 0 {
+        answer = Stun { kind: .Failure, id: m.id, error: 420, unknown: m.unknown }
+    } else if a.conflicts(m.claim) {
+        answer = Stun { kind: .Failure, id: m.id, error: 487 }
+    } else {
+        answer.mapped = .Some(path.to)
+        if a.peer is .Some(_) { a.asked(path, m.priority, m.nominated, now) } else if a.early.len() < 16 {
+            a.early.push((path, m.priority, m.nominated))
+        }
+    }
+    let data = std.bytes.Bytes.new()
+    answer.write(a.password, mut data)
+    out.push(Packet { socket: path.socket, to: path.to, data: data.into_vec() })
+    true
+}
+
+/// Settles who controls when both sides claim the same (RFC 8445 §7.3.1.1). `true` means the other
+/// side has to change.
+priv fn Agent.conflicts(mut a: Agent, claim: Claim) -> bool {
+    match claim {
+        .Controlling(n) => {
+            if !a.controlling { return false }
+            if a.tie >= n { return true }
+            a.controlling = false
+        }
+        .Controlled(n) => {
+            if a.controlling { return false }
+            if a.tie < n { return true }
+            a.controlling = true
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn Agent.response(mut a: Agent, m: Stun, packet: [u8], path: Path, now: u64) -> bool {
+    for i in 0..a.asks.len() {
+        if !a.asks[i].done && a.asks[i].id == m.id && a.asks[i].socket == path.socket && a.asks[i].server == path.to {
+            a.asks[i].done = true
+            if m.kind == .Success && m.mapped is .Some(address) { a.add_candidate(address, .Server, 0) }
+            return false
+        }
+    }
+    let .Some((_, password)) = a.peer else { return false }
+    let found: Option<u64> = .None
+    for i in 0..a.pairs.len() { if a.pairs[i].tries > 0 && a.pairs[i].id == m.id && a.pairs[i].path == path { found = .Some(i) } }
+    let .Some(i) = found else { return false }
+    if !m.proves(packet, password) { return false }
+    // Counted from the last try, so it can come out too short, but never too long.
+    a.rtt = std.num.max<u64>(now - std.num.min<u64>(now, a.pairs[i].next - wait_after(a.pairs[i].tries - 1)), 1)
+    if m.kind == .Failure {
+        if m.error == 487 {
+            a.controlling = !a.controlling
+            a.pairs[i].next = now
+            a.pairs[i].tries = 0
+            a.pairs[i].picks = false
+            a.pairs[i].id = [0; 12]
+        } else { a.pairs[i].state = .Dead }
+        return true
+    }
+    if a.chosen == .Some(i) {
+        a.heard = now
+        a.pairs[i].tries = 0
+        a.pairs[i].next = now + CONSENT_EVERY
+        return true
+    }
+    let picks: bool = a.pairs[i].picks
+    a.pairs[i].state = .Works
+    a.pairs[i].tries = 0
+    a.pairs[i].id = [0; 12]
+    if a.first_worked is .None { a.first_worked = .Some(now) }
+    if (a.controlling && picks) || (!a.controlling && a.pairs[i].picked) { a.choose(i, now) }
+    true
+}
+
+/// Sends what is due.
+pub fn Agent.tick(mut a: Agent, now: u64, mut out: Vec<Packet>) {
+    for i in 0..a.asks.len() {
+        let q: Ask = a.asks[i]
+        if q.done || q.next > now { continue }
+        if q.tries == MAX_ASKS {
+            a.asks[i].done = true
+            continue
+        }
+        let data = std.bytes.Bytes.new()
+        Stun { kind: .Request, id: q.id }.write("", mut data)
+        out.push(Packet { socket: q.socket, to: q.server, data: data.into_vec() })
+        a.asks[i].tries = q.tries + 1
+        a.asks[i].next = now + FIRST_WAIT
+    }
+    if a.peer is .None { return }
+    a.pick(now)
+    // Requests that were sent before, and those that pick a pair, do not wait for the pace.
+    for i in 0..a.pairs.len() {
+        let p: Pair = a.pairs[i]
+        if p.next > now { continue }
+        if a.chosen == .Some(i) || p.state == .Trying || (p.state == .Works && p.picks) { a.try_pair(i, now, mut out) }
+    }
+    while a.chosen is .None && a.paced <= now {
+        let best: Option<u64> = .None
+        for i in 0..a.pairs.len() {
+            if a.pairs[i].state != .Waiting { continue }
+            if best is .Some(b) && a.rank(a.pairs[b]) >= a.rank(a.pairs[i]) { continue }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { break }
+        a.pairs[i].state = .Trying
+        a.try_pair(i, now, mut out)
+        a.paced = now + PACE
+    }
+}
+
+/// The controlling peer picks the best pair that works, once nothing better is likely to.
+priv fn Agent.pick(mut a: Agent, now: u64) {
+    if !a.controlling || a.chosen is .Some(_) { return }
+    let .Some(since) = a.first_worked else { return }
+    let best: Option<u64> = .None
+    for i in 0..a.pairs.len() {
+        let p: Pair = a.pairs[i]
+        if p.picks { return }
+        if p.state == .Dead { continue }
+        if p.state != .Works && now >= since + SETTLE { continue }
+        if best is .Some(b) && a.rank(a.pairs[b]) >= a.rank(p) { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return }
+    if a.pairs[i].state != .Works { return }
+    a.pairs[i].picks = true
+    a.pairs[i].tries = 0
+    a.pairs[i].next = now
+}
+
+/// How long a request waits for its answer after `tries` others got none.
+priv fn wait_after(tries: u8) -> u64 { std.num.min<u64>(FIRST_WAIT << std.num.min<u64>(tries.to_u64(), 4), MAX_WAIT) }
+
+priv fn Agent.try_pair(mut a: Agent, i: u64, now: u64, mut out: Vec<Packet>) {
+    let .Some((user, password)) = a.peer else { return }
+    let p: Pair = a.pairs[i]
+    let used: bool = a.chosen == .Some(i)
+    if p.tries >= MAX_TRIES && !used {
+        a.pairs[i].state = .Dead
+        a.pairs[i].picks = false
+        return
+    }
+    let name: str = "$user:${a.user}"
+    let key: str = password.clone()
+    // The same request again keeps its number, so that an answer to any of them counts.
+    if p.tries == 0 { a.pairs[i].id = a.draw_id() }
+    let m = Stun {
+        kind: .Request, id: a.pairs[i].id, user: name
+        priority: priority_of(.Peer, p.path.to.is_v6(), 0)
+        claim: if a.controlling { .Controlling(a.tie) } else { .Controlled(a.tie) }
+        nominated: a.controlling && (p.picks || used)
+    }
+    let data = std.bytes.Bytes.new()
+    m.write(key, mut data)
+    out.push(Packet { socket: p.path.socket, to: p.path.to, data: data.into_vec() })
+    a.pairs[i].tries = std.num.min<u8>(p.tries + 1, 100)
+    a.pairs[i].next = now + wait_after(p.tries)
+}
+
+/// When `tick` next has something to do.
+pub fn Agent.next_deadline(a: Agent) -> Option<u64> {
+    let at: u64 = std.u64.MAX
+    for q in a.asks { if !q.done { at = std.num.min<u64>(at, q.next) } }
+    if a.peer is .Some(_) {
+        for i in 0..a.pairs.len() {
+            let p: Pair = a.pairs[i]
+            if p.state == .Trying || a.chosen == .Some(i) || (p.state == .Works && p.picks) { at = std.num.min<u64>(at, p.next) }
+            if p.state == .Waiting && a.chosen is .None { at = std.num.min<u64>(at, a.paced) }
+        }
+        if a.controlling && a.chosen is .None && a.first_worked is .Some(since) && !a.pairs.any({ p => p.picks }) { at = std.num.min<u64>(at, since + SETTLE) }
+        if a.chosen is .Some(_) { at = std.num.min<u64>(at, a.heard + CONSENT_LIMIT + 1) }
+    }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}

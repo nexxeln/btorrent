@@ -1,0 +1,211 @@
+/// Rate limits. Every peer is in classes, which may have limits, and so is its torrent once it has limits of
+/// its own. The lanes ask for bytes for each peer under a limit, and `policy.PeerClasses` shares them out.
+namespace btorrent
+
+/// How often packet headers are charged and TCP is weighed against uTP.
+priv const CHARGE: u64 = 1_000_000_000
+
+/// The least a connection gets at once if it wants more: four times the headers that a packet costs.
+priv const LEAST: i64 = 160
+
+priv fn as_limit(bytes: u64) -> i64 { std.num.min(bytes, 2147483647).to_i64() }
+
+/// Follows the session's own limits. They are for peers that are not on a local network.
+fn Session.limit_session(mut s: Session) {
+    s.classes.down.worth = BLOCK.to_i64()
+    s.classes.up.worth = BLOCK.to_i64()
+    s.classes.down.least = LEAST
+    s.classes.up.least = LEAST
+    let set = s.config.settings
+    let _ = s.classes.set_limits(btorrent.policy.GLOBAL_CLASS, set.download_rate_limit, set.upload_rate_limit)
+    if set.mixed_mode_algorithm == .PreferTcp { let _ = s.classes.set_limits(btorrent.policy.TCP_CLASS, 0, 0) }
+    s.meter_all()
+}
+
+/// Follows the limits of older versions where they changed. Without a change, what a program did with peer classes stays.
+fn Session.limit_local(mut s: Session, was: Settings) {
+    let set = s.config.settings
+    let local = btorrent.policy.LOCAL_CLASS
+    if set.local_upload_rate_limit != was.local_upload_rate_limit { s.classes.up.set_limit(local.number, set.local_upload_rate_limit) }
+    if set.local_download_rate_limit != was.local_download_rate_limit { s.classes.down.set_limit(local.number, set.local_download_rate_limit) }
+    if set.ignore_limits_on_local_network != was.ignore_limits_on_local_network { s.classes.filter = btorrent.policy.default_classes(set.ignore_limits_on_local_network) }
+    if set.rate_limit_utp == was.rate_limit_utp { return }
+    for t in [Transport.Utp, .UtpSsl] {
+        if set.rate_limit_utp { s.classes.types.allow(t, btorrent.policy.GLOBAL_CLASS) } else { s.classes.types.disallow(t, btorrent.policy.GLOBAL_CLASS) }
+    }
+}
+
+/// Follows a torrent's own limits, which are for all of its peers.
+fn Session.limit_torrent(mut s: Session, i: u64) {
+    let (down, up) = (as_limit(s.torrents[i].download_limit), as_limit(s.torrents[i].upload_limit))
+    if s.torrents[i].class is .None && down == 0 && up == 0 { return }
+    let class = s.own_class(i)
+    let _ = s.classes.set_limits(class, down, up)
+    s.meter_all()
+}
+
+/// The class that all of a torrent's peers are in, made when it is first needed.
+priv fn Session.own_class(mut s: Session, i: u64) -> btorrent.policy.ClassId {
+    if s.torrents[i].class is .Some(c) { return c }
+    let c = s.classes.create(s.torrents[i].name)
+    s.classes.join(mut s.torrents[i].classes, c)
+    // Only the torrent holds it now.
+    s.classes.release(c)
+    s.torrents[i].class = .Some(c)
+    c
+}
+
+/// How much of a limit that torrents share goes to this one's peers, from 1 to 255: with 2 they get twice as much as
+/// those of a torrent with 1, which is what every torrent starts with. It also counts when upload slots are given out.
+pub fn Session.set_priority(mut s: Session, id: TorrentId, priority: i64) fails { Error } {
+    let i = s.index(id)?
+    if priority == 1 && s.torrents[i].class is .None { return }
+    let class = s.own_class(i)
+    let .Some(now) = s.classes.get(class) else { return }
+    now.upload_priority = priority
+    now.download_priority = priority
+    let _ = s.classes.set(class, move now)
+}
+
+/// Puts a connection in the classes its address and its transport call for.
+fn Session.classify(mut s: Session, k: u64) {
+    let (address, transport) = (s.links.list[k].address, s.links.list[k].transport)
+    s.classes.leave_all(mut s.links.list[k].classes)
+    s.links.list[k].classes = s.classes.for_peer(address.ip(), transport)
+    s.meter(k)
+}
+
+/// The classes of the torrent a connection is for.
+fn Session.classes_over(s: Session, k: u64) -> btorrent.policy.ClassSet {
+    if s.torrent_of(k) is .Some(i) { s.torrents[i].classes } else { btorrent.policy.ClassSet.new() }
+}
+
+/// Tells the lane whether a connection has to ask before it moves bytes, when that changed.
+fn Session.meter(mut s: Session, k: u64) {
+    let over = s.classes_over(k)
+    let m = s.classes.metered(s.links.list[k].classes, over)
+    if m == s.links.list[k].metered { return }
+    s.links.list[k].metered = m
+    let peer = s.links.list[k].peer
+    if !m.down { s.classes.down.forget(peer) }
+    if !m.up { s.classes.up.forget(peer) }
+    s.links.send(peer, .Meter { peer, down: m.down, up: m.up })
+}
+
+fn Session.meter_all(mut s: Session) { for k in 0..s.links.list.len() { s.meter(k) } }
+
+/// A connection wants to move bytes.
+fn Session.asked(mut s: Session, peer: btorrent.lane.Peer, down: u64, up: u64) {
+    let .Some(k) = s.links.index(peer) else { return }
+    let over = s.classes_over(k)
+    let (own, m) = (s.links.list[k].classes, s.links.list[k].metered)
+    let grant_down = if m.down { s.classes.ask_down(peer, down, own, over) } else { 0 }
+    let grant_up = if m.up { s.classes.ask_up(peer, up, own, over) } else { 0 }
+    if grant_down + grant_up > 0 { s.links.send(peer, .Grant { peer, down: grant_down, up: grant_up }) }
+}
+
+/// How often bytes are shared out, in nanoseconds.
+priv fn Session.share_time(s: Session) -> u64 {
+    let every = s.config.settings.rate_limit_interval
+    if every > 0 { std.num.min(every, 1_000_000).to_u64() * 1_000_000 } else { s.beat() }
+}
+
+/// Shares out what the limits allow since the last time.
+fn Session.share_out(mut s: Session, now: u64) {
+    if now - s.shared < s.share_time() { return }
+    s.shared = now
+    let grants: Vec<btorrent.policy.Grant> = []
+    s.classes.down.tick(now, mut grants)
+    for g in grants { s.links.send(g.peer, .Grant { peer: g.peer, down: g.bytes, up: 0 }) }
+    grants.clear()
+    s.classes.up.tick(now, mut grants)
+    for g in grants { s.links.send(g.peer, .Grant { peer: g.peer, down: 0, up: g.bytes }) }
+    if now - s.charged < CHARGE { return }
+    s.charged = now
+    s.charge_headers()
+    s.balance()
+}
+
+/// When bytes are shared out next, if anyone waits for some.
+fn Session.next_share(s: Session) -> Option<u64> {
+    if s.classes.down.asks_waiting() + s.classes.up.asks_waiting() == 0 { .None } else { .Some(s.shared + s.share_time()) }
+}
+
+/// Counts packet headers against the limits.
+fn Session.charge_headers(mut s: Session) {
+    let on = s.config.settings.rate_limit_ip_overhead
+    for k in 0..s.links.list.len() {
+        let (down, up, was) = (s.links.list[k].down, s.links.list[k].up, s.links.list[k].charged)
+        s.links.list[k].charged = (down, up)
+        let m = s.links.list[k].metered
+        if !on || !(m.down || m.up) || (down, up) == was { continue }
+        let v6 = !s.links.list[k].address.is_v4()
+        // The answers to packets one way go the other way.
+        let headers = headers_of(down - was.0, v6) + headers_of(up - was.1, v6)
+        let over = s.classes_over(k)
+        let low = s.classes.overhead(s.links.list[k].classes, over, headers, headers)
+        let .Some(torrent) = s.links.list[k].torrent else { continue }
+        if low.down { s.alerts.post(.Performance { torrent, warning: .DownloadLimitTooLow }) }
+        if low.up { s.alerts.post(.Performance { torrent, warning: .UploadLimitTooLow }) }
+    }
+}
+
+/// Holds TCP back beside uTP, which would give way to it otherwise.
+fn Session.balance(mut s: Session) {
+    let mode = s.config.settings.mixed_mode_algorithm
+    if mode == .PreferTcp { return }
+    let (down, up) = (btorrent.policy.Moving {}, btorrent.policy.Moving {})
+    let (rate_down, rate_up): (u64, u64) = (0, 0)
+    for l in s.links.list {
+        rate_down += l.rate.down
+        rate_up += l.rate.up
+        if l.id is .None { continue }
+        let utp = btorrent.lane.is_utp(l.transport)
+        if l.interesting && !l.choked { if utp { down.utp += 1 } else { down.tcp += 1 } }
+        if l.remote_interested && !l.remote_choked { if utp { up.utp += 1 } else { up.tcp += 1 } }
+    }
+    let new_down = btorrent.policy.mixed_mode_limit(mode, down, rate_down.to_i64(), 30_000)
+    let new_up = btorrent.policy.mixed_mode_limit(mode, up, rate_up.to_i64(), 5000)
+    let tcp = btorrent.policy.TCP_CLASS
+    if s.classes.down.limit(tcp.number) == new_down && s.classes.up.limit(tcp.number) == new_up { return }
+    let _ = s.classes.set_limits(tcp, new_down, new_up)
+    s.meter_all()
+}
+
+/// Drops a closed connection from the limits.
+fn Session.unlimit(mut s: Session, link: btorrent.session.Link) {
+    s.classes.down.forget(link.peer)
+    s.classes.up.forget(link.peer)
+    let own = link.classes
+    s.classes.leave_all(mut own)
+}
+
+/// Makes a group of peers that can have limits of its own. `set_peer_class_filter` puts peers in it.
+pub fn Session.create_peer_class(mut s: Session, label: str) -> btorrent.policy.ClassId { s.classes.create(label) }
+
+/// Deletes a class. It goes once the last peer in it is gone.
+pub fn Session.delete_peer_class(mut s: Session, id: btorrent.policy.ClassId) { s.classes.release(id) }
+
+pub fn Session.peer_class(s: Session, id: btorrent.policy.ClassId) -> Option<btorrent.policy.PeerClass> { s.classes.get(id) }
+
+/// Changes a class, for the peers in it too. False when there is no such class.
+pub fn Session.set_peer_class(mut s: Session, id: btorrent.policy.ClassId, move class: btorrent.policy.PeerClass) -> bool {
+    if !s.classes.set(id, move class) { return false }
+    s.meter_all()
+    true
+}
+
+/// Which classes an address puts a peer in: bit `n` is class `n`. Counts for connections made from now on.
+pub fn Session.set_peer_class_filter(mut s: Session, move filter: btorrent.policy.IpFilter) { s.classes.filter = move filter }
+pub fn Session.peer_class_filter(s: Session) -> btorrent.policy.IpFilter { s.classes.filter.clone() }
+
+/// Which classes a transport adds or takes away, after the address filter.
+pub fn Session.set_peer_class_type_filter(mut s: Session, filter: btorrent.policy.ClassTypeFilter) { s.classes.types = filter }
+pub fn Session.peer_class_type_filter(s: Session) -> btorrent.policy.ClassTypeFilter { s.classes.types }
+
+/// Warns when half of the upload slots or more go to peers that did nothing for them.
+fn Session.check_slots(mut s: Session) {
+    let set = s.config.settings
+    let slots = if set.unchoke_slots_limit < 0 { 2147483647 } else { set.unchoke_slots_limit }
+    if set.num_optimistic_unchoke_slots >= slots / 2 { s.alerts.post(.Performance { torrent: TorrentId { number: 0 }, warning: .TooManyOptimisticUnchokeSlots }) }
+}

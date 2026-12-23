@@ -1,0 +1,135 @@
+/// A system that takes only so many bytes at a time, as in libtorrent's simulation `utp_small_kernel_send_buf`.
+namespace btorrent.utp
+
+/// One end, what the system still takes from it, and the next datagram of `out` it has not taken.
+priv struct Side {
+    sockets: Sockets
+    out: Output
+    address: std.sys.SocketAddr
+    incoming: Vec<Vec<u8>>
+    due: Vec<u64>
+    taken: u64 = 0
+    room: u64 = 0
+    run: u64 = 0
+    packet: u64 = 0
+    id: Option<Id> = .None
+    got: u64 = 0
+    /// The most that ever waited in `out`.
+    waited: u64 = 0
+    refusals: u64 = 0
+}
+
+priv fn side(seed: u8, port: u16) -> Side {
+    Side { sockets: Sockets.new(Options {}, [seed; 16]), out: Output.new(), address: std.sys.SocketAddr.localhost(port), incoming: [], due: [] }
+}
+
+/// Gives the system what it takes. The rest stays in `out`, as a caller does after `WouldBlock`.
+priv fn hand_over(mut s: Side, mut to: Side, at: u64) {
+    s.waited = std.num.max(s.waited, s.out.packets.bytes.len())
+    while s.run < s.out.packets.runs.len() {
+        let r = s.out.packets.runs[s.run]
+        let d = s.out.packets.datagram(r, s.packet)
+        if d.len() > s.room {
+            s.refusals += 1
+            return
+        }
+        s.room -= d.len()
+        to.incoming.push(d.to_vec())
+        to.due.push(at)
+        s.packet += 1
+        if s.packet == r.count() {
+            s.packet = 0
+            s.run += 1
+        }
+    }
+    s.out.packets.clear()
+    s.run = 0
+}
+
+priv fn take_due(mut s: Side, from: std.sys.SocketAddr, now: u64) {
+    while s.taken < s.incoming.len() && s.due[s.taken] <= now {
+        let _ = s.sockets.packet(from, s.incoming[s.taken], now, mut s.out)
+        s.taken += 1
+    }
+    for e in s.out.events {
+        match e {
+            .Incoming { socket, .. } => { s.id = .Some(socket) },
+            .Readable { socket } => {
+                let part = std.bytes.Bytes.new()
+                s.got += s.sockets.receive(socket, mut part)
+            },
+            _ => (),
+        }
+    }
+    s.out.events.clear()
+}
+
+/// Sends `size` bytes on each of `streams` connections over a link of 10 ms. The system takes `room(t)` bytes
+/// from the sender in step `t` of 100 microseconds.
+priv fn through(size: u64, streams: u64, room: |u64| -> u64) -> (Side, Side) {
+    let a = side(1, 1000)
+    let b = side(2, 2000)
+    let now: u64 = 1_000_000_000
+    let ids: Vec<Id> = []
+    for _ in 0..streams { ids.push(a.sockets.connect(b.address, now, mut a.out)) }
+    let at: Vec<u64> = Vec.filled(streams, 0)
+    let data = stream_part(0, size)
+    for t in 0u64..100_000 {
+        now += 100_000
+        a.room = room(t)
+        b.room = 50_000
+        hand_over(mut a, mut b, now + 10_000_000)
+        take_due(mut a, b.address, now)
+        for i in 0..streams {
+            if at[i] < size { at[i] += a.sockets.send(ids[i], data[at[i]..std.num.min(size, at[i] + 262_144)], now, mut a.out) }
+        }
+        a.sockets.flush(now, mut a.out)
+        if a.sockets.next_deadline() is .Some(d) && d <= now { a.sockets.tick(now, mut a.out) }
+        hand_over(mut a, mut b, now + 10_000_000)
+        take_due(mut b, a.address, now)
+        b.sockets.flush(now, mut b.out)
+        hand_over(mut b, mut a, now + 10_000_000)
+        if b.got == size * streams && a.sockets.slots.all({ x => x.sent.held == 0 }) { break }
+    }
+    (move a, move b)
+}
+
+priv fn counts(mut s: Side) -> btorrent.Counters {
+    let c = btorrent.Counters.new()
+    s.sockets.count(mut c)
+    c
+}
+
+priv fn expect_quiet(c: btorrent.Counters) {
+    assert c.get(.UtpPacketLoss) == 0
+    assert c.get(.UtpTimeout) == 0
+    assert c.get(.UtpFastRetransmit) == 0
+    assert c.get(.UtpPacketResend) == 0
+    assert c.get(.UtpSamplesAboveTarget) == 0
+    assert c.get(.UtpInvalidPktsIn) == 0
+    assert c.get(.UtpRedundantPktsIn) == 0
+}
+
+/// The link of libtorrent's test: the system takes 5,000 bytes at once and sends 50 MB a second. The numbers
+/// that must be 0 there are 0 here. libtorrent makes a packet again when the system refuses it, and counts it
+/// as sent again. Ours waits in `out`, so none is.
+test "a small send buffer in the system slows a stream down and loses nothing" {
+    let (a, b) = through(1_000_000, 1) { _ => 5000 }
+    assert b.got == 1_000_000
+    assert a.refusals > 100
+    let ours = counts(mut a)
+    let theirs = counts(mut b)
+    expect_quiet(ours)
+    expect_quiet(theirs)
+    assert ours.get(.UtpSamplesBelowTarget) > 0
+    // Every packet arrived. The SYN counts only where it arrives.
+    assert theirs.get(.UtpPacketsIn) == ours.get(.UtpPacketsOut) + 1
+    assert theirs.get(.UtpPayloadPktsIn) == ours.get(.UtpPayloadPktsOut)
+}
+
+test "sockets stop making packets while too many wait for the system, and go on after" {
+    let (a, b) = through(8_000_000, 4) { t => if t > 2500 && t < 3500 { 0 } else { 50_000 } }
+    assert a.waited >= MAX_WAITING
+    assert a.waited < MAX_WAITING + 65_536
+    assert b.got == 32_000_000
+}

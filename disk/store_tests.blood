@@ -1,0 +1,518 @@
+namespace btorrent.disk
+
+/// Three files over pieces of 40 bytes, with a pad file before the last.
+priv fn small_layout() -> btorrent.FileLayout {
+    let l = btorrent.FileLayout.new("t", 40)
+    l.push(btorrent.FileEntry { path: "t/a", size: 30, offset: 0 })
+    l.push(btorrent.FileEntry { path: "t/sub/b", size: 25, offset: 0 })
+    l.push(btorrent.FileEntry { path: "t/.pad/25", size: 25, offset: 0, pad: true })
+    l.push(btorrent.FileEntry { path: "t/c", size: 10, offset: 0 })
+    l
+}
+
+/// A store in a new folder.
+priv struct Rig { dir: std.r#test.TempDir, disk: Disk, s: Store }
+
+priv fn rig(settings: btorrent.Settings, move layout: btorrent.FileLayout, move options: Options) -> Rig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Failure } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-disk")?
+    let disk = Disk.new(settings)
+    match move (try Store.open(disk, move layout, dir.path(), move options)) {
+        .Ok(s) => Rig { dir: move dir, disk: move disk, s: move s }
+        .Err(e) => {
+            Disk.close(move disk)
+            std.r#test.TempDir.close_quiet(move dir)
+            fail e
+        }
+    }
+}
+
+priv fn clean(move r: Rig) needs { std.sys.Fs } {
+    let Rig { dir, disk, s } = move r
+    quit(move s)
+    Disk.close(move disk)
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn quit(move s: Store) needs { std.sys.Fs } { let _ = try s.finish() }
+
+priv fn sample(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(((i * 7 + seed) % 251).to_u8()) }
+    out
+}
+
+test "a piece can be read only once it passed, and not written after" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let data = sample(40, 3)
+        r.s.write(0, 0, data[0..13])?
+        r.s.write(0, 13, data[13..])?
+        let out = std.bytes.Bytes.new()
+        assert (try r.s.read(0, 0, 40, mut out)).is_err()
+        r.s.read_back(0, 0, 40, mut out)?
+        assert out.view_of() == data
+        r.s.passed(0)
+        out.clear()
+        r.s.read(0, 5, 30, mut out)?
+        assert out.view_of() == data[5..35]
+        assert (try r.s.write(0, 0, data)).is_err()
+        r.s.forget(0)
+        assert (try r.s.read(0, 0, 1, mut out)).is_err()
+        assert std.sys.Fs.read(r.dir.join("t/a"))? == data[0..30]
+        assert std.sys.Fs.stat(r.dir.join("t/sub/b"))?.len == 25
+    }
+}
+
+test "a pad file reads as zeros, is never made, and refuses other bytes" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let data = sample(40, 9)
+        assert error_of(try r.s.write(1, 0, data)) == .Some(refused(.FailedHashCheck, .FileWrite, .Some(2)))
+        for i in 15u64..40 { data[i] = 0 }
+        r.s.write(1, 0, data)?
+        let out = std.bytes.Bytes.new()
+        r.s.read_back(1, 0, 40, mut out)?
+        assert out.view_of() == data
+        assert !std.sys.Fs.exists(r.dir.join("t/.pad"))?
+    }
+}
+
+test "a range outside the piece, and a piece that does not exist, fail" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let out = std.bytes.Bytes.new()
+        r.s.passed(2)
+        r.s.passed(3)
+        r.s.passed(std.u32.MAX)
+        assert !r.s.has(3)
+        assert (try r.s.write(0, 39, [1u8, 2])).is_err()
+        assert (try r.s.write(std.u32.MAX, 0, [1u8])).is_err()
+        assert (try r.s.write(0, std.u32.MAX, [1u8])).is_err()
+        assert (try r.s.read(2, 0, 11, mut out)).is_err()
+        assert (try r.s.read(2, std.u32.MAX, std.u32.MAX, mut out)).is_err()
+        assert is_open_failure(try r.s.read(2, 0, 10, mut out))
+        assert out.is_empty()
+    }
+}
+
+test "a store refuses names that lead out of the save folder" {
+    for bad in ["../x", "/x", "a/../../x", "a//b", "", ".", "a/./b", "a/\0b"] {
+        let l = btorrent.FileLayout.new("t", 16)
+        l.push(btorrent.FileEntry { path: bad.clone(), size: 4, offset: 0 })
+        provide { std.sys.Host, btorrent.device.Device.None } {
+            let r: Option<Rig> = try rig(btorrent.Settings {}, move l, Options {})
+            let refused = match move r { .Some(x) => { clean(move x); false }, .None => true }
+            assert refused
+        }
+    }
+}
+
+test "a link in the save folder is never followed" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let out = std.r#test.TempDir.with_prefix("btorrent-outside")?
+        defer std.r#test.TempDir.close_quiet(move out)
+        std.sys.write_text(out.join("a"), "mine")?
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        std.sys.Fs.make_dir_all(r.dir.join("t"))?
+        std.sys.Fs.symlink(out.path(), r.dir.join("t/sub"))?
+        std.sys.Fs.symlink(out.join("a"), r.dir.join("t/a"))?
+        std.sys.Fs.symlink(out.join("new"), r.dir.join("t/c"))?
+        assert is_open_failure(try r.s.write(0, 0, [1u8]))
+        assert is_open_failure(try r.s.write(0, 30, [1u8]))
+        assert is_open_failure(try r.s.write(2, 0, [1u8]))
+        let got = std.bytes.Bytes.new()
+        assert is_open_failure(try r.s.read_back(0, 0, 4, mut got))
+        assert std.sys.Fs.read_text(out.join("a"))? == "mine"
+        assert std.sys.Fs.list(out.path())?.len() == 1
+        let t = Store.open(r.disk, small_layout(), r.dir.path(), Options { follow_links: true })?
+        defer quit(move t)
+        t.write(2, 0, [1u8])?
+        assert std.sys.Fs.exists(out.join("new"))?
+    }
+}
+
+priv fn error_of(r: Result<(), Failure>) -> Option<Failure> {
+    match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+priv fn is_open_failure(r: Result<(), Failure>) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.operation is .FileOpen }
+}
+
+test "no more files stay open than the settings allow" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let l = btorrent.FileLayout.new("t", 16)
+        for i in 0u64..40 { l.push(btorrent.FileEntry { path: "f$i", size: 16, offset: 0 }) }
+        let r = rig(btorrent.Settings { file_pool_size: 5 }, move l, Options {})?
+        defer clean(move r)
+        for i in 0u32..40 {
+            r.s.write(i, 0, sample(16, i.to_u64()))?
+            assert r.disk.open_files() <= 5
+        }
+        let out = std.bytes.Bytes.new()
+        for i in 0u32..40 {
+            out.clear()
+            r.s.read_back(i, 0, 16, mut out)?
+            assert out.view_of() == sample(16, i.to_u64())
+        }
+        assert r.disk.stats().misses >= 75
+    }
+}
+
+test "the disk counts blocks, calls, files and time" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(0x10000, [("t/a", 0xa000), ("t/b", 0x6000)]), Options {})?
+        defer clean(move r)
+        let data = sample(0x10000, 1)
+        for b in 0u64..4 { r.s.write(0, (b * 0x4000).to_u32(), data[b * 0x4000..(b + 1) * 0x4000])? }
+        let got = std.bytes.Bytes.new()
+        r.s.read_back(0, 0, 0x10000, mut got)?
+        r.s.passed(0)
+        r.s.read(0, 0, 0x4000, mut got)?
+        r.s.read(0, 0x100, 0x4000, mut got)?
+        let c = btorrent.Counters.new()
+        r.disk.count(mut c)
+        // The third block and the read back cross from one file to the other.
+        assert c.get(.NumBlocksWritten) == 4 && c.get(.NumWriteOps) == 5
+        assert c.get(.NumReadBack) == 4 && c.get(.NumBlocksRead) == 2 && c.get(.NumReadOps) == 4
+        assert c.get(.FilePoolMisses) == 2 && c.get(.FilePoolHits) == 7 && c.get(.FilePoolSize) == 2 && c.get(.FilePoolThreadStall) == 0
+        assert c.get(.DiskJobTime) >= c.get(.DiskReadTime) && c.get(.DiskWriteTime) > 0
+        assert c.get(.DiskReadLatency1) == 2 && c.get(.DiskReadLatency20) == 0
+        r.s.release()?
+        r.disk.count(mut c)
+        assert c.get(.FilePoolSize) == 0
+    }
+}
+
+test "a block that comes in parts counts once, and so does a short last one" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(0x10000, [("a", 0x9000)]), Options {})?
+        defer clean(move r)
+        let data = sample(0x9000, 1)
+        for (from, to, blocks) in [(0u64, 100u64, 0i64), (100, 0x4000, 1), (0x4000, 0x8001, 2), (0x8001, 0x8fff, 2), (0x8fff, 0x9000, 3)] {
+            r.s.write(0, from.to_u32(), data[from..to])?
+            let c = btorrent.Counters.new()
+            r.disk.count(mut c)
+            assert c.get(.NumBlocksWritten) == blocks
+        }
+    }
+}
+
+test "a slow read goes into the slot of its time" {
+    for (ms, slot) in [(0u64, 0u64), (29, 0), (30, 1), (59, 1), (60, 2), (569, 18), (570, 19), (100000, 19)] { assert slot_of_time(ms * 1_000_000) == slot }
+}
+
+test "a file nobody used for a while is closed" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(16, [("a", 16), ("b", 16)]), Options {})?
+        defer clean(move r)
+        let second: u64 = 1_000_000_000
+        r.disk.tick(second, 20 * second)
+        r.s.write(0, 0, [1u8])?
+        r.disk.tick(12 * second, 20 * second)
+        r.s.write(1, 0, [1u8])?
+        assert r.s.open_files().len() == 2
+        r.disk.tick(20 * second, 20 * second)
+        assert r.s.open_files().len() == 2
+        r.disk.tick(21 * second, 20 * second)
+        let left = r.s.open_files()
+        assert left.len() == 1 && left[0].file == 1 && left[0].writable && left[0].last_use == 12 * second
+        r.disk.tick(1000 * second, 0)
+        assert r.s.open_files().len() == 1
+    }
+}
+
+test "settings of the old disk cache are accepted and change nothing" {
+    let s = btorrent.Settings {}
+    assert s.set_number("aio_max", 5) && s.set_text("mmap_cache", "x")
+    for name in ["allow_partial_disk_writes", "lock_disk_cache", "low_prio_disk", "use_disk_cache_pool", "use_disk_read_ahead"] {
+        assert s.set_flag(name, true) && s.set_flag(name, false) && s.flag(name).is_none()
+    }
+    let plain = btorrent.Settings {}
+    for n in btorrent.Settings.names() { assert s.number(n.name) == plain.number(n.name) && s.flag(n.name) == plain.flag(n.name) && s.text(n.name) == plain.text(n.name) }
+}
+
+test "a piece goes to a socket only once it passed, and arrives whole" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let data = small_data()
+        write_all(r.s, data)?
+        let door = std.sys.Net.listen(.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let to = std.sys.Net.connect(.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move to)
+        let from = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move from)
+        for p in 0u32..3 { assert (try r.s.send(to, p, 0, 1)).is_err() }
+        let sent: u64 = 0
+        for p in 0u32..3 {
+            r.s.passed(p)
+            let at: u32 = 0
+            while at < r.s.layout().piece_size(p) { at += r.s.send(to, p, at, r.s.layout().piece_size(p) - at)?.to_u32() }
+            sent += at.to_u64()
+        }
+        let got = std.bytes.Bytes.new()
+        while got.len() < sent { assert std.sys.Net.recv_upto(from, mut got, sent - got.len())? > 0 }
+        assert got.view_of() == data
+        assert (try r.s.send(to, 0, 39, 2)).is_err()
+    }
+}
+
+test "a save folder that is a link, or is below one, works like any other" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let real = std.r#test.TempDir.with_prefix("btorrent-real")?
+        defer std.r#test.TempDir.close_quiet(move real)
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        std.sys.Fs.symlink(real.path(), r.dir.join("link"))?
+        for folder in [at(r, "link"), at(r, "link/below")] {
+            let s = Store.open(r.disk, small_layout(), folder, Options {})?
+            defer quit(move s)
+            let _ = s.prepare(Resume {})?
+            s.write(0, 0, sample(40, 1))?
+            let got = std.bytes.Bytes.new()
+            s.read_back(0, 0, 40, mut got)?
+            assert got.view_of() == sample(40, 1)
+        }
+        assert std.sys.Fs.exists(real.join("t/a"))? && std.sys.Fs.exists(real.join("below/t/sub/b"))?
+    }
+}
+
+test "a file is made anew when its folder was removed a moment before" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(16, [("t/d/a", 16), ("t/d/b", 16), ("t/d/c", 16)]), Options {})?
+        defer clean(move r)
+        r.s.write(0, 0, sample(16, 1))?
+        std.sys.Fs.remove(at(r, "t/d/a"))?
+        std.sys.Fs.remove(at(r, "t/d"))?
+        r.s.write(1, 0, sample(16, 2))?
+        assert std.sys.Fs.read(at(r, "t/d/b"))? == sample(16, 2)
+        r.s.release()?
+        assert (try r.s.read_back(0, 0, 1, mut std.bytes.Bytes.new())).is_err()
+    }
+}
+
+test "an open file says whether it can be written" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(16, [("a", 16)]), Options {})?
+        defer clean(move r)
+        r.s.write(0, 0, sample(16, 1))?
+        assert r.s.open_files().len() == 1 && r.s.open_files()[0].writable
+        r.s.release()?
+        assert r.s.open_files().is_empty()
+        let got = std.bytes.Bytes.new()
+        r.s.read_back(0, 0, 16, mut got)?
+        assert r.s.open_files().len() == 1 && !r.s.open_files()[0].writable
+        r.s.write(0, 0, sample(16, 2))?
+        assert r.s.open_files().len() == 1 && r.s.open_files()[0].writable
+    }
+}
+
+test "a read gets its bytes between jobs that close the files again and again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        let data = small_data()
+        write_all(r.s, data)?
+        for p in 0u32..3 { r.s.passed(p) }
+        let reads = Atomic.new(0u64)
+        let jobs = Atomic.new(0u64)
+        let wrong = Atomic.new(0u64)
+        let failed = Atomic.new(0u64)
+        let most = Atomic.new(0u64)
+        std.tasks.parallel_for(2, |task| {
+            if task == 0 {
+                while reads.load(.Relaxed) < 200 { if (try r.s.release()).is_ok() { count(jobs, 1) } }
+            } else {
+                let got = std.bytes.Bytes.new()
+                for _ in 0u64..200 {
+                    // Jobs that ran while this task kept trying, counted inside the gate, where none can end.
+                    // When the system stops the task for a while its turn passes, and the count starts again.
+                    let before: Option<u64> = .None
+                    let last = std.perf.now_ns()
+                    while (try gate_enter(r.s.gate)).is_err() {
+                        let now = std.perf.now_ns()
+                        if before is .None || now - last > 5_000_000 { before = .Some(jobs.load(.Relaxed)) }
+                        last = now
+                    }
+                    let passed = jobs.load(.Relaxed) - (before ?? jobs.load(.Relaxed))
+                    if std.perf.now_ns() - last < 5_000_000 && passed > most.load(.Relaxed) { most.store(passed, .Relaxed) }
+                    gate_leave(r.s.gate)
+                    loop {
+                        got.clear()
+                        match (try r.s.read(0, 0, 40, mut got)) {
+                            .Ok(_) => { if got.view_of() != data.view_of()[0..40] { count(wrong, 1) }; break }
+                            .Err(e) => { if got.len() != 0 { count(wrong, 1) }; if !e.is_busy() { count(failed, 1); break } }
+                        }
+                    }
+                    count(reads, 1)
+                }
+            }
+        })
+        assert wrong.load(.Relaxed) == 0 && failed.load(.Relaxed) == 0
+        // Without a turn for the call it was hundreds of jobs.
+        assert most.load(.Relaxed) < 5
+    }
+}
+
+test "folders that belong in the same place don't push each other out" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let disk = Disk.new(btorrent.Settings {})
+        defer Disk.close(move disk)
+        let names: Vec<str> = []
+        for i in 0u32..1000 { if names.len() < WAYS + 1 && kept_at("folder $i") == 0 { names.push("folder $i") } }
+        assert names.len() == WAYS + 1
+        for n in names {
+            let raw = std.os.into_raw(std.sys.Fs.open(dir.path(), .Read)?)
+            disk.files.with { f => files_keep(f, 1, n, raw) }
+        }
+        // The one kept longest made room for the last.
+        for i in 0..names.len() { assert has_folder(disk, names[i]) == (i > 0) }
+    }
+}
+
+priv fn has_folder(d: Disk, path: str) -> bool needs { std.sys.Fs } {
+    if move (d.files.with { f => files_folder(f, 1, path) }) is .Some(h) {
+        let_go(move h)
+        return true
+    }
+    false
+}
+
+test "folders with much the same names are kept in different places" {
+    for names in ["/save/show/Season", "/save/", "folder"] {
+        let used: Vec<u32> = Vec.filled(KEPT, 0u32)
+        for i in 100u32..300 { used[kept_at("$names $i")] += 1 }
+        for i in 0..KEPT / WAYS { assert used[i * WAYS] > 10 && used[i * WAYS] < 50 }
+    }
+}
+
+test "names that Windows keeps for devices, and very long ones, are files like any other" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        let long = ""
+        for i in 0u64..243 { long = "$long${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i % 26..i % 26 + 1]}" }
+        let names: Vec<str> = ["low/con", "CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "$long/${long}1"]
+        let l = btorrent.FileLayout.new("t", 16)
+        for n in names { l.push(btorrent.FileEntry { path: n.clone(), size: 16, offset: 0 }) }
+        let r = rig(btorrent.Settings {}, move l, Options {})?
+        defer clean(move r)
+        for i in 0u32..10 { r.s.write(i, 0, sample(16, i.to_u64()))? }
+        for i in 0u64..10 { assert std.sys.Fs.read(at(r, names[i]))? == sample(16, i) }
+        r.s.rename(9, "$long/${long}2")?
+        assert !there(r, "$long/${long}1")? && std.sys.Fs.read(at(r, "$long/${long}2"))? == sample(16, 9)
+        r.s.delete(true)?
+        for n in names { assert !there(r, n)? }
+        assert !there(r, long)?
+    }
+}
+
+test "no more files are open than allowed, however many tasks open them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let settings = btorrent.Settings {}
+        settings.file_pool_size = 8
+        let names: Vec<(str, u64)> = []
+        for i in 0u64..64 { names.push(("f$i", 16)) }
+        let r = rig(settings, layout_of(16, names), Options {})?
+        defer clean(move r)
+        for i in 0u32..64 { r.s.write(i, 0, sample(16, i.to_u64()))? }
+        for i in 0u32..64 { r.s.passed(i) }
+        let most = Atomic.new(0u64)
+        let wrong = Atomic.new(0u64)
+        std.tasks.parallel_for(4, |task| {
+            let got = std.bytes.Bytes.new()
+            for k in 0u64..2000 {
+                let i = (k * 7 + task * 17) % 64
+                got.clear()
+                let done = try r.s.read(i.to_u32(), 0, 16, mut got)
+                if done.is_err() || got.view_of() != sample(16, i).view_of() { count(wrong, 1) }
+                let open = r.s.open_files().len()
+                if open > most.load(.Relaxed) { most.store(open, .Relaxed) }
+            }
+        })
+        assert wrong.load(.Relaxed) == 0 && most.load(.Relaxed) <= 8 && r.disk.open_files() == 8 && r.s.open_files().len() == 8
+    }
+}
+
+/// Keeps other tasks from finding a file until `near`, and a little longer.
+priv fn hold_stripe(f: Files, i: u64, taken: Atomic<bool>, near: Atomic<bool>) {
+    f.stripes[i].with { mut _s =>
+        taken.store(true, .Release)
+        while !near.load(.Acquire) {}
+        let _ = std.sync.WaitFlag.new().wait_timeout(5_000_000)
+    }
+}
+
+test "a call that waits while another task opens or looks up a file is counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, layout_of(16, [("a", 16)]), Options {})?
+        defer clean(move r)
+        r.s.write(0, 0, sample(16, 1))?
+        r.s.passed(0)
+        assert r.disk.stats().waits == 0
+        let wrong = Atomic.new(0u64)
+        // A busy machine can keep the second task away until the first is done, so there are several tries.
+        for _ in 0u64..100 {
+            if r.disk.stats().waits > 0 { break }
+            let (taken, near) = (Atomic.new(false), Atomic.new(false))
+            std.tasks.parallel_for(2, |task| {
+                if task == 0 {
+                    r.disk.files.with { f => hold_stripe(f, stripe_of(r.s.id, 0), taken, near) }
+                } else {
+                    while !taken.load(.Acquire) {}
+                    near.store(true, .Release)
+                    let got = std.bytes.Bytes.new()
+                    if (try r.s.read(0, 0, 16, mut got)).is_err() || got.view_of() != sample(16, 1).view_of() { count(wrong, 1) }
+                }
+            })
+        }
+        let c = btorrent.Counters.new()
+        r.disk.count(mut c)
+        assert c.get(.FilePoolThreadStall) > 0 && wrong.load(.Relaxed) == 0
+    }
+}
+
+test "settings about mapped files and queued blocks are kept, and change no byte" {
+    provide { std.sys.Host, btorrent.device.Device.None } {
+        for (name, value) in [("disk_write_mode", 0i64), ("disk_write_mode", 1), ("disk_write_mode", 2), ("mmap_file_size_cutoff", 0), ("mmap_file_size_cutoff", 1000), ("max_queued_disk_bytes", 1), ("max_queued_disk_bytes", 1 << 30)] {
+            let set = btorrent.Settings {}
+            assert set.set_number(name, value) && set.number(name) == .Some(value)
+            let r = rig(set, small_layout(), Options {})?
+            defer clean(move r)
+            write_all(r.s, small_data())?
+            let got = std.bytes.Bytes.new()
+            for p in 0u32..3 {
+                r.s.passed(p)
+                r.s.read(p, 0, r.s.layout().piece_size(p), mut got)?
+            }
+            assert got.view_of() == small_data()
+            assert std.sys.Fs.read(at(r, "t/a"))?.view_of() == small_data()[0..30]
+        }
+    }
+}
+
+test "request_latency follows how long reads take, as libtorrent blends it" {
+    let at: u64 = 0
+    for (took, want) in [(1000u64, 50u64), (1000, 97), (0, 92), (100000, 5087)] {
+        at = blended(at, took)
+        assert at == want
+    }
+    provide { std.sys.Host } {
+        let d = Disk.new(btorrent.Settings {})
+        defer Disk.close(move d)
+        // Only reads for others count, and this one took a second.
+        d.files.with { f => files_note_call(f, 0, 16384, .Write, 0, 16384, std.perf.now_ns() - 1_000_000_000) }
+        let c = btorrent.Counters.new()
+        d.count(mut c)
+        assert c.get(.RequestLatency) == 0
+        d.files.with { f => files_note_call(f, 0, 16384, .Read, 0, 16384, std.perf.now_ns() - 1_000_000_000) }
+        d.count(mut c)
+        assert c.get(.RequestLatency) >= 50_000
+    }
+}

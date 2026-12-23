@@ -1,0 +1,610 @@
+/// Makes a page with the call tree of a profile that `perf record` took, to browse with the arrow keys.
+namespace btorrent.tools.perf_call_tree
+
+priv const USAGE: str = """
+usage: perf_call_tree.py [-h] [-o OUTPUT] [--threshold THRESHOLD]
+                         [--interval INTERVAL] [--raw-symbols]
+                         [--full-templates] [--full-namespaces]
+                         perf_data
+
+"""
+
+priv const HELP: str = """
+
+generate an HTML call tree from a perf.data file
+
+positional arguments:
+  perf_data             the perf.data file to process
+
+options:
+  -h, --help            show this help message and exit
+  -o OUTPUT, --output OUTPUT
+                        output HTML file (default: perf-call-tree.html)
+  --threshold THRESHOLD
+                        prune subtrees below this percent of total samples
+                        (default: 0.1)
+  --interval INTERVAL   width in seconds of each bar in the per-thread sample-
+                        rate histograms (default: 0.25)
+  --raw-symbols         keep the leading return type on demangled C++ template
+                        signatures (by default it is stripped)
+  --full-templates      keep full template argument lists in symbol names (by
+                        default each top-level '<...>' is collapsed for
+                        readability)
+  --full-namespaces     keep the full 'libtorrent::' namespace prefix (by
+                        default it is abbreviated to 'lt::')
+
+"""
+
+/// How names are shortened.
+pub struct Names { pub without_return_type: bool = true, pub fold_templates: bool = true, pub short_namespace: bool = true }
+
+priv struct Frame { name: str, system: bool }
+
+/// When a thread was sampled, in seconds.
+priv struct Event { thread: str, at: f64 }
+
+priv struct Profile { stacks: Vec<Vec<Frame>> = [], events: Vec<Event> = [] }
+
+/// A function, reached by one way. `count` is how many samples went through it.
+priv struct Node { name: str, count: i64 = 0, system: bool = false, children: Vec<u64> = [] }
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, btorrent.tools.Programs } {
+    let c = btorrent.tools.Command {
+        name: "perf_call_tree.py", usage: USAGE, help: HELP, needs: ["perf_data"],
+        choices: [
+            btorrent.tools.Choice { names: ["-o", "--output"] }, btorrent.tools.Choice { names: ["--threshold"] }, btorrent.tools.Choice { names: ["--interval"] },
+            btorrent.tools.Choice { names: ["--raw-symbols"], value: false }, btorrent.tools.Choice { names: ["--full-templates"], value: false },
+            btorrent.tools.Choice { names: ["--full-namespaces"], value: false },
+        ],
+    }
+    try {
+        let a = c.read(args)?
+        let threshold = c.number(a, "--threshold", 0.1)?
+        let interval = c.number(a, "--interval", 0.25)?
+        let names = Names { without_return_type: !a.given.contains("--raw-symbols"), fold_templates: !a.given.contains("--full-templates"), short_namespace: !a.given.contains("--full-namespaces") }
+        write(btorrent.tools.tidy(a.get("perf_data", "")), btorrent.tools.tidy(a.get("--output", "perf-call-tree.html")), threshold, interval, names)?
+        0
+    } catch {
+        btorrent.tools.Ended { code, out, err } => btorrent.tools.Ended { code, out: out.clone(), err: err.clone() }.tell(),
+        btorrent.tools.Stop { why } => btorrent.tools.give_up(btorrent.tools.Stop { why: why.clone() }),
+    }
+}
+
+/// Writes the page for the profile at `path`. libtorrent's `run_benchmark` uses this as well.
+pub fn write(path: str, page: str, threshold: f64, interval: f64, names: Names) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, btorrent.tools.Programs } fails { btorrent.tools.Stop } {
+    let began = std.sys.Clock.now()
+    let argv: Vec<str> = ["perf", "script", "-i", path.clone(), "--no-inline", "-F", "comm,pid,tid,time,ip,sym,dso"]
+    let ran = try { btorrent.tools.Programs.output(argv)? } catch {
+        _ => fail btorrent.tools.Stop { why: "ERROR: 'perf' is not installed or not in PATH.\n  Debian/Ubuntu: sudo apt install linux-perf (or linux-tools-*)\n  Fedora/RHEL:   sudo dnf install perf" },
+    }
+    let text = try { std.text.from_utf8(ran.out)? } catch { _ => fail btorrent.tools.Stop { why: "'utf-8' codec can't decode what perf printed" } }
+    let p = read(text.replace("\r\n", "\n").replace("\r", "\n"), names)?
+    if ran.code != 0 { fail btorrent.tools.Stop { why: "ERROR: '${std.text.join(argv, " ")}' exited with code ${ran.code}" } }
+    let took = (std.sys.Clock.now() - began).to_f64() / 1000000000.0
+    btorrent.tools.say("'perf script' + parsing: ${btorrent.tools.fixed(took, 2)}s (${p.stacks.len()} samples)\n")
+    if p.stacks.is_empty() { fail btorrent.tools.Stop { why: "ERROR: no call-stack samples found in $path.\n  was it recorded with call graphs, e.g. 'perf record --call-graph dwarf'?" } }
+    let charts = histograms(p.events, interval)?
+    let tree = grow(p.stacks)
+    let total = tree[0].count
+    prune(mut tree, 0, total.to_f64() * threshold / 100.0)
+    let title = "call tree: ${if path == "." || path == "/" { "" } else { btorrent.tools.leaf(path) }}"
+    btorrent.tools.put(page, html(tree, total, title, charts))?
+    btorrent.tools.say("wrote $page ($total samples)\n")
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn hex_digit(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn past(b: [u8], from: u64, of: fn(u8) -> bool) -> u64 {
+    let i = from
+    while i < b.len() && of(b[i]) { i += 1 }
+    i
+}
+
+priv fn read(text: str, names: Names) -> Profile fails { btorrent.tools.Stop } {
+    let p = Profile {}
+    let frames: Vec<Frame> = []
+    let begun = false
+    let thread = "[unknown thread]"
+    let at: Option<f64> = .None
+    let known: Map<str, str> = Map.new()
+    let lines = std.text.split(text, "\n")
+    lines.push("")
+    for line in lines {
+        let b = std.bytes.of_str(line)
+        let start = past(b, 0, blank)
+        let end = past(b, start, hex_digit)
+        let empty = start == b.len()
+        // The line break counts as the space after an address.
+        if !empty && start > 0 && end > start && (end == b.len() || blank(b[end])) {
+            let rest = line[past(b, end, blank)..].clone()
+            let address = line[start..end].clone()
+            let from = dso(rest)
+            let system = high(address) || from == .Some("[kernel.kallsyms]") || is_libc(from)
+            let key = "$address $rest"
+            let name = match known.lookup(key) {
+                .Some(n) => n,
+                .None => {
+                    let n = symbol(address, rest, names)
+                    known.insert(key, n.clone())
+                    n
+                },
+            }
+            frames.push(Frame { name, system })
+            continue
+        }
+        // An empty line ends a sample, and so does the first line of the next.
+        if begun && !frames.is_empty() {
+            frames.push(Frame { name: thread.clone(), system: false })
+            frames.reverse()
+            p.stacks.push(frames)
+            if at is .Some(t) { p.events.push(Event { thread: thread.clone(), at: t }) }
+        }
+        frames = []
+        begun = !empty
+        if empty { continue }
+        thread = "[unknown thread]"
+        at = .None
+        if header(line)? is .Some(e) {
+            thread = e.thread.clone()
+            at = .Some(e.at)
+        }
+    }
+    p
+}
+
+/// Reads a line such as `client_test 12345/12348 [001] 9043.123456: 1000000 cycles:`. A name can have spaces.
+priv fn header(line: str) -> Option<Event> fails { btorrent.tools.Stop } {
+    let b = std.bytes.of_str(line)
+    for i in 1..b.len() {
+        if !blank(b[i]) { continue }
+        let from = past(b, i, blank)
+        let end = past(b, from, digit)
+        if end == from { continue }
+        let id = line[from..end].clone()
+        if end < b.len() && b[end] == '/' {
+            let last = past(b, end + 1, digit)
+            if last == end + 1 { continue }
+            id = line[end + 1..last].clone()
+            end = last
+        }
+        let at = past(b, end, blank)
+        if at == end { continue }
+        if at < b.len() && b[at] == '[' {
+            let shut = past(b, at + 1, digit)
+            if shut == at + 1 || shut >= b.len() || b[shut] != ']' { continue }
+            at = past(b, shut + 1, blank)
+            if at == shut + 1 { continue }
+        }
+        let stop = at
+        while stop < b.len() && (digit(b[stop]) || b[stop] == '.') { stop += 1 }
+        if stop == at || stop >= b.len() || b[stop] != ':' { continue }
+        return .Some(Event { thread: "${line[..i].trim()} (tid $id)", at: btorrent.tools.to_float(line[at..stop].clone())? })
+    }
+    .None
+}
+
+/// The library a line of a stack ends with, as in `foo+0x1 (/lib/libc.so.6)`.
+priv fn dso(rest: str) -> Option<str> {
+    let t = rest.trim_end()
+    if !t.ends_with(")") { return .None }
+    let .Some(open) = (try std.text.rfind(t, " (")).ok() else { return .None }
+    .Some(t[open + 2..t.len() - 1].clone())
+}
+
+priv fn base(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn is_libc(from: Option<str>) -> bool {
+    let .Some(d) = from else { return false }
+    let b = base(d)
+    b.starts_with("libc-") || b.starts_with("libc.")
+}
+
+/// Whether bit 63 is set, as in every address of the kernel.
+priv fn high(address: str) -> bool {
+    if address.len() < 16 { return false }
+    let c = address.byte(address.len() - 16)
+    !(c >= '0' && c <= '7')
+}
+
+/// The name a function goes by in the tree. One without a name keeps its address.
+priv fn symbol(address: str, rest: str, names: Names) -> str {
+    let s = rest.trim().clone()
+    let from = dso(s)
+    if from is .Some(d) { s = s[..s.len() - d.len() - 3].trim_end().clone() }
+    if (try std.text.rfind(s, "+0x")).ok() is .Some(plus) { s = s[..plus].trim_end().clone() }
+    if s.is_empty() || s == "[unknown]" {
+        let place = match from { .Some(d) if !d.is_empty() => base(d), _ => "?" }
+        return "[unknown] 0x$address ($place)"
+    }
+    if names.without_return_type { s = without_return_type(s) }
+    if names.fold_templates { s = fold_templates(s) }
+    if names.short_namespace { s = s.replace("libtorrent::", "lt::") }
+    s
+}
+
+/// Takes the return type off a name such as `std::pair<a, b> ns::foo<int>(int)`. Only functions made
+/// from templates have one.
+priv fn without_return_type(s: str) -> str {
+    let body = s.clone()
+    let more = true
+    while more {
+        more = false
+        for q in [" const", " volatile", " noexcept", " &&", " &"] {
+            if body.ends_with(q) {
+                body = body[..body.len() - q.len()].clone()
+                more = true
+            }
+        }
+    }
+    let .Some(shut) = (try std.text.rfind(body, ")")).ok() else { return s.clone() }
+    let b = std.bytes.of_str(body)
+    let depth: i64 = 0
+    let open = shut + 1
+    while open > 0 {
+        open -= 1
+        if b[open] == ')' { depth += 1 }
+        if b[open] == '(' { depth -= 1 }
+        if depth == 0 { break }
+    }
+    if depth != 0 { return s.clone() }
+    let angle: i64 = 0
+    let round: i64 = 0
+    let space: Option<u64> = .None
+    for i in 0..open {
+        match b[i] {
+            '<' => { angle += 1 },
+            '>' => { angle -= 1 },
+            '(' => { round += 1 },
+            ')' => { round -= 1 },
+            ' ' if angle == 0 && round == 0 => { space = .Some(i) },
+            _ => {},
+        }
+    }
+    let .Some(at) = space else { return s.clone() }
+    // `operator bool()` is all name.
+    if body[..at].ends_with("operator") { return s.clone() }
+    s[at + 1..].clone()
+}
+
+/// Puts `<...>` in place of what a template is given, and leaves operators such as `operator<<` whole.
+priv fn fold_templates(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let word = std.bytes.of_str("operator")
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if depth == 0 && b.len() - i >= 8 && b[i..i + 8] == word && (i == 0 || !in_name(b[i - 1])) {
+            out.push_bytes(std.bytes.of_str("operator"))
+            i += 8
+            while i < b.len() && operator_mark(b[i]) {
+                out.push(b[i])
+                i += 1
+            }
+            continue
+        }
+        if b[i] == '<' {
+            if depth == 0 { out.push_bytes(std.bytes.of_str("<...>")) }
+            depth += 1
+        } else if b[i] == '>' {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            out.push(b[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn operator_mark(c: u8) -> bool {
+    for m in std.bytes.of_str("<>=!+-*/%^&|~") { if m == c { return true } }
+    false
+}
+
+priv fn in_name(c: u8) -> bool { digit(c) || c == '_' || c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The tree of all stacks. The first node is above every thread.
+priv fn grow(stacks: Vec<Vec<Frame>>) -> Vec<Node> {
+    let tree: Vec<Node> = [Node { name: "[root]" }]
+    let known: Map<str, u64> = Map.new()
+    for stack in stacks {
+        tree[0].count += 1
+        let at: u64 = 0
+        for f in stack {
+            let key = "$at ${f.name}"
+            let next = known.lookup(key) ?? tree.len()
+            if next == tree.len() {
+                known.insert(key, next)
+                tree.push(Node { name: f.name.clone() })
+                tree[at].children.push(next)
+            }
+            at = next
+            tree[at].count += 1
+            if f.system { tree[at].system = true }
+        }
+    }
+    tree
+}
+
+/// Leaves out what has fewer samples than `least`, and puts the busiest first.
+priv fn prune(mut tree: Vec<Node>, at: u64, least: f64) {
+    let kept: Vec<(i64, u64)> = []
+    for c in tree[at].children { if !(tree[c].count.to_f64() < least) { kept.push((tree[c].count, c)) } }
+    kept.sort_by { a, b => b.0.cmp(a.0) }
+    let children: Vec<u64> = []
+    for k in kept { children.push(k.1) }
+    for c in children { prune(mut tree, c, least) }
+    tree[at].children = children
+}
+
+priv fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;") }
+
+priv fn node(tree: Vec<Node>, at: u64, total: i64, mut out: str) {
+    let n = tree[at]
+    let kind = if n.children.is_empty() { "leaf" } else { "has-children" }
+    let share = if total == 0 { 0.0 } else { 100.0 * n.count.to_f64() / total.to_f64() }
+    out.push("<li class=\"$kind${if n.system { " system" } else { "" }}\">\n")
+    out.push("<div class=\"node\" tabindex=\"-1\"><span class=\"pct\">${btorrent.tools.right(btorrent.tools.fixed(share, 2), 6)}%</span>")
+    out.push("<span class=\"count\">${n.count}</span><span class=\"name\">${escape(n.name)}</span></div>\n")
+    if !n.children.is_empty() {
+        out.push("<ul class=\"children\" hidden>\n")
+        for c in n.children { node(tree, c, total, mut out) }
+        out.push("</ul>\n")
+    }
+    out.push("</li>\n")
+}
+
+priv fn html(tree: Vec<Node>, total: i64, title: str, charts: str) -> str {
+    let out = "<!doctype html>\n<html><head><meta charset=\"utf-8\">\n<title>${escape(title)}</title>\n<style>\n${STYLE}</style>\n</head><body>\n<h1>${escape(title)}</h1>\n"
+    out.push("<p>$total samples. Navigate with the arrow keys: up/down move, right expands, left collapses.</p>\n")
+    if !charts.is_empty() { out.push("$charts\n") }
+    out.push("<ul class=\"tree\">\n")
+    for c in tree[0].children { node(tree, c, tree[c].count, mut out) }
+    out.push("</ul>\n<script>\n${SCRIPT}</script>\n</body></html>")
+    out
+}
+
+/// A round step that cuts `span` into about `parts`.
+priv fn step(span: f64, parts: f64) -> f64 fails { btorrent.tools.Stop } {
+    if span <= 0.0 { return 1.0 }
+    let raw = span / parts
+    if !raw.is_finite() { fail btorrent.tools.Stop { why: "cannot convert float infinity to integer" } }
+    let size = btorrent.tools.to_float("1e${raw.log10().floor().to_i64()}")?
+    for m in [1.0f64, 2.0, 2.5, 5.0, 10.0] { if m * size >= raw { return m * size } }
+    10.0 * size
+}
+
+priv fn ticks(span: f64, step: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let v = 0.0
+    while v <= span + step * 0.001 {
+        out.push(v)
+        v += step
+    }
+    out
+}
+
+priv struct Bars { thread: str, bins: Vec<i64>, total: i64 }
+
+/// A chart for each thread of how many samples it has in each `interval` seconds, all to one scale.
+priv fn histograms(events: Vec<Event>, interval: f64) -> str fails { btorrent.tools.Stop } {
+    if events.is_empty() { return "" }
+    if interval == 0.0 || interval.is_nan() { fail btorrent.tools.Stop { why: "float division by zero" } }
+    let first = events[0].at
+    let last = events[0].at
+    for e in events {
+        first = first.min(e.at)
+        last = last.max(e.at)
+    }
+    let count = ((last - first) / interval).trunc().to_i64() + 1
+    if count <= 0 { fail btorrent.tools.Stop { why: "list index out of range" } }
+    let all: Vec<Bars> = []
+    let known: Map<str, u64> = Map.new()
+    for e in events {
+        let i = known.lookup(e.thread) ?? all.len()
+        if i == all.len() {
+            known.insert(e.thread.clone(), i)
+            all.push(Bars { thread: e.thread.clone(), bins: std.Vec.filled(count.to_u64(), 0), total: 0 })
+        }
+        let bin = std.num.min(((e.at - first) / interval).trunc().to_i64(), count - 1)
+        all[i].bins[bin.to_u64()] += 1
+        all[i].total += 1
+    }
+    all.sort_by { a, b => b.total.cmp(a.total) }
+    let most: i64 = 1
+    for b in all { for n in b.bins { most = std.num.max(most, n) } }
+    let range = count.to_f64() * interval
+    let across = ticks(range, step(range, 6.0)?)
+    let up = ticks(most.to_f64(), step(most.to_f64(), 4.0)?)
+    let out = "<div class=\"hist\">\n<h2>samples per ${btorrent.tools.general(interval)}s interval</h2>\n"
+    for b in all { b.draw(most.to_f64(), range, across, up, mut out) }
+    out.push("</div>")
+    out
+}
+
+priv fn one(x: f64) -> str { btorrent.tools.fixed(x, 1) }
+priv fn two(x: f64) -> str { btorrent.tools.fixed(x, 2) }
+
+/// The chart is 900 by 110, with 55 to its left and 8 above it.
+priv fn Bars.draw(b: Bars, most: f64, range: f64, across: Vec<f64>, up: Vec<f64>, mut out: str) {
+    out.push("<div class=\"chart-title\">${escape(b.thread)} (${b.total} samples)</div><svg width=\"967\" height=\"142\" viewBox=\"0 0 967 142\">")
+    for t in up {
+        let y = 118.0 - t / most * 110.0
+        out.push("<line class=\"grid\" x1=\"55\" y1=\"${one(y)}\" x2=\"955\" y2=\"${one(y)}\"/>")
+        out.push("<text class=\"tick-label\" x=\"51\" y=\"${one(y + 3.0)}\" text-anchor=\"end\">${t.round_ties_even().to_i64()}</text>")
+    }
+    let width = 900.0 / b.bins.len().to_f64()
+    for i in 0..b.bins.len() {
+        if b.bins[i] == 0 { continue }
+        let y = 118.0 - b.bins[i].to_f64() / most * 110.0
+        out.push("<rect class=\"bar\" x=\"${two(55.0 + i.to_f64() * width)}\" y=\"${two(y)}\" width=\"${two(width)}\" height=\"${two(118.0 - y)}\"/>")
+    }
+    out.push("<line class=\"axis\" x1=\"55\" y1=\"118\" x2=\"955\" y2=\"118\"/><line class=\"axis\" x1=\"55\" y1=\"8\" x2=\"55\" y2=\"118\"/>")
+    for t in across {
+        let x = one(55.0 + t / range * 900.0)
+        out.push("<line class=\"axis\" x1=\"$x\" y1=\"118\" x2=\"$x\" y2=\"122\"/><text class=\"tick-label\" x=\"$x\" y=\"133\" text-anchor=\"middle\">${btorrent.tools.general(t)}s</text>")
+    }
+    out.push("</svg>\n")
+}
+
+priv const STYLE: str = """
+body { font-family: monospace; font-size: 13px; margin: 1em; color: #222; }
+h1 { font-size: 1.1em; }
+ul { list-style: none; margin: 0; padding-left: 1.4em; }
+ul.tree { padding-left: 0; }
+li { margin: 0; }
+/* inline-block so the box (and the selection highlight) grows to the full
+   width of the text rather than being clipped at the viewport edge; min-width
+   keeps short rows highlighted out to at least the window border */
+.node { display: inline-block; min-width: 100%; white-space: pre;
+        cursor: default; padding: 1px 2px; border-radius: 3px;
+        box-sizing: border-box; }
+li.has-children > .node { cursor: pointer; }
+/* caret: filled triangle that rotates when expanded */
+li.has-children > .node::before { content: "\\25B6 "; color: #888; }
+li.has-children.expanded > .node::before { content: "\\25BC "; color: #888; }
+li.leaf > .node::before { content: "\\2003 "; }
+.node.selected { background: #2b6cb0; color: #fff; outline: none; }
+.node.selected .pct, .node.selected .count { color: #cfe3ff; }
+.pct { color: #b04000; display: inline-block; width: 7ch; text-align: right; }
+.count { color: #888; display: inline-block; width: 9ch; text-align: right;
+         padding-right: 1ch; }
+.name { color: inherit; }
+/* dim system frames (kernel or libc) -- they are de-emphasized in the tree */
+li.system > .node .name { color: #999; }
+li.system > .node.selected .name { color: #fff; }
+.hist { margin: 0 0 1.5em 0; }
+.hist h2 { font-size: 1em; margin: 0 0 0.6em 0; }
+.hist .chart-title { font-size: 12px; margin: 0.7em 0 0.1em 0; font-weight: bold; }
+.hist svg { display: block; }
+.hist .bar { fill: #2b6cb0; }
+.hist .axis { stroke: #888; stroke-width: 1; }
+.hist .grid { stroke: #e2e2e2; stroke-width: 1; }
+.hist .tick-label { fill: #444; font-size: 10px; }
+
+"""
+
+priv const SCRIPT: str = """
+(function () {
+  var nodes = Array.prototype.slice.call(document.querySelectorAll('.node'));
+  var selected = null;
+
+  function liOf(node) { return node.parentNode; }
+  function hasChildren(node) { return liOf(node).classList.contains('has-children'); }
+  function isExpanded(node) { return liOf(node).classList.contains('expanded'); }
+  function isSystem(node) { return liOf(node).classList.contains('system'); }
+
+  function childList(node) { return liOf(node).querySelector(':scope > ul.children'); }
+
+  function expand(node) {
+    if (!hasChildren(node)) return;
+    liOf(node).classList.add('expanded');
+    var ul = childList(node);
+    ul.hidden = false;
+    // collapse degenerate chains: if there is exactly one child, expand it
+    // too, recursively, until we reach a node with 0 or more than 1 children.
+    // stop the auto-expand once we descend into a system frame (kernel or
+    // libc) -- those are rarely interesting, so reveal the boundary but no
+    // further (an explicit right-arrow/click on it still expands it).
+    var childLis = ul.querySelectorAll(':scope > li');
+    if (childLis.length === 1) {
+      var only = childLis[0].querySelector(':scope > .node');
+      if (!isSystem(only)) expand(only);
+    }
+  }
+  function collapse(node) {
+    if (!hasChildren(node)) return;
+    liOf(node).classList.remove('expanded');
+    childList(node).hidden = true;
+  }
+
+  function firstChild(node) {
+    var ul = childList(node);
+    if (!ul) return null;
+    var li = ul.querySelector(':scope > li');
+    return li ? li.querySelector(':scope > .node') : null;
+  }
+  function parentNodeOf(node) {
+    var li = liOf(node);
+    var ul = li.parentNode;
+    if (!ul || !ul.classList.contains('children')) return null;
+    return ul.parentNode.querySelector(':scope > .node');
+  }
+
+  // visible nodes in document order (skipping collapsed subtrees)
+  function visibleNodes() {
+    return nodes.filter(function (n) {
+      var el = liOf(n);
+      while (el && el.parentNode) {
+        var ul = el.parentNode;
+        if (ul.classList && ul.classList.contains('children') && ul.hidden)
+          return false;
+        el = ul.closest ? ul.closest('li') : null;
+      }
+      return true;
+    });
+  }
+
+  function select(node) {
+    if (!node) return;
+    if (selected) selected.classList.remove('selected');
+    selected = node;
+    selected.classList.add('selected');
+    // only scroll vertically: the rows are wider than the viewport (min-width
+    // 100% plus per-level indentation), so letting scrollIntoView touch the
+    // inline axis would scroll the page to the right on every selection
+    var x = window.scrollX;
+    selected.scrollIntoView({ block: 'nearest' });
+    if (window.scrollX !== x) window.scrollTo(x, window.scrollY);
+  }
+
+  function move(delta) {
+    var vis = visibleNodes();
+    var idx = vis.indexOf(selected);
+    if (idx === -1) { select(vis[0]); return; }
+    var next = idx + delta;
+    if (next >= 0 && next < vis.length) select(vis[next]);
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if (!selected) return;
+    switch (e.key) {
+      case 'ArrowDown': move(1); e.preventDefault(); break;
+      case 'ArrowUp': move(-1); e.preventDefault(); break;
+      case 'ArrowRight':
+        if (hasChildren(selected)) {
+          if (!isExpanded(selected)) expand(selected);
+          else select(firstChild(selected));
+        }
+        e.preventDefault();
+        break;
+      case 'ArrowLeft':
+        if (hasChildren(selected) && isExpanded(selected)) collapse(selected);
+        else select(parentNodeOf(selected));
+        e.preventDefault();
+        break;
+    }
+  });
+
+  // click toggles expand/collapse and selects
+  nodes.forEach(function (node) {
+    node.addEventListener('click', function () {
+      select(node);
+      if (hasChildren(node)) {
+        if (isExpanded(node)) collapse(node); else expand(node);
+      }
+    });
+  });
+
+  // start with the first (hottest) top-level node selected
+  if (nodes.length) select(nodes[0]);
+})();
+
+"""
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { btorrent.tools.Programs.Live } { run(btorrent.tools.arguments()) } }

@@ -1,0 +1,240 @@
+/// Whole sessions against each other over loopback.
+namespace btorrent
+
+priv fn quiet() -> Config { Config { settings: Settings { alert_mask: -1, enable_dht: false, listen_interfaces: "127.0.0.1:0" }, lanes: 2 } }
+
+priv fn body(size: u64, salt: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let x: u32 = 2654435769 ^ salt.to_u32()
+    for _ in 0..size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push((x & 255).to_u8())
+    }
+    out
+}
+
+/// Writes files with these paths and sizes to `dir`, and makes a torrent of them that is all there.
+priv fn torrent_of(dir: str, sizes: [(str, u64)], options: CreateOptions) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let files: Vec<FileEntry> = []
+    std.sys.Fs.make_dir_all(std.path.join(dir, std.path.parent(sizes[0].0) ?? ""))?
+    for i in 0..sizes.len() {
+        files.push(FileEntry { path: sizes[i].0.clone(), size: sizes[i].1, offset: 0 })
+        std.sys.Fs.write(std.path.join(dir, sizes[i].0), body(sizes[i].1, i.to_u8()))?
+    }
+    let made = NewTorrent.new(files, options)?
+    let whole: Vec<Vec<u8>> = []
+    for f in made.layout.files { whole.push(if f.pad { [] } else { std.sys.Fs.read(std.path.join(dir, f.path))? }) }
+    for piece in 0..made.layout.pieces() {
+        let data: Vec<u8> = []
+        let size = made.layout.piece_size(piece).to_u64()
+        for s in made.layout.slices(piece.to_u64() * made.layout.piece_length.to_u64(), size) {
+            if made.layout.files[s.file].pad { for _ in 0..s.size { data.push(0) } } else { data.push_bytes(whole[s.file].view_of()[s.offset..s.offset + s.size]) }
+        }
+        let h = made.hash_piece(piece, data)
+        made.set_piece(piece, h)?
+    }
+    let p = AddTorrent.from_torrent(made.write()?, dir)?
+    p.have_pieces = .Some(Bitfield.full(made.layout.pieces().to_u64()))
+    p
+}
+
+/// A torrent of three files, one of them no longer than a piece, written to `dir`.
+priv fn sample_torrent(dir: str, format: TorrentFormat) -> AddTorrent needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    torrent_of(dir, [("t/0", 3_000_001), ("t/1", 20_000), ("t/2", 1_500_000)], CreateOptions { format, piece_length: 65536 })?
+}
+
+/// Runs both sessions until `leech` has the whole torrent and its torrent file, for 20 seconds at most.
+/// A hybrid torrent can finish before its last v2 hashes are here.
+priv fn finish(mut seed: Session, mut leech: Session, t: TorrentId) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let said: Vec<Alert> = []
+    let end = std.sys.Clock.now() + 20_000_000_000
+    let done = false
+    let finished = false
+    while !done && std.sys.Clock.now() < end {
+        let _ = seed.wait_alerts(1_000_000)?
+        for a in leech.wait_alerts(1_000_000)? {
+            if a.alert is .TorrentFinished { .. } { finished = true }
+            // The files are not ready yet when this comes.
+            if a.alert is .MetadataReceived { .. } {
+                let files = leech.layout(t)?.files.clone()
+                for i in 0..files.len() { if files[i].path == "t/2" { let _ = leech.want_range(t, i.to_u32(), 1_400_000, 10_000)? } }
+            }
+            said.push(a.alert.clone())
+        }
+        done = finished && (try leech.metainfo(t)).is_ok()
+    }
+    said
+}
+
+/// Downloads the sample from one session to another, with only a magnet link to start from, and
+/// answers what is wrong with what arrived.
+priv fn by_magnet(format: TorrentFormat) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let got: (Vec<Alert>, Vec<u8>) = ([], [])
+    let (seed, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let t = seed.add(p.clone())?.torrent
+        // Peers are turned away while the files are checked.
+        while seed.listen_port() == 0 || seed.status(t)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        got = fetch_from(mut seed, p, to.path())?
+    }
+    let wrong: Vec<str> = []
+    if !got.0.any({ a => a is .TorrentFinished { .. } }) { wrong.push("not finished") }
+    if !got.0.any({ a => a is .MetadataReceived { .. } }) { wrong.push("no metadata") }
+    if got.0.any({ a => a is .HashFailed { .. } }) { wrong.push("a hash failed") }
+    let back = AddTorrent.from_torrent(got.1, to.path())?
+    if back.info_hash != p.info_hash { wrong.push("another torrent") }
+    let layers: Vec<Vec<Vec<Sha256Hash>>> = []
+    for x in [back, p.clone()] { if x.metainfo is .Some(m) { layers.push(m.piece_layers.clone()) } }
+    if layers.len() != 2 || layers[0] != layers[1] { wrong.push("other piece hashes") }
+    for i in 0u64..3 { if std.sys.Fs.read(to.join("t/$i"))? != std.sys.Fs.read(from.join("t/$i"))? { wrong.push("file $i differs") } }
+    wrong
+}
+
+/// Fetches a torrent by its magnet link, and answers what was said and the torrent file.
+priv fn fetch_from(mut seed: Session, p: AddTorrent, to: str) -> (Vec<Alert>, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let (leech, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer leech.stop()
+        let t = leech.add(AddTorrent.from_magnet(p.to_magnet(), to)?)?.torrent
+        leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+        let said = finish(mut seed, mut leech, t)?
+        (move said, leech.metainfo(t)?)
+    }
+}
+
+test "a v1 magnet downloads from another session" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert by_magnet(.V1)?.is_empty() } }
+test "a v2 magnet downloads from another session, piece hashes and all" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert by_magnet(.V2)?.is_empty() } }
+test "a hybrid magnet downloads from another session" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert by_magnet(.Hybrid)?.is_empty() } }
+
+/// Downloads the sample between two sessions that both insist on encryption, and answers what is wrong.
+priv fn sealed_download() -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let config = quiet()
+    config.settings.out_enc_policy = .Forced
+    config.settings.in_enc_policy = .Forced
+    let wrong: Vec<str> = []
+    let (seed, lanes) = start(config.clone())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let there = seed.add(p.clone())?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(config.clone())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            let t = leech.add(q)?.torrent
+            leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+            let sealed = false
+            let end = std.sys.Clock.now() + 20_000_000_000
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(1_000_000)?
+                let _ = leech.wait_alerts(1_000_000)?
+                for x in leech.peers(t)? { if x.encrypted { sealed = true } }
+            }
+            if leech.status(t)?.state != .Seeding { wrong.push("not finished") }
+            if !sealed { wrong.push("not encrypted") }
+        }
+    }
+    wrong
+}
+
+test "sessions that insist on encryption reach each other" { provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert sealed_download()?.is_empty() } }
+
+/// Seeds the sample without checking it first, to a session that has nothing. With `spoil`, a byte of
+/// the second file is wrong on the seed's disk. Answers what went wrong.
+priv fn unproven_seed(format: TorrentFormat, spoil: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), format)?
+    let pieces: u64 = if p.metainfo is .Some(m) { m.layout.pieces().to_u64() } else { 0 }
+    if spoil {
+        let bytes = std.sys.Fs.read(from.join("t/1"))?
+        bytes[100] = bytes[100] ^ 1
+        std.sys.Fs.write(from.join("t/1"), bytes)?
+    }
+    let wrong: Vec<str> = []
+    let (seed, lanes) = start(quiet())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let q = p.clone()
+        q.have_pieces = .None
+        q.flags.seed_mode = true
+        let there = seed.add(q)?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        if !seed.status(there)?.flags.seed_mode || seed.status(there)?.verified_pieces.count() != 0 { wrong.push("proven at once") }
+        let (leech, others) = start(quiet())?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let r = p.clone()
+            r.have_pieces = .None
+            r.save_path = to.path()
+            let t = leech.add(r)?.torrent
+            leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+            let refused = false
+            let end = std.sys.Clock.now() + 20_000_000_000
+            let done = false
+            while !done && std.sys.Clock.now() < end {
+                for a in seed.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { refused = true } }
+                for a in leech.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { wrong.push("a bad piece was given away") } }
+                done = if spoil { refused && seed.status(there)?.state == .Downloading } else { leech.status(t)?.state == .Seeding && !seed.status(there)?.flags.seed_mode }
+            }
+            let last = seed.status(there)?
+            if !done { wrong.push("not done: ${leech.status(t)?.state} ${last.state} ${last.verified_pieces.count()}") }
+            if last.flags.seed_mode { wrong.push("still in seed mode") }
+            if spoil && last.num_pieces.to_u64() >= pieces { wrong.push("the bad piece still counts") }
+        }
+    }
+    wrong
+}
+
+test "a seed nobody checked proves each piece before it gives it away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for f in [TorrentFormat.V1, .V2, .Hybrid] {
+            let wrong = unproven_seed(f, false)?
+            assert wrong.is_empty()
+        }
+    }
+}
+
+test "a seed whose files are wrong gives no bad piece away and checks its files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for f in [TorrentFormat.V1, .V2, .Hybrid] {
+            let wrong = unproven_seed(f, true)?
+            assert wrong.is_empty()
+        }
+    }
+}

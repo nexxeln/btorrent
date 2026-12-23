@@ -1,0 +1,232 @@
+/// SOCKS 4 and 5 over TCP: connecting through a proxy, and asking it to forward UDP.
+namespace btorrent.carrier
+
+@derive(Copy, Eq)
+priv enum SocksPhase { Method, Login, Reply, Ready }
+
+pub struct Socks {
+    priv phase: SocksPhase
+    priv four: bool
+    priv user: str
+    priv password: str
+    /// The command, sent once the proxy has let us in.
+    priv command: std.bytes.Bytes
+    priv held: std.bytes.Bytes
+    priv bound: Option<Target>
+}
+
+priv const SOCKS_CONNECT: u8 = 1
+priv const SOCKS_UDP: u8 = 3
+
+/// The first `most` bytes of `s`, or fewer so as not to cut a character.
+priv fn cut(s: str, most: u64) -> str {
+    let n = if s.len() < most { s.len() } else { most }
+    while n < s.len() && n > 0 && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    s[0..n]
+}
+
+/// Type, address and port as SOCKS 5 writes them. False when there is no way to write `t`.
+priv fn push_target(mut out: std.bytes.Bytes, t: Target) -> bool {
+    match t {
+        .Address(.V4 { ip, port }) => {
+            out.push_byte(1)
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        },
+        .Address(.V6 { ip, port, .. }) => {
+            out.push_byte(4)
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        },
+        .Name { host, port } => {
+            if host.len() == 0 || host.len() > 255 { return false }
+            out.push_byte(3)
+            out.push_byte(host.len().to_u8())
+            out.push_bytes(host)
+            out.push_u16_be(port)
+        },
+    }
+    true
+}
+
+priv fn Socks.new(p: btorrent.http.Proxy, move command: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Socks {
+    let login = p.kind == .Socks5Password && p.user.len() > 0
+    let s = Socks {
+        phase: .Method, four: p.kind == .Socks4, held: std.bytes.Bytes.new(), bound: .None, command: move command,
+        user: if login { cut(p.user, 255).clone() } else { "" }, password: if login { cut(p.password, 255).clone() } else { "" },
+    }
+    if s.four {
+        out.push_bytes(s.command)
+        s.phase = .Reply
+    } else {
+        if login { out.push_bytes(b"\x05\x02\x00\x02") } else { out.push_bytes(b"\x05\x01\x00") }
+    }
+    s
+}
+
+/// Asks the proxy to connect to `target`. SOCKS 4 reaches IPv4 addresses only.
+pub fn Socks.connect(p: btorrent.http.Proxy, target: Target, mut out: std.bytes.Bytes) -> Socks fails { btorrent.Fault } {
+    let command = std.bytes.Bytes.new()
+    if target is .Address(a) && (a.ip() == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || a.ip() == .V6(std.sys.Ipv6Addr.UNSPECIFIED)) { fail system(std.os.EINVAL) }
+    if p.kind == .Socks4 {
+        let .Address(.V4 { ip, port }) = target else { fail system(std.os.EAFNOSUPPORT) }
+        command.push_byte(4)
+        command.push_byte(SOCKS_CONNECT)
+        command.push_u16_be(port)
+        command.push_bytes(ip.octets())
+        command.push_byte(0)
+    } else {
+        command.push_bytes(b"\x05\x01\x00")
+        if !push_target(mut command, target) { fail system(std.os.EINVAL) }
+    }
+    Socks.new(p, move command, mut out)
+}
+
+/// Asks the proxy to forward UDP. `from` is where our packets will come from, or `None` to leave
+/// that open, which is right behind a NAT. The proxy forwards for as long as this connection is open.
+pub fn Socks.associate(p: btorrent.http.Proxy, from: Option<std.sys.SocketAddr>, mut out: std.bytes.Bytes) -> Socks {
+    let command = std.bytes.Bytes.new()
+    command.push_bytes(b"\x05\x03\x00")
+    let _ = push_target(mut command, .Address(from ?? std.sys.SocketAddr.unspecified(0)))
+    Socks.new(p, move command, mut out)
+}
+
+/// The address the proxy gave when it said yes: where to send UDP, after `associate`.
+pub fn Socks.bound(s: Socks) -> Option<Target> { s.bound.clone() }
+
+/// Takes received bytes. Send what it writes to `out`. `plain` gets what came through the proxy.
+pub fn Socks.feed(mut s: Socks, bytes: [u8], mut out: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> Progress fails { btorrent.Fault } {
+    if s.phase == .Ready {
+        plain.push_bytes(bytes)
+        return .Done
+    }
+    s.held.push_bytes(bytes)
+    loop {
+        let used = match s.phase {
+            .Method => {
+                if s.held.len() < 2 { return .More }
+                if s.held.byte(0) != 5 { fail SocksError.UnsupportedVersion.fault() }
+                match s.held.byte(1) {
+                    0 => s.go(mut out),
+                    2 => {
+                        if s.user.len() == 0 { fail SocksError.UsernameRequired.fault() }
+                        out.push_byte(1)
+                        out.push_byte(s.user.len().to_u8())
+                        out.push_bytes(s.user)
+                        out.push_byte(s.password.len().to_u8())
+                        out.push_bytes(s.password)
+                        s.phase = .Login
+                    },
+                    _ => fail SocksError.UnsupportedAuthenticationMethod.fault(),
+                }
+                2
+            },
+            .Login => {
+                if s.held.len() < 2 { return .More }
+                if s.held.byte(0) != 1 { fail SocksError.UnsupportedAuthenticationVersion.fault() }
+                if s.held.byte(1) != 0 { fail SocksError.AuthenticationError.fault() }
+                s.go(mut out)
+                2
+            },
+            .Reply => {
+                let n = if s.four { reply4(s.held)? } else { s.reply5()? }
+                if n == 0 { return .More }
+                s.phase = .Ready
+                n
+            },
+            .Ready => {
+                plain.push_bytes(s.held)
+                s.held = std.bytes.Bytes.new()
+                return .Done
+            },
+        }
+        let rest = s.held.view_range(used, s.held.len()).to_vec()
+        s.held.clear()
+        s.held.push_bytes(rest)
+    }
+}
+
+priv fn Socks.go(mut s: Socks, mut out: std.bytes.Bytes) {
+    out.push_bytes(s.command)
+    s.phase = .Reply
+}
+
+/// How long the reply is, or 0 while it is not all here.
+priv fn reply4(b: [u8]) -> u64 fails { btorrent.Fault } {
+    if b.len() < 8 { return 0 }
+    if b[0] != 0 { fail SocksError.GeneralFailure.fault() }
+    match b[1] {
+        90 => 8,
+        91 => fail system(std.os.ECONNREFUSED),
+        92 => fail SocksError.NoIdentd.fault(),
+        93 => fail SocksError.IdentdError.fault(),
+        _ => fail SocksError.GeneralFailure.fault(),
+    }
+}
+
+priv fn Socks.reply5(mut s: Socks) -> u64 fails { btorrent.Fault } {
+    let b = s.held.view_range(0, s.held.len())
+    if b.len() < 2 { return 0 }
+    if b[0] != 5 { fail SocksError.UnsupportedVersion.fault() }
+    match b[1] {
+        0 => {},
+        2 => fail system(std.os.EPERM),
+        3 => fail system(std.os.ENETUNREACH),
+        4 => fail system(std.os.EHOSTUNREACH),
+        5 => fail system(std.os.ECONNREFUSED),
+        6 => fail system(std.os.ETIMEDOUT),
+        7 => fail SocksError.CommandNotSupported.fault(),
+        8 => fail system(std.os.EAFNOSUPPORT),
+        _ => fail SocksError.GeneralFailure.fault(),
+    }
+    if b.len() < 4 { return 0 }
+    if b[3] != 1 && b[3] != 3 && b[3] != 4 { fail system(std.os.EAFNOSUPPORT) }
+    match read_target(b, 3) {
+        .Some((t, end)) => {
+            s.bound = .Some(t)
+            end
+        },
+        .None => 0,
+    }
+}
+
+/// Reads type, address and port at `at`, and says where they end. `None` when they are cut short
+/// or the type is unknown.
+priv fn read_target(b: [u8], at: u64) -> Option<(Target, u64)> {
+    if b.len() < at + 2 { return .None }
+    match b[at] {
+        1 => {
+            if b.len() < at + 7 { return .None }
+            .Some((.Address(.V4 { ip: std.sys.Ipv4Addr.from_octets([b[at + 1], b[at + 2], b[at + 3], b[at + 4]]), port: std.bytes.load_u16_be(b, at + 5) }), at + 7))
+        },
+        4 => {
+            if b.len() < at + 19 { return .None }
+            let ip: [u8; 16] = [0; 16]
+            for i in 0u64..16 { ip[i] = b[at + 1 + i] }
+            .Some((.Address(.V6 { ip: std.sys.Ipv6Addr.from_octets(ip), port: std.bytes.load_u16_be(b, at + 17) }), at + 19))
+        },
+        3 => {
+            let end = at + 2 + b[at + 1].to_u64()
+            if b.len() < end + 2 { return .None }
+            let host = std.text.from_utf8_lossy(b[at + 2..end])
+            .Some((Target.named(host, std.bytes.load_u16_be(b, end)), end + 2))
+        },
+        _ => .None,
+    }
+}
+
+/// Writes the header that goes before each UDP packet to the proxy. Send it and the payload as one
+/// packet. False when the host name is too long, and then nothing may be sent.
+pub fn wrap_udp(to: Target, mut out: std.bytes.Bytes) -> bool {
+    out.push_bytes(b"\x00\x00\x00")
+    push_target(mut out, to)
+}
+
+/// Who sent a packet the proxy forwarded, and where its payload starts. `None` for a packet to
+/// ignore: fragments, empty ones and broken ones. Only packets from the proxy may come here.
+pub fn unwrap_udp(packet: [u8]) -> Option<(Target, u64)> {
+    if packet.len() <= 10 || packet[2] != 0 { return .None }
+    let (from, at) = read_target(packet, 3)?
+    if at == packet.len() && !(from is .Name { .. }) { return .None }
+    .Some((from, at))
+}

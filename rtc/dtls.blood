@@ -1,0 +1,678 @@
+/// DTLS 1.2 (RFC 6347) between two peers of WebRTC. Both show a certificate they made themselves, and
+/// each knows the hash of the other's from its description, so no authority is involved.
+///
+/// The key schedule, the ciphers and the check of the key exchange are those of `btorrent.tls.v12`.
+namespace btorrent.rtc
+
+priv const DTLS12: u16 = 0xfefd
+/// What the first hello's record says, which old equipment expects.
+priv const DTLS10: u16 = 0xfeff
+priv const RECORD: u64 = 13
+priv const MESSAGE: u64 = 12
+/// The most a datagram of the handshake carries. WebRTC keeps to 1200 bytes on any path (RFC 8831 §5).
+priv const DATAGRAM: u64 = 1200
+/// The most a handshake message may hold, and how many of them may be waited for at once.
+priv const MOST_MESSAGE: u64 = 16384
+priv const MOST_AHEAD: u64 = 8
+/// The wait before a flight is sent again, which doubles each time up to `LAST_REPEAT`.
+priv const FIRST_REPEAT: u64 = 250_000_000
+priv const LAST_REPEAT: u64 = 4_000_000_000
+/// Records one key may seal, which keeps AES-GCM's margin at the size packets have here (RFC 8446
+/// §5.5 counts full records). That is over 250 GiB.
+priv const MOST_SEALED: u64 = 268435456
+/// Bytes a sealed record has besides its content.
+pub const DTLS_OVERHEAD: u64 = 37
+
+priv const HELLO_VERIFY: u8 = 3
+priv const EXT_MASTER: u16 = 23
+priv const EXT_CURVES: u16 = 10
+priv const EXT_POINTS: u16 = 11
+priv const EXT_SIGNATURES: u16 = 13
+priv const EXT_AGAIN: u16 = 0xff01
+priv const ECDSA_SHA256: u16 = 0x0403
+
+/// A certificate made for one connection, and its key.
+pub struct Passport { priv key: [u8; 32], priv der: Vec<u8> }
+
+/// Makes a certificate. `seed` must be 32 fresh random bytes and `now` is in Unix seconds.
+pub fn Passport.new(seed: [u8; 32], now: i64) -> Passport {
+    let key: [u8; 32] = btorrent.tls.v12.draw(seed, "webrtc key")
+    while !tls.p256_scalar_valid(key) { key = btorrent.tls.v12.draw(key, "webrtc key") }
+    let serial: [u8; 32] = btorrent.tls.v12.draw(seed, "webrtc serial")
+    let number: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut number, serial[0..16])
+    number[0] = (number[0] & 0x7f) | 0x40
+    let day: i64 = 86400
+    let span = tls.CertValidity { not_before: std.time.Timestamp { ns: (now - day) * 1000000000 }, not_after: std.time.Timestamp { ns: (now + 365 * day) * 1000000000 } }
+    let der: Vec<u8> = try {
+        let issuer: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority { common_name: "WebRTC", key, serial: number, validity: span })?
+        tls.cert_leaf_p256("webrtc.invalid", span, issuer, key, key, number)?
+    } catch { _ => [] }
+    Passport { key, der }
+}
+
+/// The hash to put in the description.
+pub fn Passport.fingerprint(p: Passport) -> Fingerprint { fingerprint_of_cert(.Sha256, p.der) }
+
+pub fn Passport.wipe(mut p: Passport) { std.mem.volatile_zero(mut p.key) }
+
+priv fn fingerprint_of_cert(hash: tls.HashAlg, der: [u8]) -> Fingerprint {
+    let bytes: Vec<u8> = std.Vec.filled<u8>(hash.len(), 0)
+    tls.hash_into(hash, der, mut bytes)
+    Fingerprint { hash, bytes }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Await { ServerHello, ServerCertificate, ServerKey, RequestOrDone, Done, ServerFinished, ClientHello, ClientCertificate, ClientKey, ClientVerify, ClientFinished, Nothing }
+
+/// A handshake message of which parts have arrived.
+priv struct Partial { seq: u16, kind: u8, body: Vec<u8>, have: Vec<(u64, u64)> }
+
+/// A record of this side's last flight, to be sent again if it gets lost.
+priv struct Sent { epoch: u16, kind: tls.RecordKind, content: Vec<u8> }
+
+pub struct Dtls {
+    priv client: bool
+    priv own: Passport
+    priv theirs: Fingerprint
+    priv seed: [u8; 32]
+    priv wait: Await
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32]
+    priv cookie: Vec<u8> = []
+    priv suite: btorrent.tls.v12.Suite = .EcdsaAes128Gcm
+    priv group: tls.Group = .X25519
+    priv point: Vec<u8> = []
+    priv asked: bool = false
+    priv peer: Option<(Vec<u8>, tls.PublicKey)> = .None
+    /// Every message so far, as if none had been sent in parts (§4.2.6).
+    priv transcript: std.bytes.Bytes
+    priv master: [u8; 48]
+    priv write: tls.AeadKey
+    priv read: tls.AeadKey
+    priv write_iv: [u8; 12]
+    priv read_iv: [u8; 12]
+    /// Whether the keys are there.
+    priv keyed: bool = false
+    /// The next record number in the clear and under the key.
+    priv plain_seq: u64 = 0
+    priv sealed_seq: u64 = 0
+    /// The highest number read under the key, and which of the 64 up to it were seen.
+    priv top: u64 = 0
+    priv seen: u64 = 0
+    priv message_out: u16 = 0
+    priv message_in: u16 = 0
+    priv partial: Vec<Partial> = []
+    priv flight: Vec<Sent> = []
+    priv due: bool = false
+    priv repeat_at: u64
+    priv repeat_wait: u64 = 250_000_000
+    priv flown_at: u64 = 0
+    priv open: bool = false
+    priv closed: bool = false
+    priv broken: Option<btorrent.tls.Reason> = .None
+}
+
+/// Starts one end. `theirs` is the hash in the other peer's description, and the end that is `Active`
+/// there is the client. `seed` must be 32 fresh random bytes.
+pub fn Dtls.new(client: bool, own: Passport, theirs: Fingerprint, seed: [u8; 32], now: u64) -> Dtls {
+    let zeros: [u8; 32] = [0; 32]
+    let d = Dtls {
+        client, own: own.clone(), theirs: theirs.clone(), seed
+        wait: if client { .ServerHello } else { .ClientHello }
+        client_random: if client { btorrent.tls.v12.draw(seed, "client random") } else { zeros }
+        server_random: if client { zeros } else { btorrent.tls.v12.draw(seed, "server random") }
+        transcript: std.bytes.Bytes.new(), master: [0; 48]
+        write: tls.AeadKey.new(.ChaCha20Poly1305, zeros), read: tls.AeadKey.new(.ChaCha20Poly1305, zeros)
+        write_iv: [0; 12], read_iv: [0; 12], repeat_at: now
+    }
+    if client { dtls_hello(mut d) }
+    d
+}
+
+/// Whether data can go both ways.
+pub fn Dtls.is_open(d: Dtls) -> bool { d.open && !d.closed && d.broken is .None }
+/// Whether the other peer said goodbye.
+pub fn Dtls.is_closed(d: Dtls) -> bool { d.closed }
+/// Why the connection failed, if it did.
+pub fn Dtls.failure(d: Dtls) -> Option<btorrent.tls.Reason> { d.broken }
+
+pub fn Dtls.end(move d: Dtls) {
+    std.mem.volatile_zero(mut d.master)
+    std.mem.volatile_zero(mut d.seed)
+    d.own.wipe()
+    let Dtls { write, read, .. } = d
+    write.wipe()
+    read.wipe()
+}
+
+/// When `flush` next has something to do.
+pub fn Dtls.next_deadline(d: Dtls) -> Option<u64> {
+    if d.due { return .Some(0) }
+    if d.open || d.broken is .Some(_) || d.flight.is_empty() { .None } else { .Some(d.repeat_at) }
+}
+
+/// Appends the datagrams that are due: a new flight, or the last one again when nobody answered.
+pub fn Dtls.flush(mut d: Dtls, now: u64, mut out: Vec<Vec<u8>>) {
+    if d.flight.is_empty() { return }
+    if !d.due {
+        if d.open || d.broken is .Some(_) || now < d.repeat_at { return }
+        d.repeat_wait = std.num.min<u64>(d.repeat_wait * 2, LAST_REPEAT)
+    }
+    d.due = false
+    d.repeat_at = now + d.repeat_wait
+    d.flown_at = now
+    let datagram = std.bytes.Bytes.new()
+    for i in 0..d.flight.len() {
+        let record = std.bytes.Bytes.new()
+        let content: Vec<u8> = d.flight[i].content.clone()
+        let kind: tls.RecordKind = d.flight[i].kind
+        if d.flight[i].epoch == 0 {
+            dtls_header(mut record, kind, if d.client && d.message_out == 1 { DTLS10 } else { DTLS12 }, d.plain_seq, content.len())
+            record.push_bytes(content)
+            d.plain_seq += 1
+        } else { dtls_seal(mut d, kind, content, mut record) }
+        if datagram.len() > 0 && datagram.len() + record.len() > DATAGRAM {
+            out.push(datagram.view_of().to_vec())
+            datagram.clear()
+        }
+        datagram.push_bytes(record)
+    }
+    if datagram.len() > 0 { out.push(datagram.into_vec()) }
+    if d.broken is .Some(_) { d.flight = [] }
+}
+
+priv fn dtls_header(mut out: std.bytes.Bytes, kind: tls.RecordKind, version: u16, seq: u64, len: u64) {
+    out.push_byte(kind.code())
+    out.push_u16_be(version)
+    out.push_u64_be(seq)
+    out.push_u16_be(len.to_u16())
+}
+
+/// Appends one record under the key.
+priv fn dtls_seal(mut d: Dtls, kind: tls.RecordKind, content: [u8], mut out: std.bytes.Bytes) {
+    let seq: u64 = (1 << 48) | d.sealed_seq
+    dtls_header(mut out, kind, DTLS12, seq, btorrent.tls.v12.body_len(d.write.alg(), content.len))
+    btorrent.tls.v12.seal_body(d.write, d.write_iv, seq, kind, DTLS12, content, mut out)
+    d.sealed_seq += 1
+}
+
+/// Appends a datagram with `content` to `out`. Fails once the connection is over.
+pub fn Dtls.seal(mut d: Dtls, content: [u8], mut out: std.bytes.Bytes) fails { btorrent.tls.Broken }
+    requires content.len <= btorrent.tls.MAX_PLAIN {
+    if !d.is_open() || d.sealed_seq >= MOST_SEALED { fail btorrent.tls.Broken.rule(.SeqOverflow) }
+    dtls_seal(mut d, .ApplicationData, content, mut out)
+}
+
+/// Appends a goodbye to `out`.
+pub fn Dtls.close(mut d: Dtls, mut out: std.bytes.Bytes) {
+    if d.is_open() { dtls_seal(mut d, .Alert, [1, 0], mut out) }
+    d.closed = true
+}
+
+/// Takes the record at `packet[at..]` and moves `at` behind it. `true` means that its data is at the end
+/// of `plain`. Whoever is on the way can send anything, so what does not hold is passed over.
+pub fn Dtls.open(mut d: Dtls, packet: [u8], mut at: u64, now: u64, mut plain: std.bytes.Bytes) -> bool {
+    let from: u64 = at
+    at = packet.len
+    if packet.len - from < RECORD || d.closed || d.broken is .Some(_) { return false }
+    let kind: tls.RecordKind = tls.RecordKind.from_code(packet[from]) ?? return false
+    let len: u64 = std.bytes.load_u16_be(packet, from + 11).to_u64()
+    if packet[from + 1] != 0xfe || packet.len - from - RECORD < len { return false }
+    at = from + RECORD + len
+    let seq: u64 = std.bytes.load_u64_be(packet, from + 3)
+    let body: [u8] = packet[from + RECORD..at]
+    if seq >> 48 == 0 {
+        // Once the keys work, nothing in the clear matters but the sign that our last flight got lost.
+        if kind is tls.RecordKind.Handshake { dtls_messages(mut d, body, false, now) }
+        if kind is tls.RecordKind.Alert && !d.open && body.len == 2 && body[0] == 2 { d.broken = .Some(.Alert { code: body[1] }) }
+        return false
+    }
+    if seq >> 48 != 1 || !d.keyed { return false }
+    let number: u64 = seq & 0xffffffffffff
+    if number + 64 <= d.top || (number <= d.top && (d.seen >> (d.top - number)) & 1 == 1) { return false }
+    let mark: u64 = plain.len()
+    let went: Result<(), btorrent.tls.v12.Broken> = try { btorrent.tls.v12.open_body(d.read, d.read_iv, seq, kind, std.bytes.load_u16_be(packet, from + 1), body, mut plain)? }
+    if went is .Err(_) { return false }
+    if number > d.top {
+        let by: u64 = number - d.top
+        d.seen = if by >= 64 { 1 } else { (d.seen << by) | 1 }
+        d.top = number
+    } else { d.seen = d.seen | (1 << (d.top - number)) }
+    if kind is tls.RecordKind.ApplicationData {
+        if d.open { return true }
+        // The other peer has not proved itself yet.
+        plain.truncate_zeroize(mark)
+        return false
+    }
+    let content: Vec<u8> = plain.view_range(mark, plain.len()).to_vec()
+    plain.truncate_zeroize(mark)
+    if kind is tls.RecordKind.Handshake { dtls_messages(mut d, content, true, now) }
+    if kind is tls.RecordKind.Alert && content.len() == 2 {
+        if content[1] == 0 { d.closed = true } else if content[0] == 2 { d.broken = .Some(.Alert { code: content[1] }) }
+    }
+    false
+}
+
+/// Takes the parts of messages in one record.
+priv fn dtls_messages(mut d: Dtls, content: [u8], sealed: bool, now: u64) {
+    let went: Result<(), btorrent.tls.Broken> = try { dtls_parts(mut d, content, sealed, now)? }
+    if went is .Err(btorrent.tls.Broken { reason }) {
+        d.broken = .Some(reason)
+        d.flight = []
+        if reason.alert() is .Some(code) {
+            d.flight.push(Sent { epoch: if d.keyed { 1 } else { 0 }, kind: .Alert, content: [2, code] })
+            d.due = true
+        }
+    }
+}
+
+priv fn dtls_parts(mut d: Dtls, content: [u8], sealed: bool, now: u64) fails { btorrent.tls.Broken } {
+    let at: u64 = 0
+    while content.len - at >= MESSAGE {
+        let kind: u8 = content[at]
+        let whole: u64 = std.bytes.load_u24_be(content, at + 1).to_u64()
+        let seq: u16 = std.bytes.load_u16_be(content, at + 4)
+        let off: u64 = std.bytes.load_u24_be(content, at + 6).to_u64()
+        let len: u64 = std.bytes.load_u24_be(content, at + 9).to_u64()
+        at += MESSAGE
+        if content.len - at < len || off + len > whole || whole > MOST_MESSAGE { return }
+        let part: [u8] = content[at..at + len]
+        at += len
+        if seq < d.message_in {
+            // The other side sends an old flight again, so it did not get ours.
+            if !d.flight.is_empty() && now >= d.flown_at + FIRST_REPEAT / 5 { d.due = true }
+            continue
+        }
+        // Only a Finished comes under the key, and it never comes without.
+        if (seq - d.message_in).to_u64() >= MOST_AHEAD || d.open || sealed != (kind == 20) { continue }
+        dtls_part(mut d, seq, kind, whole, off, part)
+        while dtls_whole(mut d) is .Some((next, body)) {
+            let header = std.bytes.Bytes.new()
+            message_header(mut header, next, d.message_in, body.len(), 0, body.len())
+            header.push_bytes(body)
+            d.message_in += 1
+            dtls_take(mut d, next, body, header)?
+        }
+    }
+}
+
+priv fn message_header(mut out: std.bytes.Bytes, kind: u8, seq: u16, whole: u64, off: u64, len: u64) {
+    out.push_byte(kind)
+    out.push_u24_be(whole.to_u32())
+    out.push_u16_be(seq)
+    out.push_u24_be(off.to_u32())
+    out.push_u24_be(len.to_u32())
+}
+
+/// Keeps a part of a message until the rest is there.
+priv fn dtls_part(mut d: Dtls, seq: u16, kind: u8, whole: u64, off: u64, part: [u8]) {
+    let found: Option<u64> = .None
+    for i in 0..d.partial.len() { if d.partial[i].seq == seq { found = .Some(i) } }
+    if found is .None {
+        d.partial.push(Partial { seq, kind, body: std.Vec.filled<u8>(whole, 0), have: [] })
+        found = .Some(d.partial.len() - 1)
+    }
+    let .Some(i) = found else { return }
+    if d.partial[i].kind != kind || d.partial[i].body.len() != whole || d.partial[i].have.len() >= 64 { return }
+    let _ = std.slice.copy_bytes(mut d.partial[i].body[off..off + part.len], part)
+    // The stretches that are there, in order, joined where they touch.
+    let from: u64 = off
+    let to: u64 = off + part.len
+    let have: Vec<(u64, u64)> = []
+    let placed: bool = false
+    for (a, b) in d.partial[i].have {
+        if b < from { have.push((a, b)) } else if a > to {
+            if !placed { have.push((from, to)) }
+            placed = true
+            have.push((a, b))
+        } else {
+            from = std.num.min<u64>(from, a)
+            to = std.num.max<u64>(to, b)
+        }
+    }
+    if !placed { have.push((from, to)) }
+    d.partial[i].have = have
+}
+
+/// The next message, once all of it is there.
+priv fn dtls_whole(mut d: Dtls) -> Option<(u8, Vec<u8>)> {
+    for i in 0..d.partial.len() {
+        if d.partial[i].seq != d.message_in { continue }
+        if d.partial[i].have != [(0u64, d.partial[i].body.len())] { return .None }
+        let p: Partial = d.partial.swap_remove(i) ?? return .None
+        return .Some((p.kind, p.body))
+    }
+    .None
+}
+
+priv fn stray() -> btorrent.tls.Broken { btorrent.tls.Broken.rule(.UnexpectedMessage) }
+
+priv fn lifted(why: btorrent.tls.v12.Broken) -> btorrent.tls.Broken { btorrent.tls.Broken { reason: btorrent.tls.reason_of(.Protocol { rule: why.rule, at: .ServerHello }) } }
+
+/// Takes a whole message. `raw` is the message with its header, as the transcript has it.
+priv fn dtls_take(mut d: Dtls, kind: u8, body: Vec<u8>, raw: std.bytes.Bytes) fails { btorrent.tls.Broken } {
+    let c = btorrent.tls.Cut.over(body)
+    let next: Await = match d.wait {
+        .ServerHello => {
+            if kind == HELLO_VERIFY {
+                if !d.cookie.is_empty() { fail stray() }
+                let _ = c.u16(body)?
+                d.cookie = c.vec(body, 1)?.bytes(body).to_vec()
+                if d.cookie.is_empty() { fail btorrent.tls.Broken.rule(.Decode) }
+                // Neither the first hello nor this message counts in the transcript (§4.2.1).
+                d.transcript.clear()
+                return dtls_hello(mut d)
+            }
+            if kind != 2 { fail stray() }
+            dtls_server_hello(mut d, body)?
+            .ServerCertificate
+        }
+        .ServerCertificate => {
+            dtls_certificate(mut d, kind, body)?
+            .ServerKey
+        }
+        .ServerKey => {
+            if kind != 12 { fail stray() }
+            let .Some((der, key)) = d.peer else { fail stray() }
+            if (key is tls.PublicKey.Rsa { .. }) != (d.suite.auth() == .Rsa) { fail btorrent.tls.Broken.rule(.BadSignatureScheme) }
+            let kx = try { btorrent.tls.v12.verify_key_exchange(body, d.client_random, d.server_random, key, der)? } catch { broken => fail lifted(broken) }
+            d.group = kx.group
+            d.point = body.view_of()[kx.point.off.to_u64()..kx.point.off.to_u64() + kx.point.len.to_u64()].to_vec()
+            .RequestOrDone
+        }
+        .RequestOrDone => {
+            if kind == 13 {
+                let _ = c.vec(body, 1)?
+                let schemes: btorrent.tls.Cut = c.vec(body, 2)?
+                let _ = c.vec(body, 2)?
+                c.finish()?
+                if !lists_code(body, schemes, ECDSA_SHA256)? { fail btorrent.tls.Broken.rule(.NoCommonSignature) }
+                d.asked = true
+                .Done
+            } else { return dtls_done(mut d, kind, body, raw)? }
+        }
+        .Done => return dtls_done(mut d, kind, body, raw)?
+        .ServerFinished | .ClientFinished => {
+            let label: str = if d.client { "server finished" } else { "client finished" }
+            let want: [u8; 12] = [0; 12]
+            btorrent.tls.v12.verify_data(d.suite, d.master, label, d.transcript, mut want)
+            if kind != 20 { fail stray() }
+            if body.len() != 12 || !std.crypto.ct_eq(want, body) { fail btorrent.tls.Broken.rule(.BadFinished) }
+            .Nothing
+        }
+        .ClientHello => {
+            if kind != 1 { fail stray() }
+            dtls_client_hello(mut d, body)?
+            .ClientCertificate
+        }
+        .ClientCertificate => {
+            dtls_certificate(mut d, kind, body)?
+            .ClientKey
+        }
+        .ClientKey => {
+            if kind != 16 { fail stray() }
+            let point: Vec<u8> = c.vec(body, 1)?.bytes(body).to_vec()
+            c.finish()?
+            d.point = point
+            .ClientVerify
+        }
+        .ClientVerify => {
+            if kind != 15 { fail stray() }
+            let scheme: u16 = c.u16(body)?
+            let sig: btorrent.tls.Cut = c.vec(body, 2)?
+            c.finish()?
+            let .Some((der, key)) = d.peer else { fail stray() }
+            try { btorrent.tls.v12.verify_signed(scheme, key, der, d.transcript, sig.bytes(body))? } catch { broken => fail lifted(broken) }
+            .ClientFinished
+        }
+        .Nothing => fail stray()
+    }
+    d.transcript.push_bytes(raw)
+    d.wait = next
+    if kind == 1 { dtls_host(mut d) }
+    if kind == 16 { dtls_keys(mut d)? }
+    if kind == 20 {
+        d.open = true
+        // The client's last flight is over. The server's Finished may still get lost, so it is kept.
+        if d.client { d.flight = [] } else {
+            d.flight = []
+            dtls_finish(mut d)
+            d.due = true
+        }
+        std.mem.volatile_zero(mut d.master)
+        d.transcript = std.bytes.Bytes.new()
+    }
+}
+
+priv fn lists_code(src: [u8], list: btorrent.tls.Cut, code: u16) -> bool fails { btorrent.tls.Broken } {
+    let c: btorrent.tls.Cut = list
+    let found: bool = false
+    while c.len() > 0 { if c.u16(src)? == code { found = true } }
+    found
+}
+
+/// Adds a message to the transcript and to the flight, in as many parts as it takes.
+priv fn dtls_say(mut d: Dtls, kind: u8, body: [u8], epoch: u16) {
+    message_header(mut d.transcript, kind, d.message_out, body.len, 0, body.len)
+    d.transcript.push_bytes(body)
+    let room: u64 = DATAGRAM - DTLS_OVERHEAD - MESSAGE
+    let at: u64 = 0
+    loop {
+        let to: u64 = std.num.min<u64>(body.len, at + room)
+        let part = std.bytes.Bytes.new()
+        message_header(mut part, kind, d.message_out, body.len, at, to - at)
+        part.push_bytes(body[at..to])
+        d.flight.push(Sent { epoch, kind: .Handshake, content: part.into_vec() })
+        at = to
+        if at == body.len { break }
+    }
+    d.message_out += 1
+}
+
+/// Starts a new flight, which is due at once.
+priv fn dtls_flight(mut d: Dtls) {
+    d.flight = []
+    d.due = true
+    d.repeat_wait = FIRST_REPEAT
+}
+
+priv fn push_code_list(mut out: std.bytes.Bytes, code: u16, codes: Vec<u16>) {
+    let ext: u64 = btorrent.tls.open_ext(mut out, code)
+    let list: u64 = btorrent.tls.open_len(mut out, 2)
+    for one in codes { out.push_u16_be(one) }
+    btorrent.tls.close_len(mut out, list, 2)
+    btorrent.tls.close_len(mut out, ext, 2)
+}
+
+priv fn dtls_hello(mut d: Dtls) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(DTLS12)
+    b.push_bytes(d.client_random)
+    b.push_byte(0)
+    b.push_byte(d.cookie.len().to_u8())
+    b.push_bytes(d.cookie)
+    let suites: u64 = btorrent.tls.open_len(mut b, 2)
+    for code in btorrent.tls.v12.suite_codes() { b.push_u16_be(code) }
+    btorrent.tls.close_len(mut b, suites, 2)
+    b.push_bytes([1, 0])
+    let exts: u64 = btorrent.tls.open_len(mut b, 2)
+    b.push_bytes([0, 23, 0, 0, 0xff, 1, 0, 1, 0, 0, 11, 0, 2, 1, 0])
+    push_code_list(mut b, EXT_CURVES, [g.code() for g in btorrent.tls.v12.GROUPS])
+    push_code_list(mut b, EXT_SIGNATURES, btorrent.tls.v12.scheme_codes())
+    btorrent.tls.close_len(mut b, exts, 2)
+    dtls_flight(mut d)
+    dtls_say(mut d, 1, b, 0)
+}
+
+priv fn dtls_server_hello(mut d: Dtls, body: Vec<u8>) fails { btorrent.tls.Broken } {
+    let c = btorrent.tls.Cut.over(body)
+    if c.u16(body)? != DTLS12 { fail btorrent.tls.Broken.rule(.VersionDowngrade) }
+    d.server_random = tls.array32(c.take(32)?.bytes(body))
+    let _ = c.vec(body, 1)?
+    d.suite = btorrent.tls.v12.Suite.from_code(c.u16(body)?) ?? fail btorrent.tls.Broken.rule(.IllegalParameter)
+    if c.u8(body)? != 0 { fail btorrent.tls.Broken.rule(.IllegalParameter) }
+    // Both peers show certificates here, so the keys have to be bound to the handshake (RFC 7627 §5.4).
+    if c.len() == 0 { fail btorrent.tls.Broken.rule(.MissingExtension) }
+    let exts: Vec<btorrent.tls.Extension> = btorrent.tls.read_extensions(body, mut c)?
+    c.finish()?
+    for e in exts {
+        if e.code != EXT_MASTER && e.code != EXT_AGAIN && e.code != EXT_POINTS && e.code != EXT_CURVES { fail btorrent.tls.Broken.rule(.UnsupportedExtension) }
+    }
+    if btorrent.tls.find_extension(exts, EXT_MASTER) is .None { fail btorrent.tls.Broken.rule(.MissingExtension) }
+}
+
+/// Takes the other peer's certificate, which has to be the one its description promised.
+priv fn dtls_certificate(mut d: Dtls, kind: u8, body: Vec<u8>) fails { btorrent.tls.Broken } {
+    if kind != 11 { fail stray() }
+    let certs: Vec<btorrent.tls.Cut> = btorrent.tls.read_certificates(body, btorrent.tls.Cut.over(body), false)?
+    if certs.is_empty() { fail btorrent.tls.Broken { reason: .NoPeerCertificate } }
+    let der: Vec<u8> = certs[0].bytes(body).to_vec()
+    if fingerprint_of_cert(d.theirs.hash, der) != d.theirs { fail btorrent.tls.Broken { reason: .Cert { fault: .UnknownIssuer, depth: 0 } } }
+    // The hash is the proof here, so nothing else in the certificate counts.
+    let key: tls.PublicKey = btorrent.tls.certificate_key(der)?
+    if key is .Ed25519 { .. } { fail btorrent.tls.Broken { reason: .Cert { fault: .BadEncoding, depth: 0 } } }
+    d.peer = .Some((der, key))
+}
+
+
+/// Ends the server's first flight, and answers it.
+priv fn dtls_done(mut d: Dtls, kind: u8, body: Vec<u8>, raw: std.bytes.Bytes) fails { btorrent.tls.Broken } {
+    if kind != 14 { fail stray() }
+    if body.len() != 0 { fail btorrent.tls.Broken.rule(.Decode) }
+    d.transcript.push_bytes(raw)
+    dtls_flight(mut d)
+    if d.asked { dtls_say(mut d, 11, certificate_body(d.own.der), 0) }
+    let key = std.bytes.Bytes.new()
+    let len: u64 = btorrent.tls.open_len(mut key, 1)
+    btorrent.tls.v12.push_share(d.seed, "", d.group, mut key)
+    btorrent.tls.close_len(mut key, len, 1)
+    dtls_say(mut d, 16, key, 0)
+    dtls_keys(mut d)?
+    if d.asked {
+        let verify = std.bytes.Bytes.new()
+        push_signature(d.own.key, d.transcript, mut verify)
+        dtls_say(mut d, 15, verify, 0)
+    }
+    dtls_finish(mut d)
+    d.wait = .ServerFinished
+}
+
+priv fn certificate_body(der: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let list: u64 = btorrent.tls.open_len(mut out, 3)
+    let one: u64 = btorrent.tls.open_len(mut out, 3)
+    out.push_bytes(der)
+    btorrent.tls.close_len(mut out, one, 3)
+    btorrent.tls.close_len(mut out, list, 3)
+    out
+}
+
+priv fn push_signature(key: [u8; 32], signed: [u8], mut out: std.bytes.Bytes) {
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, signed, mut digest)
+    let sig: Vec<u8> = tls.ecdsa_p256_sign(key, digest)
+    out.push_u16_be(ECDSA_SHA256)
+    out.push_u16_be(sig.len().to_u16())
+    out.push_bytes(sig)
+}
+
+/// Adds a change of keys and Finished to the flight.
+priv fn dtls_finish(mut d: Dtls) {
+    d.flight.push(Sent { epoch: 0, kind: .ChangeCipherSpec, content: [1] })
+    let mac: [u8; 12] = [0; 12]
+    btorrent.tls.v12.verify_data(d.suite, d.master, if d.client { "client finished" } else { "server finished" }, d.transcript, mut mac)
+    dtls_say(mut d, 20, mac, 1)
+}
+
+/// Makes the keys, once the client's key exchange is in the transcript.
+priv fn dtls_keys(mut d: Dtls) fails { btorrent.tls.Broken } {
+    let secret: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut secret)
+    let len: u64 = try { btorrent.tls.v12.agree(d.seed, "", d.group, d.point, mut secret)? } catch { broken => fail lifted(broken) }
+    let hash: tls.HashAlg = d.suite.hash()
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(hash, d.transcript, mut digest[0..hash.len()])
+    btorrent.tls.v12.extended_master_secret_into(hash, secret[0..len], digest[0..hash.len()], mut d.master)
+    let aead: tls.AeadAlg = d.suite.aead()
+    let k: u64 = aead.key_len()
+    let v: u64 = if aead == .ChaCha20Poly1305 { 12 } else { 4 }
+    let block: [u8; 88] = [0; 88]
+    defer std.mem.volatile_zero(mut block)
+    btorrent.tls.v12.key_block_into(hash, d.master, d.client_random, d.server_random, mut block[0..2 * (k + v)])
+    let mine: u64 = if d.client { 0 } else { 1 }
+    let old_write = std.mem.replace<tls.AeadKey>(mut d.write, tls.AeadKey.new(aead, block[mine * k..mine * k + k]))
+    old_write.wipe()
+    let old_read = std.mem.replace<tls.AeadKey>(mut d.read, tls.AeadKey.new(aead, block[(1 - mine) * k..(1 - mine) * k + k]))
+    old_read.wipe()
+    let _ = std.slice.copy_bytes(mut d.write_iv[0..v], block[2 * k + mine * v..2 * k + mine * v + v])
+    let _ = std.slice.copy_bytes(mut d.read_iv[0..v], block[2 * k + (1 - mine) * v..2 * k + (1 - mine) * v + v])
+    d.keyed = true
+}
+
+priv fn dtls_client_hello(mut d: Dtls, body: Vec<u8>) fails { btorrent.tls.Broken } {
+    let c = btorrent.tls.Cut.over(body)
+    // Versions count down from 0xffff here.
+    if c.u16(body)? > DTLS12 { fail btorrent.tls.Broken.rule(.VersionDowngrade) }
+    d.client_random = tls.array32(c.take(32)?.bytes(body))
+    let _ = c.vec(body, 1)?
+    let _ = c.vec(body, 1)?
+    let suites: btorrent.tls.Cut = c.vec(body, 2)?
+    let _ = c.vec(body, 1)?
+    if c.len() == 0 { fail btorrent.tls.Broken.rule(.MissingExtension) }
+    let exts: Vec<btorrent.tls.Extension> = btorrent.tls.read_extensions(body, mut c)?
+    c.finish()?
+    if btorrent.tls.find_extension(exts, EXT_MASTER) is .None { fail btorrent.tls.Broken.rule(.MissingExtension) }
+    let chosen: Option<btorrent.tls.v12.Suite> = .None
+    for s in [btorrent.tls.v12.Suite.EcdsaAes128Gcm, btorrent.tls.v12.Suite.EcdsaAes256Gcm, btorrent.tls.v12.Suite.EcdsaChaCha20] {
+        if chosen is .None && lists_code(body, suites, s.code())? { chosen = .Some(s) }
+    }
+    d.suite = chosen ?? fail btorrent.tls.Broken.rule(.NoCommonSuite)
+    let schemes: btorrent.tls.Cut = btorrent.tls.find_extension(exts, EXT_SIGNATURES) ?? fail btorrent.tls.Broken.rule(.MissingExtension)
+    let list: btorrent.tls.Cut = schemes.vec(body, 2)?
+    if !lists_code(body, list, ECDSA_SHA256)? { fail btorrent.tls.Broken.rule(.NoCommonSignature) }
+    d.group = .Secp256r1
+    if btorrent.tls.find_extension(exts, EXT_CURVES) is .Some(curves) {
+        let wanted: btorrent.tls.Cut = curves
+        let codes: btorrent.tls.Cut = wanted.vec(body, 2)?
+        let group: Option<tls.Group> = .None
+        for g in btorrent.tls.v12.GROUPS { if group is .None && lists_code(body, codes, g.code())? { group = .Some(g) } }
+        d.group = group ?? fail btorrent.tls.Broken.rule(.NoCommonGroup)
+    }
+}
+
+/// Everything the server says in answer to a hello.
+priv fn dtls_host(mut d: Dtls) {
+    dtls_flight(mut d)
+    let hello = std.bytes.Bytes.new()
+    hello.push_u16_be(DTLS12)
+    hello.push_bytes(d.server_random)
+    hello.push_byte(0)
+    hello.push_u16_be(d.suite.code())
+    hello.push_byte(0)
+    // extended_master_secret, renegotiation_info and ec_point_formats.
+    hello.push_bytes([0, 15, 0, 23, 0, 0, 0xff, 1, 0, 1, 0, 0, 11, 0, 2, 1, 0])
+    dtls_say(mut d, 2, hello, 0)
+    dtls_say(mut d, 11, certificate_body(d.own.der), 0)
+    let key = std.bytes.Bytes.new()
+    key.push_byte(3)
+    key.push_u16_be(d.group.code())
+    let len: u64 = btorrent.tls.open_len(mut key, 1)
+    btorrent.tls.v12.push_share(d.seed, "", d.group, mut key)
+    btorrent.tls.close_len(mut key, len, 1)
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(d.client_random)
+    signed.push_bytes(d.server_random)
+    signed.push_bytes(key)
+    push_signature(d.own.key, signed, mut key)
+    dtls_say(mut d, 12, key, 0)
+    let request = std.bytes.Bytes.new()
+    // ecdsa_sign and rsa_sign.
+    request.push_bytes([2, 64, 1])
+    let schemes: u64 = btorrent.tls.open_len(mut request, 2)
+    for code in btorrent.tls.v12.scheme_codes() { request.push_u16_be(code) }
+    btorrent.tls.close_len(mut request, schemes, 2)
+    request.push_u16_be(0)
+    dtls_say(mut d, 13, request, 0)
+    dtls_say(mut d, 14, "", 0)
+}

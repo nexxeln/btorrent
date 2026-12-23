@@ -1,0 +1,132 @@
+/// How many requests a new peer gets, how they grow, and when a late block goes to another peer. Without
+/// `quick_requests` a session does all of it as libtorrent, which `testdata/quick.txt` recorded.
+namespace btorrent
+
+/// A session with that torrent, of 8 pieces of 8 blocks.
+priv fn quick_torrent(dir: str) -> (AddTorrent, Sha1Hash) needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/quick.torrent")?, dir)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    (p, hash)
+}
+
+priv fn quick_block(piece: u32, block: u32) -> std.bytes.Bytes {
+    let r = Request { piece, start: block * BLOCK, length: BLOCK }
+    let data: Vec<u8> = []
+    for i in 0..r.length { data.push(((piece.to_u64() * 131072 + (r.start + i).to_u64()) * 7 % 251).to_u8()) }
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_piece(mut out, r)
+    out.push_bytes(data)
+    out
+}
+
+/// Runs the session until the peer has heard nothing new for `quiet`, and takes what it was asked for.
+priv fn asked_within(mut s: Session, fd: std.os.Fd, mut ear: Ear, quiet: u64) -> Vec<Request> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    let last = std.sys.Clock.now()
+    let count: u64 = 0
+    while std.sys.Clock.now() < last + quiet {
+        let _ = s.wait_alerts(2_000_000)?
+        ear.catch_up(fd)
+        if ear.asked.len() != count {
+            count = ear.asked.len()
+            last = std.sys.Clock.now()
+        }
+    }
+    std.mem.take(mut ear.asked)
+}
+
+priv fn blocks_line(what: str, asked: Vec<Request>) -> str {
+    let line = what.clone()
+    for r in asked { line = "$line ${r.piece}:${r.start / BLOCK}" }
+    line
+}
+
+priv fn quick_scenes(quick: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let out: Vec<str> = []
+    for late in [false, true] {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-quick")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (p, hash) = quick_torrent(dir.path())?
+        let settings = direct()
+        settings.quick_requests = quick
+        settings.allowed_fast_set_size = 0
+        settings.allow_multiple_connections_per_ip = true
+        if late {
+            settings.piece_timeout = 1
+            settings.request_timeout = 1
+            settings.peer_timeout = 60
+        }
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+            let first = std.bytes.Bytes.new()
+            if late {
+                btorrent.wire.write_have_none(mut first)
+                btorrent.wire.write_have(mut first, 0)
+            } else { btorrent.wire.write_have_all(mut first) }
+            btorrent.wire.write_unchoke(mut first)
+            let (ea, eb) = (Ear.new(), Ear.new())
+            let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+            defer std.sys.Net.close_quiet(move a)
+            std.sys.Net.send(a, hook_hello(hash, 'a', first))?
+            std.sys.Net.set_nonblocking(a, true)?
+            let got = asked_within(mut s, a, mut ea, 500_000_000)?
+            if !late {
+                out.push("first ${got.len()}")
+                let line = "after each block"
+                for i in 0u64..8 {
+                    std.sys.Net.send(a, quick_block(got[i].piece, got[i].start / BLOCK))?
+                    let more = asked_within(mut s, a, mut ea, 300_000_000)?
+                    line = "$line ${more.len()}"
+                    for r in more { got.push(r) }
+                }
+                out.push(line.clone())
+            } else {
+                out.push(blocks_line("a", got))
+                run_for(mut s, 3_000_000_000)?
+                let b = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+                defer std.sys.Net.close_quiet(move b)
+                std.sys.Net.send(b, hook_hello(hash, 'b', first))?
+                std.sys.Net.set_nonblocking(b, true)?
+                let has = asked_within(mut s, b, mut eb, 400_000_000)?
+                out.push(blocks_line("b", has))
+                out.push(blocks_line("a again", asked_within(mut s, a, mut ea, 100_000_000)?))
+                let i: u64 = 0
+                while i < has.len() && i < 8 {
+                    let block = has[i].start / BLOCK
+                    std.sys.Net.send(b, quick_block(has[i].piece, block))?
+                    let more = asked_within(mut s, b, mut eb, 1_500_000_000)?
+                    out.push(blocks_line("b after $block", more))
+                    for r in more { has.push(r) }
+                    i += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+test "without quick requests a peer gets as many as in libtorrent, and late blocks stay with it while others are free" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let theirs = std.sys.Fs.read("session/testdata/quick.txt")?.into_str()?.split("\n")
+        let ours = quick_scenes(false)?
+        for i in 0u64..5 { assert ours[i] == theirs[i] }
+        // The last late block goes on once the piece has no other to ask for, and the one before it a while later.
+        assert theirs[5] == "b after 4 0:3" && ours[5].starts_with(theirs[5]) && !ours[5].contains("0:1")
+    }
+}
+
+test "with quick requests a peer gets sixteen at first, and all late blocks go to the next peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ours = quick_scenes(true)?
+        assert ours[0] == "first 16" && ours[2] == "a 0:0 0:1 0:2 0:3 0:4 0:5 0:6 0:7"
+        // How many of them are late when it comes depends on the clock. The rest follow after its first block.
+        let all = "${ours[3]} ${ours[5]}"
+        for i in 0u32..8 { assert all.split(" 0:$i").len() == 2 }
+        for l in ours[6..] { assert !l.contains(":") }
+    }
+}

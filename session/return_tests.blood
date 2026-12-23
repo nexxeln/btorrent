@@ -1,0 +1,169 @@
+namespace btorrent
+
+/// Asks for 5,000 bytes of each piece once it may, and waits until the session has sent `total` to this peer.
+/// Answers what the session said of the peer before and after.
+priv fn takes(mut s: Session, t: TorrentId, hash: Sha1Hash, pieces: [u32], total: u64) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError, Error } {
+    let (fd, _) = call_in(s.listen_port(), hash, 7, false)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_have_none(mut out)
+    btorrent.wire.write_interested(mut out)
+    std.sys.Net.send(fd, out)?
+    let input = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + PATIENCE
+    while !got_message(fd, mut input, 1) && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+    let before: u64 = 0
+    for p in s.peers(t)? { before = p.total_upload }
+    out.clear()
+    for piece in pieces { btorrent.wire.write_request(mut out, Request { piece, start: 0, length: 5000 }) }
+    std.sys.Net.send(fd, out)?
+    let after: u64 = 0
+    while after < total && std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(5_000_000)?
+        for p in s.peers(t)? { after = p.total_upload }
+    }
+    (before, after)
+}
+
+test "what a peer took counts on when it comes back, in whole KiB, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-return")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, dir.path())?
+        let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+        let data: Vec<u8> = []
+        for i in 0u64..650_360 { data.push((i * 7 % 251).to_u8()) }
+        std.sys.Fs.write(dir.join("data.bin"), data)?
+        let first = (0u64, 0u64)
+        let second = (0u64, 0u64)
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+            first = takes(mut s, t, hash, [0, 1, 2], 15000)?
+            leaves(mut s, t)?
+            second = takes(mut s, t, hash, [4], 19336)?
+        }
+        assert first == (0, 15000)
+        // The numbers of a run of libtorrent.
+        assert second == (14336, 19336)
+    }
+}
+
+/// What the session says of its one peer's failures, once there is a peer.
+priv fn failures_of(mut s: Session, t: TorrentId, named: bool) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(5_000_000)?
+        for p in s.peers(t)? { if p.handshaking != named { return p.failures.to_i64() } }
+    }
+    -1
+}
+
+/// A peer shakes hands, sends `last` and is gone. Answers its failures before that.
+priv fn visits(mut s: Session, t: TorrentId, hash: Sha1Hash, last: [u8]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { std.sys.IoError, Error } {
+    let failures = -1i64
+    {
+        let (fd, _) = call_in(s.listen_port(), hash, 7, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        failures = failures_of(mut s, t, true)?
+        if !last.is_empty() {
+            let _ = try std.sys.Net.send(fd, last)
+            leaves(mut s, t)?
+        }
+    }
+    leaves(mut s, t)?
+    failures
+}
+
+/// Waits until the torrent has no peer.
+priv fn leaves(mut s: Session, t: TorrentId) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while !s.peers(t)?.is_empty() && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+}
+
+/// A peer shakes hands, sends `last` and leaves. Then it comes back. Answers its failures before it says its id
+/// again, and after.
+priv fn comes_back_after(last: [u8]) -> (i64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.Malformed } {
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("session/testdata/scripted.torrent")?, "/tmp/nothing-here")?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let out = (-1i64, -1i64)
+    let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Downloading { let _ = s.wait_alerts(1_000_000)? }
+        let first = visits(mut s, t, hash, last)?
+        let hello = greeting(hash, 7, false)
+        let again = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.listen_port()), .None)?
+        defer std.sys.Net.close_quiet(move again)
+        std.sys.Net.send(again, hello.view_range(0, 48))?
+        let before = failures_of(mut s, t, false)?
+        std.sys.Net.send(again, hello.view_range(48, hello.len()))?
+        out = if first == 0 { (before, failures_of(mut s, t, true)?) } else { (-2, -2) }
+    }
+    out
+}
+
+test "breaking the protocol counts as a failure until the peer is back, and hanging up doesn't, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let silent: [u8] = []
+        assert comes_back_after(silent)? == (0, 0)
+        assert comes_back_after(b"\x00\x00\x00\x02\x00x")? == (1, 0)
+        assert comes_back_after(b"\x00\x00\x00\x09\x07\x00\x00\x00\x01\x00\x00\x00\x00")? == (1, 0)
+        assert comes_back_after(b"\x7f\xff\xff\xff")? == (1, 0)
+        assert comes_back_after(b"\x00\x00\x00\x05\x04\x00\x00\x03\xe7")? == (1, 0)
+        assert comes_back_after(b"\x00\x00\x00\x02\x05x")? == (1, 0)
+    }
+}
+
+/// How many peers a seed counts as asking: before one asks for 1,000 blocks, while it doesn't read, and once it
+/// has read them all.
+priv fn asking() -> Vec<i64> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-asking")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let out: Vec<i64> = []
+    let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let (fd, _) = call_in(s.listen_port(), hash, 9, false)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        btorrent.wire.write_have_none(mut bytes)
+        btorrent.wire.write_interested(mut bytes)
+        std.sys.Net.send(fd, bytes)?
+        let input = std.bytes.Bytes.new()
+        let end = std.sys.Clock.now() + PATIENCE
+        while !got_message(fd, mut input, 1) && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+        out.push(s.counters().get(.NumPeersUpRequests))
+        bytes.clear()
+        for i in 0u32..1000 { btorrent.wire.write_request(mut bytes, Request { piece: i / 4 % 68, start: i % 4 * BLOCK, length: BLOCK }) }
+        std.sys.Net.send(fd, bytes)?
+        while s.counters().get(.NumPeersUpRequests) == 0 && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+        out.push(s.counters().get(.NumPeersUpRequests))
+        while s.counters().get(.NumPeersUpRequests) > 0 && std.sys.Clock.now() < end {
+            while (try { std.sys.Net.recv_upto(fd, mut input, 1048576)? } catch { _ => 0 }) > 0 { input.clear() }
+            let _ = s.wait_alerts(5_000_000)?
+        }
+        out.push(s.counters().get(.NumPeersUpRequests))
+    }
+    out
+}
+
+test "a seed counts a peer as asking while its requests wait, as libtorrent does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert asking()? == [0, 1, 0] }
+}

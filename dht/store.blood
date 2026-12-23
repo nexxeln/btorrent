@@ -1,0 +1,410 @@
+/// What other nodes ask us to keep: who has which torrent, and items of BEP 44.
+namespace btorrent.dht
+
+/// Why a `get_peers` was asked, which decides what goes in the answer.
+@derive(Copy, Eq)
+pub struct PeersQuery {
+    pub hash: Id
+    pub from: Ip
+    /// The asker is a seed and wants no others.
+    pub no_seeds: bool = false
+    /// Answer with filters that estimate how many peers there are, BEP 33.
+    pub scrape: bool = false
+}
+
+/// Room for the answer to a `PeersQuery`. Keep one, since it reuses what it allocated.
+pub struct PeersAnswer {
+    pub name: Vec<u8>
+    pub peers: Vec<Endpoint>
+    /// The torrent is here and `peers` are what the asker gets of it, even when that is none.
+    pub found: bool
+    /// Whether the two filters are filled in.
+    pub scraped: bool
+    pub downloaders: [u8; 256]
+    pub seeds: [u8; 256]
+    /// The torrent has no room for the asker, so it gets no token to announce with.
+    pub full: bool
+}
+
+pub fn PeersAnswer.new() -> PeersAnswer { PeersAnswer { name: [], peers: [], found: false, scraped: false, downloaders: [0; 256], seeds: [0; 256], full: false } }
+
+pub fn PeersAnswer.clear(mut a: PeersAnswer) {
+    a.name.clear()
+    a.peers.clear()
+    a.found = false
+    a.scraped = false
+    a.full = false
+}
+
+/// How much is stored.
+@derive(Copy, Eq, Show)
+pub struct StoreCounts { pub torrents: u64 = 0, pub peers: u64 = 0, pub immutable: u64 = 0, pub mutable: u64 = 0 }
+
+/// A value someone put. `value` is bencoded.
+pub struct StoredItem {
+    pub target: Id
+    pub value: Vec<u8>
+    pub sequence: i64
+    pub key: [u8; 32]
+    pub signature: [u8; 64]
+    pub salt: Vec<u8>
+    /// A filter over the addresses that put it, and how many it counted.
+    pub from: [u8; 128]
+    pub announcers: u32
+    pub last_seen: u64
+}
+
+/// Where a node keeps what others give it. `Store` is the one it has unless you bring your own.
+/// `now` is in nanoseconds.
+pub trait Storage {
+    /// The ids of our nodes. What is far from all of them goes first when there is no more room.
+    fn set_ids(mut s: Self, ids: [Id]);
+    fn peers(s: Self, q: PeersQuery, options: Options, dice: u64, mut out: PeersAnswer);
+    fn announce(mut s: Self, hash: Id, peer: Endpoint, name: [u8], seed: bool, options: Options, now: u64);
+    fn immutable(s: Self, target: Id) -> Option<view StoredItem>;
+    fn put_immutable(mut s: Self, target: Id, value: [u8], from: Ip, options: Options, now: u64);
+    fn mutable(s: Self, target: Id) -> Option<view StoredItem>;
+    /// `signed` has everything but what the store counts for itself.
+    fn put_mutable(mut s: Self, move item: StoredItem, from: Ip, options: Options, now: u64);
+    /// Some of the torrents, the same ones until the interval is over.
+    fn sample(mut s: Self, options: Options, dice: u64, now: u64, mut out: Vec<Id>);
+    /// Drops what is too old. Called every two minutes.
+    fn tick(mut s: Self, options: Options, now: u64);
+    fn counts(s: Self) -> StoreCounts;
+}
+
+/// How long an announce lasts, and the least time an item is kept.
+priv const PEER_SECONDS: u32 = 45 * 60
+priv const LEAST_ITEM_SECONDS: u64 = 120 * 60
+priv const MAX_NAME: u64 = 100
+
+/// `stamp` is the second it was added, with the top bit set for a seed.
+@derive(Copy)
+priv struct Peer4 { ip: u32, stamp: u32, port: u16 }
+@derive(Copy)
+priv struct Peer6 { hi: u64, lo: u64, stamp: u32, port: u16 }
+
+priv const SEED: u32 = 0x80000000
+
+priv struct Swarm { hash: Id, name: Vec<u8>, v4: Vec<Peer4>, v6: Vec<Peer6> }
+
+/// The store every node has: all in memory, within the limits of the settings.
+pub struct Store {
+    priv ids: Vec<Id>
+    priv places: std.SecureMap<Id, u32>
+    priv swarms: Vec<Swarm>
+    priv immutable: Shelf
+    priv mutable: Shelf
+    priv peers: u64
+    priv samples: Vec<Id>
+    priv sampled: Option<u64>
+}
+
+/// Items of one kind, found by their target.
+priv struct Shelf { places: std.SecureMap<Id, u32>, items: Vec<StoredItem> }
+
+pub fn Store.new(mut random: Random) -> Store {
+    Store {
+        ids: [],
+        places: std.SecureMap.with_key(random.map_key()),
+        swarms: [],
+        immutable: Shelf { places: std.SecureMap.with_key(random.map_key()), items: [] },
+        mutable: Shelf { places: std.SecureMap.with_key(random.map_key()), items: [] },
+        peers: 0,
+        samples: [],
+        sampled: .None,
+    }
+}
+
+/// The first two 16 bit numbers of the digest pick the bits, BEP 33.
+priv fn bloom_bits(digest: [u8; 20], bits: u64) -> (u64, u64) {
+    ((digest[0].to_u64() | (digest[1].to_u64() << 8)) % bits, (digest[2].to_u64() | (digest[3].to_u64() << 8)) % bits)
+}
+
+pub fn bloom_set(mut filter: [u8], digest: [u8; 20]) {
+    let (a, b) = bloom_bits(digest, filter.len() * 8)
+    filter[a / 8] = filter[a / 8] | (1u8 << (a % 8).to_u8())
+    filter[b / 8] = filter[b / 8] | (1u8 << (b % 8).to_u8())
+}
+
+pub fn bloom_has(filter: [u8], digest: [u8; 20]) -> bool {
+    let (a, b) = bloom_bits(digest, filter.len() * 8)
+    (filter[a / 8] >> (a % 8).to_u8()) & 1 == 1 && (filter[b / 8] >> (b % 8).to_u8()) & 1 == 1
+}
+
+/// About how many different addresses a filter has seen.
+pub fn bloom_count(filter: [u8]) -> f64 {
+    let bits = filter.len() * 8
+    let clear: u64 = 0
+    for b in filter { clear += 8 - b.popcount().to_u64() }
+    let m = bits.to_f64()
+    let c = std.num.min(clear, bits - 1).to_f64()
+    (c / m).ln() / (2.0 * (1.0 - 1.0 / m).ln())
+}
+
+priv fn seconds(now: u64) -> u32 { (now / 1_000_000_000 & 0x7fffffff).to_u32() }
+
+/// Whether an announce made at `stamp` is over.
+priv fn stale(stamp: u32, now: u32) -> bool { now > (stamp & 0x7fffffff) + PEER_SECONDS }
+
+/// Drops old announces, and the spare room when that is most of it.
+priv fn purge4(mut peers: Vec<Peer4>, now: u32) {
+    peers.retain({ p => !stale(p.stamp, now) })
+    if peers.len() > 0 && peers.cap() > peers.len() * 4 { peers = peers.view_of().to_vec() }
+}
+
+/// Drops old announces, and the spare room when that is most of it.
+priv fn purge6(mut peers: Vec<Peer6>, now: u32) {
+    peers.retain({ p => !stale(p.stamp, now) })
+    if peers.len() > 0 && peers.cap() > peers.len() * 4 { peers = peers.view_of().to_vec() }
+}
+
+/// Where `(ip, port)` is, or would go.
+priv fn place4(peers: [Peer4], ip: u32, port: u16) -> u64 {
+    peers.partition_point({ p => p.ip < ip || (p.ip == ip && p.port < port) })
+}
+priv fn place6(peers: [Peer6], ip: Ip, port: u16) -> u64 {
+    peers.partition_point({ p => p.hi < ip.hi || (p.hi == ip.hi && (p.lo < ip.lo || (p.lo == ip.lo && p.port < port))) })
+}
+
+/// Picks `want` of `have` things in one pass, each as likely as the next.
+priv struct Picker { dice: std.rand.Rng, want: u64, have: u64 }
+
+@inline
+priv fn takes(mut p: Picker) -> bool {
+    if p.want == 0 { return false }
+    let hit = p.want >= p.have || p.dice.below(p.have) < p.want
+    p.have -= 1
+    if hit { p.want -= 1 }
+    hit
+}
+
+/// How much an item is worth keeping. Five more announcers make up for one bit of distance.
+priv fn worth(item: StoredItem, ids: [Id]) -> i64 { (item.announcers / 5).to_i64() - min_distance_exp(item.target, ids).to_i64() }
+
+priv fn find_item(s: Shelf, target: Id) -> Option<view StoredItem> {
+    let .Some(at) = s.places.get_cloned(target) else { return .None }
+    .Some(s.items[at.to_u64()])
+}
+
+priv fn drop_item(mut s: Shelf, at: u64) {
+    let _ = s.places.remove(s.items[at].target)
+    let last = s.items.len() - 1
+    if at != last {
+        s.items.swap(at, last)
+        s.places.insert(s.items[at].target, at.to_u32())
+    }
+    s.items.truncate(last)
+}
+
+/// Adds an item, in the place of the least worthy one when the shelf is full.
+priv fn add_item(mut s: Shelf, move item: StoredItem, ids: [Id], limit: u64) {
+    if s.items.len() >= limit {
+        if s.items.len() == 0 { return }
+        let least: u64 = 0
+        let least_worth = worth(s.items[0], ids)
+        for i in 1..s.items.len() {
+            let w = worth(s.items[i], ids)
+            if w < least_worth || (w == least_worth && s.items[i].target < s.items[least].target) {
+                least = i
+                least_worth = w
+            }
+        }
+        drop_item(mut s, least)
+    }
+    s.places.insert(item.target, s.items.len().to_u32())
+    s.items.push(move item)
+}
+
+priv fn touch(mut s: Shelf, target: Id, from: Ip, now: u64) {
+    let .Some(place) = s.places.get_cloned(target) else { return }
+    let at = place.to_u64()
+    s.items[at].last_seen = now
+    let digest = from.digest()
+    if !bloom_has(s.items[at].from, digest) {
+        bloom_set(mut s.items[at].from, digest)
+        s.items[at].announcers += 1
+    }
+}
+
+priv fn expire_items(mut s: Shelf, lifetime: u64, now: u64) {
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].last_seen + lifetime > now { i += 1 } else { drop_item(mut s, i) }
+    }
+}
+
+priv fn answer_from(swarm: Swarm, q: PeersQuery, options: Options, dice: u64, mut out: PeersAnswer) {
+    for b in swarm.name { out.name.push(b) }
+    let count = if q.from.v6 { swarm.v6.len() } else { swarm.v4.len() }
+    if q.scrape {
+        out.scraped = true
+        out.downloaders = [0; 256]
+        out.seeds = [0; 256]
+        for i in 0..count {
+            let (ip, stamp) = if q.from.v6 { (Ip { v6: true, hi: swarm.v6[i].hi, lo: swarm.v6[i].lo }, swarm.v6[i].stamp) } else { (Ip.v4(swarm.v4[i].ip), swarm.v4[i].stamp) }
+            if stamp & SEED != 0 { bloom_set(mut out.seeds, ip.digest()) } else { bloom_set(mut out.downloaders, ip.digest()) }
+        }
+    } else {
+        out.found = true
+        let fits = count
+        if q.no_seeds {
+            fits = 0
+            for p in swarm.v4 { if !q.from.v6 && p.stamp & SEED == 0 { fits += 1 } }
+            for p in swarm.v6 { if q.from.v6 && p.stamp & SEED == 0 { fits += 1 } }
+        }
+        // An IPv6 peer takes three times the room of an IPv4 one.
+        let most = if q.from.v6 { options.max_peers_reply / 4 } else { options.max_peers_reply }
+        let picker = Picker { dice: std.rand.seeded(dice), want: std.num.min(most, fits), have: fits }
+        if q.from.v6 {
+            for p in swarm.v6 {
+                if picker.want == 0 { break }
+                if (q.no_seeds && p.stamp & SEED != 0) || !takes(mut picker) { continue }
+                out.peers.push(Endpoint { hi: p.hi, lo: p.lo, port: p.port, v6: true })
+            }
+        } else {
+            for p in swarm.v4 {
+                if picker.want == 0 { break }
+                if (q.no_seeds && p.stamp & SEED != 0) || !takes(mut picker) { continue }
+                out.peers.push(Ip.v4(p.ip).with_port(p.port))
+            }
+        }
+    }
+    if count < options.max_peers { return }
+    // Only a peer that is here already may announce to a full torrent. Its port may have changed.
+    out.full = if q.from.v6 {
+        let i = place6(swarm.v6, q.from, 0)
+        i == count || swarm.v6[i].hi != q.from.hi || swarm.v6[i].lo != q.from.lo
+    } else {
+        let i = place4(swarm.v4, q.from.lo.to_u32(), 0)
+        i == count || swarm.v4[i].ip.to_u64() != q.from.lo
+    }
+}
+
+impl Storage for Store {
+    fn set_ids(mut s: Self, ids: [Id]) { s.ids = ids.to_vec() }
+
+    fn peers(s: Self, q: PeersQuery, options: Options, dice: u64, mut out: PeersAnswer) {
+        out.clear()
+        let .Some(place) = s.places.get_cloned(q.hash) else {
+            out.full = s.swarms.len() >= options.max_torrents
+            return
+        }
+        answer_from(s.swarms[place.to_u64()], q, options, dice, mut out)
+    }
+
+    fn announce(mut s: Self, hash: Id, peer: Endpoint, name: [u8], seed: bool, options: Options, now: u64) {
+        let at = match s.places.get_cloned(hash) {
+            .Some(p) => p.to_u64(),
+            .None => {
+                if s.swarms.len() >= options.max_torrents { return }
+                s.places.insert(hash, s.swarms.len().to_u32())
+                s.swarms.push(Swarm { hash, name: [], v4: [], v6: [] })
+                s.swarms.len() - 1
+            },
+        }
+        if s.swarms[at].name.len() == 0 && name.len() > 0 { s.swarms[at].name = name[0..std.num.min(name.len(), MAX_NAME)].to_vec() }
+        let stamp = seconds(now) | (if seed { SEED } else { 0 })
+        if peer.v6 {
+            let i = place6(s.swarms[at].v6, peer.ip(), peer.port)
+            let n = s.swarms[at].v6.len()
+            if i < n && s.swarms[at].v6[i].hi == peer.hi && s.swarms[at].v6[i].lo == peer.lo && s.swarms[at].v6[i].port == peer.port {
+                s.swarms[at].v6[i].stamp = stamp
+                return
+            }
+            if n >= options.max_peers { return }
+            s.swarms[at].v6.insert(i, Peer6 { hi: peer.hi, lo: peer.lo, stamp, port: peer.port }) ?? ()
+        } else {
+            let ip = peer.lo.to_u32()
+            let i = place4(s.swarms[at].v4, ip, peer.port)
+            let n = s.swarms[at].v4.len()
+            if i < n && s.swarms[at].v4[i].ip == ip && s.swarms[at].v4[i].port == peer.port {
+                s.swarms[at].v4[i].stamp = stamp
+                return
+            }
+            if n >= options.max_peers { return }
+            s.swarms[at].v4.insert(i, Peer4 { ip, stamp, port: peer.port }) ?? ()
+        }
+        s.peers += 1
+    }
+
+    fn immutable(s: Self, target: Id) -> Option<view StoredItem> { find_item(s.immutable, target) }
+
+    fn put_immutable(mut s: Self, target: Id, value: [u8], from: Ip, options: Options, now: u64) {
+        if !s.immutable.places.contains(target) {
+            let item = StoredItem { target, value: value.to_vec(), sequence: 0, key: [0; 32], signature: [0; 64], salt: [], from: [0; 128], announcers: 0, last_seen: now }
+            add_item(mut s.immutable, move item, s.ids, options.max_items)
+        }
+        touch(mut s.immutable, target, from, now)
+    }
+
+    fn mutable(s: Self, target: Id) -> Option<view StoredItem> { find_item(s.mutable, target) }
+
+    fn put_mutable(mut s: Self, move item: StoredItem, from: Ip, options: Options, now: u64) {
+        let target = item.target
+        match s.mutable.places.get_cloned(target) {
+            .None => {
+                item.from = [0; 128]
+                item.announcers = 0
+                add_item(mut s.mutable, move item, s.ids, options.max_items)
+            },
+            .Some(place) => {
+                let at = place.to_u64()
+                if s.mutable.items[at].sequence < item.sequence {
+                    let StoredItem { value, sequence, signature, .. } = move item
+                    s.mutable.items[at].value = move value
+                    s.mutable.items[at].sequence = sequence
+                    s.mutable.items[at].signature = signature
+                }
+            },
+        }
+        touch(mut s.mutable, target, from, now)
+    }
+
+    fn sample(mut s: Self, options: Options, dice: u64, now: u64, mut out: Vec<Id>) {
+        let fresh = options.sample_interval > 0 && s.samples.len() >= options.sample_count
+            && s.sampled is .Some(t) && t + options.sample_interval * 1_000_000_000 > now
+        if !fresh {
+            s.samples.clear()
+            let n = s.swarms.len()
+            let picker = Picker { dice: std.rand.seeded(dice), want: std.num.min(options.sample_count, n), have: n }
+            for w in s.swarms {
+                if picker.want == 0 { break }
+                if takes(mut picker) { s.samples.push(w.hash) }
+            }
+            s.sampled = .Some(now)
+        }
+        for x in s.samples { out.push(x) }
+    }
+
+    fn tick(mut s: Self, options: Options, now: u64) {
+        let second = seconds(now)
+        let i: u64 = 0
+        while i < s.swarms.len() {
+            let before = s.swarms[i].v4.len() + s.swarms[i].v6.len()
+            purge4(mut s.swarms[i].v4, second)
+            purge6(mut s.swarms[i].v6, second)
+            let left = s.swarms[i].v4.len() + s.swarms[i].v6.len()
+            s.peers -= before - left
+            if left > 0 {
+                i += 1
+                continue
+            }
+            let _ = s.places.remove(s.swarms[i].hash)
+            let last = s.swarms.len() - 1
+            if i != last {
+                s.swarms.swap(i, last)
+                s.places.insert(s.swarms[i].hash, i.to_u32())
+            }
+            s.swarms.truncate(last)
+        }
+        if options.item_lifetime == 0 { return }
+        let lifetime = std.num.max(options.item_lifetime, LEAST_ITEM_SECONDS) * 1_000_000_000
+        expire_items(mut s.immutable, lifetime, now)
+        expire_items(mut s.mutable, lifetime, now)
+    }
+
+    fn counts(s: Self) -> StoreCounts {
+        StoreCounts { torrents: s.swarms.len(), peers: s.peers, immutable: s.immutable.items.len(), mutable: s.mutable.items.len() }
+    }
+}

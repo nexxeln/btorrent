@@ -1,0 +1,301 @@
+/// A network of our own: two Linux network namespaces with a link between them that delays, drops
+/// and slows packets. The kernels in reach have no netem, so this program is the link. Everything
+/// above IP is real: the kernel's TCP and any client that runs in the namespaces.
+namespace btorrent.harness
+
+/// What the link does. Rates are bytes per second, 0 for no limit.
+@derive(Copy, Eq, Show)
+pub struct Weather {
+    /// Nanoseconds a packet travels, one way.
+    pub delay: u64 = 0
+    /// Packets lost in each direction, out of a million.
+    pub loss: u32 = 0
+    /// The near side's own line.
+    pub down: u64 = 0
+    pub up: u64 = 0
+    /// What each address on the far side can send.
+    pub host: u64 = 0
+    /// Nanoseconds of traffic a line holds before it drops packets.
+    pub queue: u64 = 200_000_000
+}
+
+@derive(Copy, Eq, Ord)
+pub enum Way { ToNear, ToFar }
+
+@derive(Copy, Eq, Ord)
+priv enum Stage { Line, Arrive }
+
+@derive(Copy, Eq, Ord)
+priv struct Step { at: u64, order: u64, slot: u32, way: Way, stage: Stage }
+
+/// The link itself, without sockets: packets go in with the time, and come out when they are due.
+pub struct Link {
+    weather: Weather
+    random: std.rand.Rng
+    down_free: u64
+    up_free: u64
+    hosts: Map<u32, u64>
+    steps: std.BinaryHeap<std.Reverse<Step>>
+    packets: Vec<Vec<u8>>
+    empty: Vec<u32>
+    order: u64
+    pub lost: u64
+    pub overflowed: u64
+    pub carried: u64
+}
+
+pub fn Link.new(weather: Weather, seed: u64) -> Link {
+    Link { weather, random: std.rand.seeded(seed), down_free: 0, up_free: 0, hosts: Map.new(), steps: std.BinaryHeap.new(), packets: [], empty: [], order: 0, lost: 0, overflowed: 0, carried: 0 }
+}
+
+/// When a packet of `size` bytes has left a line that is busy until `free`. None when the line's
+/// queue is full.
+priv fn leave(mut free: u64, now: u64, size: u64, rate: u64, queue: u64) -> Option<u64> {
+    if rate == 0 { return .Some(now) }
+    let from = if free > now { free } else { now }
+    if from - now > queue { return .None }
+    free = from + size * 1_000_000_000 / rate
+    .Some(free)
+}
+
+/// Takes a packet that `way` says the direction of.
+pub fn Link.send(mut l: Link, now: u64, way: Way, packet: [u8]) {
+    if l.weather.loss > 0 && l.random.below(1_000_000) < l.weather.loss {
+        l.lost += 1
+        return
+    }
+    let at = now
+    if way == .ToNear && l.weather.host > 0 && packet.len() >= 20 && packet[0] >> 4 == 4 {
+        let host = std.bytes.load_u32_be(packet, 12)
+        let free = l.hosts.get(host) ?? 0
+        let .Some(t) = leave(mut free, now, packet.len(), l.weather.host, l.weather.queue) else {
+            l.overflowed += 1
+            return
+        }
+        l.hosts.insert(host, free)
+        at = t
+    }
+    let slot = if l.empty.is_empty() {
+        l.packets.push([])
+        (l.packets.len() - 1).to_u32()
+    } else { l.empty.pop() ?? 0 }
+    let _ = std.mem.replace(mut l.packets[slot], packet.to_vec())
+    l.plan(at, slot, way, .Line)
+}
+
+priv fn Link.plan(mut l: Link, at: u64, slot: u32, way: Way, stage: Stage) {
+    l.order += 1
+    l.steps.push(std.Reverse.new(Step { at, order: l.order, slot, way, stage }))
+}
+
+/// When `Link.take` has something to do next.
+pub fn Link.next_deadline(l: Link) -> Option<u64> { if l.steps.peek_view() is .Some(s) { .Some(s.value.at) } else { .None } }
+
+/// The next packet that has arrived by `now`, and the direction it was going.
+pub fn Link.take(mut l: Link, now: u64) -> Option<(Way, Vec<u8>)> {
+    loop {
+        let .Some(at) = l.next_deadline() else { return .None }
+        if at > now { return .None }
+        let .Some(top) = l.steps.pop() else { return .None }
+        let s = std.Reverse.into_inner(move top)
+        if s.stage is .Line {
+            let size = l.packets[s.slot].len()
+            let left = match s.way {
+                .ToNear => leave(mut l.down_free, s.at, size, l.weather.down, l.weather.queue),
+                .ToFar => leave(mut l.up_free, s.at, size, l.weather.up, l.weather.queue),
+            }
+            match left {
+                .Some(t) => l.plan(t + l.weather.delay, s.slot, s.way, .Arrive),
+                .None => {
+                    l.overflowed += 1
+                    l.empty.push(s.slot)
+                },
+            }
+            continue
+        }
+        l.carried += 1
+        l.empty.push(s.slot)
+        return .Some((s.way, std.mem.replace(mut l.packets[s.slot], [])))
+    }
+}
+
+priv const NEAR_PORT: u16 = 7901
+priv const FAR_PORT: u16 = 7902
+priv const BUFFER: u32 = 67_108_864
+
+/// The system's limits for how much a UDP socket holds. A link that is killed cannot put them back,
+/// so whoever kills it has to.
+pub struct Buffers { usual: str, most: str }
+
+pub fn Buffers.read() -> Buffers needs { std.sys.Fs } {
+    let usual = std.sys.Fs.read_text("/proc/sys/net/core/rmem_default") ?? "212992"
+    let most = std.sys.Fs.read_text("/proc/sys/net/core/rmem_max") ?? "212992"
+    Buffers { usual: usual.trim().clone(), most: most.trim().clone() }
+}
+
+priv fn widen() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run("sysctl -q -w net.core.rmem_max=$BUFFER net.core.rmem_default=$BUFFER")?
+}
+
+pub fn Buffers.restore(b: Buffers) needs { std.sys.Process } {
+    try { run("sysctl -q -w net.core.rmem_max=${b.most} net.core.rmem_default=${b.usual}")? } catch { std.sys.IoError { .. } => {}, std.sys.Nonzero { .. } => {} }
+}
+
+/// Packets lost between a namespace and the link, which nobody asked for. A measurement with any is
+/// not worth much.
+pub fn strays() -> u64 needs { std.sys.Fs } { strays_in(std.sys.Fs.read_text("/proc/net/udp") ?? "") }
+
+/// Adds up the last column, `drops`, of the link's four sockets.
+priv fn strays_in(table: str) -> u64 {
+    let sum: u64 = 0
+    for line in std.text.lines(table) {
+        for port in [":1EDD ", ":1EDE ", ":1EE7 ", ":1EE8 "] {
+            if (line.find(port) ?? 99) < 24 {
+                let trimmed = line.trim()
+                let from = trimmed.len()
+                while from > 0 && trimmed.byte(from - 1) != ' ' { from -= 1 }
+                sum += std.num.parse_u64(trimmed[from..]) ?? 0
+            }
+        }
+    }
+    sum
+}
+
+test "the link's own losses are the last column of its sockets" {
+    let table = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n13931: 0100007F:1EDE 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 295696 2 0000000000000000 82       \n13940: 0100007F:1EE7 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 298307 2 0000000000000000 26       \n 6140: 00000000:006F 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 13313 2 0000000000000000 5  \n"
+    assert strays_in(table) == 108
+}
+
+priv fn run(words: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let parts = std.text.split(words, " ")
+    let c = std.sys.command(parts[0])
+    for i in 1..parts.len() { c.args.push(parts[i].clone()) }
+    let _ = std.sys.Process.run(c)?
+}
+
+/// Makes the namespaces `bt-near`, with the address 10.77.0.1, and `bt-far`, with 10.77.1.1 to
+/// 10.77.1.`hosts`, and carries packets between them until the program is stopped. Needs root.
+pub fn network(weather: Weather, hosts: u32, seed: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    // A virtual machine's host can stop this program for 20 ms, and then packets come in a burst that
+    // no real line would send. The system's usual 208 KiB for a UDP socket loses part of it, here and
+    // in the clients inside, so everything gets more room while the link runs.
+    let before = Buffers.read()
+    widen()?
+    defer { before.restore() }
+    let near = std.sys.bind_udp(std.sys.SocketAddr.localhost(NEAR_PORT))?
+    defer std.sys.Net.close_quiet(move near)
+    let far = std.sys.bind_udp(std.sys.SocketAddr.localhost(FAR_PORT))?
+    defer std.sys.Net.close_quiet(move far)
+    std.sys.Net.set_nonblocking(near, true)?
+    std.sys.Net.set_nonblocking(far, true)?
+    let ends = Vec.new_linear<std.sys.IoChild>()
+    defer ends.drain_with({ move c => std.sys.IoChild.abort(move c) })
+    ends.push_linear(tunnel("near", NEAR_PORT)?)
+    ends.push_linear(tunnel("far", FAR_PORT)?)
+    run("ip -n bt-near addr add 10.77.0.1/16 dev tun-near")?
+    for i in 1..=hosts { run("ip -n bt-far addr add 10.77.1.$i/16 dev tun-far")? }
+    std.sys.Stdio.write_out("ready\n")?
+    carry(Link.new(weather, seed), near, far)?
+}
+
+/// A TUN device in its own namespace whose packets come and go as datagrams on `port`.
+priv fn tunnel(side: str, port: u16) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = try { run("ip netns del bt-$side")? } catch { std.sys.Nonzero { .. } => {}, _ => ? }
+    run("ip netns add bt-$side")?
+    let c = std.sys.command("socat")
+    c.args = ["-b65536", "TUN,tun-name=tun-$side,iff-no-pi", "UDP4-DATAGRAM:127.0.0.1:$port,bind=127.0.0.1:${port + 10},rcvbuf=$BUFFER"]
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    errdefer std.sys.IoChild.abort(move child)
+    let tries: u32 = 0
+    loop {
+        let up = try { run("ip link show tun-$side")?; true } catch { std.sys.Nonzero { .. } => false, std.sys.IoError { .. } => false }
+        if up { break }
+        tries += 1
+        if tries > 100 { fail std.sys.io(.TimedOut, "socat") }
+        let _ = child.wait_within(20_000_000)?
+    }
+    // The device is there before socat is done with it, and socat stops if it has moved away by then.
+    let _ = child.wait_within(200_000_000)?
+    run("ip link set tun-$side netns bt-$side")?
+    run("ip -n bt-$side link set lo up")?
+    run("ip -n bt-$side link set tun-$side up")?
+    child
+}
+
+priv fn carry(move link: Link, near: std.os.Fd, far: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer try std.sys.Poll.close(mut poller)
+    std.sys.Poll.register_fd(mut poller, near.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, far.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        for way in [Way.ToFar, Way.ToNear] {
+            // Only so many at once, or a busy sender would hold up packets that are due.
+            let more = true
+            let left: u32 = 16
+            while more && left > 0 {
+                left -= 1
+                packet.clear()
+                more = try {
+                    let _ = if way == .ToFar { std.sys.Net.recv_from(near, mut packet, 65536)? } else { std.sys.Net.recv_from(far, mut packet, 65536)? }
+                    true
+                } catch { std.sys.IoError { kind, .. } if kind is .WouldBlock => false, _ => ? }
+                if more { link.send(std.sys.Clock.now(), way, packet) }
+            }
+        }
+        let now = std.sys.Clock.now()
+        while link.take(now) is .Some(out) {
+            // A full socket loses the packet, as a full router would.
+            let _ = try {
+                if out.0 == .ToNear { std.sys.Net.send_to(near, std.sys.SocketAddr.localhost(NEAR_PORT + 10), out.1)? } else { std.sys.Net.send_to(far, std.sys.SocketAddr.localhost(FAR_PORT + 10), out.1)? }
+            } catch { std.sys.IoError { .. } => 0 }
+        }
+        let wait: Option<u64> = if link.next_deadline() is .Some(at) { .Some(at.saturating_sub(std.sys.Clock.now())) } else { .None }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, wait)?
+        for e in events { if e.error { return } }
+    }
+}
+
+priv fn packet_from(host: u8, size: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(size, 0u8)
+    p[0] = 0x45
+    p[15] = host
+    p
+}
+
+test "a packet arrives after its line has sent it and the delay has passed" {
+    let l = Link.new(Weather { delay: 50_000_000, down: 1_000_000 }, 1)
+    l.send(0, .ToNear, packet_from(1, 1000))
+    l.send(0, .ToNear, packet_from(1, 1000))
+    l.send(0, .ToFar, packet_from(1, 1000))
+    assert l.take(49_999_999) is .None
+    assert l.take(50_000_000) is .Some(p) && p.0 == .ToFar
+    assert l.take(50_999_999) is .None
+    assert l.take(51_000_000) is .Some(p) && p.0 == .ToNear
+    assert l.take(51_999_999) is .None
+    assert l.take(52_000_000) is .Some(_)
+    assert l.next_deadline() == .None
+}
+
+test "a slow host does not hold up packets from another" {
+    let l = Link.new(Weather { down: 1_000_000, host: 100_000 }, 1)
+    for _ in 0..10 { l.send(0, .ToNear, packet_from(1, 1000)) }
+    l.send(0, .ToNear, packet_from(2, 1000))
+    // Both hosts need 10 ms for their first packet, then the shared line 1 ms for each.
+    assert l.take(11_000_000) is .Some(_)
+    assert l.take(12_000_000) is .Some(p) && p.1[15] == 2
+    assert l.take(12_000_000) is .None
+}
+
+test "a full queue drops packets and a lossy link loses its share" {
+    let full = Link.new(Weather { up: 1_000_000, queue: 10_000_000 }, 1)
+    for _ in 0..100 { full.send(0, .ToFar, packet_from(1, 1000)) }
+    while full.take(1_000_000_000) is .Some(_) {}
+    assert full.carried == 11
+    assert full.overflowed == 89
+    let lossy = Link.new(Weather { loss: 10_000 }, 7)
+    for _ in 0..10_000 { lossy.send(0, .ToFar, packet_from(1, 100)) }
+    assert lossy.lost > 60 && lossy.lost < 140
+}

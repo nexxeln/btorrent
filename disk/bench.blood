@@ -1,0 +1,150 @@
+/// Measures the disk part alone: `check DIR MB PIECE_KB WORKERS` and `write DIR MB PIECE_KB LANES WRITE_KB`,
+/// or `hash-write`, which also hashes each block as a lane does. `allocate` takes up a file's space.
+/// `small DIR FILES FILE_KB TASKS` reads many files once, a hundred to a folder and two folders deep.
+/// `torrent FILE DIR WORKERS` checks the files of any torrent.
+/// `sha512` hashes the longest published test vector, a gigabyte that takes too long for a test.
+/// `IO_READ` and `IO_WRITE` in the environment set `disk_io_read_mode` and `disk_io_write_mode`.
+/// `docs/disk.md` has the numbers, and says how libtorrent was measured.
+namespace btorrent.disk.bench
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.os.Libc } fails { btorrent.disk.Failure } {
+    provide { std.tasks.PoolTasks, btorrent.device.System } { run()? }
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, btorrent.device.Device } fails { btorrent.disk.Failure } {
+    let a = std.os.args()
+    if a.len() == 1 && a[0] == "sha512" {
+        let h = std.crypto.Sha512.new()
+        for _ in 0u64..16777216 { h.update(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno") }
+        std.sys.Stdio.eprintln(std.enc.hex_str(h.finish()))
+        return
+    }
+    if a.len() == 4 && a[0] == "torrent" {
+        torrent(a[1], a[2], std.num.parse_u64(a[3]) ?? 1)?
+        return
+    }
+    if a.len() == 5 && a[0] == "small" {
+        small(a[1], std.num.parse_u64(a[2]) ?? 20000, (std.num.parse_u64(a[3]) ?? 20) * 1024, std.num.parse_u64(a[4]) ?? 1)?
+        return
+    }
+    if a.len() < 5 {
+        std.sys.Stdio.eprintln("usage: bench check|write|hash-write|allocate DIR MB PIECE_KB TASKS [WRITE_KB]")
+        return
+    }
+    let (size, piece, tasks) = ((std.num.parse_u64(a[2]) ?? 1024) * 1048576, (std.num.parse_u64(a[3]) ?? 1024) * 1024, std.num.parse_u64(a[4]) ?? 4)
+    let l = btorrent.FileLayout.new("bench", piece.to_u32())
+    l.push(btorrent.FileEntry { path: "bench.bin", size, offset: 0 })
+    let one = block(piece)
+    let info: Vec<u8> = []
+    for _ in 0..l.pieces() { for x in std.crypto.sha1(one) { info.push(x) } }
+    let m = btorrent.Metainfo { info_hash: .V1(btorrent.Sha1Hash.zero()), layout: l.clone(), info: move info, pieces_at: .Some(0), piece_layers: [], trackers: [], web_seeds: [], dht_nodes: [], collections: [], similar: [] }
+    let disk = btorrent.disk.Disk.new(chosen())
+    defer btorrent.disk.Disk.close(move disk)
+    let s = btorrent.disk.Store.open(disk, move l, a[1], btorrent.disk.Options { mode: if a[0] == "allocate" { .Allocate } else { .Sparse } })?
+    let start = std.perf.now_ns()
+    if a[0] == "check" {
+        let failure = btorrent.disk.check(s, m, tasks)
+        report("check", size, start)
+        let good = s.progress().good()
+        std.sys.Stdio.eprintln("$good pieces passed, ${std.text.show(failure)}")
+    } else if a[0] == "allocate" {
+        let ready = try s.prepare(btorrent.disk.Resume {})
+        report("allocate", size, start)
+        if ready is .Err(e) { std.sys.Stdio.eprintln("failed: ${std.text.show(e)}") }
+    } else {
+        write(s, one, size / piece, tasks, a[0] == "hash-write", if a.len() > 5 { (std.num.parse_u64(a[5]) ?? 16) * 1024 } else { 16384 })
+        report(a[0], size, start)
+    }
+    s.finish()?
+}
+
+priv fn chosen() -> btorrent.Settings needs { std.sys.Env } {
+    let s = btorrent.Settings {}
+    if std.sys.Env.var("IO_READ") is .Some(v) && btorrent.IoMode.from_int((std.num.parse_u64(v) ?? 0).to_i64()) is .Some(m) { s.disk_io_read_mode = m }
+    if std.sys.Env.var("IO_WRITE") is .Some(v) && btorrent.IoMode.from_int((std.num.parse_u64(v) ?? 0).to_i64()) is .Some(m) { s.disk_io_write_mode = m }
+    s
+}
+
+priv fn torrent(file: str, folder: str, tasks: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, btorrent.device.Device } fails { btorrent.disk.Failure } {
+    let bytes: Vec<u8> = std.sys.Fs.read(file) catch { _ => Vec.new<u8>() }
+    let read = try { btorrent.Metainfo.parse(bytes)? }
+    let .Ok(m) = read else {
+        std.sys.Stdio.eprintln("not a torrent: $file")
+        return
+    }
+    let disk = btorrent.disk.Disk.new(chosen())
+    defer btorrent.disk.Disk.close(move disk)
+    let s = btorrent.disk.Store.open(disk, m.layout.clone(), folder, btorrent.disk.Options {})?
+    let start = std.perf.now_ns()
+    let failure = btorrent.disk.check(s, m, tasks)
+    report("check", m.layout.total, start)
+    std.sys.Stdio.eprintln("${s.progress().good()} of ${m.layout.pieces()} pieces passed, ${std.text.show(failure)}")
+    s.finish()?
+}
+
+priv fn small(folder: str, files: u64, size: u64, tasks: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, btorrent.device.Device } fails { btorrent.disk.Failure } {
+    let l = btorrent.FileLayout.new("bench", size.to_u32())
+    for i in 0..files { l.push(btorrent.FileEntry { path: "bench/${i / 10000}/${i / 100}/$i", size, offset: 0 }) }
+    let disk = btorrent.disk.Disk.new(chosen())
+    defer btorrent.disk.Disk.close(move disk)
+    let s = btorrent.disk.Store.open(disk, move l, folder, btorrent.disk.Options {})?
+    let one = block(size)
+    let failed = false
+    for i in 0..files { if (try s.write(i.to_u32(), 0, one)).is_err() { failed = true } }
+    for _ in 0u64..3 {
+        let _ = try s.release()
+        let start = std.perf.now_ns()
+        let next = Atomic.new(0u64)
+        std.tasks.parallel_for(tasks, |_| {
+            let into = std.bytes.Bytes.with_capacity(size)
+            loop {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= files { break }
+                into.clear()
+                if (try s.read_back(i.to_u32(), 0, size.to_u32(), mut into)).is_err() { break }
+            }
+        })
+        report("small", files * size, start)
+    }
+    if failed { std.sys.Stdio.eprintln("a write failed") }
+    let _ = try s.delete(true)
+    s.finish()?
+}
+
+priv fn block(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x: u64 = 88172645463325252
+    for _ in 0..n {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        out.push(x.to_u8())
+    }
+    out
+}
+
+priv fn write(s: btorrent.disk.Store, piece: Vec<u8>, pieces: u64, lanes: u64, hash: bool, run: u64) needs { std.sys.Fs, std.tasks.Tasks, btorrent.device.Device } {
+    let next = Atomic.new(0u64)
+    std.tasks.parallel_for(lanes, |_| {
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= pieces { break }
+            let h = std.crypto.Sha1.new()
+            let at: u64 = 0
+            while at < piece.len() {
+                let part: [u8] = piece[at..at + run]
+                if hash { h.update(part) }
+                if (try s.write(i.to_u32(), at.to_u32(), part)).is_err() { return }
+                at += run
+            }
+            if hash { let _ = h.finish()[0].black_box() }
+            s.passed(i.to_u32())
+        }
+    })
+}
+
+priv fn report(what: str, size: u64, start: u64) needs { std.sys.Stdio } {
+    let ns = std.perf.now_ns() - start
+    let mbs = size * 1000 / std.num.max(ns, 1)
+    std.sys.Stdio.eprintln("$what: $mbs MB/s in ${ns / 1000000} ms")
+}

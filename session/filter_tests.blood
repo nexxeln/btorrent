@@ -1,0 +1,247 @@
+/// Whole sessions that stay away from addresses and ports.
+namespace btorrent
+
+priv const FILTERED: Sha1Hash = Sha1Hash { bytes: [6; 20] }
+
+priv fn local_only() -> btorrent.policy.IpFilter {
+    let f = btorrent.policy.IpFilter.new()
+    let _ = f.add_rule(std.sys.SocketAddr.localhost(1).ip(), std.sys.SocketAddr.localhost(1).ip(), btorrent.policy.BLOCKED)
+    f
+}
+
+priv fn hear_out(mut s: Session, time: u64) -> Vec<Alert> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let said: Vec<Alert> = []
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end { for a in s.wait_alerts(10_000_000)? { said.push(a.alert.clone()) } }
+    said
+}
+
+/// The peers that were blocked, and why.
+priv fn blocked_in(said: Vec<Alert>) -> Vec<(std.sys.SocketAddr, BlockReason)> {
+    let out: Vec<(std.sys.SocketAddr, BlockReason)> = []
+    for a in said { if a is .PeerBlocked { peer, reason, .. } { out.push((peer, reason)) } }
+    out
+}
+
+priv fn closed_for(said: Vec<Alert>, code: Code) -> u32 {
+    let n: u32 = 0
+    for a in said { if a is .PeerDisconnected { error, .. } && error == Fault.of(code) { n += 1 } }
+    n
+}
+
+test "a blocked address is not called over TCP or uTP, whoever names it and however it is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let peer = door()?
+        defer std.sys.Net.close_quiet(move peer)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+        let udp = std.sys.bind_udp(at)?
+        defer std.sys.Net.close_quiet(move udp)
+        std.sys.Net.set_nonblocking(udp, true)?
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            s.set_ip_filter(local_only())
+            assert s.ip_filter().blocks(at.ip())
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(FILTERED)), save_path: "/tmp", peers: [at] })?.torrent
+            s.connect_peer(t, at)?
+            s.connect_peer(t, std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 0xffff7f000001 }, port: at.port() })?
+            assert blocked_in(hear_out(mut s, 700_000_000)?) == [(at, .IpFilter), (at, .IpFilter), (at, .IpFilter)]
+            assert !knocked(peer) && !heard(udp)
+            assert s.status(t)?.known_peers == 0
+            // Without the filter the same peer is called, so the silence before was its doing.
+            s.set_ip_filter(btorrent.policy.IpFilter.new())
+            s.connect_peer(t, at)?
+            assert blocked_in(hear_out(mut s, 700_000_000)?).is_empty()
+            assert knocked(peer) && heard(udp)
+        }
+    }
+}
+
+test "a blocked address is not let in, and loses its connection when it is blocked later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(FILTERED)), save_path: "/tmp" })?.torrent
+            while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+
+            let (first, first_at) = call_in(s.listen_port(), FILTERED, 1, false)?
+            defer std.sys.Net.close_quiet(move first)
+            let _ = hear_out(mut s, 300_000_000)?
+            assert s.status(t)?.connections == 1
+            s.ban_ip(first_at.ip())
+            let said = hear_out(mut s, 300_000_000)?
+            let banned: Vec<std.sys.IpAddr> = []
+            for a in said { if a is .IpBan { address } { banned.push(address) } }
+            assert banned == [first_at.ip()]
+            assert blocked_in(said) == [(first_at.with_port(0), .IpFilter)]
+            assert closed_for(said, .BannedByIpFilter) == 1
+            assert s.status(t)?.connections == 0 && s.status(t)?.known_peers == 0
+
+            let (second, second_at) = call_in(s.listen_port(), FILTERED, 2, false)?
+            defer std.sys.Net.close_quiet(move second)
+            let turned_away = hear_out(mut s, 300_000_000)?
+            assert blocked_in(turned_away) == [(second_at, .IpFilter)]
+            assert s.status(t)?.connections == 0 && s.status(t)?.known_peers == 0
+
+            // A torrent may leave the filter out, until it is told to follow it again.
+            assert s.counters().get(.NonFilterTorrents) == 0
+            let flags = s.status(t)?.flags
+            flags.apply_ip_filter = false
+            s.set_flags(t, flags)?
+            assert s.counters().get(.NonFilterTorrents) == 1
+            let (third, third_at) = call_in(s.listen_port(), FILTERED, 3, false)?
+            defer std.sys.Net.close_quiet(move third)
+            assert blocked_in(hear_out(mut s, 300_000_000)?).is_empty()
+            assert s.status(t)?.connections == 1
+            flags.apply_ip_filter = true
+            s.set_flags(t, flags)?
+            assert blocked_in(hear_out(mut s, 300_000_000)?) == [(third_at.with_port(0), .IpFilter)]
+            assert s.status(t)?.connections == 0
+        }
+    }
+}
+
+test "blocked and privileged ports are not called, and peers there are forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let peer = door()?
+        defer std.sys.Net.close_quiet(move peer)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+        let set = direct()
+        // The peer never answers over uTP, and this looks only at TCP.
+        set.enable_outgoing_utp = false
+        let (s, lanes) = start(Config { settings: set.clone(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(FILTERED)), save_path: "/tmp", peers: [at] })?.torrent
+            assert blocked_in(hear_out(mut s, 500_000_000)?).is_empty()
+            let call = std.sys.Net.accept_nonblocking(peer)?
+            defer std.sys.Net.close_quiet(move call)
+            let f = btorrent.policy.PortFilter.new()
+            let _ = f.add_rule(at.port(), at.port(), btorrent.policy.BLOCKED)
+            s.set_port_filter(f)
+            assert s.port_filter().blocks(at.port())
+            let said = hear_out(mut s, 300_000_000)?
+            assert blocked_in(said) == [(at, .PortFilter)] && closed_for(said, .BannedByPortFilter) == 1
+            s.connect_peer(t, at)?
+            assert blocked_in(hear_out(mut s, 300_000_000)?) == [(at, .PortFilter)]
+            assert !knocked(peer) && s.status(t)?.known_peers == 0
+
+            let low = std.sys.SocketAddr.localhost(80)
+            s.connect_peer(t, low)?
+            assert blocked_in(hear_out(mut s, 200_000_000)?).is_empty() && s.status(t)?.known_peers == 1
+            set.no_connect_privileged_ports = true
+            s.apply(set.clone())?
+            assert s.status(t)?.known_peers == 0
+            s.connect_peer(t, low)?
+            assert blocked_in(hear_out(mut s, 200_000_000)?) == [(low, .PrivilegedPorts)]
+            assert s.status(t)?.known_peers == 0
+        }
+    }
+}
+
+test "whoever asks for a hash that our DHT node made up is banned" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(AddTorrent { info_hash: .Some(.V1(FILTERED)), save_path: "/tmp" })?.torrent
+            run_for(mut s, 100_000_000)?
+            let (peer, at) = call_in(s.listen_port(), FILTERED, 1, false)?
+            defer std.sys.Net.close_quiet(move peer)
+            // Any other hash that we don't have is only turned away.
+            let (lost, _) = call_in(s.listen_port(), Sha1Hash { bytes: [9; 20] }, 2, false)?
+            defer std.sys.Net.close_quiet(move lost)
+            let said = hear_out(mut s, 300_000_000)?
+            assert !said.any({ a => a is .IpBan { .. } }) && s.status(t)?.connections == 1
+            let (spy, _) = call_in(s.listen_port(), btorrent.dht.invent(mut s.dht.node), 3, false)?
+            defer std.sys.Net.close_quiet(move spy)
+            said = hear_out(mut s, 300_000_000)?
+            assert said.any({ a => a is .IpBan { address } && address == at.ip() })
+            assert s.ip_filter().blocks(at.ip()) && s.status(t)?.connections == 0
+        }
+    }
+}
+
+priv fn loop_address(n: u32) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr { addr: 0x7f000100 + n } }
+
+/// `test_ip_filter.cpp`: five peers, and a filter over the first three. `before` sets the filter before the torrent is
+/// added, and `applies` is the torrent's own switch. Answers who was called.
+priv fn called(before: bool, applies: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let doors: Vec<std.os.Fd> = []
+    defer doors.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+    let peers: Vec<std.sys.SocketAddr> = []
+    for n in 1u32..6 {
+        let fd = std.sys.Net.listen(.V4 { ip: loop_address(n), port: 0 }, std.sys.ListenOptions {})?
+        doors.push_linear(move fd)
+        std.sys.Net.set_nonblocking(doors[doors.len() - 1], true)?
+        peers.push(.V4 { ip: loop_address(n), port: std.sys.Net.local_port(doors[doors.len() - 1])? })
+    }
+    let f = btorrent.policy.IpFilter.new()
+    let _ = f.add_rule(.V4(loop_address(1)), .V4(loop_address(3)), btorrent.policy.BLOCKED)
+    let set = direct()
+    set.enable_outgoing_utp = false
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    let out = ""
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        if before { s.set_ip_filter(f.clone()) }
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(FILTERED)), save_path: "/tmp", flags: TorrentFlags { paused: false, auto_managed: false, apply_ip_filter: applies } })?.torrent
+        if !before { s.set_ip_filter(f.clone()) }
+        for p in peers { s.connect_peer(t, p)? }
+        run_for(mut s, 1_500_000_000)?
+        for i in 0..5 { out.push(if knocked(doors[i]) { "1" } else { "0" }) }
+    }
+    out
+}
+
+test "a filter set before or after a torrent keeps its peers away, and leaves a torrent alone that does not follow it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert called(true, true)? == "00011" && called(false, true)? == "00011" && called(true, false)? == "11111"
+    }
+}
+
+test "a seed whose only peer is blocked has nobody left to connect to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-candidate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let set = direct()
+        set.connection_speed = 0
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let p = torrent_of(dir.path(), [("t", 100_000)], CreateOptions { format: .V1, piece_length: 32768 })?
+            p.flags = TorrentFlags { paused: false, auto_managed: false, seed_mode: true }
+            let t = s.add(p)?.torrent
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while s.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = s.wait_alerts(5_000_000)? }
+            let peer = std.sys.SocketAddr.parse("1.2.3.4:6881")?
+            s.connect_peer(t, peer)?
+            assert s.status(t)?.connect_candidates == 1
+            // A session that was given no filter has one with a single range that lets everybody in.
+            assert s.ip_filter().v4_ranges().len() == 1 && s.ip_filter().v4_ranges()[0].flags == 0
+            let f = btorrent.policy.IpFilter.new()
+            let _ = f.add_rule(peer.ip(), peer.ip(), btorrent.policy.BLOCKED)
+            s.set_ip_filter(f)
+            assert s.status(t)?.connect_candidates == 0 && s.torrents[0].peers.next_deadline() is .None
+        }
+    }
+}

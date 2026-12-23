@@ -1,0 +1,179 @@
+/// How many connections the session and its torrents have, and who leaves when there are too many.
+namespace btorrent
+
+/// libtorrent's first round comes this many seconds after the start, whatever `peer_turnover_interval` says.
+priv const FIRST_TURNOVER: i64 = 90
+
+/// When peers first make way for others.
+fn first_turnover(settings: Settings, now: u64) -> u64 { now + std.num.clamp(settings.peer_turnover_interval, 0, FIRST_TURNOVER).to_u64() * 1_000_000_000 }
+
+/// Every connection there is, also those that have not said yet which torrent they want.
+priv fn Session.connected(s: Session) -> u64 { s.guests.len() + s.early.len() + s.doubts.waiting() + s.links.list.count({ k => k.parted is .None }) }
+
+/// How many connections a torrent has. Those being closed no longer count.
+fn Session.crowd(s: Session, i: u64) -> u64 {
+    let id = s.torrents[i].id
+    s.links.list.count({ k => k.torrent == .Some(id) && k.parted is .None })
+}
+
+/// The torrent with the most connections. None when no torrent has any.
+fn Session.most_crowded(s: Session) -> Option<u64> {
+    let most: u64 = 0
+    let out: Option<u64> = .None
+    for i in 0..s.torrents.len() {
+        let n = s.crowd(i)
+        if n > most {
+            most = n
+            out = .Some(i)
+        }
+    }
+    out
+}
+
+/// The torrent that can best do without a peer: a finished one with the most connections, or else any with the most.
+priv fn Session.most_replete(s: Session) -> Option<u64> {
+    let best: (bool, u64) = (false, 0)
+    let out: Option<u64> = .None
+    for i in 0..s.torrents.len() {
+        let now = (s.torrents[i].wants_nothing(), s.crowd(i))
+        if now.1 > 0 && (out is .None || now > best) {
+            best = now
+            out = .Some(i)
+        }
+    }
+    out
+}
+
+/// Makes up for a peer of torrent `i` that came in although the session was full. When a torrent that needs its
+/// peers less has more of them, the one with the lowest rank leaves. Otherwise the new peer does, and the answer is false.
+fn Session.swap_for(mut s: Session, peer: btorrent.lane.Peer, i: u64, now: u64) -> bool {
+    if s.connected().to_i64() <= s.most_connections() { return true }
+    let leaves = peer
+    if s.most_replete() is .Some(x) && s.crowd(x) > s.crowd(i) {
+        let id = s.torrents[x].id
+        let us = s.peer_rules(x).us
+        let lowest: Option<u32> = .None
+        for k in s.links.list {
+            if k.torrent != .Some(id) || k.parted is .Some(_) { continue }
+            let rank = us.rank(k.address)
+            if (if lowest is .Some(l) { rank < l } else { true }) {
+                lowest = .Some(rank)
+                leaves = k.peer
+            }
+        }
+    }
+    s.part(leaves, Fault.of(.TooManyConnections), false, now)
+    leaves != peer
+}
+
+/// A peer connected to us, and has not said anything yet. The session may have no use for it whatever it says.
+fn Session.greet(mut s: Session, peer: btorrent.lane.Peer, address: std.sys.SocketAddr, local: Option<std.sys.SocketAddr>, transport: Transport) {
+    if s.logs() { s.log("<== INCOMING CONNECTION $address type: ${transport.name()}") }
+    let why = s.unwelcome(address, local, transport)
+    if why is .Some(reason) {
+        if s.logs() { s.log("<== INCOMING CONNECTION [ $reason ]") }
+        // Its lane counted it, and libtorrent counts only those it lets in.
+        s.counters.add(.IncomingConnections, -1)
+        s.links.send(peer, .Close { peer, fault: Fault.of(.TooManyConnections), operation: .Bittorrent })
+        return
+    }
+    s.guests.push(btorrent.session.Guest { peer, extra: s.connected().to_i64() >= s.limit_for(address, transport) })
+    s.alerts.post(.IncomingConnection { address, transport })
+}
+
+/// `connections_limit` as it is for this peer, by its classes.
+priv fn Session.limit_for(mut s: Session, address: std.sys.SocketAddr, transport: Transport) -> i64 {
+    let classes = s.classes.for_peer(address.ip(), transport)
+    let limit = s.classes.connection_limit(classes, s.most_connections())
+    s.classes.leave_all(mut classes)
+    limit
+}
+
+/// Why a peer that connected to us is turned away at the door. The program is told of it here.
+priv fn Session.unwelcome(mut s: Session, address: std.sys.SocketAddr, local: Option<std.sys.SocketAddr>, transport: Transport) -> Option<str> {
+    if s.paused { return .Some("ignored, paused") }
+    let none = TorrentId { number: 0 }
+    let nobody = PeerId { bytes: [0; 20] }
+    let closed: Option<BlockReason> = match transport {
+        .Tcp | .TcpSsl => if s.config.settings.enable_incoming_tcp { .None } else { .Some(.TcpDisabled) },
+        .Utp | .UtpSsl => if s.config.settings.enable_incoming_utp { .None } else { .Some(.UtpDisabled) },
+        _ => .None,
+    }
+    if closed is .Some(reason) {
+        s.alerts.post(.PeerBlocked { torrent: none, peer: address, peer_id: nobody, reason })
+        return .Some(if reason == .TcpDisabled { "rejected TCP connection" } else { "rejected uTP connection" })
+    }
+    // A peer near us says nothing about whether others get through to us.
+    if transport != .I2p && !btorrent.http.is_local(address.ip()) { s.counters.set(.HasIncomingConnections, 1) }
+    if local is .Some(own) { for l in mut s.listeners { if l.address == own { l.heard = true } } }
+    // It may want a torrent that leaves the filter out.
+    if transport != .I2p && s.trackers.filter.blocks(address.ip()) && s.torrents.all({ t => t.flags.apply_ip_filter }) {
+        s.alerts.post(.PeerBlocked { torrent: none, peer: address, peer_id: nobody, reason: .IpFilter })
+        return .Some("filtered blocked ip")
+    }
+    if s.torrents.is_empty() && !s.doubts.wants_strangers() { return .Some("rejected, there are no torrents") }
+    let limit = s.limit_for(address, transport)
+    let here = s.connected().to_i64()
+    if here >= limit + s.config.settings.connections_slack {
+        s.alerts.post(.PeerDisconnected { torrent: none, peer: address, peer_id: nobody, transport, operation: .Bittorrent, error: Fault.of(.TooManyConnections), reason: 0 })
+        return .Some("connections limit exceeded, conns: $here, limit: ${s.config.settings.connections_limit}, slack: ${s.config.settings.connections_slack}")
+    }
+    if s.config.settings.incoming_starts_queued_torrents || s.doubts.wants_strangers() { return .None }
+    for i in 0..s.torrents.len() { if !s.torrents[i].flags.paused || s.is_undecided(i) { return .None } }
+    .Some("rejected, no active torrents")
+}
+
+/// A guest said which torrent it wants, or is gone. None when it was turned away before.
+fn Session.see_off(mut s: Session, peer: btorrent.lane.Peer) -> Option<btorrent.session.Guest> {
+    let .Some(at) = s.guests.find_index({ g => g.peer == peer }) else { return .None }
+    (try s.guests.swap_remove(at)).ok()
+}
+
+/// Closes this many of a torrent's connections, those that are worth the least first.
+fn Session.thin(mut s: Session, i: u64, count: u64, fault: Fault, now: u64) {
+    if count == 0 { return }
+    let id = s.torrents[i].id
+    let all: Vec<btorrent.policy.Rated> = []
+    for k in 0..s.links.list.len() {
+        let l = s.links.list[k]
+        if l.torrent != .Some(id) || l.parted is .Some(_) { continue }
+        let heard_ago: u64 = if l.report is .Some((r, at)) { r.vitals.last_heard + now.saturating_sub(at) } else { 0 }
+        all.push(btorrent.policy.Rated {
+            peer: l.peer, interesting: l.interesting, seed: l.pieces.len() > 0 && l.pieces.is_full(), parole: s.on_parole(i, k), choked: l.choked, down: l.payload_down
+            connected_for: now.saturating_sub(l.since) / 1_000_000_000, last_received: now.saturating_sub(heard_ago)
+        })
+    }
+    for p in btorrent.policy.worst_peers(all, count) { s.part(p, fault, false, now) }
+}
+
+/// Closes connections until there are no more than `connections_limit`, from the torrents with the most of them.
+fn Session.fit_connections(mut s: Session, now: u64) {
+    let here = s.connected()
+    if here.to_i64() <= s.most_connections() { return }
+    let peers: Vec<u64> = []
+    for i in 0..s.torrents.len() { peers.push(s.crowd(i)) }
+    let leave = btorrent.policy.even_out(peers, s.most_connections().to_u64(), here)
+    for i in 0..leave.len() { s.thin(i, leave[i], Fault.of(.TooManyConnections), now) }
+}
+
+/// Closes connections of a torrent until it has no more than its own limit.
+fn Session.fit_torrent(mut s: Session, i: u64, now: u64) {
+    let most = s.torrents[i].origin.max_connections
+    if most > 0 { s.thin(i, s.crowd(i).saturating_sub(most.to_u64()), Fault.of(.TooManyConnections), now) }
+}
+
+/// Lets peers not tried yet have the places of the worst, once in `peer_turnover_interval` and when there is
+/// little room for more.
+fn Session.turn_over(mut s: Session, now: u64) {
+    if s.turnover.next_deadline() is .Some(at) && at > now { return }
+    let all: Vec<btorrent.policy.Occupied> = []
+    for i in 0..s.torrents.len() {
+        let most = s.torrents[i].origin.max_connections
+        all.push(btorrent.policy.Occupied { torrent: s.torrents[i].id, connections: s.crowd(i), limit: if most > 0 { most.to_u64() } else { 0 }, candidates: s.torrents[i].peers.candidates() })
+    }
+    let set = s.config.settings.clone()
+    set.connections_limit = s.most_connections()
+    let leave: Vec<(TorrentId, u64)> = []
+    s.turnover.tick(all, s.connected(), set, now, mut leave)
+    for (id, count) in leave { if s.spot(id) is .Some(i) { s.thin(i, count, Fault.of(.OptimisticDisconnect), now) } }
+}

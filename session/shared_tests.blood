@@ -1,0 +1,265 @@
+/// libtorrent's tests of files that torrents share.
+namespace btorrent
+
+priv fn parsed(name: str) -> Metainfo needs { std.sys.Fs } fails { Fault, std.sys.IoError } { Metainfo.parse(std.sys.Fs.read("codec/testdata/$name.torrent")?)? }
+
+/// Where each file of `new` was found among those of `other`.
+priv fn shared(new: Metainfo, other: Metainfo) -> Vec<str> {
+    let s = btorrent.session.SharedFiles.new(new)
+    s.look(other, [], "/x")
+    s.links.clone()
+}
+
+priv fn found_in(links: Vec<str>) -> u64 { let n: u64 = 0; for l in links { if l.len() > 0 { n += 1 } }; n }
+
+test "files are found in other torrents when their pieces line up" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str, u64); 12] = [
+            ("test2", "test1_pad_files", 0), ("test3", "test1_pad_files", 0), ("test1", "test1_pad_files", 0), ("test2", "test1_single", 0),
+            ("test2_pad_files", "test1_pad_files", 2), ("test3_pad_files", "test1_pad_files", 2), ("test3_pad_files", "test2_pad_files", 2),
+            ("test1_pad_files", "test2_pad_files", 2), ("test1_pad_files", "test3_pad_files", 2), ("test2_pad_files", "test3_pad_files", 2),
+            ("test1_pad_files", "test1_single", 0), ("test1_pad_files", "test1_single_padded", 1),
+        ]
+        for (new, other, want) in cases { assert "$new $other ${found_in(shared(parsed(new)?, parsed(other)?))}" == "$new $other $want" }
+    }
+}
+
+/// Two files of one piece each, with these hashes for the pieces.
+priv fn pair(format: TorrentFormat, a: u8, b: u8) -> NewTorrent fails { Fault } {
+    let t = NewTorrent.new([FileEntry { path: "t/A", size: 16384, offset: 0 }, FileEntry { path: "t/B", size: 16384, offset: 0 }], CreateOptions { format, piece_length: 16384 })?
+    for (i, x) in [(0u32, a), (1, b)] {
+        if format != .V2 { t.set_v1(i, Sha1Hash { bytes: [x; 20] })? }
+        if format != .V1 { t.set_v2(i, 0, Sha256Hash { bytes: [x; 32] })? }
+    }
+    t
+}
+
+priv fn pair_info(format: TorrentFormat, a: u8, b: u8) -> Metainfo fails { Fault } { Metainfo.parse(pair(format, a, b)?.write()?)? }
+
+test "each file of another torrent stands for one file" {
+    assert shared(pair_info(.V1, 255, 255)?, pair_info(.V1, 255, 7)?) == ["/x/t/A", ""]
+    assert shared(pair_info(.V1, 255, 255)?, pair_info(.V1, 255, 255)?) == ["/x/t/A", "/x/t/B"]
+}
+
+test "files are shared within one version, by both versions of a hybrid" {
+    for (new, other, all) in [(TorrentFormat.V1, TorrentFormat.V1, true), (.V2, .V2, true), (.Hybrid, .Hybrid, true), (.V2, .Hybrid, true), (.V1, .Hybrid, true), (.V1, .V2, false), (.V2, .V1, false)] {
+        assert shared(pair_info(new, 1, 2)?, pair_info(other, 1, 2)?) == if all { ["/x/t/A", "/x/t/B"] } else { ["", ""] }
+        assert shared(pair_info(new, 1, 2)?, pair_info(other, 3, 2)?) == if all { ["", "/x/t/B"] } else { ["", ""] }
+        assert shared(pair_info(new, 1, 2)?, pair_info(other, 2, 1)?) == if all { ["/x/t/B", "/x/t/A"] } else { ["", ""] }
+    }
+    // A file that got another name is found under it, also outside the save folder.
+    let s = btorrent.session.SharedFiles.new(pair_info(.V2, 1, 2)?)
+    s.look(pair_info(.V2, 1, 2)?, [(0, "t/new"), (1, "/y/b")], "/x")
+    assert s.links == ["/x/t/new", "/y/b"]
+}
+
+test "torrents are related by a hash or a collection" {
+    let first = pair_info(.Hybrid, 1, 2)?
+    for hash in [first.info_hash, .V1(first.info_hash.v1() ?? Sha1Hash.zero()), .V2(first.info_hash.v2() ?? Sha256Hash.zero())] {
+        let t = pair(.V1, 1, 2)?
+        t.similar = [hash.v1() ?? hash.best()]
+        assert btorrent.session.is_related(Metainfo.parse(t.write()?)?, first)
+    }
+    let t = pair(.V1, 1, 2)?
+    assert !btorrent.session.is_related(Metainfo.parse(t.write()?)?, first)
+    t.collections = ["one", "two"]
+    let new = Metainfo.parse(t.write()?)?
+    assert !btorrent.session.is_related(new, first)
+    first.collections = ["two"]
+    assert btorrent.session.is_related(new, first)
+}
+
+/// The two files of [[on_session]], as a torrent. `b` is the byte the second one is full of.
+priv fn full_pair(name: str, format: TorrentFormat, b: u8, similar: Vec<Sha1Hash>, collections: Vec<str>) -> Metainfo fails { Fault } {
+    let t = NewTorrent.new([FileEntry { path: "$name/A", size: 32768, offset: 0 }, FileEntry { path: "$name/B", size: 32768, offset: 0 }], CreateOptions { format, piece_length: 16384 })?
+    for i in 0..t.layout.pieces() { t.set_piece(i, t.hash_piece(i, Vec.filled(t.layout.piece_size(i).to_u64(), if i < 2 { 1u8 } else { b })))? }
+    t.similar = similar.clone()
+    t.collections = collections.clone()
+    Metainfo.parse(t.write()?)?
+}
+
+/// Which files a torrent completes from those of an earlier one, when it is added as a magnet link and
+/// gets its metadata afterwards.
+priv fn on_session(first: TorrentFormat, second: TorrentFormat, b: u8, by_name: bool) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.NotFound } {
+    let here = std.r#test.TempDir.with_prefix("btorrent-first")?
+    defer std.r#test.TempDir.close_quiet(move here)
+    let there = std.r#test.TempDir.with_prefix("btorrent-second")?
+    defer std.r#test.TempDir.close_quiet(move there)
+    std.sys.Fs.make_dir_all(std.path.join(here.path(), "test-torrent"))?
+    std.sys.Fs.write(std.path.join(here.path(), "test-torrent/A"), Vec.filled(32768, 1u8))?
+    std.sys.Fs.write(std.path.join(here.path(), "test-torrent/B"), Vec.filled(32768, 2u8))?
+    let names: Vec<str> = if by_name { ["test collection"] } else { [] }
+    let one = full_pair("test-torrent", first, 2, [], names)?
+    let two = full_pair("other", second, b, if by_name { [] } else { [one.info_hash.v1() ?? one.info_hash.best()] }, names)?
+    let done = (false, false)
+    let (s, lanes) = start(local())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let id = s.add(AddTorrent { metainfo: .Some(move one), save_path: here.path() })?.torrent
+        if !(until(mut s, "torrent_checked")? is .Some(_)) { fail std.NotFound {} }
+        if !(s.status(id)?.state == .Seeding) { fail std.NotFound {} }
+        let id = s.add(AddTorrent { info_hash: .Some(two.info_hash), save_path: there.path() })?.torrent
+        if !(!s.status(id)?.has_metadata && s.set_metadata(id, two.info)?) { fail std.NotFound {} }
+        if !(until(mut s, "torrent_checked")? is .Some(_)) { fail std.NotFound {} }
+        let have = s.status(id)?.pieces
+        done = (have.has(0) && have.has(1), have.has(2) && have.has(3))
+        let _ = s.wait_alerts(1_000_000)?
+    }
+    done
+}
+
+test "a magnet link gets the files that an earlier torrent has once its metadata is here" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let cases: [(TorrentFormat, TorrentFormat, u8, bool, (bool, bool)); 7] = [
+            (.V1, .V1, 2, false, (true, true)), (.V1, .V1, 2, true, (true, true)), (.V2, .V2, 2, false, (true, true)), (.V2, .V2, 2, true, (true, true)),
+            (.Hybrid, .Hybrid, 2, false, (true, true)), (.V1, .V2, 2, false, (false, false)), (.V1, .V1, 3, false, (true, false)),
+        ]
+        for (first, second, b, by_name, want) in cases {
+            let got = on_session(first, second, b, by_name)?
+            assert "$first $second $b $by_name ${got.0} ${got.1}" == "$first $second $b $by_name ${want.0} ${want.1}"
+        }
+    }
+}
+
+priv fn in_collection(p: AddTorrent) -> Option<Metainfo> {
+    let .Some(m) = p.metainfo.clone() else { return .None }
+    m.collections = ["test-collection"]
+    .Some(move m)
+}
+
+test "a file that another torrent has under another name is not downloaded again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let here = std.r#test.TempDir.with_prefix("btorrent-first")?
+        defer std.r#test.TempDir.close_quiet(move here)
+        let made = std.r#test.TempDir.with_prefix("btorrent-made")?
+        defer std.r#test.TempDir.close_quiet(move made)
+        let there = std.r#test.TempDir.with_prefix("btorrent-second")?
+        defer std.r#test.TempDir.close_quiet(move there)
+        // Files at the same place in these lists hold the same bytes.
+        let one = torrent_of(here.path(), [("test-1/cruft-1", 34092), ("test-1/dupliicate-file", 9000000), ("test-1/cruft-2", 1348)], CreateOptions { piece_length: 65536 })?
+        let two = torrent_of(made.path(), [("test-2/cruft-3", 52346), ("test-2/dupliicate-file-with-different-name", 9000000), ("test-2/cruft-4", 40346)], CreateOptions { piece_length: 65536 })?
+        two.save_path = there.path()
+        one.have_pieces = .None
+        two.have_pieces = .None
+        one.metainfo = in_collection(one)
+        two.metainfo = in_collection(two)
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let first = s.add(move one)?.torrent
+            let _ = until(mut s, "torrent_checked")?
+            assert s.status(first)?.state == .Seeding
+            let id = s.add(move two)?.torrent
+            let _ = until(mut s, "torrent_checked")?
+            assert s.status(id)?.state == .Downloading
+            let have = s.status(id)?.pieces
+            let l = s.layout(id)?.clone()
+            for f in l.files {
+                if f.pad { continue }
+                let from = f.offset / 65536
+                for p in from..(f.offset + f.size + 65535) / 65536 { assert have.has(p) == f.path.contains("different-name") }
+            }
+        }
+    }
+}
+
+/// One case of `test_similar_torrent.cpp`. A second torrent with other names gets its files from the first.
+priv struct Alike {
+    first: TorrentFormat
+    second: TorrentFormat
+    /// The first torrent's files are gone, which only seed mode doesn't notice.
+    no_files: bool = false
+    seed_mode: bool = false
+    /// These files have other bytes in the second torrent.
+    other_a: bool = false
+    other_b: bool = false
+    magnet: bool = false
+    collection: bool = false
+    padding: Padding = .Full
+}
+
+/// A torrent of two files, `A` with 32 KiB and `B` with 20 KiB, each full of one byte.
+priv fn a_and_b(name: str, format: TorrentFormat, padding: Padding, a: u8, b: u8, similar: Vec<Sha1Hash>, collections: Vec<str>) -> Metainfo fails { Fault } {
+    let t = NewTorrent.new([FileEntry { path: "$name/A", size: 32768, offset: 0 }, FileEntry { path: "$name/B", size: 20480, offset: 0 }], CreateOptions { format, padding: if format == .V1 { padding } else { .Full } })?
+    for i in 0..t.layout.pieces() {
+        let bytes: Vec<u8> = []
+        for x in t.layout.slices(i.to_u64() * t.layout.piece_length.to_u64(), t.layout.piece_size(i).to_u64()) {
+            let f = t.layout.files[x.file]
+            for _ in 0..x.size { bytes.push(if f.pad { 0 } else if f.path.ends_with("A") { a } else { b }) }
+        }
+        t.set_piece(i, t.hash_piece(i, bytes))?
+    }
+    t.similar = similar.clone()
+    t.collections = collections.clone()
+    Metainfo.parse(t.write()?)?
+}
+
+/// Which files the second torrent says are complete before it downloads or seeds.
+priv fn Alike.completes(c: Alike) -> [bool; 2] needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.NotFound } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-alike")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    if !c.no_files {
+        std.sys.Fs.make_dir_all(dir.join("one")?)?
+        std.sys.Fs.write(dir.join("one/A")?, Vec.filled(32768, 1u8))?
+        std.sys.Fs.write(dir.join("one/B")?, Vec.filled(20480, 2u8))?
+    }
+    let names: Vec<str> = if c.collection { ["test collection"] } else { [] }
+    let one = a_and_b("one", c.first, c.padding, 1, 2, [], names)?
+    let two = a_and_b("two", c.second, c.padding, if c.other_a { 3 } else { 1 }, if c.other_b { 4 } else { 2 }, if c.collection { [] } else { [one.info_hash.v1() ?? one.info_hash.best()] }, names)?
+    let whole = [false; 2]
+    let (s, lanes) = start(local())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let first = s.add(AddTorrent { metainfo: .Some(move one), save_path: dir.path(), flags: TorrentFlags { seed_mode: c.seed_mode } })?.torrent
+        let end = std.sys.Clock.now() + 10_000_000_000
+        // Seed mode ends when the files are not there, here as in libtorrent.
+        while !(s.status(first)?.state is .Seeding | .Downloading) { if std.sys.Clock.now() > end { fail std.NotFound {} }; let _ = s.wait_alerts(1_000_000)? }
+        let info = two.info.clone()
+        let p = AddTorrent { save_path: dir.path() }
+        if c.magnet { p.info_hash = .Some(two.info_hash) } else { p.metainfo = .Some(move two) }
+        let second = s.add(move p)?.torrent
+        if c.magnet && !s.set_metadata(second, info)? { fail std.NotFound {} }
+        let over = false
+        while !over {
+            if std.sys.Clock.now() > end { fail std.NotFound {} }
+            for a in s.wait_alerts(1_000_000)? { match a.alert {
+                .FileCompleted { torrent, file } => if torrent == second { whole[file.to_u64()] = true },
+                .StateChanged { torrent, to, .. } => if torrent == second && (to == .Seeding || to == .Finished || to == .Downloading) { over = true },
+                _ => {},
+            } }
+        }
+    }
+    whole
+}
+
+test "a torrent gets every file that a similar one has, whatever their format, as in libtorrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let wrong: Vec<str> = []
+        for (name, c, want) in [
+            ("v1_no_pad", Alike { first: .V1, second: .V1, padding: .None }, [true, true]), ("v1", Alike { first: .V1, second: .V1 }, [true, true])
+            ("v1_collection", Alike { first: .V1, second: .V1, collection: true }, [true, true]), ("v1_magnet", Alike { first: .V1, second: .V1, magnet: true }, [true, true])
+            ("v1_magnet_collection", Alike { first: .V1, second: .V1, magnet: true, collection: true }, [true, true]), ("v2_magnet", Alike { first: .V2, second: .V2, magnet: true }, [true, true])
+            ("v2_magnet_collection", Alike { first: .V2, second: .V2, magnet: true, collection: true }, [true, true]), ("hybrid_magnet", Alike { first: .Hybrid, second: .Hybrid, magnet: true }, [true, true])
+            ("v1_v2_magnet", Alike { first: .V1, second: .V2, magnet: true }, [false, false]), ("seed_mode_v1", Alike { first: .V1, second: .V1, seed_mode: true }, [true, true])
+            ("seed_mode_v1_no_files", Alike { first: .V1, second: .V1, seed_mode: true, no_files: true }, [false, false]), ("single_v1_b", Alike { first: .V1, second: .V1, other_b: true }, [true, false])
+            ("single_v1_a", Alike { first: .V1, second: .V1, other_a: true }, [false, true]), ("v1_v2", Alike { first: .V1, second: .V2 }, [false, false])
+            ("v2", Alike { first: .V2, second: .V2 }, [true, true]), ("v2_collection", Alike { first: .V2, second: .V2, collection: true }, [true, true])
+            ("seed_mode_v2", Alike { first: .V2, second: .V2, seed_mode: true }, [true, true]), ("seed_mode_v2_no_files", Alike { first: .V2, second: .V2, seed_mode: true, no_files: true }, [false, false])
+            ("single_v2_b", Alike { first: .V2, second: .V2, other_b: true }, [true, false]), ("single_v2_a", Alike { first: .V2, second: .V2, other_a: true }, [false, true])
+            ("hybrid", Alike { first: .Hybrid, second: .Hybrid }, [true, true]), ("hybrid_v2", Alike { first: .Hybrid, second: .V2 }, [true, true])
+        ] {
+            let got = c.completes()?
+            if got != want { wrong.push("$name: ${got[0]} ${got[1]}") }
+        }
+        assert wrong == []
+    }
+}

@@ -1,0 +1,90 @@
+/// What a session does once a program turned hash checks off, beside what libtorrent 2.1.2 did in the same steps.
+namespace btorrent
+
+priv const PIECE: u64 = 65536
+
+priv fn recorded_unchecked(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for l in std.sys.Fs.read("session/testdata/unchecked.txt")?.into_str()?.split("\n") { if l.starts_with("$name:") { return l[name.len() + 1..].trim().clone() } }
+    "no such case"
+}
+
+priv fn bit_of(b: bool) -> str { if b { "1" } else { "0" } }
+
+/// Checks the files again and answers how many pieces count.
+priv fn pieces_after_check(mut s: Session, t: TorrentId) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { Error } {
+    s.recheck(t)?
+    let end = std.sys.Clock.now() + PATIENCE
+    let done = false
+    while !done && std.sys.Clock.now() < end { for a in s.wait_alerts(5_000_000)? { if a.alert is .TorrentChecked { .. } { done = true } } }
+    if done { s.status(t)?.num_pieces } else { std.u32.MAX }
+}
+
+/// A seed gives away a file with a wrong byte, and both sessions have hash checks off. Then the one that
+/// downloaded it checks its files with and without them, gets a wrong piece from the program and loses a file.
+priv fn unchecked(format: TorrentFormat) -> str needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = torrent_of(from.path(), [("t/a", 40 * PIECE), ("t/b", 20 * PIECE)], CreateOptions { format, piece_length: PIECE.to_u32() })?
+    p.have_pieces = .None
+    let bytes = std.sys.Fs.read(from.join("t/b"))?
+    let right = bytes[100]
+    bytes[100] = right ^ 1
+    std.sys.Fs.write(from.join("t/b"), bytes)?
+    let off = direct()
+    off.disable_hash_checks = true
+    let (seed, lanes) = start(Config { settings: off.clone(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        let q = p.clone()
+        q.flags.seed_mode = true
+        let there = seed.add(q)?.torrent
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(Config { settings: off.clone(), lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            let r = p.clone()
+            r.save_path = to.path()
+            let t = leech.add(r)?.torrent
+            leech.connect_peer(t, std.sys.SocketAddr.localhost(seed.listen_port()))?
+            let failed: u32 = 0
+            let end = std.sys.Clock.now() + PATIENCE
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end {
+                for a in seed.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { failed += 1 } }
+                for a in leech.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { failed += 1 } }
+            }
+            let (whole, given) = (leech.status(t)?.state == .Seeding, seed.status(there)?)
+            let out = "seeding=${bit_of(whole)} failed=$failed wrong_byte_kept=${bit_of(std.sys.Fs.read(to.join("t/b"))?[100] != right)} seed_mode=${bit_of(given.flags.seed_mode)} proven=${given.verified_pieces.count()}"
+            seed.pause(there)?
+            out = "$out rechecked=${pieces_after_check(mut leech, t)?}"
+            leech.apply(direct())?
+            out = "$out rechecked_with_hashes=${pieces_after_check(mut leech, t)?}"
+            leech.apply(off.clone())?
+            leech.add_piece(t, 40, Vec.filled(PIECE, 120))?
+            failed = 0
+            while leech.status(t)?.num_pieces < 60 && std.sys.Clock.now() < end { for a in leech.wait_alerts(1_000_000)? { if a.alert is .HashFailed { .. } { failed += 1 } } }
+            out = "$out wrong_piece_added=${bit_of(leech.status(t)?.num_pieces == 60)} failed=$failed"
+            std.sys.Fs.remove(to.join("t/b"))?
+            "$out rechecked_without_b=${pieces_after_check(mut leech, t)?}"
+        }
+    }
+}
+
+/// libtorrent counts the pieces of a file that is not there: `on_piece_hashed` goes on after the read failed, and
+/// takes every piece for right (`torrent.cpp:2690` and 2755). Here a piece has to be readable.
+test "with hash checks off whatever can be read counts, as in libtorrent, but not a file that is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (name, format) in [("v1", TorrentFormat.V1), ("v2", .V2), ("hybrid", .Hybrid)] {
+            let theirs = recorded_unchecked(name)?
+            assert theirs.ends_with(" rechecked_without_b=60")
+            assert "$name ${unchecked(format)?}" == "$name ${theirs.replace("rechecked_without_b=60", "rechecked_without_b=40")}"
+        }
+    }
+}

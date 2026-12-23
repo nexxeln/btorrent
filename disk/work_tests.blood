@@ -1,0 +1,253 @@
+namespace btorrent.disk
+
+/// One store, known as torrent 1.
+priv struct One { s: Store }
+impl Stores for One {
+    fn with_store(s: Self, torrent: btorrent.TorrentId, f: |Store| -> ()) { if torrent.number == 1 { f(s.s) } }
+}
+
+test "jobs run in the order they were sent, and each ends in a report" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let Rig { dir, disk, s } = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        defer Disk.close(move disk)
+        let one = One { s: move s }
+        defer drop_one(move one)
+        write_all(one.s, data)?
+        let poller = std.sys.Poll.open()?
+        defer shut_poller(mut poller)
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        defer waker.release()
+        let jobs = Jobs.new(2)
+        defer Jobs.close(move jobs)
+        let reports = std.sync.Channel.unbounded<Report>()
+        defer std.sync.Channel.release(move reports)
+        let id = btorrent.TorrentId { number: 1 }
+        let folder = std.path.join(dir.path(), "to")
+        jobs.send(id, .Load { resume: Resume {}, metainfo: torrent_of(small_layout(), data), tasks: 2 })
+        jobs.send(id, .Read { piece: 0 })
+        jobs.send(id, .Rename { file: 0, name: "t/first" })
+        jobs.send(id, .Move { folder: folder.clone(), mode: .Replace })
+        jobs.send(btorrent.TorrentId { number: 2 }, .Flush)
+        jobs.send(id, .Rename { file: 1, name: "../x" })
+        jobs.send(id, .Delete { files: true })
+        let c = btorrent.Counters.new()
+        jobs.count(mut c)
+        assert c.get(.NumJobs) == 7 && c.get(.QueuedDiskJobs) == 7 && c.get(.NumRunningDiskJobs) == 0 && c.get(.NumReadJobs) == 1
+        assert c.get(.NumFencedMoveStorage) == 1 && c.get(.NumFencedRenameFile) == 2 && c.get(.NumFencedDeleteFiles) == 1 && c.get(.NumFencedCheckFastresume) == 1
+        jobs.stop()
+        scope {
+            let work = fork { jobs.serve(0, one, reports, waker) }
+            jobs.serve(1, one, reports, waker)
+            work.join_ok()
+        }
+        assert reports.len() == 7
+        let gone = std.sync.Channel.unbounded<Report>()
+        defer std.sync.Channel.release(move gone)
+        let mine = std.sync.Channel.unbounded<Report>()
+        defer std.sync.Channel.release(move mine)
+        for _ in 0u64..7 {
+            let r = reports.recv()?
+            let _ = if r.torrent.number == 1 { mine.send(move r) } else { gone.send(move r) }
+        }
+        assert mine.len() == 6 && gone.len() == 1
+        jobs.count(mut c)
+        assert c.get(.NumJobs) == 0 && c.get(.QueuedDiskJobs) == 0 && c.get(.NumFencedRenameFile) == 0 && c.get(.NumRunningThreads) == 0
+        assert mine.recv()?.done is .Loaded { pieces, checked, unproven, oversized, .. } && pieces.is_full() && checked && !unproven && oversized.is_empty()
+        assert mine.recv()?.done is .Piece { piece, bytes } && piece == 0 && bytes == data[0..40]
+        assert mine.recv()?.done is .Renamed { file, name, old } && file == 0 && name == "t/first" && old == "t/a"
+        assert mine.recv()?.done is .Moved { folder: f, old, check } && f == folder && old == dir.path() && !check
+        let r = mine.recv()?
+        assert r.kind == .Rename && r.done is .Failed { failure } && failure.file == .Some(1)
+        assert mine.recv()?.done is .Finished
+        assert gone.recv()?.done is .Gone
+        assert !std.sys.Fs.exists("$folder/t")?
+    }
+}
+
+priv fn drop_one(move o: One) needs { std.sys.Fs } {
+    let One { s } = move o
+    quit(move s)
+}
+
+priv fn shut_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }
+
+test "a torrent added as a seed gives no piece away before that piece passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let m = torrent_of(small_layout(), data)
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        write_all(r.s, data)?
+        r.s.write(2, 0, [data[80] ^ 1])?
+        r.s.release()?
+        let done = r.s.perform(.Load { resume: Resume { seed: true }, metainfo: m.clone(), tasks: 1 })
+        assert done is .Loaded { pieces, checked, unproven, .. } && pieces.count() == 0 && !checked && unproven
+        let got = std.bytes.Bytes.new()
+        assert (try r.s.read(0, 0, 40, mut got)).is_err()
+        assert prove(r.s, m, 0)?
+        r.s.read(0, 0, 40, mut got)?
+        assert got.view_of() == data[0..40]
+        assert !prove(r.s, m, 2)?
+        assert (try r.s.read(2, 0, 1, mut got)).is_err()
+        assert (try prove(r.s, m, 3)).is_err()
+    }
+}
+
+test "pieces from resume data can be read once their files are found, and only those" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let m = torrent_of(small_layout(), data)
+        let r = rig(btorrent.Settings {}, small_layout(), Options { passed: .Some(bits_of(3, [0, 1, 2])) })?
+        defer clean(move r)
+        write_new(r, data)?
+        let have = bits_of(3, [0, 2])
+        let done = r.s.perform(.Load { resume: Resume { have: .Some(have.clone()) }, metainfo: m.clone(), tasks: 1 })
+        assert done is .Loaded { pieces, checked, unproven, .. } && pieces == have && !checked && !unproven
+        let got = std.bytes.Bytes.new()
+        r.s.read(0, 0, 40, mut got)?
+        assert (try r.s.read(1, 0, 1, mut got)).is_err()
+        r.s.release()?
+        std.sys.Fs.remove(at(r, "t/a"))?
+        let again = r.s.perform(.Load { resume: Resume { have: .Some(have.clone()) }, metainfo: m.clone(), tasks: 1 })
+        assert again is .Loaded { pieces, checked, .. } && checked && pieces == bits_of(3, [1, 2])
+        assert again is .Loaded { rejected, .. } && rejected is .Some(why) && why.file == .Some(0) && why.operation is .FileStat && why.fault.code == btorrent.Code.MismatchingFileSize.number()
+    }
+}
+
+/// Puts the files of `small_layout` in place without the store.
+priv fn write_new(r: Rig, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(r, "t/a", data[0..30])?
+    put(r, "t/sub/b", data[30..55])?
+    put(r, "t/c", data[80..90])?
+}
+
+test "a job can read a piece that did not pass, and one that does not exist fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        write_all(r.s, small_data())?
+        assert r.s.perform(.Read { piece: 0 }) is .Failed { .. }
+        assert r.s.perform(.ReadBack { piece: 0 }) is .Piece { piece, bytes } && piece == 0 && bytes == small_data()[0..40]
+        assert !r.s.has(0) && r.s.perform(.ReadBack { piece: 9 }) is .Failed { .. }
+    }
+}
+
+test "a folder where a file should be ends the check and is named, and the pieces found before count" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        write_new(r, data)?
+        std.sys.Fs.remove(at(r, "t/c"))?
+        std.sys.Fs.create_dir(at(r, "t/c"))?
+        let done = r.s.perform(.Check { metainfo: torrent_of(small_layout(), data), tasks: 1 })
+        assert done is .Loaded { pieces, failure, .. } && pieces == bits_of(3, [0, 1])
+        assert done is .Loaded { failure, .. } && failure is .Some(e) && e.file == .Some(3) && e.fault.code == std.os.EISDIR && e.operation is .FileRead
+        assert error_of(try r.s.write(2, 0, [1u8])) is .Some(e) && e.fault.code == std.os.EISDIR && e.operation is .FileOpen
+    }
+}
+
+test "a check that is held goes on from the piece where it stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let data = small_data()
+        let m = torrent_of(small_layout(), data)
+        let r = rig(btorrent.Settings {}, small_layout(), Options {})?
+        defer clean(move r)
+        write_new(r, data)?
+        r.s.progress().hold(true)
+        let done = r.s.perform(.Load { resume: Resume {}, metainfo: m.clone(), tasks: 2 })
+        assert done is .Loaded { pieces, checked, next, .. } && pieces.count() == 0 && checked && next == .Some(0)
+        r.s.progress().hold(false)
+        // The first piece is spoiled now, so it counts only if the check believes what it is told.
+        r.s.passed(0)
+        std.sys.Fs.write(at(r, "t/a"), Vec.filled(30, 1u8))?
+        let rest = r.s.perform(.Check { metainfo: m.clone(), tasks: 2, from: 1 })
+        assert rest is .Loaded { pieces, next, .. } && pieces.is_full() && next is .None
+        assert r.s.progress().done() == 3
+    }
+}
+
+priv fn take_all(j: Jobs, index: u32, done: Atomic<u64>) {
+    j.came()
+    defer j.went()
+    while j.next(index) is .Some(orders) { count(done, orders.len()) }
+}
+
+test "jobs run on as many tasks as asked for, which end once the jobs sent before are done" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Jobs.new(3)
+        defer j.close()
+        assert j.tasks() == 3
+        let done = Atomic.new(0u64)
+        for i in 0u32..30 { j.send(btorrent.TorrentId { number: i }, .Flush) }
+        let c = btorrent.Counters.new()
+        scope {
+            let a = fork { take_all(j, 0, done) }
+            defer a.join_ok()
+            let b = fork { take_all(j, 1, done) }
+            defer b.join_ok()
+            let d = fork { take_all(j, 2, done) }
+            defer d.join_ok()
+            defer j.stop()
+            let end = std.perf.now_ns() + 10_000_000_000
+            while c.get(.NumRunningThreads) < 3 && std.perf.now_ns() < end { j.count(mut c) }
+            for i in 0u32..30 { j.send(btorrent.TorrentId { number: i }, .Flush) }
+        }
+        assert c.get(.NumRunningThreads) == 3
+        j.count(mut c)
+        assert done.load(.Acquire) == 60 && c.get(.NumRunningThreads) == 0
+    }
+}
+
+/// Holds a job until told to go on, and notes how many are held.
+priv fn hold_all(j: Jobs, index: u32, held: Atomic<u64>, most: Atomic<u64>, go: Atomic<bool>) {
+    j.came()
+    defer j.went()
+    while j.next(index) is .Some(_) {
+        j.enter()
+        let n = held.fetch_add(1, .AcqRel) + 1
+        while most.load(.Acquire) < n { let _ = most.compare_exchange(most.load(.Acquire), n, .AcqRel, .Acquire) }
+        while !go.load(.Acquire) { std.sync.WaitFlag.new().wait_timeout(100_000) }
+        let _ = held.fetch_sub(1, .AcqRel)
+        j.leave()
+    }
+}
+
+test "no more tasks work than allowed, also when that changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Jobs.new(4)
+        defer j.close()
+        j.allow(3)
+        let (held, most, go) = (Atomic.new(0u64), Atomic.new(0u64), Atomic.new(false))
+        let c = btorrent.Counters.new()
+        let seen: Vec<(i64, u64)> = []
+        scope {
+            let a = fork { hold_all(j, 0, held, most, go) }
+            defer a.join_ok()
+            let b = fork { hold_all(j, 1, held, most, go) }
+            defer b.join_ok()
+            let d = fork { hold_all(j, 2, held, most, go) }
+            defer d.join_ok()
+            let e = fork { hold_all(j, 3, held, most, go) }
+            defer e.join_ok()
+            defer j.stop()
+            defer go.store(true, .Release)
+            let end = std.perf.now_ns() + 10_000_000_000
+            for (limit, busy) in [(3u32, 3u64), (2, 2), (4, 4), (1, 1)] {
+                j.allow(limit)
+                go.store(true, .Release)
+                while held.load(.Acquire) > 0 && std.perf.now_ns() < end {}
+                most.store(0, .Release)
+                go.store(false, .Release)
+                for i in 0u32..4 { j.send(btorrent.TorrentId { number: i }, .Flush) }
+                while held.load(.Acquire) < busy && std.perf.now_ns() < end {}
+                let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000)
+                j.count(mut c)
+                seen.push((c.get(.NumRunningThreads), most.load(.Acquire)))
+            }
+        }
+        assert seen == [(3, 3), (2, 2), (4, 4), (1, 1)]
+    }
+}

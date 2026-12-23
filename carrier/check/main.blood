@@ -1,0 +1,248 @@
+/// Speaks to real programs through this part's layers, to check them against someone else's idea of
+/// the same protocols. `docs/carrier.md` says which programs and how.
+namespace btorrent.carrier_check
+
+priv const USAGE: str = "usage:\n  check out <peer> <hash> <level> [<proxy type> <proxy>]\n  check in <address> <hash> <level> <prefer rc4>\n  check udp <proxy> <echo server>\n  check i2p <SAM bridge> <hash>\nThe peer seeds 1 MiB whose byte i is 31 i + i / 256, in pieces of 16 KiB. Levels: 1 clear, 2 RC4, 3 both.\nProxy types are libtorrent's numbers. The user and password are me and pw."
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn random20() -> [u8; 20] needs { std.sys.Random } fails { std.sys.IoError } {
+    let b: [u8; 20] = [0; 20]
+    let r = try { std.sys.Random.bytes(20)? } catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "" } }
+    for i in 0u64..20 { b[i] = r[i] }
+    b
+}
+
+/// Waits for bytes. Fails when the other side closed.
+priv fn read(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(fd, mut b, 65536)? == 0 { fail std.Malformed { at: 1 } }
+    b
+}
+
+/// Speaks enough of the peer protocol to fetch the last block and compare it, so bytes went both ways.
+priv fn fetch(fd: std.os.Fd, mut cipher: Vec<btorrent.carrier.Cipher>, mut plain: std.bytes.Bytes) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let asked = false
+    let at = 68u64
+    loop {
+        while plain.len() >= at + 4 {
+            let n = std.bytes.load_u32_be(plain, at).to_u64()
+            if plain.len() < at + 4 + n { break }
+            if n > 0 {
+                let kind = plain.byte(at + 4)
+                if kind == 1 && !asked {
+                    asked = true
+                    let out: Vec<u8> = [0, 0, 0, 13, 6, 0, 0, 0, 63, 0, 0, 0, 0, 0, 0, 64, 0]
+                    if cipher.len() > 0 { cipher[0].encrypt(mut out) }
+                    std.sys.Net.send(fd, out)?
+                }
+                if kind == 7 {
+                    for i in 0u64..16384 {
+                        let k = 63 * 16384 + i
+                        if plain.byte(at + 13 + i).to_u64() != (k * 31 + k / 256) % 256 { fail std.Malformed { at: k } }
+                    }
+                    return
+                }
+            }
+            at += 4 + n
+        }
+        let more = read(fd)?
+        let from = plain.len()
+        plain.push_bytes(more)
+        if cipher.len() > 0 { cipher[0].decrypt(mut plain.slice_mut(from, plain.len())) }
+    }
+}
+
+priv fn hello(hash: btorrent.Sha1Hash) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let id: [u8; 20] = [45; 20]
+    btorrent.wire.write_handshake(mut b, btorrent.wire.Features { bits: 0 }, hash, btorrent.PeerId { bytes: id })
+    b
+}
+
+priv fn go(args: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    let at = std.sys.SocketAddr.parse(args[1])?
+    let hash = btorrent.Sha1Hash.read(std.enc.hex_decode_vec(args[2])?).ok_or(std.Malformed { at: 2 })?
+    let level = btorrent.EncryptionLevel.from_int((std.num.parse_u64(args[3]) ?? 0).to_i64()) ?? .Both
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let options = btorrent.carrier.CryptoOptions { level, prefer_rc4: args.len() > 4 && args[4] == "1" }
+    let incoming = args[0] == "in"
+    let fd = if incoming {
+        let l = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        std.sys.Net.accept(l)?
+    } else {
+        let to = if args.len() > 5 { std.sys.SocketAddr.parse(args[5])? } else { at }
+        std.sys.Net.connect(to, .None)?
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if !incoming && args.len() > 5 {
+        let kind = btorrent.ProxyType.from_int((std.num.parse_u64(args[4]) ?? 0).to_i64()) ?? .None
+        let proxy = btorrent.http.Proxy { kind, user: "me", password: "pw" }
+        if btorrent.carrier.Tunnel.start(proxy, .Address(at), mut out)? is .Some(t) {
+            loop {
+                std.sys.Net.send(fd, out)?
+                out.clear()
+                if t.feed(read(fd)?, mut out, mut plain)? == .Done { break }
+            }
+        }
+    }
+    speak(fd, hash, options, incoming, plain)?
+}
+
+/// The encrypted handshake on an open connection, then one block. `early` came with whatever opened it.
+priv fn speak(fd: std.os.Fd, hash: btorrent.Sha1Hash, options: btorrent.carrier.CryptoOptions, incoming: bool, early: [u8]) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let known = btorrent.carrier.Skeys.new()
+    known.insert(.V1(hash))
+    let m = if incoming { btorrent.carrier.Mse.accept(btorrent.carrier.Keys.new(random20()?), options, random20()?) } else { btorrent.carrier.Mse.start(btorrent.carrier.Keys.new(random20()?), hash, hello(hash), options, random20()?, mut out) }
+    std.sys.Net.send(fd, out)?
+    out.clear()
+    let went = m.feed(early, mut out, mut plain)?
+    while went != .Done {
+        went = m.feed(read(fd)?, mut out, mut plain)?
+        if went is .Torrent(name) {
+            let .Some(h) = known.find(name) else { fail btorrent.carrier.Mse.unknown() }
+            went = m.found(h, mut out, mut plain)?
+        }
+        if out.len() > 0 { std.sys.Net.send(fd, out)? }
+        out.clear()
+    }
+    let cipher: Vec<btorrent.carrier.Cipher> = []
+    if m.finish() is .Some(c) { cipher.push(c.clone()) }
+    say(if cipher.len() > 0 { "handshake done, rc4" } else { "handshake done, clear" })?
+    let next = if incoming { hello(hash) } else { std.bytes.Bytes.new() }
+    next.push_bytes(b"\x00\x00\x00\x01\x02")
+    if cipher.len() > 0 { cipher[0].encrypt(mut next) }
+    std.sys.Net.send(fd, next)?
+    fetch(fd, mut cipher, mut plain)?
+    say("block is right")?
+}
+
+/// Feeds a stream over I2P until it is open.
+priv fn open_sam(fd: std.os.Fd, mut s: btorrent.carrier.Sam, mut out: std.bytes.Bytes, mut plain: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    loop {
+        std.sys.Net.send(fd, out)?
+        out.clear()
+        if s.feed(read(fd)?, mut out, mut plain)? == .Done { return }
+    }
+}
+
+/// Makes a destination, plays the tracker there, and fetches a block from the first that announces.
+priv fn i2p(args: Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    let router = std.sys.SocketAddr.parse(args[1])?
+    let hash = btorrent.Sha1Hash.read(std.enc.hex_decode_vec(args[2])?).ok_or(std.Malformed { at: 2 })?
+    let s = btorrent.Settings {}
+    s.i2p_hostname = "router"
+    s.i2p_port = router.port().to_i64()
+    s.i2p_inbound_length = 0
+    s.i2p_outbound_length = 0
+    let steps: Vec<btorrent.carrier.Step> = []
+    let bridge = btorrent.carrier.Bridge.start(s, random20()?, mut steps).ok_or(std.Malformed { at: 0 })?
+    bridge.resolved([router.ip()], 0, mut steps)
+    let fd = std.sys.Net.connect(router, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, bridge.connected())?
+    bridge.look_up("nobody.i2p", mut steps)
+    let named = false
+    while !named {
+        steps.clear()
+        bridge.received(read(fd)?, 0, mut steps)
+        for x in steps {
+            match x {
+                .Send(b) => std.sys.Net.send(fd, b)?,
+                .Report { fault, .. } => fail fault.clone(),
+                .Up => say("bridge up")?,
+                .Named { fault, .. } => {
+                    named = true
+                    say("nobody: ${if fault is .Some(f) { f.message.clone() } else { "found" }}")?
+                },
+                _ => {},
+            }
+        }
+    }
+    say("destination ${btorrent.carrier.i2p_name(btorrent.carrier.i2p_hash(bridge.local()).ok_or(std.Malformed { at: 8 })?)}")?
+
+    let out = std.bytes.Bytes.new()
+    let request = std.bytes.Bytes.new()
+    let visitor = btorrent.carrier.Sam.accept(bridge.id(), mut out)
+    let web = std.sys.Net.connect(router, .None)?
+    defer std.sys.Net.close_quiet(move web)
+    open_sam(web, mut visitor, mut out, mut request)?
+    while !std.text.from_utf8_lossy(request).contains("\r\n\r\n") { request.push_bytes(read(web)?) }
+    let asked = std.text.from_utf8_lossy(request)
+    let who = asked.split("&ip=")
+    if who.len() < 2 { fail std.Malformed { at: 6 } }
+    let peer = who[1].split(".i2p")[0].clone()
+    if btorrent.carrier.i2p_hash(peer) != btorrent.carrier.i2p_hash(visitor.peer()) { fail std.Malformed { at: 7 } }
+    say("the peer announced itself")?
+    std.sys.Net.send(web, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 27\r\n\r\nd8:intervali1800e5:peers0:e"))?
+
+    let early = std.bytes.Bytes.new()
+    let stream = btorrent.carrier.Sam.connect(bridge.id(), peer, mut out)?
+    let to = std.sys.Net.connect(router, .None)?
+    defer std.sys.Net.close_quiet(move to)
+    open_sam(to, mut stream, mut out, mut early)?
+    speak(to, hash, btorrent.carrier.CryptoOptions { level: .Rc4 }, false, early)?
+}
+
+/// Sends one datagram through the proxy to an echo server and waits for it to come back.
+priv fn udp(args: Vec<str>) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, btorrent.Fault } {
+    let proxy = std.sys.SocketAddr.parse(args[1])?
+    let echo = std.sys.SocketAddr.parse(args[2])?
+    let s = btorrent.Settings {}
+    s.proxy_type = .Socks5Password
+    s.proxy_username = "me"
+    s.proxy_password = "pw"
+    s.proxy_hostname = proxy.ip().text()
+    s.proxy_port = proxy.port().to_i64()
+    let steps: Vec<btorrent.carrier.Step> = []
+    let sock = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move sock)
+    let relay = btorrent.carrier.Relay.start(s, std.sys.SocketAddr.localhost(0), mut steps).ok_or(std.Malformed { at: 0 })?
+    relay.resolved([proxy.ip()], 0, mut steps)
+    let fd = std.sys.Net.connect(proxy, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, relay.connected())?
+    while relay.target().is_none() {
+        steps.clear()
+        relay.received(read(fd)?, 0, mut steps)
+        for x in steps {
+            match x {
+                .Send(b) => std.sys.Net.send(fd, b)?,
+                .Report { fault, .. } => fail fault.clone(),
+                _ => {},
+            }
+        }
+    }
+    let to = relay.target() ?? proxy
+    say("relay at ${to.text()}")?
+    let packet = std.bytes.Bytes.new()
+    let _ = btorrent.carrier.wrap_udp(.Address(echo), mut packet)
+    packet.push_bytes("ping")
+    let _ = std.sys.Net.send_to(sock, to, packet)?
+    let back = std.bytes.Bytes.new()
+    let info = std.sys.Net.recv_from(sock, mut back, 65536)?
+    if info.addr != to { fail std.Malformed { at: 3 } }
+    let .Some((from, start)) = btorrent.carrier.unwrap_udp(back) else { fail std.Malformed { at: 4 } }
+    if from != .Address(echo) || !back.view_range(start, back.len()).eq(b"ping") { fail std.Malformed { at: 5 } }
+    say("echo came back")?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 3 || (args[0] != "udp" && args[0] != "i2p" && args.len() < 4) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        if args[0] == "udp" { udp(args)? } else if args[0] == "i2p" { i2p(args)? } else { go(args)? }
+        0
+    } catch {
+        btorrent.Fault { category, code, message } => { std.sys.Stdio.eprintln("$category $code: $message"); 1 },
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); 1 },
+        std.Malformed { at } => { std.sys.Stdio.eprintln(if at == 1 { "the other side closed" } else { "not what was expected, at $at" }); 1 },
+    }
+}

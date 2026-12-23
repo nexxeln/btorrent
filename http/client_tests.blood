@@ -1,0 +1,389 @@
+/// libtorrent's own tests of its HTTP connection, with their addresses, sizes, statuses and counts,
+/// against a small network in memory.
+namespace btorrent.http
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// What a fetch came to.
+priv struct Outcome {
+    status: u32
+    fault: Option<btorrent.Fault>
+    body: std.bytes.Bytes
+    connects: u32
+    lookups: u32
+    /// The first line and headers of every request that was sent.
+    requests: Vec<str>
+    dials: Vec<Dial>
+    url: str
+    took: u64
+}
+
+/// The bytes the servers keep in `test_file`: 1337 of them in the simulated one, 3216 in the other.
+priv fn test_file(size: u64) -> Vec<u8> {
+    let g = std.rand.seeded(size)
+    let out: Vec<u8> = []
+    for _ in 0..size { out.push(g.below(256).to_u8()) }
+    out
+}
+
+/// A gzip file with one stored block and a checksum that is wrong, as libtorrent's test sends it.
+priv fn stored_gzip(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x1f\x8b\x08\0\0\0\0\0\0\x01\x01")
+    out.push_u16_le(data.len().to_u16())
+    out.push_u16_le(~data.len().to_u16())
+    out.push_bytes(data)
+    out.push_bytes(b"\0\0\0\0\x39\x05\0\0")
+    out
+}
+
+priv fn answer(status: str, headers: str, body: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\n$headers\r\n")
+    out.push_bytes(body)
+    .Some(out)
+}
+
+priv fn chunked(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let size: u64 = 10
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(size, data.len() - at)
+        out.push_str(std.enc.hex_str([(n >> 8).to_u8(), (n & 255).to_u8()]))
+        out.push_str("\r\n")
+        out.push_bytes(data[at..at + n])
+        out.push_str("\r\n")
+        at += n
+        size *= 2
+    }
+    out.push_str("0\r\n\r\n")
+    out
+}
+
+/// What libtorrent's two test servers answer. `None` says nothing for ever.
+priv fn serve(request: str) -> Option<std.bytes.Bytes> {
+    let words = request.split(" ")
+    let path = words[1].clone()
+    if path.starts_with("http://") { let rest = path[7..].clone(); path = rest[first(rest, 0, '/')..].clone() }
+    if path == "/relative/../test_file" { path = "/test_file" }
+    let file = test_file(if request.contains("Host: 127.0.0.1") || request.contains("Host: localhost") { 3216 } else { 1337 })
+    match path {
+        "/test_file" => answer("200 OK", "Content-Length: ${file.len()}\r\n", file),
+        "/chunked_encoding" => answer("200 OK", "Transfer-encoding: Chunked\r\n", chunked(file)),
+        "/test_file.gz" => {
+            let packed = stored_gzip(file)
+            answer("200 OK", "Content-Length: ${packed.len()}\r\nContent-Encoding: gzip\r\n", packed)
+        },
+        "/redirect" => answer("301 Moved Permanently", "Location: /test_file\r\nConnection: close\r\n", ""),
+        "/relative/redirect" => answer("301 Moved Permanently", "Location: ../test_file\r\n", ""),
+        "/infinite/redirect" | "/infinite_redirect" => answer("301 Moved Permanently", "Location: $path\r\n", ""),
+        "/redirect_auth" => answer("301 Moved Permanently", "Location: /password_protected\r\n", ""),
+        "/redirect_auth_external" => answer("301 Moved Permanently", "Location: http://localhost:8080/password_protected\r\n", ""),
+        "/no_location" => answer("302 Found", "", ""),
+        "/password_protected" => {
+            if request.contains("Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\n") { answer("200 OK", "Content-Length: ${file.len()}\r\n", file) } else { answer("401 Unauthorized", "Connection: close\r\n", "") }
+        },
+        "/timeout" => .None,
+        _ => answer("404 Not Found", "Content-Length: 0\r\n", ""),
+    }
+}
+
+priv fn ip(text: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(text) catch { _ => .V6(std.sys.Ipv6Addr.LOCALHOST) } }
+
+priv fn lookup(host: str) -> Result<Vec<std.sys.IpAddr>, btorrent.Fault> {
+    match host {
+        "test-hostname.com" => .Ok([ip("10.0.0.2")]),
+        "dual-stack.test-hostname.com" => .Ok([ip("10.0.0.2"), ip("ff::dead:beef")]),
+        "try-next.com" => .Ok([ip("10.0.0.10"), ip("10.0.0.9"), ip("10.0.0.8"), ip("10.0.0.7"), ip("10.0.0.6"), ip("10.0.0.5"), ip("10.0.0.4"), ip("10.0.0.3"), ip("10.0.0.2")]),
+        "localhost" => .Ok([ip("127.0.0.1")]),
+        _ => .Err(host_not_found()),
+    }
+}
+
+/// How connecting goes: `None` never answers.
+priv fn dial(d: Dial, path: str) -> Option<Result<(), btorrent.Fault>> {
+    let at = match d.address { .Some(a) => a.text(), .None => d.host.clone() }
+    if path.contains("does_not_accept") { return .None }
+    match at {
+        "10.0.0.2" | "127.0.0.1" | "50.50.50.50" | "test-hostname.com" => .Some(.Ok(())),
+        "ff::dead:beef" => if path.contains("timeout") { .Some(.Ok(())) } else { .Some(.Err(btorrent.Fault { category: "system", code: 99, message: "Cannot assign requested address" })) },
+        "non-existent.com" => .Some(.Err(btorrent.Fault { category: "system", code: 113, message: "No route to host" })),
+        _ => .Some(.Err(btorrent.Fault { category: "system", code: 111, message: "Connection refused" })),
+    }
+}
+
+priv fn fetch(move r: Request) -> Outcome {
+    let o = Outcome { status: 0, fault: .None, body: std.bytes.Bytes.new(), connects: 0, lookups: 0, requests: [], dials: [], url: "", took: 0 }
+    let path = r.url.clone()
+    let now: u64 = 1_000
+    let steps: Vec<Step> = []
+    let c = Client.start(move r, now, mut steps)
+    let turns: u64 = 0
+    while turns < 1000 {
+        turns += 1
+        if steps.is_empty() {
+            let .Some(at) = c.next_deadline() else { break }
+            c.tick(at - 1, mut steps)
+            assert steps.is_empty()
+            now = at
+            c.tick(now, mut steps)
+            continue
+        }
+        let batch = std.mem.replace(mut steps, [])
+        batch.reverse()
+        while (try batch.pop()).ok() is .Some(s) {
+            match move s {
+                .Resolve(host) => { o.lookups += 1; c.resolved(lookup(host), 7, now, mut steps) },
+                .Connect(d) => {
+                    match dial(d, path) {
+                        .Some(.Ok(_)) => { o.connects += 1; c.connected(now, mut steps) },
+                        .Some(.Err(e)) => c.failed(e, now, mut steps),
+                        .None => {},
+                    }
+                    o.dials.push(d)
+                },
+                .Send(b) => {
+                    let text = std.text.from_utf8_lossy(b)
+                    let reply = serve(text)
+                    let through_proxy = text.contains("http://10.0.0.10") || text.contains("http://non-existent")
+                    if through_proxy { reply = answer("503 Service Unavailable", "Content-Length: 0\r\n", "") }
+                    o.requests.push(text)
+                    let .Some(all) = reply else { continue }
+                    let from: u64 = 0
+                    while from < all.len() && steps.is_empty() {
+                        let to = std.num.min(from + 100, all.len())
+                        c.feed(all.view_range(from, to), now, mut steps)
+                        from = to
+                    }
+                    if steps.is_empty() { c.closed(now, mut steps) }
+                },
+                .Close => {},
+                .Done(answered) => {
+                    assert c.is_done() && steps.is_empty()
+                    let Response { fault, head, body, url, .. } = move answered
+                    o.status = head.status
+                    o.fault = fault
+                    o.body = body
+                    o.url = url
+                },
+            }
+        }
+    }
+    assert c.is_done()
+    o.took = now - 1_000
+    o
+}
+
+priv fn get(url: str, proxy: btorrent.ProxyType) -> Request {
+    Request {
+        url: url.clone(),
+        user_agent: "test/user-agent",
+        timeout: SECOND,
+        max_size: 1024 * 1024,
+        proxy: Proxy { kind: proxy, host: "50.50.50.50", port: 4445, user: "testuser", password: "testpass", hostnames: proxy is .Http | .HttpPassword },
+    }
+}
+
+priv fn code_of(o: Outcome) -> (str, i32) { match o.fault { .Some(f) => (f.category.clone(), f.code), .None => ("", 0) } }
+
+/// The checks libtorrent's simulation makes for every kind of proxy.
+priv fn run_suite(proxy: btorrent.ProxyType) needs { std.test.Asserts } {
+    let base = "http://10.0.0.2:8080"
+    let forwards = proxy is .Http | .HttpPassword
+    let file = test_file(1337)
+    let whole: [(str, u32, u64); 7] = [
+        ("$base/test_file", 1, 1), ("http://test-hostname.com:8080/test_file", 1, 1), ("$base/redirect", 2, 2),
+        ("$base/relative/redirect", 2, 2), ("$base/chunked_encoding", 1, 1), ("$base/test_file.gz", 1, 1), ("$base/test_file#part", 1, 1),
+    ]
+    for w in whole {
+        let o = fetch(get(w.0, proxy))
+        assert o.status == 200 && o.fault == .None
+        assert o.body == file
+        assert o.connects == w.1 && o.requests.len() == w.2
+        for r in o.requests { assert r.starts_with("GET ") && !r.contains("#part") }
+    }
+    let gone = fetch(get("$base/non-existent", proxy))
+    assert gone.status == 404 && gone.fault == .None && gone.body.is_empty() && gone.connects == 1
+    let endless = fetch(get("$base/infinite/redirect", proxy))
+    assert endless.status == 301 && endless.connects == 6 && endless.requests.len() == 6 && endless.body.is_empty()
+    assert endless.fault == .Some(end_of_file())
+    let nobody = fetch(get("http://10.0.0.10:8080/test_file", proxy))
+    if forwards {
+        assert nobody.status == 503 && nobody.fault == .None && nobody.connects == 1
+        return
+    }
+    assert nobody.status == 0 && nobody.connects == 0 && code_of(nobody) == ("system", 111)
+    let six = fetch(get("http://[ff::dead:beef]:8080/test_file", proxy))
+    assert six.status == 0 && six.connects == 0 && code_of(six) == ("system", 99)
+    let next = fetch(get("http://try-next.com:8080/test_file", proxy))
+    assert next.status == 200 && next.body == file && next.connects == 1 && next.requests.len() == 1
+    let unknown = fetch(get("http://non-existent.com/test_file", proxy))
+    assert unknown.status == 0 && unknown.connects == 0 && unknown.fault == .Some(host_not_found())
+}
+
+test "the client fetches, follows redirects and tries every address" { run_suite(.None) }
+
+test "through an HTTP proxy the client asks for whole addresses" {
+    run_suite(.Http)
+    let o = fetch(get("http://test-hostname.com:8080/test_file", .HttpPassword))
+    assert o.lookups == 0
+    assert o.requests[0].starts_with("GET http://test-hostname.com:8080/test_file HTTP/1.1\r\nProxy-Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=\r\nHost: test-hostname.com:8080\r\n")
+    assert o.dials[0].host == "50.50.50.50" && o.dials[0].port == 4445 && !o.dials[0].tunnel
+}
+
+test "SOCKS leaves the request as it is" {
+    for p in [btorrent.ProxyType.Socks4, .Socks5, .Socks5Password] {
+        run_suite(p)
+        let o = fetch(get("http://10.0.0.2:8080/test_file", p))
+        assert o.dials[0].tunnel && o.dials[0].port == 8080
+        assert o.requests[0].starts_with("GET /test_file HTTP/1.1\r\nHost: 10.0.0.2:8080\r\n")
+    }
+}
+
+test "a proxy that looks names up keeps them from the resolver" {
+    let r = get("http://non-existent.com/test_file", .Socks5)
+    r.proxy.hostnames = true
+    let o = fetch(r)
+    assert o.lookups == 0 && o.status == 0 && o.connects == 0
+    assert code_of(o) == ("system", 113)
+    assert o.dials[0].address == .None && o.dials[0].host == "non-existent.com"
+}
+
+test "a server that never answers is tried at every address" {
+    let o = fetch(get("http://dual-stack.test-hostname.com:8080/timeout", .None))
+    assert o.connects == 2
+    assert o.fault == .Some(btorrent.Fault.of(.TimedOut))
+    assert o.took == 2 * SECOND
+}
+
+test "a server that never accepts is tried at every address" {
+    let o = fetch(get("http://dual-stack.test-hostname.com:8080/timeout_server_does_not_accept", .None))
+    assert o.connects == 0 && o.dials.len() == 2
+    assert o.fault == .Some(btorrent.Fault.of(.TimedOut))
+}
+
+test "a proxy that is not there fails the request" {
+    for p in [btorrent.ProxyType.Http, .HttpPassword] {
+        let r = get("http://10.0.0.2:8080/test_file", p)
+        r.proxy.host = "50.50.50.51"
+        let o = fetch(r)
+        assert o.connects == 0 && o.requests.is_empty() && code_of(o) == ("system", 111)
+    }
+}
+
+/// The checks libtorrent makes against a real server, whose file has 3216 bytes.
+priv fn run_server_suite(proxy: btorrent.ProxyType) needs { std.test.Asserts } {
+    let base = "http://127.0.0.1:8080/"
+    let file = test_file(3216)
+    let auth = "testuser:testpass"
+    let long: str = ""
+    for i in 0u64..6000 { long.push(std.text.from_utf8_lossy([(i % 26).to_u8() + 'a'])) }
+    let cases: [(str, u32, u32, str); 9] = [
+        ("relative/redirect", 200, 2, ""), ("redirect", 200, 2, ""), ("infinite_redirect", 301, 6, ""), ("test_file", 200, 1, ""),
+        ("test_file.gz", 200, 1, ""), ("non-existing-file", 404, 1, ""), ("password_protected", 200, 1, auth.clone()),
+        ("redirect_auth", 200, 2, auth.clone()), (long, 404, 1, ""),
+    ]
+    for c in cases {
+        let r = get("$base${c.0}", proxy)
+        r.auth = c.3.clone()
+        let o = fetch(r)
+        assert o.status == c.1 && o.connects == c.2
+        if c.1 == 200 { assert o.body == file && o.fault == .None } else { assert o.body.is_empty() }
+    }
+    if proxy is .None {
+        let r = get("${base}redirect_auth_external", proxy)
+        r.auth = auth
+        let o = fetch(r)
+        assert o.status == 401 && o.connects == 2
+        assert o.requests[0].contains("Authorization: ") && !o.requests[1].contains("Authorization: ")
+    }
+}
+
+test "a password goes along only to the same origin" { run_server_suite(.None) }
+test "a password goes along through an HTTP proxy" { run_server_suite(.Http) }
+test "a tunnel names the host only when it should" {
+    for named in [false, true] {
+        let r = get("https://127.0.0.1:8080/test_file", .Http)
+        r.proxy.hostnames = false
+        r.proxy.send_host = named
+        let o = fetch(r)
+        assert o.status == 200
+        let d = o.dials[0]
+        assert d.tls && d.tunnel && d.name_host == named && d.port == 8080
+        assert o.requests[0].starts_with("GET /test_file HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n")
+    }
+}
+
+test "a redirect without a place to go fails" {
+    let o = fetch(get("http://10.0.0.2:8080/no_location", .None))
+    assert o.status == 302 && o.fault == .Some(btorrent.Fault.of(.HttpMissingLocation))
+}
+
+test "names in Punycode are refused when they are not allowed" {
+    let r = get("http://xn--example.com/announce", .None)
+    r.allow_idna = false
+    let o = fetch(r)
+    assert o.lookups == 0 && o.fault == .Some(btorrent.Fault.of(.BlockedByIdna))
+}
+
+test "only a tracker's path reaches this machine when it is guarded" {
+    for path in ["test_file", "x/announce"] {
+        let r = get("http://127.0.0.1:8080/$path", .None)
+        r.guard_loopback = true
+        let o = fetch(r)
+        assert o.dials.is_empty() && o.fault == .Some(btorrent.Fault.of(.SsrfMitigation))
+    }
+    let r = get("http://127.0.0.1:8080/announce?x=1", .None)
+    r.guard_loopback = true
+    assert fetch(r).status == 404
+}
+
+test "a response over the limit fails" {
+    for path in ["test_file", "chunked_encoding", "test_file.gz"] {
+        let r = get("http://10.0.0.2:8080/$path", .None)
+        r.max_size = 1000
+        assert code_of(fetch(r)) == ("system", std.os.EFBIG)
+    }
+}
+
+test "a response is over the limit too when its last bytes are what is over it" {
+    for size in [1000u64, 1001] {
+        let r = Request { url: "http://10.0.0.2/a", max_size: 1000 }
+        let steps: Vec<Step> = []
+        let c = Client.start(r, 0, mut steps)
+        c.connected(0, mut steps)
+        steps.clear()
+        // The headers come first, and then the whole body in one read.
+        c.feed("HTTP/1.1 200 OK\r\nContent-Length: $size\r\n\r\n", 0, mut steps)
+        assert steps.is_empty()
+        c.feed("x".repeat(size), 0, mut steps)
+        assert steps.len() == 2 && steps[1] is .Done(o) && (o.failure() is .Some(_)) == (size > 1000) && o.body.len() <= 1000
+    }
+}
+
+test "nothing in an address or a header can add a line to the request" {
+    let r = get("http://10.0.0.2:8080/a\r\nEvil: 1\r\n\r\nGET /b", .None)
+    r.headers.push(Header { name: "X-Fine", value: "yes" })
+    r.headers.push(Header { name: "X-Bad", value: "1\r\nEvil: 2" })
+    r.user_agent = "a\nEvil: 3"
+    let o = fetch(r)
+    assert o.requests[0] == "GET /a%0d%0aEvil:%201%0d%0a%0d%0aGET%20/b HTTP/1.1\r\nHost: 10.0.0.2:8080\r\nAccept-Encoding: gzip\r\nX-Fine: yes\r\nConnection: close\r\n\r\n"
+}
+
+test "the errors of this part have libtorrent's numbers and words" {
+    let all: [(btorrent.Code, i32, str); 11] = [
+        (.InvalidEscapedString, 17, "invalid escaped string"),
+        (.HttpError, 83, "HTTP error"),
+        (.MissingLocation, 84, "missing location header"),
+        (.InvalidRedirection, 85, "invalid redirection"),
+        (.Redirecting, 86, "redirecting"),
+        (.InvalidRange, 87, "invalid HTTP range"),
+        (.HttpParseError, 150, "Invalid HTTP header"),
+        (.HttpMissingLocation, 151, "missing Location header in HTTP redirect"),
+        (.HttpFailedDecompress, 152, "failed to decompress HTTP response"),
+        (.SsrfMitigation, 201, "blocked by SSRF mitigation"),
+        (.BlockedByIdna, 202, "blocked by IDNA ban"),
+    ]
+    for x in all { assert btorrent.Fault.of(x.0) == btorrent.Fault { category: "libtorrent", code: x.1, message: x.2.clone() } }
+}

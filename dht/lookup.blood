@@ -1,0 +1,739 @@
+/// Lookups: asking ever closer nodes until the closest have answered.
+namespace btorrent.dht
+
+/// The most nodes a lookup keeps, closest first.
+priv const MAX_CANDIDATES: u64 = 100
+/// The most a lookup lets silent nodes widen it to.
+priv const MAX_BRANCH: u32 = 127
+/// How many nodes the second half of a private lookup starts from.
+priv const HANDED_ON: u64 = 16
+
+priv const QUERIED: u8 = 1
+/// It came from us and not from another node.
+priv const INITIAL: u8 = 2
+/// We do not know its id and made one up.
+priv const NO_ID: u8 = 4
+/// It is late, and another node has its place.
+priv const SLOW: u8 = 8
+priv const FAILED: u8 = 16
+priv const ALIVE: u8 = 32
+/// It has been silent so long that the lookup may end without it.
+priv const TIRED: u8 = 64
+
+@derive(Copy)
+priv struct Candidate {
+    id: Id
+    to: Endpoint
+    /// The slot of the request to it, while that runs.
+    request: u32
+    /// The token it gave us, in `Lookup.tokens`.
+    token_at: u32
+    token_len: u32
+    flags: u8
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Bootstrap, Peers, Hidden, Item, Put }
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Bootstrap => "bootstrap",
+        .Peers => "get_peers",
+        .Hidden => "get_peers [obfuscated]",
+        .Item => "get",
+        .Put => "put_data",
+    }
+}
+
+/// One version of a mutable value.
+priv struct Version { value: Vec<u8>, sequence: i64, signature: [u8; 64] }
+
+@derive(Copy, Eq)
+priv struct Announcing { port: u16, seed: bool, implied: bool }
+
+priv struct Lookup {
+    live: bool
+    kind: Kind
+    part: u32
+    /// The call it works for, or `NONE` when it is our own upkeep.
+    call: u32
+    target: Id
+    /// The first `sorted` are in order of distance. After them come those whose id we made up.
+    candidates: Vec<Candidate>
+    sorted: u64
+    branch: u32
+    in_flight: u32
+    /// How many of those are `TIRED`.
+    tired: u32
+    responses: u32
+    timeouts: u32
+    /// A bootstrap that was reported as over. It goes on at libtorrent's pace, so that filling the table
+    /// does not ask more of the network at once.
+    settled: bool
+    /// When it last asked someone, 0 for never.
+    asked_at: u64
+    /// Address blocks other nodes named, so that one operator does not fill the lookup.
+    blocks: Vec<u64>
+    tokens: std.bytes.Bytes
+    /// It began before the table had enough nodes, so it takes what the bootstrap finds.
+    thin: bool
+    /// The best version so far, or the one to put.
+    version: Option<Version>
+}
+
+@derive(Copy, Eq)
+priv enum Goal { Peers, Immutable, Mutable, PutImmutable, PutMutable }
+
+/// What a caller asked for. It runs one lookup for each of our nodes.
+priv struct Call {
+    live: bool
+    number: u32
+    goal: Goal
+    target: Id
+    /// Lookups that are not over.
+    active: u32
+    no_seeds: bool
+    announce: Option<Announcing>
+    key: [u8; 32]
+    salt: Vec<u8>
+    /// The value to put, or the best one seen.
+    version: Option<Version>
+    posted: bool
+    stored: u32
+    nodes: u32
+}
+
+priv fn new_call(mut c: Core, goal: Goal, target: Id) -> u32 {
+    let call = Call { live: true, number: next_number(mut c), goal, target, active: 0, no_seeds: false, announce: .None, key: [0; 32], salt: [], version: .None, posted: false, stored: 0, nodes: 0 }
+    let free = c.free_calls.pop() ?? NONE
+    if free != NONE {
+        c.calls[free.to_u64()] = move call
+        return free
+    }
+    c.calls.push(move call)
+    (c.calls.len() - 1).to_u32()
+}
+
+priv fn next_number(mut c: Core) -> u32 {
+    c.next_number = if c.next_number >= 0xfffffffe { 1 } else { c.next_number + 1 }
+    c.next_number
+}
+
+priv fn end_call(mut c: Core, call: u32) {
+    c.calls[call.to_u64()].live = false
+    c.calls[call.to_u64()].version = .None
+    c.free_calls.push(call)
+}
+
+priv fn new_lookup(mut c: Core, kind: Kind, part: u32, call: u32, target: Id) -> u32 {
+    let l = Lookup { live: true, kind, part, call, target, candidates: [], sorted: 0, branch: c.options.branching, in_flight: 0, tired: 0, responses: 0, timeouts: 0, settled: false, asked_at: 0, blocks: [], tokens: std.bytes.Bytes.new(), thin: false, version: .None }
+    if call != NONE { c.calls[call.to_u64()].active += 1 }
+    let free = c.free_lookups.pop() ?? NONE
+    if free != NONE {
+        c.lookups[free.to_u64()] = move l
+        return free
+    }
+    c.lookups.push(move l)
+    (c.lookups.len() - 1).to_u32()
+}
+
+/// Adds a node to a lookup, in its place by distance.
+priv fn add_candidate(mut c: Core, slot: u32, id: Id, to: Endpoint, flags: u8) {
+    let s = slot.to_u64()
+    let given = id
+    let k = Candidate { id: given, to, request: NONE, token_at: 0, token_len: 0, flags }
+    if id.is_zero() {
+        k.id = c.random.id()
+        k.flags = flags | NO_ID
+        c.lookups[s].candidates.push(k)
+    } else {
+        let i = place_for(c.lookups[s], id)
+        if i < c.lookups[s].sorted && c.lookups[s].candidates[i].id == id { return }
+        if c.options.restrict_search_ips && flags & INITIAL == 0 {
+            let block = to.ip().block()
+            if c.lookups[s].blocks.contains(block) { return }
+            c.lookups[s].blocks.push(block)
+        }
+        c.lookups[s].candidates.insert(i, k) ?? ()
+        c.lookups[s].sorted += 1
+    }
+    while c.lookups[s].candidates.len() > MAX_CANDIDATES {
+        let x = c.lookups[s].candidates.pop() ?? break
+        if x.request != NONE { let_go(mut c, s, x) }
+    }
+    c.lookups[s].sorted = std.num.min(c.lookups[s].sorted, MAX_CANDIDATES)
+}
+
+/// Where an id is among the sorted candidates, or would go.
+priv fn place_for(l: Lookup, id: Id) -> u64 {
+    let target = l.target
+    l.candidates.view_of()[0..l.sorted].partition_point({ x => closer(x.id, id, target) })
+}
+
+/// The request to a candidate with these flags is over.
+priv fn settle_candidate(mut l: Lookup, flags: u8) {
+    l.in_flight -= 1
+    if flags & SLOW != 0 { l.branch -= 1 }
+    if flags & TIRED != 0 { l.tired -= 1 }
+}
+
+/// Stops waiting for a candidate's answer without calling it a failure.
+priv fn let_go(mut c: Core, s: u64, x: Candidate) {
+    c.pending[x.request.to_u64()].lookup = NONE
+    settle_candidate(mut c.lookups[s], x.flags)
+}
+
+/// Whether a lookup should stay open for nodes the bootstrap is about to find.
+priv fn waits(c: Core, s: u64) -> bool {
+    c.lookups[s].thin && (!c.running || c.parts[c.lookups[s].part.to_u64()].bootstraps > 0)
+}
+
+/// Asks more nodes if there is room, and ends the lookup when nothing is left to learn.
+priv fn pump(mut c: Core, slot: u32, now: u64, mut out: Output) {
+    let s = slot.to_u64()
+    if !c.lookups[s].live || (c.lookups[s].thin && !c.running) { return }
+    let wanted = BUCKET_SIZE
+    // Requests to nodes at the top of the list. Others may still wait for nodes farther away.
+    let ahead: u32 = 0
+    // How many of those have been silent for so long that nobody waits for them any more.
+    let silent: u32 = 0
+    let i: u64 = 0
+    while i < c.lookups[s].candidates.len() && wanted > 0 {
+        let busy = if c.options.aggressive { ahead } else { c.lookups[s].in_flight }
+        if busy >= c.lookups[s].branch { break }
+        let flags = c.lookups[s].candidates[i].flags
+        if flags & ALIVE != 0 {
+            wanted -= 1
+        } else if flags & QUERIED != 0 {
+            if flags & FAILED == 0 { ahead += 1 }
+            if flags & (FAILED | TIRED) == TIRED { silent += 1 }
+        } else {
+            match ask(mut c, slot, i, now, mut out) {
+                .Some(r) => {
+                    c.lookups[s].candidates[i].flags = flags | QUERIED
+                    c.lookups[s].candidates[i].request = r
+                    c.lookups[s].in_flight += 1
+                    c.lookups[s].asked_at = now
+                    ahead += 1
+                },
+                .None => { c.lookups[s].candidates[i].flags = flags | QUERIED | FAILED },
+            }
+        }
+        i += 1
+    }
+    let done = (wanted == 0 && ahead == silent) || c.lookups[s].in_flight == c.lookups[s].tired
+    if c.lookups[s].kind == .Bootstrap && c.lookups[s].in_flight > 0 && !(wanted == 0 && ahead == 0) {
+        if done && !c.lookups[s].settled {
+            c.lookups[s].settled = true
+            end_bootstrap(mut c, c.lookups[s].part, c.lookups[s].call != NONE, now, mut out)
+        }
+        return
+    }
+    if done && !(wanted > 0 && waits(c, s)) { finish(mut c, slot, now, mut out) }
+}
+
+/// Sends a lookup's question to one of its candidates.
+priv fn ask(mut c: Core, slot: u32, i: u64, now: u64, mut out: Output) -> Option<u32> {
+    let s = slot.to_u64()
+    let part = c.lookups[s].part
+    let at = part.to_u64()
+    let k = c.lookups[s].candidates[i]
+    let target = c.lookups[s].target
+    let call = c.lookups[s].call.to_u64()
+    let p = Pending { live: true, what: .Lookup, tid: 0, part, lookup: slot, number: 0, serial: 0, id: k.id, to: k.to, sent: now }
+    let start = open_query(mut out)
+    match c.lookups[s].kind {
+        .Bootstrap => {
+            // Our id may have changed since the lookup began.
+            let own = c.random.signed(c.parts[at].table.id())
+            if k.flags & INITIAL != 0 { out.bytes.push_str("2:bsi1e") }
+            put_our_id(c, at, mut out)
+            put_hash(mut out, "9:info_hash", own)
+            count(mut c, .DhtGetPeersOut)
+            close_query(mut c, start, "get_peers", p, now, mut out)
+        },
+        .Peers => {
+            put_our_id(c, at, mut out)
+            put_hash(mut out, "9:info_hash", target)
+            if c.calls[call].no_seeds { out.bytes.push_str("6:noseedi1e") }
+            out.events.push(.Asking { hash: target.hash(), sent: target.hash(), to: k.to.socket() })
+            count(mut c, .DhtGetPeersOut)
+            close_query(mut c, start, "get_peers", p, now, mut out)
+        },
+        .Hidden => {
+            // Only the bits this node needs to send us closer are true.
+            let mask = prefix_mask(160 - distance_exp(k.id, target) + 3)
+            let shown = target.blend(c.random.id(), mask)
+            put_our_id(c, at, mut out)
+            put_hash(mut out, "9:info_hash", shown)
+            out.events.push(.Asking { hash: target.hash(), sent: shown.hash(), to: k.to.socket() })
+            count(mut c, .DhtGetPeersOut)
+            close_query(mut c, start, "get_peers", p, now, mut out)
+        },
+        .Item => {
+            put_our_id(c, at, mut out)
+            put_hash(mut out, "6:target", target)
+            count(mut c, .DhtGetOut)
+            close_query(mut c, start, "get", p, now, mut out)
+        },
+        .Put => {
+            put_our_id(c, at, mut out)
+            put_version(c, s, k, mut out)
+            count(mut c, .DhtPutOut)
+            close_query(mut c, start, "put", p, now, mut out)
+        },
+    }
+}
+
+priv fn put_hash(mut out: Output, key: str, x: Id) {
+    out.bytes.push_str(key)
+    put_id(mut out.bytes, x)
+}
+
+/// The arguments of a put after our id.
+priv fn put_version(c: Core, s: u64, k: Candidate, mut out: Output) {
+    let call = c.lookups[s].call.to_u64()
+    let signed = c.calls[call].goal == .PutMutable
+    let .Some(v) = c.lookups[s].version else { return }
+    if signed {
+        out.bytes.push_str("1:k")
+        put_text(mut out.bytes, c.calls[call].key)
+        if c.calls[call].salt.len() > 0 {
+            out.bytes.push_str("4:salt")
+            put_text(mut out.bytes, c.calls[call].salt)
+        }
+        out.bytes.push_str("3:seq")
+        put_int(mut out.bytes, v.sequence)
+        out.bytes.push_str("3:sig")
+        put_text(mut out.bytes, v.signature)
+    }
+    out.bytes.push_str("5:token")
+    put_text(mut out.bytes, token_of(c.lookups[s], k))
+    out.bytes.push_str("1:v")
+    out.bytes.push_bytes(v.value)
+}
+
+priv fn token_of(l: Lookup, k: Candidate) -> [u8] from { l } { l.tokens.view_range(k.token_at.to_u64(), (k.token_at + k.token_len).to_u64()) }
+
+/// The candidate a request went to.
+priv fn asked(l: Lookup, request: u32) -> Option<u64> { l.candidates.find_index({ k => k.request == request }) }
+
+/// Reads the nodes in an answer and tells the table about them. `slot` is the lookup that asked.
+priv fn take_nodes(mut c: Core, part: u32, slot: u32, r: btorrent.codec.Node, now: u64, mut out: Output) {
+    let at = part.to_u64()
+    let v6 = c.parts[at].v6
+    let .Some(t) = r.get_text(nodes_key(v6)) else { return }
+    let size = node_size(v6)
+    let feeds = slot != NONE && c.lookups[slot.to_u64()].kind == .Bootstrap
+    for i in 0..t.len() / size {
+        let id = Id.at(t, i * size)
+        let to = Endpoint.at(t, i * size + 20, v6)
+        if to.port == 0 || filtered(c, to.ip()) { continue }
+        c.parts[at].table.heard_about(id, to, c.options, c.filter, now, mut out)
+        if slot == NONE { continue }
+        add_candidate(mut c, slot, id, to, 0)
+        if feeds && !id.is_zero() {
+            for j in 0..c.lookups.len() { if c.lookups[j].live && c.lookups[j].thin && c.lookups[j].part == part { add_candidate(mut c, j.to_u32(), id, to, 0) } }
+        }
+    }
+    if feeds { pump_thin(mut c, part, now, mut out) }
+}
+
+priv fn pump_thin(mut c: Core, part: u32, now: u64, mut out: Output) {
+    for j in 0..c.lookups.len() { if c.lookups[j].live && c.lookups[j].thin && c.lookups[j].part == part { pump(mut c, j.to_u32(), now, mut out) } }
+}
+
+/// A candidate answered. `r` is what it said and `id` who it says it is.
+priv fn candidate_answered(mut c: Core, slot: u32, request: u32, from: Endpoint, r: btorrent.codec.Node, id: Id, now: u64, mut out: Output) {
+    let s = slot.to_u64()
+    let kind = c.lookups[s].kind
+    if kind == .Peers {
+        if r.get_list("values") is .Some(values) {
+            c.found.clear()
+            push_peers(values, from.v6, mut c.found)
+            if c.found.len() > 0 {
+                let peers: Vec<std.sys.SocketAddr> = Vec.with_capacity(c.found.len())
+                for e in c.found { peers.push(e.socket()) }
+                let call = c.lookups[s].call.to_u64()
+                out.events.push(.Peers { lookup: c.calls[call].number, hash: c.calls[call].target.hash(), peers: move peers })
+            }
+        }
+    }
+    if kind == .Item {
+        if !take_item(mut c, slot, request, r, now, mut out) { return }
+    }
+    let .Some(first) = asked(c.lookups[s], request) else { return }
+    if kind != .Hidden && kind != .Put {
+        if r.get_text("token") is .Some(t) {
+            c.lookups[s].candidates[first].token_at = c.lookups[s].tokens.len().to_u32()
+            c.lookups[s].candidates[first].token_len = t.len().to_u32()
+            c.lookups[s].tokens.push_bytes(t)
+        }
+    }
+    if kind != .Put { take_nodes(mut c, c.lookups[s].part, slot, r, now, mut out) }
+
+    // It moves to where its id belongs, if that is not the one we thought.
+    let .Some(i) = asked(c.lookups[s], request) else { return }
+    let k = c.lookups[s].candidates[i]
+    if k.id != id && kind != .Put {
+        if i < c.lookups[s].sorted { c.lookups[s].sorted -= 1 }
+        let _ = c.lookups[s].candidates.remove(i) ?? k
+        k.id = id
+        i = place_for(c.lookups[s], id)
+        c.lookups[s].candidates.insert(i, k) ?? ()
+        c.lookups[s].sorted += 1
+    }
+    c.lookups[s].candidates[i].flags = k.flags | ALIVE
+    c.lookups[s].candidates[i].request = NONE
+    settle_candidate(mut c.lookups[s], k.flags)
+    c.lookups[s].responses += 1
+    pump(mut c, slot, now, mut out)
+}
+
+/// A candidate has been silent for a second. Another may take its place while we go on listening.
+priv fn candidate_slow(mut c: Core, slot: u32, request: u32, now: u64, mut out: Output) {
+    let .Some(i) = asked(c.lookups[slot.to_u64()], request) else { return }
+    widen(mut c.lookups[slot.to_u64()], i)
+    pump(mut c, slot, now, mut out)
+}
+
+/// A candidate has been silent for so long that the lookup may end without it.
+priv fn candidate_tired(mut c: Core, slot: u32, request: u32, now: u64, mut out: Output) {
+    let .Some(i) = asked(c.lookups[slot.to_u64()], request) else { return }
+    tire(mut c.lookups[slot.to_u64()], i)
+    pump(mut c, slot, now, mut out)
+}
+
+priv fn widen(mut l: Lookup, i: u64) {
+    if l.candidates[i].flags & SLOW != 0 || l.branch >= MAX_BRANCH { return }
+    l.branch += 1
+    l.candidates[i].flags = l.candidates[i].flags | SLOW
+}
+
+priv fn tire(mut l: Lookup, i: u64) {
+    if l.candidates[i].flags & TIRED != 0 { return }
+    l.candidates[i].flags = l.candidates[i].flags | TIRED
+    l.tired += 1
+}
+
+/// A candidate will not answer any more.
+priv fn candidate_failed(mut c: Core, slot: u32, request: u32, now: u64, mut out: Output) {
+    let s = slot.to_u64()
+    let .Some(i) = asked(c.lookups[s], request) else { return }
+    let flags = c.lookups[s].candidates[i].flags
+    c.lookups[s].candidates[i].flags = flags | FAILED
+    c.lookups[s].candidates[i].request = NONE
+    settle_candidate(mut c.lookups[s], flags)
+    c.lookups[s].timeouts += 1
+    pump(mut c, slot, now, mut out)
+}
+
+/// Looks at the value in an answer. False when the request is settled and there is nothing to add.
+priv fn take_item(mut c: Core, slot: u32, request: u32, r: btorrent.codec.Node, now: u64, mut out: Output) -> bool {
+    let s = slot.to_u64()
+    let call = c.lookups[s].call.to_u64()
+    let goal = c.calls[call].goal
+    let key = maybe_text(r, "k", 0)
+    let signature = maybe_text(r, "sig", 0)
+    let sequence = r.get_int("seq")
+    if sequence is .None && key is .Some(_) && signature is .Some(_) {
+        let_answer_go(mut c, request)
+        candidate_failed(mut c, slot, request, now, mut out)
+        return false
+    }
+    let .Some(v) = r.get("v") else { return true }
+    let raw = v.raw()
+    if goal == .PutImmutable || raw.len() > MAX_VALUE { return true }
+    if goal == .Immutable {
+        if value_target(raw) != c.lookups[s].target { return true }
+        if !c.calls[call].posted {
+            c.calls[call].posted = true
+            out.events.push(.ImmutableItem { lookup: c.calls[call].number, target: c.calls[call].target.hash(), value: raw.to_vec() })
+        }
+        // There is only one value for this target, so nobody else needs to be asked.
+        close_lookup(mut c, slot)
+        leave_call(mut c, call, mut out)
+        return false
+    }
+    let .Some(k) = maybe_text(r, "k", 32) else { return true }
+    let .Some(g) = maybe_text(r, "sig", 64) else { return true }
+    if !std.slice.eq(k, c.calls[call].key) { return true }
+    let q = sequence ?? 0
+    if c.lookups[s].version is .Some(have) { if have.sequence >= q { return true } }
+    let sig = signature_at(g)
+    if !verify_item(c.calls[call].key, sig, raw, c.calls[call].salt, q) { return true }
+    c.lookups[s].version = .Some(Version { value: raw.to_vec(), sequence: q, signature: sig })
+    if goal == .Mutable { offer(mut c, call, Version { value: raw.to_vec(), sequence: q, signature: sig }, false, mut out) }
+    true
+}
+
+/// The answer to a request is of no use, so it no longer counts as one under way.
+priv fn let_answer_go(mut c: Core, request: u32) { c.pending[request.to_u64()].lookup = NONE }
+
+/// Tells the caller of a version when it is the newest from any of our nodes.
+priv fn offer(mut c: Core, call: u64, move v: Version, last: bool, mut out: Output) {
+    let newer = if c.calls[call].version is .Some(have) { have.sequence < v.sequence } else { true }
+    if !newer && !last { return }
+    if newer { c.calls[call].version = .Some(move v) }
+    out.events.push(.MutableItem { lookup: c.calls[call].number, item: item_of(c, call, c.calls[call].version), authoritative: last })
+}
+
+priv fn item_of(c: Core, call: u64, v: Option<Version>) -> Item {
+    let signed = Signed { key: c.calls[call].key, signature: [0; 64], sequence: 0, salt: c.calls[call].salt.clone() }
+    let value: Vec<u8> = []
+    if v is .Some(x) {
+        signed.signature = x.signature
+        signed.sequence = x.sequence
+        value = x.value.clone()
+    }
+    Item { value: move value, signed: .Some(move signed) }
+}
+
+/// Frees a lookup. Requests still under way end quietly.
+priv fn close_lookup(mut c: Core, slot: u32) {
+    let s = slot.to_u64()
+    for i in 0..c.lookups[s].candidates.len() {
+        let r = c.lookups[s].candidates[i].request
+        if r != NONE { c.pending[r.to_u64()].lookup = NONE }
+    }
+    c.lookups[s].live = false
+    c.lookups[s].candidates = []
+    c.lookups[s].blocks = []
+    c.lookups[s].tokens = std.bytes.Bytes.new()
+    c.lookups[s].version = .None
+    c.free_lookups.push(slot)
+}
+
+/// One of a call's lookups is over. The last one tells the caller.
+priv fn leave_call(mut c: Core, call: u64, mut out: Output) {
+    c.calls[call].active -= 1
+    if c.calls[call].active > 0 { return }
+    let number = c.calls[call].number
+    let target = c.calls[call].target.hash()
+    match c.calls[call].goal {
+        .Peers => { out.events.push(.PeersDone { lookup: number, hash: target, nodes: c.calls[call].nodes }) },
+        .Immutable => { if !c.calls[call].posted { out.events.push(.ImmutableItem { lookup: number, target, value: [] }) } },
+        .Mutable => { out.events.push(.MutableItem { lookup: number, item: item_of(c, call, c.calls[call].version), authoritative: true }) },
+        .PutImmutable => { out.events.push(.Put { lookup: number, target, signed: .None, stored: c.calls[call].stored }) },
+        .PutMutable => {
+            let item = item_of(c, call, c.calls[call].version)
+            out.events.push(.Put { lookup: number, target, signed: item.signed, stored: c.calls[call].stored })
+        },
+    }
+    end_call(mut c, call.to_u32())
+}
+
+/// The closest nodes that answered and gave a token.
+priv fn targets_of(l: Lookup) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for k in l.candidates {
+        if out.len() >= BUCKET_SIZE { break }
+        if k.flags & ALIVE != 0 && k.token_len > 0 { out.push(Target { id: k.id, to: k.to, token: token_of(l, k).to_vec() }) }
+    }
+    out
+}
+
+/// A lookup has learned what it can. What follows depends on what it was for.
+priv fn finish(mut c: Core, slot: u32, now: u64, mut out: Output) {
+    let s = slot.to_u64()
+    let part = c.lookups[s].part
+    let call = c.lookups[s].call
+    let target = c.lookups[s].target
+    if out.log { say(mut out, "traversal", "[$slot] COMPLETED type: ${kind_name(c.lookups[s].kind)} responses: ${c.lookups[s].responses} timeouts: ${c.lookups[s].timeouts}") }
+    match c.lookups[s].kind {
+        .Bootstrap => {
+            let rest: Vec<Endpoint> = []
+            let settled = c.lookups[s].settled
+            for k in c.lookups[s].candidates { if k.flags & QUERIED == 0 { rest.push(k.to) } }
+            close_lookup(mut c, slot)
+            for to in rest { greet(mut c, part, to, now, mut out) }
+            if !settled { end_bootstrap(mut c, part, call != NONE, now, mut out) }
+        },
+        .Hidden => {
+            let next = new_lookup(mut c, .Peers, part, call, target)
+            let given: u64 = 0
+            for i in 0..c.lookups[s].candidates.len() {
+                let k = c.lookups[s].candidates[i]
+                if k.flags & NO_ID != 0 && k.flags & ALIVE == 0 { continue }
+                if k.flags & ALIVE == 0 || given >= HANDED_ON { continue }
+                add_candidate(mut c, next, k.id, k.to, INITIAL)
+                given += 1
+            }
+            close_lookup(mut c, slot)
+            c.calls[call.to_u64()].active -= 1
+            begin(mut c, next, now, mut out)
+        },
+        .Peers => {
+            let targets = targets_of(c.lookups[s])
+            c.calls[call.to_u64()].nodes += targets.len().to_u32()
+            close_lookup(mut c, slot)
+            if c.calls[call.to_u64()].announce is .Some(a) { for t in targets { announce_to(mut c, part, target, a, t, now, mut out) } }
+            leave_call(mut c, call.to_u64(), mut out)
+        },
+        .Item => finish_item(mut c, slot, now, mut out),
+        .Put => {
+            c.calls[call.to_u64()].stored += c.lookups[s].responses
+            close_lookup(mut c, slot)
+            leave_call(mut c, call.to_u64(), mut out)
+        },
+    }
+}
+
+priv fn finish_item(mut c: Core, slot: u32, now: u64, mut out: Output) {
+    let s = slot.to_u64()
+    let part = c.lookups[s].part
+    let call = c.lookups[s].call.to_u64()
+    match c.calls[call].goal {
+        .PutImmutable => {
+            let targets = targets_of(c.lookups[s])
+            let version = c.calls[call].version.clone()
+            close_lookup(mut c, slot)
+            put_to(mut c, part, call.to_u32(), targets, move version, now, mut out)
+            leave_call(mut c, call, mut out)
+        },
+        .PutMutable => {
+            let targets = targets_of(c.lookups[s])
+            let item = item_of(c, call, c.lookups[s].version)
+            close_lookup(mut c, slot)
+            c.waiting.push(Waiting { number: call.to_u32(), part, until: now + WAIT_TIME, targets: move targets })
+            out.events.push(.ItemWanted { lookup: c.calls[call].number, socket: c.parts[part.to_u64()].socket, item: move item })
+        },
+        _ => {
+            close_lookup(mut c, slot)
+            leave_call(mut c, call, mut out)
+        },
+    }
+}
+
+/// Sends a value to the nodes that gave a token for it.
+priv fn put_to(mut c: Core, part: u32, call: u32, targets: [Target], move version: Option<Version>, now: u64, mut out: Output) {
+    let slot = new_lookup(mut c, .Put, part, call, ID_ZERO)
+    let s = slot.to_u64()
+    c.lookups[s].version = move version
+    for t in targets {
+        let at = c.lookups[s].tokens.len().to_u32()
+        c.lookups[s].tokens.push_bytes(t.token)
+        c.lookups[s].candidates.push(Candidate { id: t.id, to: t.to, request: NONE, token_at: at, token_len: t.token.len().to_u32(), flags: 0 })
+    }
+    pump(mut c, slot, now, mut out)
+}
+
+priv fn announce_to(mut c: Core, part: u32, hash: Id, a: Announcing, t: Target, now: u64, mut out: Output) {
+    let start = open_query(mut out)
+    put_our_id(c, part.to_u64(), mut out)
+    if a.implied { out.bytes.push_str("12:implied_porti1e") }
+    put_hash(mut out, "9:info_hash", hash)
+    out.bytes.push_str("4:port")
+    // Without a port of the caller's it is the one we listen on.
+    put_int(mut out.bytes, (if a.port == 0 { c.parts[part.to_u64()].local.port() } else { a.port }).to_i64())
+    out.bytes.push_str(if a.seed { "4:seedi1e" } else { "4:seedi0e" })
+    out.bytes.push_str("5:token")
+    put_text(mut out.bytes, t.token)
+    count(mut c, .DhtAnnouncePeerOut)
+    let _ = close_query(mut c, start, "announce_peer", single(.Announce, part, t.id, t.to, 0, now), now, mut out)
+}
+
+/// A request that is not part of a lookup.
+priv fn single(what: What, part: u32, id: Id, to: Endpoint, number: u32, now: u64) -> Pending {
+    Pending { live: true, what, tid: 0, part, lookup: NONE, number, serial: 0, id, to, sent: now }
+}
+
+/// Fills a lookup from the table and what the last run knew, and starts it.
+priv fn begin(mut c: Core, slot: u32, now: u64, mut out: Output) {
+    let s = slot.to_u64()
+    let part = c.lookups[s].part
+    let at = part.to_u64()
+    let target = c.lookups[s].target
+    if c.lookups[s].candidates.len() == 0 {
+        c.near.clear()
+        c.parts[at].table.nearest(target, BUCKET_SIZE, true, mut c.near)
+        for i in 0..c.near.len() { add_candidate(mut c, slot, c.near[i].id, c.near[i].endpoint, INITIAL) }
+    }
+    let thin = c.lookups[s].candidates.len() < BUCKET_SIZE && c.lookups[s].kind != .Bootstrap && c.options.quick && (!c.running || c.parts[at].bootstraps > 0)
+    c.lookups[s].thin = thin
+    if thin { add_known(mut c, slot, BUCKET_SIZE) }
+    add_routers(mut c, slot)
+    if out.log { say(mut out, "traversal", "[$slot] NEW target: $target type: ${kind_name(c.lookups[s].kind)}") }
+    pump(mut c, slot, now, mut out)
+}
+
+/// Adds the routers to a lookup that has nearly nobody else to ask, but none that it has asked before.
+priv fn add_routers(mut c: Core, slot: u32) {
+    let s = slot.to_u64()
+    if c.lookups[s].candidates.len() >= 3 { return }
+    for i in 0..c.routers.len() {
+        let to = c.routers[i]
+        if c.lookups[s].candidates.find_index({ k => k.to == to }) is .None { add_candidate(mut c, slot, ID_ZERO, to, INITIAL) }
+    }
+}
+
+/// Adds the nodes from the last run that are closest to what the lookup is after.
+priv fn add_known(mut c: Core, slot: u32, most: u64) {
+    let at = c.lookups[slot.to_u64()].part.to_u64()
+    let target = c.lookups[slot.to_u64()].target
+    let known: Vec<(Id, Endpoint)> = []
+    std.mem.swap(mut known, mut c.parts[at].known)
+    known.sort_unstable_by { a, b => if closer(a.0, b.0, target) { .Less } else if a.0 == b.0 { .Equal } else { .Greater } }
+    for i in 0..std.num.min(most, known.len()) { if !filtered(c, known[i].1.ip()) { add_candidate(mut c, slot, known[i].0, known[i].1, INITIAL) } }
+    std.mem.swap(mut known, mut c.parts[at].known)
+}
+
+/// Asks a node for others near one of our buckets, which also puts it in the table if it answers.
+priv fn refresh(mut c: Core, part: u32, to: Endpoint, id: Id, bucket: u64, now: u64, mut out: Output) {
+    let at = part.to_u64()
+    let p = single(.Refresh, part, id, to, 0, now)
+    let start = open_query(mut out)
+    put_our_id(c, at, mut out)
+    if c.parts[at].table.is_full(bucket, c.options) {
+        count(mut c, .DhtPingOut)
+        let _ = close_query(mut c, start, "ping", p, now, mut out)
+    } else {
+        let mask = prefix_mask(bucket.to_u32() + 1)
+        let target = c.parts[at].table.id().blend(c.random.secret_id(), mask)
+        put_hash(mut out, "9:info_hash", target)
+        count(mut c, .DhtGetPeersOut)
+        let _ = close_query(mut c, start, "get_peers", p, now, mut out)
+    }
+}
+
+/// Says hello to a node someone told us about.
+priv fn greet(mut c: Core, part: u32, to: Endpoint, now: u64, mut out: Output) {
+    let at = part.to_u64()
+    if to.v6 != c.parts[at].v6 || filtered(c, to.ip()) { return }
+    refresh(mut c, part, to, ID_ZERO, std.num.min(c.parts[at].table.buckets().len(), 159), now, mut out)
+}
+
+/// Looks for our own neighbours. `first` is the lookup a node starts its life with.
+priv fn bootstrap(mut c: Core, part: u32, nodes: [Endpoint], first: bool, now: u64, mut out: Output) {
+    let at = part.to_u64()
+    c.parts[at].refreshed_at = now
+    c.parts[at].bootstraps += 1
+    let target = c.random.signed(c.parts[at].table.id())
+    let slot = new_lookup(mut c, .Bootstrap, part, NONE, target)
+    if first { c.lookups[slot.to_u64()].call = FIRST }
+    if c.parts[at].known.len() > 0 { add_known(mut c, slot, MAX_CANDIDATES / 2) }
+    // Nodes we have an id for are there already, and asking them twice helps nobody.
+    for n in nodes { if !filtered(c, n.ip()) && c.lookups[slot.to_u64()].candidates.find_index({ k => k.to == n }) is .None { add_candidate(mut c, slot, ID_ZERO, n, INITIAL) } }
+    begin(mut c, slot, now, mut out)
+}
+
+/// Marks the bootstrap whose end the caller hears about. It is not a call.
+priv const FIRST: u32 = 0xfffffffe
+
+priv fn end_bootstrap(mut c: Core, part: u32, first: bool, now: u64, mut out: Output) {
+    let at = part.to_u64()
+    c.parts[at].bootstraps -= 1
+    if c.parts[at].table.size().0 > 0 { c.parts[at].known = [] }
+    if first { out.events.push(.Bootstrapped { socket: c.parts[at].socket }) }
+    if c.parts[at].bootstraps > 0 { return }
+    // Lookups that waited go on with what the table has now.
+    for j in 0..c.lookups.len() {
+        if !c.lookups[j].live || !c.lookups[j].thin || c.lookups[j].part != part { continue }
+        c.lookups[j].thin = false
+        c.near.clear()
+        c.parts[at].table.nearest(c.lookups[j].target, BUCKET_SIZE, true, mut c.near)
+        for i in 0..c.near.len() { add_candidate(mut c, j.to_u32(), c.near[i].id, c.near[i].endpoint, INITIAL) }
+        add_routers(mut c, j.to_u32())
+        pump(mut c, j.to_u32(), now, mut out)
+    }
+}

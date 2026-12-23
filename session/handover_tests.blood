@@ -1,0 +1,165 @@
+/// Lanes that take up a torrent while it changes. The session tells a lane of a torrent only once the lane
+/// got a peer of it, so a peer that connects at the same moment must miss nothing.
+namespace btorrent
+
+priv const HAND_PIECE: u64 = 16384
+
+/// A peer that the session connects to, on an address of its own. It says what the test wants it to say.
+priv linear struct Newcomer { door: std.os.Fd, line: Vec<std.os.Fd>, input: std.bytes.Bytes, address: std.sys.SocketAddr, greeted: bool = false, gone: bool = false, asked: bool = false, told: Vec<u32> = [] }
+
+priv fn newcomer(number: u32) -> Newcomer needs { std.sys.Net } fails { std.sys.IoError } {
+    let ip = std.sys.Ipv4Addr.from_bits(0x7f000200 + number)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, 0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(door) ?? 0
+    let _ = try std.sys.Net.set_nonblocking(door, true)
+    Newcomer { door: move door, line: Vec.new_linear<std.os.Fd>(), input: std.bytes.Bytes.new(), address: std.sys.SocketAddr.v4(ip, port) }
+}
+
+priv fn Newcomer.close(move c: Newcomer) needs { std.sys.Net } {
+    let Newcomer { door, line, input: _, address: _, greeted: _, gone: _, asked: _, told: _ } = move c
+    std.sys.Net.close_quiet(move door)
+    line.drain_with({ move l => std.sys.Net.close_quiet(move l) })
+}
+
+priv fn Newcomer.say(c: Newcomer, out: std.bytes.Bytes) needs { std.sys.Net } { if c.line.len_linear() > 0 { let _ = try std.sys.Net.send(c.line.view_linear()[0], out) } }
+
+/// Takes what came. Once the handshake is here it answers with its own and `first`.
+priv fn Newcomer.look(mut c: Newcomer, first: std.bytes.Bytes) needs { std.sys.Net } {
+    if c.line.len_linear() == 0 {
+        let .Ok(line) = (try std.sys.Net.accept_nonblocking(c.door)) else { return }
+        let _ = try std.sys.Net.set_nonblocking(line, true)
+        c.line.push_linear(move line)
+    }
+    while !c.gone {
+        match (try std.sys.Net.recv_upto(c.line.view_linear()[0], mut c.input, 65536)) {
+            .Ok(n) => if n == 0 { c.gone = true },
+            .Err(e) => { if !(e.kind is .WouldBlock) { c.gone = true }; break },
+        }
+    }
+    if !c.greeted {
+        if c.input.len() < 68 { return }
+        let out = std.bytes.Bytes.new()
+        let hash = Sha1Hash { bytes: [0; 20] }
+        for i in 0u64..20 { hash.bytes[i] = c.input.byte(28 + i) }
+        let id: [u8; 20] = ['h'; 20]
+        id[0] = (c.address.port() & 255).to_u8()
+        id[1] = (c.address.port() >> 8).to_u8()
+        if c.address.ip() is .V4(ip) { id[2] = (ip.bits() & 255).to_u8() }
+        btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0 }, hash, PeerId { bytes: id })
+        out.push_bytes(first)
+        c.input.consume(68)
+        c.say(out)
+        c.greeted = true
+    }
+    while c.input.len() >= 4 {
+        let n = std.bytes.load_u32_be(c.input, 0).to_u64()
+        if c.input.len() < 4 + n { return }
+        if n > 0 {
+            match c.input.byte(4) {
+                4 => c.told.push(std.bytes.load_u32_be(c.input, 5)),
+                5 => for i in 0u32..((n - 1) * 8).to_u32() { if c.input.byte(5 + i.to_u64() / 8) >> (7 - i % 8).to_u8() & 1 != 0 { c.told.push(i) } },
+                6 => c.asked = true,
+                _ => {},
+            }
+        }
+        c.input.consume(4 + n)
+    }
+}
+
+/// A torrent of two pieces, different for each `salt`.
+priv fn two_pieces(salt: u8, folder: str) -> (AddTorrent, Vec<u8>) fails { Fault, Error } {
+    let data: Vec<u8> = Vec.with_capacity(HAND_PIECE * 2)
+    for i in 0..HAND_PIECE * 2 { data.push(((i * 7 + i / 253) & 255).to_u8() ^ salt) }
+    let made = NewTorrent.new([FileEntry { path: "f$salt", size: data.len(), offset: 0 }], CreateOptions { format: .V1, piece_length: HAND_PIECE.to_u32() })?
+    for p in 0u32..2 { made.set_piece(p, made.hash_piece(p, data[p.to_u64() * HAND_PIECE..(p.to_u64() + 1) * HAND_PIECE]))? }
+    let add = AddTorrent.from_torrent(made.write()?, folder)?
+    add.flags = TorrentFlags { paused: false, auto_managed: false }
+    (add, data)
+}
+
+/// Has one lane get the first piece of a torrent from a peer, and at that moment gives the other lane its first
+/// peer of it. `remove` takes the torrent out right then. Answers what went wrong. `turn` moves the two against
+/// each other.
+priv fn hand_over(mut s: Session, turn: u32, remove: bool, folder: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let a = newcomer(turn * 2 + 1)?
+    defer Newcomer.close(move a)
+    let b = newcomer(turn * 2 + 2)?
+    defer Newcomer.close(move b)
+    let (add, data) = two_pieces(turn.to_u8(), folder)?
+    add.peers = [a.address]
+    let t = s.add(move add)?.torrent
+    let half = std.bytes.Bytes.new()
+    let first = Bitfield.new(2)
+    first.insert(0)
+    btorrent.wire.write_bitfield(mut half, first)
+    btorrent.wire.write_unchoke(mut half)
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while !a.asked {
+        if std.sys.Clock.now() > end { return "turn $turn: nobody asked for the first piece" }
+        let _ = s.wait_alerts(500_000)?
+        a.look(half)
+    }
+    let block = std.bytes.Bytes.new()
+    btorrent.wire.write_piece(mut block, Request { piece: 0, start: 0, length: BLOCK })
+    block.push_bytes(data[..HAND_PIECE])
+    // The piece comes from 200 microseconds before the peer does to as long after it.
+    let early = turn % 2 == 0
+    let gap = (turn / 2 % 8).to_u64() * 28_000
+    if early { a.say(block) }
+    if !early || gap == 0 { s.connect_peer(t, b.address)? }
+    let until = std.sys.Clock.now() + gap
+    let whole = false
+    while std.sys.Clock.now() < until { for x in s.wait_alerts(5_000)? { if x.alert is .PieceFinished { torrent, .. } && torrent == t { whole = true } } }
+    if early && gap > 0 { s.connect_peer(t, b.address)? }
+    if !early { a.say(block) }
+    if remove { s.remove(t, true)? }
+    let nothing = std.bytes.Bytes.new()
+    let deleted = false
+    end = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < end {
+        for x in s.wait_alerts(500_000)? {
+            if x.alert is .PieceFinished { torrent, .. } && torrent == t { whole = true }
+            if x.alert is .TorrentDeleted { torrent, .. } && torrent == t { deleted = true }
+        }
+        a.look(half)
+        b.look(nothing)
+        if remove && deleted && a.gone && (b.gone || b.line.len_linear() == 0) {
+            return if std.sys.Fs.exists("$folder/f$turn")? { "turn $turn: its file is still there" } else { "" }
+        }
+        if !remove && whole && b.told.len() > 0 { break }
+    }
+    if remove { return "turn $turn: deleted $deleted, the first peer left ${a.gone}, the second connected ${b.line.len_linear() > 0} and left ${b.gone}" }
+    // Nothing more may come, such as the same piece again.
+    let rest = std.sys.Clock.now() + 5_000_000
+    while std.sys.Clock.now() < rest { let _ = s.wait_alerts(500_000)?; b.look(nothing) }
+    s.remove(t, true)?
+    if whole && b.told == [0] { "" } else { "turn $turn: finished $whole, the second peer shook hands ${b.greeted} and heard of ${b.told}" }
+}
+
+priv fn hand_overs(remove: bool) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-handover")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let wrong: Vec<str> = []
+    let settings = Settings { enable_outgoing_utp: false, enable_incoming_utp: false, enable_lsd: false, ..direct() }
+    let (s, lanes) = start(Config { settings, lanes: 2 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        for turn in 0u32..32 {
+            let said = hand_over(mut s, turn, remove, dir.path())?
+            if said != "" { wrong.push(said) }
+            if wrong.len() == 3 { break }
+        }
+    }
+    wrong
+}
+
+test "a peer hears of a piece that was finished while it connected to a lane new to the torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert hand_overs(false)? == [] }
+}
+
+test "a torrent goes with all its peers and files while one connects to a lane new to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert hand_overs(true)? == [] }
+}

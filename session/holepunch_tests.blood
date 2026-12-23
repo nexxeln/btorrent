@@ -1,0 +1,185 @@
+/// Two peers that cannot connect to each other, and the one that introduces them.
+namespace btorrent
+
+/// The handshakes of a peer that takes peer exchange messages under 1 and, if it `punches`, holepunch messages under 4.
+priv fn greeting(hash: Sha1Hash, name: u8, punches: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 0x100004 }, hash, PeerId { bytes: [name; 20] })
+    btorrent.wire.write_extended(mut out, 0, if punches { "d1:md12:ut_holepunchi4e6:ut_pexi1eee" } else { "d1:md6:ut_pexi1eee" })
+    out
+}
+
+priv fn holepunch(m: btorrent.wire.Holepunch) -> std.bytes.Bytes {
+    let (body, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    m.write(mut body)
+    btorrent.wire.write_extended(mut out, 4, body)
+    out
+}
+
+/// Runs the session until it has sent a holepunch message to `fd`, for `time` at most.
+priv fn hears(fd: std.os.Fd, mut input: std.bytes.Bytes, mut s: Session, time: u64) -> Option<btorrent.wire.Holepunch> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + time
+    while std.sys.Clock.now() < end {
+        let _ = s.wait_alerts(2_000_000)?
+        while (try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0 }) > 0 {}
+        while input.len() >= 4 {
+            // The handshake comes first, and starts with a 19.
+            let n = if input.byte(0) == 19 { 64 } else { std.bytes.load_u32_be(input, 0).to_u64() }
+            if input.len() < 4 + n { break }
+            let m: Option<btorrent.wire.Holepunch> = if n > 2 && n != 64 && input.byte(4) == 20 && input.byte(5) == 4 { btorrent.wire.Holepunch.read(input.view_range(6, 4 + n)) } else { .None }
+            input.consume(4 + n)
+            if m is .Some(_) { return m }
+        }
+    }
+    .None
+}
+
+priv fn call_in(port: u16, hash: Sha1Hash, name: u8, punches: bool) -> (std.os.Fd, std.sys.SocketAddr) from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send(fd, greeting(hash, name, punches))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    (move fd, at)
+}
+
+/// Has one of three peers ask a session for introductions, and answers what the first and second hear.
+priv fn ask_around() -> Vec<bool> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let hash = Sha1Hash { bytes: [1; 20] }
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(hash)), save_path: "/tmp" })?.torrent
+        while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+        let (a, a_at) = call_in(s.listen_port(), hash, 1, true)?
+        defer std.sys.Net.close_quiet(move a)
+        let (b, b_at) = call_in(s.listen_port(), hash, 2, true)?
+        defer std.sys.Net.close_quiet(move b)
+        let (c, c_at) = call_in(s.listen_port(), hash, 3, false)?
+        defer std.sys.Net.close_quiet(move c)
+        let end = std.sys.Clock.now() + 5_000_000_000
+        while s.links.list.len() < 3 || !s.links.list.all({ l => l.theirs.number(.Pex) is .Some(_) }) {
+            if std.sys.Clock.now() > end { return [] }
+            let _ = s.wait_alerts(1_000_000)?
+        }
+        let (heard_a, heard_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let right: Vec<bool> = []
+        let nobody = std.sys.SocketAddr.localhost(9)
+        for (to, error) in [(nobody, btorrent.wire.HolepunchError.NotConnected), (c_at, .NoSupport), (a_at, .NoSelf)] {
+            let _ = std.sys.Net.send(a, holepunch(.Rendezvous(to)))?
+            right.push(hears(a, mut heard_a, mut s, 5_000_000_000)? == .Some(.Failed { to, error }))
+        }
+        let _ = std.sys.Net.send(a, holepunch(.Rendezvous(b_at)))?
+        right.push(hears(a, mut heard_a, mut s, 5_000_000_000)? == .Some(.Connect(b_at)))
+        right.push(hears(b, mut heard_b, mut s, 5_000_000_000)? == .Some(.Connect(a_at)))
+        right
+    }
+}
+
+test "a session introduces two peers to each other, or says why not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert ask_around()? == [true, true, true, true, true] }
+}
+
+/// What came of a peer that a friend named and that nobody can connect to: whether the friend was asked for
+/// an introduction, whether the peer was then called over uTP, and whether it says so in the peer list.
+priv fn through_a_friend(named_as: btorrent.wire.PexFlags) -> (bool, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let hash = Sha1Hash { bytes: [1; 20] }
+    // Nothing listens on the TCP port of that number.
+    let hidden = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move hidden)
+    std.sys.Net.set_nonblocking(hidden, true)?
+    let port = std.sys.Net.local_port(hidden)?
+    let to = std.sys.SocketAddr.localhost(port)
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    settings.min_reconnect_time = 60
+    settings.utp_connect_timeout = 200
+    settings.utp_syn_resends = 1
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(hash)), save_path: "/tmp" })?.torrent
+        while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+        let (friend, _) = call_in(s.listen_port(), hash, 1, true)?
+        defer std.sys.Net.close_quiet(move friend)
+        let body = std.bytes.Bytes.new()
+        body.push_bytes("d5:added6:")
+        body.push_bytes([127, 0, 0, 1])
+        body.push_u16_be(port)
+        body.push_bytes("7:added.f1:")
+        body.push_byte(named_as.bits)
+        body.push_bytes("e")
+        let out = std.bytes.Bytes.new()
+        btorrent.wire.write_extended(mut out, 1, body)
+        let _ = std.sys.Net.send(friend, out)?
+        let input = std.bytes.Bytes.new()
+        let asked = hears(friend, mut input, mut s, 6_000_000_000)? == .Some(.Rendezvous(to))
+        // Only calls made from here on count.
+        run_for(mut s, 500_000_000)?
+        while heard(hidden) {}
+        if !asked { return (false, false, false) }
+        let _ = std.sys.Net.send(friend, holepunch(.Connect(to)))?
+        let (called, listed) = (false, false)
+        let end = std.sys.Clock.now() + 3_000_000_000
+        while !(called && listed) && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            if heard(hidden) { called = true }
+            if s.peers(t)?.any({ x => x.address == to && x.holepunched && x.connecting && x.outgoing && x.transport == .Utp && x.source.pex }) { listed = true }
+        }
+        (asked, called, listed)
+    }
+}
+
+test "a peer that cannot be reached is called over uTP once a friend introduced us" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert through_a_friend(btorrent.wire.PexFlags.HOLEPUNCH)? == (true, true, true)
+    }
+}
+
+test "nobody is asked for an introduction to a peer that cannot holepunch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert !through_a_friend(btorrent.wire.PexFlags.NONE)?.0 }
+}
+
+/// Whether a session calls a peer at once when another says that it is connecting.
+priv fn follows_a_friend(private: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let info = p.metainfo.clone() ?? Metainfo.parse([])?
+    let hash = info.info_hash.best()
+    info.private = private
+    p.metainfo = .Some(info)
+    let named = door()?
+    defer std.sys.Net.close_quiet(move named)
+    let udp = std.sys.bind_udp(.localhost(std.sys.Net.local_port(named)?))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let (friend, _) = call_in(s.listen_port(), hash, 1, true)?
+        defer std.sys.Net.close_quiet(move friend)
+        let _ = std.sys.Net.send(friend, holepunch(.Connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(named)?))))?
+        run_for(mut s, 1_000_000_000)?
+        knocked(named) || heard(udp)
+    }
+}
+
+test "a private torrent takes no peers from other peers, not even to holepunch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert follows_a_friend(false)? && !follows_a_friend(true)? }
+}

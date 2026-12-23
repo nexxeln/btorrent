@@ -1,0 +1,405 @@
+/// Whole sessions under rate limits.
+namespace btorrent
+
+/// Limits in bytes per second. `up` counts for the seed and `down` for the leech.
+priv struct Caps {
+    session_up: i64 = 0
+    session_down: i64 = 0
+    torrent_up: u64 = 0
+    torrent_down: u64 = 0
+    /// Counts loopback as the internet, which the session's own limits are for.
+    outside: bool = false
+    /// Takes the leech's torrent limit away after a second.
+    lift: bool = false
+    /// Gives the limits before the torrent is added, with the torrent itself.
+    early: bool = false
+    /// The limits of older versions for peers on a local network, and whether the session's limits are for them too.
+    local_up: i64 = 0
+    local_down: i64 = 0
+    together: bool = false
+    /// Goes over uTP, and says whether the session's limits are for it.
+    utp: Option<bool> = .None
+}
+
+priv fn Caps.old_ways(c: Caps, mut x: Settings) {
+    if c.together { x.ignore_limits_on_local_network = false }
+    if c.utp is .Some(on) {
+        x.rate_limit_utp = on
+        x.enable_outgoing_tcp = false
+        x.enable_incoming_tcp = false
+    }
+}
+
+/// Whether a download took as long as its limit says, with some time for packet headers and a busy machine.
+priv fn near(ms: u64, ideal: u64) -> bool { ms >= ideal - 100 && ms < ideal * 8 / 5 }
+
+/// Every IPv4 address in the class that the session's limits are for.
+priv fn everyone() -> btorrent.policy.IpFilter {
+    let f = btorrent.policy.IpFilter.new()
+    let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0 }), .V4(std.sys.Ipv4Addr { addr: 0xffffffff }), 1)
+    f
+}
+
+/// Downloads the sample, 4.5 MB, and answers how many milliseconds it took, at most 20 s.
+priv fn time_under(c: Caps) -> u64 needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = sample_torrent(from.path(), .V1)?
+    let one = direct()
+    one.upload_rate_limit = c.session_up
+    one.local_upload_rate_limit = c.local_up
+    let two = direct()
+    two.download_rate_limit = c.session_down
+    two.local_download_rate_limit = c.local_down
+    c.old_ways(mut one)
+    c.old_ways(mut two)
+    let (seed, lanes) = start(Config { settings: one, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        if c.outside { seed.set_peer_class_filter(everyone()) }
+        let q = p.clone()
+        if c.early { q.upload_limit = c.torrent_up.to_i32() }
+        let there = seed.add(q)?.torrent
+        if !c.early { seed.set_limits(there, 0, c.torrent_up)? }
+        while seed.listen_port() == 0 || seed.status(there)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(Config { settings: two, lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            if c.outside { leech.set_peer_class_filter(everyone()) }
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+            if c.early { q.download_limit = c.torrent_down.to_i32() }
+            let t = leech.add(q)?.torrent
+            if !c.early { leech.set_limits(t, c.torrent_down, 0)? }
+            let begun = std.sys.Clock.now()
+            let lifted = false
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() - begun < 20_000_000_000 {
+                let _ = seed.wait_alerts(1_000_000)?
+                let _ = leech.wait_alerts(1_000_000)?
+                if c.lift && !lifted && std.sys.Clock.now() - begun > 1_000_000_000 {
+                    lifted = true
+                    leech.set_limits(t, 0, 0)?
+                }
+            }
+            (std.sys.Clock.now() - begun) / 1_000_000
+        }
+    }
+}
+
+test "a torrent's download limit holds, for peers on a local network too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert near(time_under(Caps { torrent_down: 2_000_000 })?, 2260)
+        assert near(time_under(Caps { torrent_down: 4_000_000, early: true })?, 1130)
+    }
+}
+
+test "a torrent's upload limit holds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert near(time_under(Caps { torrent_up: 2_000_000 })?, 2260)
+        assert near(time_under(Caps { torrent_up: 4_000_000, early: true })?, 1130)
+    }
+}
+
+test "the session's limits leave local peers alone, unless the class filter says otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let free = time_under(Caps { session_up: 1_000_000, session_down: 1_000_000 })?
+        assert free < 1800
+        for c in [Caps { session_up: 2_000_000, outside: true }, Caps { session_down: 2_000_000, outside: true }] {
+            let ms = time_under(c)?
+                assert ms > 1800 && ms < 5000
+        }
+    }
+}
+
+test "limits of older versions for a local network hold there and nowhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert near(time_under(Caps { local_up: 2_000_000 })?, 2260)
+        assert near(time_under(Caps { local_down: 2_000_000 })?, 2260)
+        assert time_under(Caps { local_up: 1_000_000, local_down: 1_000_000, outside: true })? < 1800
+    }
+}
+
+test "with ignore_limits_on_local_network off the session's limits hold on a local network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for c in [Caps { session_up: 2_000_000, together: true }, Caps { session_down: 2_000_000, together: true }] {
+            let ms = time_under(c)?
+            assert ms > 1800 && ms < 5000
+        }
+    }
+}
+
+test "with rate_limit_utp off the session's limits are not for uTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let held = time_under(Caps { session_down: 1_500_000, outside: true, utp: .Some(true) })?
+        assert held > 2400
+        let free = time_under(Caps { session_down: 1_500_000, outside: true, utp: .Some(false) })?
+        assert free < 2400
+    }
+}
+
+test "a limit that is taken away stops holding at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ms = time_under(Caps { torrent_down: 200_000, lift: true })?
+        assert ms > 1000 && ms < 3000
+    }
+}
+
+test "a session keeps the peer classes and filters it is given" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        defer s.stop()
+        let class = s.create_peer_class("200.1.x.x IP range")
+        let f = btorrent.policy.IpFilter.new()
+        let bit = 1u32 << class.number
+        let _ = f.add_rule(.V4(std.sys.Ipv4Addr { addr: 0xc8010100 }), .V4(std.sys.Ipv4Addr { addr: 0xc801ffff }), bit)
+        s.set_peer_class_filter(f.clone())
+        for (a, flags) in [(0xc80100ffu32, 0u32), (0xc8010100, bit), (0xc801ffff, bit), (0xc8020000, 0)] {
+            assert s.peer_class_filter().access(.V4(std.sys.Ipv4Addr { addr: a })) == flags
+        }
+        let types = btorrent.policy.ClassTypeFilter.new()
+        types.add(.Utp, class)
+        types.disallow(.Utp, btorrent.policy.GLOBAL_CLASS)
+        s.set_peer_class_type_filter(types)
+        assert s.peer_class_type_filter() == types
+        let info = s.peer_class(class) ?? btorrent.policy.PeerClass { label: "" }
+        assert info.label == "200.1.x.x IP range" && info.download_limit == 0
+        info.download_limit = 5000
+        assert s.set_peer_class(class, info.clone())
+        assert s.peer_class(class) == .Some(info)
+        s.delete_peer_class(class)
+        assert s.peer_class(class) is .None
+    }
+}
+
+/// The lines of libtorrent's recording that start with `word`.
+priv fn recorded_room(word: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for l in codec.repair(std.sys.Fs.read("session/testdata/room.txt")?).split("\n") { if l.starts_with("$word ") { out.push(l.clone()) } }
+    out
+}
+
+/// How many of twelve local peers get into a torrent with a limit of four, by the factor of their class.
+priv fn let_in(factor: i64) -> u32 needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-room")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    p.max_connections = 4
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    let class = s.peer_class(btorrent.policy.LOCAL_CLASS) ?? btorrent.policy.PeerClass { label: "" }
+    class.connection_limit_factor = factor
+    let _ = s.set_peer_class(btorrent.policy.LOCAL_CLASS, move class)
+    let there: u32 = 0
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let peers: Vec<std.os.Fd> = []
+        defer peers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        for name in 1u8..13 {
+            let (fd, _) = call_in(s.listen_port(), hash, name, false)?
+            peers.push_linear(move fd)
+            run_for(mut s, 40_000_000)?
+        }
+        run_for(mut s, 600_000_000)?
+        there = s.peers(t)?.len().to_u32()
+    }
+    there
+}
+
+test "a class with a connection_limit_factor of 200 finds twice the room in a torrent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let as_told: Vec<str> = []
+        for factor in [100i64, 150, 200] { as_told.push("room torrent limit=4 factor=$factor peers=${let_in(factor)?}") }
+        assert as_told == ["room torrent limit=4 factor=100 peers=4", "room torrent limit=4 factor=150 peers=6", "room torrent limit=4 factor=200 peers=8"]
+        // libtorrent divides where it should multiply, so only 100 is the same there.
+        let there = recorded_room("room")?
+        assert there[0] == as_told[0] && there[1].ends_with("peers=2") && there[2].ends_with("peers=2")
+    }
+}
+
+/// What a seed does to TCP while three peers load over TCP, then one over uTP too, then a fourth over TCP, and
+/// after the one over uTP left.
+priv fn beside_utp(mode: MixedMode) -> Vec<str> needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let dir = std.r#test.TempDir.with_prefix("btorrent-mixed")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let p = sample_torrent(dir.path(), .V1)?
+    let hash = (p.metainfo.clone() ?? Metainfo.parse([])?).info_hash.best()
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    set.mixed_mode_algorithm = mode
+    let out: Vec<str> = []
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(p.clone())?.torrent
+        while s.listen_port() == 0 || s.status(t)?.state != .Seeding { let _ = s.wait_alerts(1_000_000)? }
+        let peers: Vec<std.os.Fd> = []
+        defer peers.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+        let other = direct()
+        other.enable_outgoing_tcp = false
+        let (utp, others) = start(Config { settings: other, lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer utp.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = "${dir.path()}/utp"
+            q.download_limit = 200_000
+            q.peers = [std.sys.SocketAddr.localhost(s.listen_port())]
+            for stage in ["tcp-3", "tcp-3-utp-1", "tcp-4-utp-1", "tcp-4"] {
+                let callers = if stage == "tcp-3" { 3u8 } else if stage == "tcp-4-utp-1" { 1 } else { 0 }
+                for _ in 0..callers {
+                    let (fd, _) = call_in(s.listen_port(), hash, peers.len().to_u8() + 1, false)?
+                    peers.push_linear(move fd)
+                    let _ = std.sys.Net.send(peers[peers.len() - 1], [0, 0, 0, 1, 2])?
+                }
+                if stage == "tcp-3-utp-1" { let _ = utp.add(q.clone())? }
+                if stage == "tcp-4" { for id in utp.torrents() { utp.remove(id, false)? } }
+                let end = std.sys.Clock.now() + 2_500_000_000
+                while std.sys.Clock.now() < end {
+                    let _ = s.wait_alerts(5_000_000)?
+                    let _ = utp.wait_alerts(1_000_000)?
+                }
+                let class = s.peer_class(btorrent.policy.TCP_CLASS) ?? btorrent.policy.PeerClass { label: "" }
+                let all = s.peers(t)?
+                out.push("$stage peers=${all.len()} utp=${all.count({ x => btorrent.lane.is_utp(x.transport) })} down_limited=${if class.download_limit > 0 { "1" } else { "0" }} up_limited=${if class.upload_limit > 0 { "1" } else { "0" }}")
+            }
+        }
+    }
+    out
+}
+
+test "TCP is held back beside uTP as in libtorrent, unless the setting prefers TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let ours: Vec<str> = []
+        for l in beside_utp(.PeerProportional)? { ours.push("mixed peer_proportional $l") }
+        for l in beside_utp(.PreferTcp)? { ours.push("mixed prefer_tcp $l") }
+        let there = recorded_room("mixed")?
+        for i in 0..there.len() { if ours[i] != there[i] { let _ = dbg("${ours[i]}, and in libtorrent ${there[i]}") } }
+        assert ours == there
+    }
+}
+
+/// How often a session ticked in three seconds, and the longest that a peer under a limit waited for bytes, in
+/// milliseconds.
+priv fn ticks(tick: i64, sharing: i64) -> (i64, u64) needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-ticks")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let set = direct()
+    set.tick_interval = tick
+    set.rate_limit_interval = sharing
+    let peers = meet_peers([Habit {}])?
+    defer close_peers(peers)
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let t = s.add(habit_torrent(to.path())?)?.torrent
+        s.set_limits(t, 100_000, 0)?
+        s.connect_peer(t, std.sys.SocketAddr.localhost(peers[0].port))?
+        let begin = std.sys.Clock.now()
+        let (last, had, longest): (u64, u64, u64) = (0, 0, 0)
+        while std.sys.Clock.now() - begin < 3000 * MS {
+            turn_peers(mut peers, std.sys.Clock.now())
+            let _ = s.wait_alerts(5 * MS)?
+            let got = s.status(t)?.total_payload_download
+            if got != had {
+                if last != 0 { longest = std.num.max(longest, (std.sys.Clock.now() - last) / MS) }
+                had = got
+                last = std.sys.Clock.now()
+            }
+        }
+        (s.counters().get(.OnTickCounter), longest)
+    }
+}
+
+test "the session ticks every tick_interval, and shares bytes out then without rate_limit_interval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (often, _) = ticks(100, 100)?
+        assert often >= 20 && often <= 31
+        let (seldom, smooth) = ticks(1000, 100)?
+        assert seldom >= 2 && seldom <= 4 && smooth < 700
+        let (_, rough) = ticks(1000, 0)?
+        assert rough > 750
+    }
+}
+
+/// Uploads two torrents to one session for three seconds under one limit, and answers how many bytes each sent. The
+/// first has this priority.
+priv fn two_under_one(priority: i64) -> (u64, u64) needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let both = [sample_torrent(from.path(), .V1)?, sample_torrent(from.path(), .V2)?]
+    let set = direct()
+    set.upload_rate_limit = 600_000
+    let (seed, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer seed.stop()
+        seed.set_peer_class_filter(everyone())
+        let there: Vec<TorrentId> = []
+        for p in both { there.push(seed.add(p.clone())?.torrent) }
+        seed.set_priority(there[0], priority)?
+        while seed.listen_port() == 0 || seed.status(there[0])?.state != .Seeding || seed.status(there[1])?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+        let (leech, others) = start(Config { settings: direct(), lanes: 1 })?
+        defer others.close()
+        scope {
+            let more = fork { others.run() }
+            defer more.join_ok()
+            defer leech.stop()
+            for i in 0u64..2 {
+                let q = both[i].clone()
+                q.have_pieces = .None
+                q.save_path = "${to.path()}/$i"
+                q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+                let _ = leech.add(q)?
+            }
+            let end = std.sys.Clock.now() + 3000 * MS
+            while std.sys.Clock.now() < end {
+                let _ = seed.wait_alerts(MS)?
+                let _ = leech.wait_alerts(MS)?
+            }
+        }
+        (seed.status(there[0])?.total_payload_upload, seed.status(there[1])?.total_payload_upload)
+    }
+}
+
+test "a torrent with a higher priority gets more of a limit that it shares" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // Percent of what is sent. Less than 1 counts as 1. Without the priority both get half.
+        for (priority, least, most) in [(1i64, 40u64, 60u64), (0, 40, 60), (5, 70, 95), (200, 80, 100)] {
+            let (one, two) = two_under_one(priority)?
+            let share = one * 100 / std.num.max(one + two, 1)
+            if share < least || share > most { std.sys.Stdio.eprintln("priority $priority: $one and $two bytes") }
+            assert share >= least && share <= most
+        }
+    }
+}

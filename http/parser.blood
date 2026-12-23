@@ -1,0 +1,366 @@
+/// Reads HTTP/1 messages as their bytes arrive. Payload is never copied: the parser says where in the
+/// caller's buffer it lies. The same parser reads responses, and the requests that UPnP and local
+/// peer discovery send over UDP.
+namespace btorrent.http
+
+/// The most bytes the lines of one message may take.
+pub const MAX_HEAD: u64 = 65536
+/// The most bytes in one line that starts a chunk.
+priv const MAX_CHUNK_LINE: u64 = 4096
+priv const MAX_LENGTH: u64 = 0x3fff_ffff_ffff_ffff
+
+/// A header. `name` is in lower case.
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+/// What comes before the body of a message.
+@derive(Eq, Show)
+pub struct Head {
+    /// 0 for a request.
+    pub status: u32 = 0
+    pub reason: str = ""
+    /// In lower case, and empty for a response.
+    pub method: str = ""
+    pub path: str = ""
+    pub protocol: str = ""
+    pub headers: Vec<Header> = []
+    /// Bytes in the body, when the message says so.
+    pub length: Option<u64> = .None
+    /// The first and the last byte of the file that the body holds.
+    pub range: Option<(u64, u64)> = .None
+    pub chunked: bool = false
+    /// The connection ends with this message.
+    pub close: bool = false
+}
+
+/// The first header with this name, which is in lower case.
+pub fn Head.get(h: Head, name: str) -> Option<str> {
+    for x in h.headers { if x.name == name { return .Some(x.value.clone()) } }
+    .None
+}
+
+/// A header that holds a number of seconds, such as `retry-after`. Dates and zero are `None`.
+pub fn Head.seconds(h: Head, name: str) -> Option<u64> {
+    let .Some(value) = h.get(name) else { return .None }
+    let at: u64 = 0
+    let n = read_number(value, mut at)
+    if n > 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// What `Parser.next` found.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    /// Everything was used and the message goes on.
+    More
+    /// `Parser.head` is complete.
+    Head
+    /// Bytes `from` to `to` of the input are payload.
+    Body { from: u64, to: u64 }
+    /// The message is over. `Parser.reset` before reading another.
+    End
+}
+
+@derive(Copy, Eq)
+priv enum State { Status, Headers, Plain, ChunkSize, Chunk, Trailer, Finished, Failed }
+
+pub struct Parser {
+    pub head: Head = Head {}
+    priv state: State = .Status
+    /// The start of a line whose end has not arrived.
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv used: u64 = 0
+    /// Payload bytes left in the chunk, or in the body when its size is known.
+    priv left: u64 = 0
+    priv chunk_seen: u64 = 0
+    priv after_chunk: bool = true
+}
+
+pub fn Parser.new() -> Parser { Parser {} }
+
+/// Starts over for the next message.
+pub fn Parser.reset(mut p: Parser) {
+    p.head = Head {}
+    p.state = .Status
+    p.line.clear()
+    p.used = 0
+    p.left = 0
+    p.chunk_seen = 0
+    p.after_chunk = true
+}
+
+pub fn Parser.has_head(p: Parser) -> bool { !(p.state is .Status | .Headers | .Failed) }
+pub fn Parser.is_finished(p: Parser) -> bool { p.state is .Finished }
+/// Nothing of the message has arrived.
+pub fn Parser.is_untouched(p: Parser) -> bool { p.state is .Status && p.line.is_empty() && p.used == 0 }
+/// Whether the message is whole if the connection closes now. A body without a size ends that way.
+pub fn Parser.ends_here(p: Parser) -> bool { p.state is .Finished || (p.state is .Plain && p.head.length.is_none()) }
+/// Payload bytes of a chunk that has not ended.
+pub fn Parser.partial_chunk(p: Parser) -> u64 { if p.state is .Chunk { p.chunk_seen } else { 0 } }
+
+/// Payload bytes that come next, with no other bytes between them. 0 when that is not known.
+pub fn Parser.body_left(p: Parser) -> u64 { if p.state is .Chunk || (p.state is .Plain && p.head.length.is_some()) { p.left } else { 0 } }
+
+/// Notes that the caller read `n` of those bytes itself.
+pub fn Parser.skip_body(mut p: Parser, n: u64) {
+    p.left -= n
+    if p.state is .Chunk { p.chunk_seen += n }
+    if p.left > 0 { return }
+    if p.state is .Chunk { p.state = .ChunkSize; p.after_chunk = true } else { p.state = .Finished }
+}
+
+/// Finds the next part of the message in `data` from `at`, and moves `at` past it.
+pub fn Parser.next(mut p: Parser, data: [u8], mut at: u64) -> Part fails { btorrent.Fault } {
+    loop {
+        match p.state {
+            .Status => {
+                if !take_line(mut p, data, mut at, MAX_HEAD)? { return .More }
+                if p.line.is_empty() { return refuse(mut p)? }
+                read_status(mut p)?
+            },
+            .Headers => {
+                if !take_line(mut p, data, mut at, MAX_HEAD)? { return .More }
+                if read_header(mut p)? { continue }
+                let status = p.head.status
+                if status >= 100 && status < 200 && status != 101 {
+                    p.head = Head {}
+                    p.state = .Status
+                    continue
+                }
+                if p.head.chunked {
+                    p.state = .ChunkSize
+                } else {
+                    p.left = p.head.length ?? MAX_LENGTH
+                    p.state = if p.left == 0 { .Finished } else { .Plain }
+                }
+                return .Head
+            },
+            .Plain | .Chunk => {
+                if at >= data.len() { return .More }
+                let from = at
+                let n = std.num.min(p.left, data.len() - from)
+                at += n
+                if p.state is .Chunk {
+                    p.left -= n
+                    p.chunk_seen += n
+                    if p.left == 0 { p.state = .ChunkSize; p.after_chunk = true }
+                } else if p.head.length.is_some() {
+                    p.left -= n
+                    if p.left == 0 { p.state = .Finished }
+                }
+                return .Body { from, to: at }
+            },
+            .ChunkSize => {
+                p.used = 0
+                if !take_line(mut p, data, mut at, MAX_CHUNK_LINE)? { return .More }
+                if p.line.is_empty() && p.after_chunk { p.after_chunk = false; continue }
+                let .Some(size) = chunk_size(p.line) else { return refuse(mut p)? }
+                p.line.clear()
+                p.left = size
+                p.chunk_seen = 0
+                p.state = if size == 0 { .Trailer } else { .Chunk }
+            },
+            .Trailer => {
+                if !take_line(mut p, data, mut at, MAX_HEAD)? { return .More }
+                if !read_trailer(mut p) { p.state = .Finished }
+            },
+            .Finished => return .End,
+            .Failed => return refuse(mut p)?,
+        }
+    }
+}
+
+priv fn refuse(mut p: Parser) -> Part fails { btorrent.Fault } {
+    p.state = .Failed
+    fail btorrent.Fault.of(.HttpParseError)
+}
+
+/// Moves the rest of a line into `p.line`, without its line ending. False when the end of the line
+/// has not arrived.
+priv fn take_line(mut p: Parser, data: [u8], mut at: u64, limit: u64) -> bool fails { btorrent.Fault } {
+    let end = std.bytes.find_byte(data, at, data.len(), '\n')
+    let n = end - at
+    if p.used + n > limit { let _ = refuse(mut p)? }
+    p.used += n + 1
+    p.line.push_bytes(data[at..end])
+    if end == data.len() {
+        p.used -= 1
+        at = end
+        return false
+    }
+    at = end + 1
+    let size = p.line.len()
+    if size > 0 && p.line.byte(size - 1) == '\r' { p.line.truncate(size - 1) }
+    true
+}
+
+/// The text up to the next `stop`, and moves `at` past every `stop` after it.
+priv fn word(line: [u8], mut at: u64, stop: u8) -> str {
+    let end = std.bytes.find_byte(line, at, line.len(), stop)
+    let text = std.text.from_utf8_lossy(line[at..end])
+    at = end
+    while at < line.len() && line[at] == stop { at += 1 }
+    text
+}
+
+priv fn read_status(mut p: Parser) fails { btorrent.Fault } {
+    let line = std.mem.replace(mut p.line, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let head = Head {}
+    let start = word(line, mut at, ' ')
+    let good = true
+    if start.starts_with("HTTP/") {
+        let digits = word(line, mut at, ' ')
+        good = digits.len() > 0 && digits.len() < 10
+        for i in 0..digits.len() {
+            let c = digits.byte(i)
+            if !is_digit(c) { good = false; break }
+            head.status = head.status * 10 + (c - '0').to_u32()
+        }
+        head.reason = word(line, mut at, '\r')
+        head.close = start == "HTTP/1.0"
+        head.protocol = start
+    } else {
+        head.method = std.text.ascii_lower_str(start)
+        head.path = word(line, mut at, ' ')
+        head.protocol = word(line, mut at, ' ')
+        head.length = .Some(0)
+    }
+    line.clear()
+    p.line = line
+    p.head = head
+    if !good { let _ = refuse(mut p)? }
+    p.state = .Headers
+}
+
+/// Reads `p.line` as a header. `None` when it is not one, which ends the headers.
+priv fn split_header(line: [u8]) -> Option<Header> {
+    let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { return .None }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(line[0..colon]))
+    let from = colon + 1
+    let to = line.len()
+    while from < to && (line[from] == ' ' || line[from] == '\t') { from += 1 }
+    while to > from && (line[to - 1] == ' ' || line[to - 1] == '\t') { to -= 1 }
+    let value = if name == "location" { escape_binary(line[from..to]) } else { std.text.from_utf8_lossy(line[from..to]) }
+    .Some(Header { name, value })
+}
+
+/// Escapes only what may never stand in a request line: controls, spaces and bytes past ASCII.
+priv fn escape_binary(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s {
+        if c > 32 && c < 127 { out.push_byte(c); continue }
+        out.push_byte('%')
+        out.push_byte(HEX[(c >> 4).to_u64()])
+        out.push_byte(HEX[(c & 15).to_u64()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn begins(value: str, word: str) -> bool {
+    value.len() >= word.len() && std.bytes.eq_ignore_ascii_case(value, 0, word.len(), word)
+}
+
+/// Reads one header and what it says about the body. False when the headers are over.
+priv fn read_header(mut p: Parser) -> bool fails { btorrent.Fault } {
+    let found = split_header(p.line)
+    p.line.clear()
+    let .Some(h) = found else { return false }
+    match h.name {
+        "content-length" => {
+            let at: u64 = 0
+            let n = read_number(h.value, mut at)
+            if n < 0 || n == std.i64.MAX { let _ = refuse(mut p)? }
+            p.head.length = .Some(n.to_u64())
+        },
+        "connection" => p.head.close = begins(h.value, "close"),
+        "transfer-encoding" => p.head.chunked = begins(h.value, "chunked"),
+        "content-range" => {
+            let .Some(r) = read_range(h.value) else { return (refuse(mut p)?) is .More }
+            p.head.range = .Some(r)
+            p.head.length = .Some(r.1 - r.0 + 1)
+        },
+        _ => {},
+    }
+    p.head.headers.push(h)
+    true
+}
+
+priv fn read_trailer(mut p: Parser) -> bool {
+    let found = split_header(p.line)
+    p.line.clear()
+    let .Some(h) = found else { return false }
+    p.head.headers.push(h)
+    true
+}
+
+/// A number the way C's `strtoll` reads it: spaces, a sign, digits, and the largest number when
+/// there are too many. `at` stays put when there is no number.
+priv fn read_number(s: [u8], mut at: u64) -> i64 {
+    let i = at
+    while i < s.len() && is_space(s[i]) { i += 1 }
+    let minus = i < s.len() && s[i] == '-'
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let n: i64 = 0
+    let any = false
+    while i < s.len() && is_digit(s[i]) {
+        n = if n > 922_337_203_685_477_579 { std.i64.MAX } else { n * 10 + (s[i] - '0').to_i64() }
+        any = true
+        i += 1
+    }
+    if any { at = i }
+    if minus { -n } else { n }
+}
+
+/// `bytes 0-99/100`. Some servers leave `bytes` out.
+priv fn read_range(value: str) -> Option<(u64, u64)> {
+    let at: u64 = if begins(value, "bytes ") { 6 } else { 0 }
+    let begun = at
+    let from = read_number(value, mut at)
+    if at == begun || from < 0 || from == std.i64.MAX || at >= value.len() || value.byte(at) != '-' { return .None }
+    at += 1
+    begun = at
+    let to = read_number(value, mut at)
+    if at == begun || to < from || to == std.i64.MAX { return .None }
+    .Some((from.to_u64(), to.to_u64()))
+}
+
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    for c in line {
+        if c == '\r' { continue }
+        if c == ';' { break }
+        let .Some(d) = hex_digit(c) else { return .None }
+        if size > MAX_LENGTH / 16 { return .None }
+        size = size * 16 + d.to_u64()
+    }
+    .Some(size)
+}
+
+/// What a server's status means as an error, in libtorrent's words.
+pub fn status_fault(status: u32) -> btorrent.Fault {
+    let words = match status {
+        100 => "Continue",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Moved Temporarily",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "(unknown HTTP error)",
+    }
+    btorrent.Fault { category: "http", code: status.to_i32(), message: "$status $words" }
+}
+
+pub fn is_redirect(status: u32) -> bool { status >= 300 && status < 400 }
+/// A redirect, or a body with the file in it.
+pub fn is_ok_status(status: u32) -> bool { status == 200 || status == 206 || is_redirect(status) }

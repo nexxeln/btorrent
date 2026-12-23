@@ -1,0 +1,245 @@
+/// Linux's interface and routing lists, read out of netlink messages.
+namespace btorrent.device
+
+priv const NEW_LINK: u16 = 16
+priv const GET_LINK: u16 = 18
+priv const NEW_ADDRESS: u16 = 20
+priv const DELETE_ADDRESS: u16 = 21
+priv const GET_ADDRESS: u16 = 22
+priv const NEW_ROUTE: u16 = 24
+priv const GET_ROUTE: u16 = 26
+priv const ERROR: u16 = 2
+priv const DONE: u16 = 3
+/// Set on a dump the kernel changed while it was being read.
+priv const INTERRUPTED: u16 = 0x10
+priv const HEADER: u64 = 16
+
+/// A link of the machine, by the number addresses and routes name it with.
+priv struct Link { index: u32, name: str, mtu: u32, flags: u32, state: LinkState }
+
+/// One message or attribute inside a buffer.
+@derive(Copy)
+priv struct Item { kind: u16, flags: u16 = 0, sequence: u32 = 0, start: u64, end: u64 }
+
+/// Which part of a dump a buffer held.
+priv enum Progress { More, Done, Interrupted }
+
+/// The message that starts at `at`, and where the next one starts.
+priv fn message_at(bytes: [u8], at: u64) -> Option<(Item, u64)> {
+    if at + HEADER > bytes.len() { return .None }
+    let len = std.bytes.load_u32_le(bytes, at).to_u64()
+    if len < HEADER || len > bytes.len() - at { return .None }
+    let item = Item {
+        kind: std.bytes.load_u16_le(bytes, at + 4)
+        flags: std.bytes.load_u16_le(bytes, at + 6)
+        sequence: std.bytes.load_u32_le(bytes, at + 8)
+        start: at + HEADER
+        end: at + len
+    }
+    .Some((item, at + (len + 3) / 4 * 4))
+}
+
+/// The attribute that starts at `at` in a message ending at `end`, and where the next one starts.
+priv fn attribute_at(bytes: [u8], at: u64, end: u64) -> Option<(Item, u64)> {
+    if at + 4 > end { return .None }
+    let len = std.bytes.load_u16_le(bytes, at).to_u64()
+    if len < 4 || len > end - at { return .None }
+    .Some((Item { kind: std.bytes.load_u16_le(bytes, at + 2) & 0x3fff, start: at + 4, end: at + len }, at + (len + 3) / 4 * 4))
+}
+
+/// A request for every item of a kind. `body` is how long the fixed part of the message is.
+priv fn dump_request(kind: u16, sequence: u32, body: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((HEADER + body).to_u32())
+    out.push_u16_le(kind)
+    out.push_u16_le(0x301)
+    out.push_u32_le(sequence)
+    out.push_u32_le(0)
+    for _ in 0..body { out.push_byte(0) }
+    out
+}
+
+/// How far the messages in `bytes` bring this dump. Fails with the kernel's error.
+priv fn progress(bytes: [u8], sequence: u32) -> Progress fails { std.os.Errno } {
+    let at: u64 = 0
+    while message_at(bytes, at) is .Some((item, next)) {
+        at = next
+        if item.sequence != sequence { continue }
+        if item.kind == DONE { return .Done }
+        if item.kind == ERROR {
+            let code: u32 = if item.end - item.start >= 4 { std.bytes.load_u32_le(bytes, item.start) } else { 0 }
+            fail std.os.Errno { code: if code == 0 { std.os.EIO } else { 0 - code.to_i32() } }
+        }
+        if item.flags & INTERRUPTED != 0 { return .Interrupted }
+    }
+    .More
+}
+
+priv fn read_links(bytes: [u8]) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let at: u64 = 0
+    while message_at(bytes, at) is .Some((m, next)) {
+        at = next
+        if read_link(bytes, m) is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+/// The addresses in a dump of them. `links` is the dump of the links they belong to.
+priv fn read_interfaces(links: [u8], bytes: [u8]) -> Vec<Interface> {
+    let known = read_links(links)
+    let out: Vec<Interface> = []
+    let at: u64 = 0
+    while message_at(bytes, at) is .Some((m, next)) {
+        at = next
+        if read_interface(bytes, m, known) is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn read_routes(links: [u8], bytes: [u8]) -> Vec<Route> {
+    let known = read_links(links)
+    let out: Vec<Route> = []
+    let at: u64 = 0
+    while message_at(bytes, at) is .Some((m, next)) {
+        at = next
+        if read_route(bytes, m, known) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn read_u32(bytes: [u8], a: Item) -> Option<u32> {
+    if a.end - a.start < 4 { return .None }
+    .Some(std.bytes.load_u32_le(bytes, a.start))
+}
+
+priv fn read_address(bytes: [u8], a: Item, v6: bool) -> Option<std.sys.IpAddr> {
+    let b = bytes[a.start..a.end]
+    if v6 {
+        if b.len() < 16 { return .None }
+        return .Some(.V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(b, 0), lo: std.bytes.load_u64_be(b, 8) }))
+    }
+    if b.len() < 4 { return .None }
+    .Some(.V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 0))))
+}
+
+priv fn link_state(n: u8) -> LinkState {
+    match n {
+        1 => .NotPresent,
+        2 => .Down,
+        3 => .LowerLayerDown,
+        4 => .Testing,
+        5 => .Dormant,
+        6 => .Up,
+        _ => .Unknown,
+    }
+}
+
+priv fn read_link(bytes: [u8], m: Item) -> Option<Link> {
+    if m.kind != NEW_LINK || m.end - m.start < 16 { return .None }
+    let link = Link { index: std.bytes.load_u32_le(bytes, m.start + 4), name: "", mtu: 0, flags: std.bytes.load_u32_le(bytes, m.start + 8), state: .Unknown }
+    let at = m.start + 16
+    while attribute_at(bytes, at, m.end) is .Some((a, next)) {
+        at = next
+        match a.kind {
+            3 => {
+                let end = a.start
+                while end < a.end && bytes[end] != 0 { end += 1 }
+                link.name = std.text.from_utf8_lossy(bytes[a.start..end])
+            },
+            4 => { link.mtu = read_u32(bytes, a) ?? 0 },
+            16 => { if a.end > a.start { link.state = link_state(bytes[a.start]) } },
+            _ => {},
+        }
+    }
+    .Some(link)
+}
+
+priv fn link_named(links: Vec<Link>, index: u32) -> Option<u64> { links.find_index { l => l.index == index } }
+
+priv fn is_link_local(ip: std.sys.IpAddr) -> bool { if ip is .V6(a) { a.hi >> 54 == 0x3fa } else { false } }
+
+priv fn read_interface(bytes: [u8], m: Item, links: Vec<Link>) -> Option<Interface> {
+    if m.kind != NEW_ADDRESS || m.end - m.start < 8 { return .None }
+    let family = bytes[m.start]
+    if family != 2 && family != 10 { return .None }
+    let v6 = family == 10
+    let index = std.bytes.load_u32_le(bytes, m.start + 4)
+    let .Some(i) = link_named(links, index) else { return .None }
+    let flags = bytes[m.start + 2].to_u32()
+    let address: Option<std.sys.IpAddr> = .None
+    let at = m.start + 8
+    while attribute_at(bytes, at, m.end) is .Some((a, next)) {
+        at = next
+        match a.kind {
+            // On a point-to-point link this is the far end, and attribute 2 is ours.
+            1 => { if address is .None { address = read_address(bytes, a, v6) } },
+            2 => { address = read_address(bytes, a, v6) },
+            8 => { flags = read_u32(bytes, a) ?? flags },
+            _ => {},
+        }
+    }
+    let .Some(address) = address else { return .None }
+    let link_flags = links[i].flags
+    .Some(Interface {
+        name: links[i].name.clone()
+        index
+        address
+        scope: if is_link_local(address) { index } else { 0 }
+        netmask: netmask(bytes[m.start + 1], if v6 { .V6 } else { .V4 })
+        preferred: flags & 0x68 == 0
+        up: link_flags & 0x1 != 0
+        loopback: link_flags & 0x8 != 0
+        point_to_point: link_flags & 0x10 != 0
+        multicast: link_flags & 0x1000 != 0
+        state: links[i].state
+    })
+}
+
+priv fn read_route(bytes: [u8], m: Item, links: Vec<Link>) -> Option<Route> {
+    if m.kind != NEW_ROUTE || m.end - m.start < 12 { return .None }
+    let family = bytes[m.start]
+    if family != 2 && family != 10 { return .None }
+    let v6 = family == 10
+    let any: std.sys.IpAddr = if v6 { .V6(std.sys.Ipv6Addr.UNSPECIFIED) } else { .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+    let r = Route { destination: any, netmask: netmask(bytes[m.start + 1], if v6 { .V6 } else { .V4 }), gateway: any, source: any, name: "" }
+    let index: u32 = 0
+    let at = m.start + 12
+    while attribute_at(bytes, at, m.end) is .Some((a, next)) {
+        at = next
+        match a.kind {
+            1 => { r.destination = read_address(bytes, a, v6) ?? any },
+            4 => { index = read_u32(bytes, a) ?? 0 },
+            5 => { r.gateway = read_address(bytes, a, v6) ?? any },
+            7 => { r.source = read_address(bytes, a, v6) ?? any },
+            _ => {},
+        }
+    }
+    if link_named(links, index) is .Some(i) {
+        r.name = links[i].name.clone()
+        r.mtu = links[i].mtu
+    }
+    if is_link_local(r.gateway) { r.gateway_scope = index }
+    .Some(r)
+}
+
+/// Whether any message in `bytes` says an address came or went.
+priv fn tells_of_address(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while message_at(bytes, at) is .Some((m, next)) {
+        if m.kind == NEW_ADDRESS || m.kind == DELETE_ADDRESS { return true }
+        at = next
+    }
+    false
+}
+
+/// The mask with the first `bits` bits set.
+pub fn netmask(bits: u8, family: std.sys.IpFamily) -> std.sys.IpAddr {
+    let n = bits.to_u64()
+    match family {
+        .V4 => .V4(std.sys.Ipv4Addr.from_bits(if n == 0 { 0 } else if n >= 32 { std.u32.MAX } else { std.u32.MAX << (32 - n).to_u32() })),
+        .V6 => .V6(std.sys.Ipv6Addr { hi: ones(std.num.min(n, 64)), lo: ones(if n > 64 { std.num.min(n - 64, 64) } else { 0 }) }),
+    }
+}
+
+priv fn ones(bits: u64) -> u64 { if bits == 0 { 0 } else { std.u64.MAX << (64 - bits) } }

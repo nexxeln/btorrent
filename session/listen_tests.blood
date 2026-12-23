@@ -1,0 +1,291 @@
+/// Listening on chosen addresses, and leaving through chosen interfaces only.
+namespace btorrent
+
+priv fn on_loopback() -> Settings { Settings { alert_mask: -1, listen_interfaces: "127.0.0.1:0", stop_tracker_timeout: 1, min_reconnect_time: 1, enable_dht: false, webtorrent_stun_server: "" } }
+
+/// Puts a session with these settings among a peer, two trackers and a web seed, and answers who heard from
+/// it. `works` says whether the settings leave a way to them. With `later` it starts without restrictions and gets the settings once all of them did.
+priv fn heard_by(settings: Settings, later: bool, works: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let peer = door()?
+    defer std.sys.Net.close_quiet(move peer)
+    let web = door()?
+    defer std.sys.Net.close_quiet(move web)
+    let seed = door()?
+    defer std.sys.Net.close_quiet(move seed)
+    let ws = door()?
+    defer std.sys.Net.close_quiet(move ws)
+    let udp = std.sys.bind_udp(.localhost(0))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let peer_at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+    let utp = std.sys.bind_udp(peer_at)?
+    defer std.sys.Net.close_quiet(move utp)
+    std.sys.Net.set_nonblocking(utp, true)?
+    let web_at = std.sys.Net.local_port(web)?
+    let (s, lanes) = start(Config { settings: if later { on_loopback() } else { settings.clone() }, lanes: 2 })?
+    defer lanes.close()
+    let seen = ""
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let torrent = AddTorrent {
+            info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", peers: [peer_at]
+            trackers: [Tracker { url: "udp://127.0.0.1:${std.sys.Net.local_port(udp)?}" }, Tracker { url: "http://127.0.0.1:$web_at/announce" }, Tracker { url: "ws://127.0.0.1:${std.sys.Net.local_port(ws)?}/announce" }]
+        }
+        let whole = btorrent.session.sample_params()
+        whole.save_path = "/tmp"
+        whole.web_seeds = ["http://127.0.0.1:${std.sys.Net.local_port(seed)?}/"]
+        let first = s.add(torrent.clone())?.torrent
+        let second = s.add(move whole)?.torrent
+        run_for(mut s, 1_000_000_000)?
+        if later {
+            // With a way out, what comes after the change counts from the first packet on.
+            for _ in 0..2 {
+                for d in [knocked(peer), knocked(web), knocked(seed), knocked(ws)] { let _ = d }
+                while heard(udp) {}
+                while heard(utp) {}
+                if s.settings().outgoing_interfaces == settings.outgoing_interfaces { break }
+                s.apply(settings.clone())?
+                if works { break }
+                // The lanes hear of it a moment later.
+                run_for(mut s, 20_000_000)?
+            }
+            s.connect_peer(first, peer_at)?
+            s.reannounce(first, .None)?
+            s.add_web_seed(second, "http://127.0.0.1:$web_at/again")?
+            run_for(mut s, 2_500_000_000)?
+        }
+        if knocked(peer) { seen.push("peer ") }
+        if heard(utp) { seen.push("utp ") }
+        if knocked(web) { seen.push("web ") }
+        if knocked(seed) { seen.push("seed ") }
+        if knocked(ws) { seen.push("ws ") }
+        if heard(udp) { seen.push("udp ") }
+    }
+    seen
+}
+
+test "a session leaves by the interface it is told to use, and by no other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let lo = btorrent.device.loopback()
+        for later in [false, true] {
+            for exit in [lo.clone(), "127.0.0.1", "nosuch0, $lo"] {
+                let s = on_loopback()
+                s.outgoing_interfaces = exit.clone()
+                let got = heard_by(s, later, true)?
+                // One lane in two draws the exit that isn't there, so the peer and the web seed may miss out on that.
+                if exit == "nosuch0, $lo" { assert got.contains("web") && got.contains("ws") && got.contains("udp") } else { assert "$exit $later $got" == "$exit $later peer utp web seed ws udp " }
+            }
+            for exit in ["nosuch0", "10.99.99.99"] {
+                let s = on_loopback()
+                s.outgoing_interfaces = exit.clone()
+                assert heard_by(s, later, false)? == ""
+            }
+        }
+    }
+}
+
+/// What a session says about listening with these settings, without the ports.
+priv fn listens(interfaces: str, exits: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let said: Vec<str> = []
+    let settings = on_loopback()
+    settings.listen_interfaces = interfaces.clone()
+    settings.outgoing_interfaces = exits.clone()
+    let (s, lanes) = start(Config { settings, lanes: 2 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let end = std.sys.Clock.now() + 500_000_000
+        while std.sys.Clock.now() < end {
+            for a in s.wait_alerts(20_000_000)? {
+                match a.alert {
+                    .ListenSucceeded { address, transport } => if address.port() != 0 { said.push("${address.with_port(0)} ${transport.number()}") },
+                    .ListenFailed { interface, transport, operation, error, .. } => said.push("$interface ${transport.number()} ${operation.name()} ${error.code}"),
+                    _ => {},
+                }
+            }
+        }
+    }
+    said.sort()
+    let all = ""
+    for x in said {
+        if all.len > 0 { all.push("; ") }
+        all.push(x)
+    }
+    all
+}
+
+test "a session listens on the addresses of an interface, and says once what it can't listen on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        assert listens("127.0.0.1:0", "")? == "127.0.0.1:0 0; 127.0.0.1:0 3"
+        let lo = listens("${btorrent.device.loopback()}:0", "")?
+        assert lo.contains("127.0.0.1:0 0") && lo.contains("127.0.0.1:0 3")
+        assert listens("nosuch0:0", "")? == "nosuch0 0 sock_bind_to_device ${btorrent.device.NO_DEVICE}"
+        assert listens("10.99.99.99:0", "")? == " 0 sock_bind ${std.os.EADDRNOTAVAIL}"
+        assert listens("nonsense", "")? == "nonsense 0 parse_address 32"
+        assert listens("127.0.0.1:0s", "")? == "127.0.0.1:0 6; 127.0.0.1:0 9"
+        // Nobody may reach us, and no tracker hear from us, where nothing may leave.
+        assert listens("127.0.0.1:0", "nosuch0")?.is_empty()
+        let all = listens("0.0.0.0:0", btorrent.device.loopback())?
+        // `session/check/macos.sh` gives a Mac's loopback interface more addresses.
+        if std.os.target() is .MacOs { assert all.contains("127.0.0.1:0 0; 127.0.0.1:0 3") && all.split("; ").all({ x => x.starts_with("127.") }) } else { assert all == "127.0.0.1:0 0; 127.0.0.1:0 3" }
+    }
+}
+
+test "new settings can take over a port from the old ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: on_loopback(), lanes: 3 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            run_for(mut s, 200_000_000)?
+            let port = s.listen_port()
+            assert port != 0
+            for n in 0..6 {
+                let next = on_loopback()
+                next.max_retry_port_bind = 0
+                next.listen_system_port_fallback = false
+                next.listen_interfaces = if n % 2 == 0 { "${btorrent.device.loopback()}:$port" } else { "127.0.0.1:$port" }
+                s.apply(next)?
+                let end = std.sys.Clock.now() + 5_000_000_000
+                run_for(mut s, 30_000_000)?
+                while s.listen_port() == 0 && std.sys.Clock.now() < end { run_for(mut s, 10_000_000)? }
+                assert s.listen_port() == port
+                // With nothing changed the listeners stay as they are.
+                let id = s.listeners[0].id
+                s.apply(s.settings())?
+                s.listen(true)
+                assert s.listeners[0].id == id && s.closing == 0
+            }
+        }
+    }
+}
+
+test "address changes are only watched for while enable_ip_notifier is on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = on_loopback()
+        settings.enable_ip_notifier = false
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            assert s.watch < 0
+            let next = on_loopback()
+            s.apply(next.clone())?
+            let watch = s.watch
+            assert watch >= 0
+            s.apply(next.clone())?
+            assert s.watch == watch
+            next.enable_ip_notifier = false
+            s.apply(next)?
+            assert s.watch < 0
+        }
+    }
+}
+
+/// The port a session gets when another program has the first two it could use. 0 when it gets none.
+priv fn beside(retries: i64, fallback: bool) -> (u16, u16) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    for base in 0u16..50 {
+        let port = 24000 + base * 10
+        let one = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch { _ => continue }
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.listen(std.sys.SocketAddr.localhost(port + 1), std.sys.ListenOptions {}) catch { _ => continue }
+        defer std.sys.Net.close_quiet(move two)
+        let settings = on_loopback()
+        settings.listen_interfaces = "127.0.0.1:$port"
+        settings.max_retry_port_bind = retries
+        settings.listen_system_port_fallback = fallback
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        let got: u16 = 0
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let end = std.sys.Clock.now() + if retries < 2 && !fallback { 200_000_000 } else { 5_000_000_000 }
+            while s.listen_port() == 0 && std.sys.Clock.now() < end { run_for(mut s, 1_000_000)? }
+            got = s.listen_port()
+        }
+        return (port, got)
+    }
+    (0, 0)
+}
+
+test "a port that is taken makes way for the next ones, then for any" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (port, got) = beside(2, false)?
+        assert got == port + 2
+        let (_, none) = beside(1, false)?
+        assert none == 0
+        let (from, any) = beside(1, true)?
+        assert any != 0 && any != from && any != from + 1
+    }
+}
+
+/// Starts a session on this port or one after it, lets it run until the others listen too, and answers with its port.
+priv fn port_taken(port: u16, up: std.sync.Atomic<u32>) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let settings = on_loopback()
+    settings.listen_interfaces = "127.0.0.1:$port"
+    settings.max_retry_port_bind = 100
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    let got: u16 = 0
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let end = std.sys.Clock.now() + 10_000_000_000
+        while s.listen_port() == 0 && std.sys.Clock.now() < end { run_for(mut s, 1_000_000)? }
+        got = s.listen_port()
+        let _ = up.fetch_add(1, .AcqRel)
+        while up.load(.Acquire) < MANY && std.sys.Clock.now() < end { run_for(mut s, 1_000_000)? }
+    }
+    got
+}
+
+priv const MANY: u32 = 8
+
+test "sessions that start at the same time never share a port" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for round in 0u16..6 {
+            let up: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+            let ports: Vec<u16> = []
+            scope {
+                let all = Vec.new_linear<std.tasks.Task<u16, std.tasks.NoError>>()
+                for _ in 0..MANY { all.push_linear(fork { port_taken(23000 + round * 200, up) catch { _ => 0 } }) }
+                for t in move all { ports.push(t.join_ok()) }
+            }
+            ports.sort()
+            assert ports[0] != 0
+            for i in 1..ports.len() { assert ports[i] != ports[i - 1] }
+        }
+    }
+}
+
+test "a session that stopped to watch for address changes goes on when told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: on_loopback(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let watching: Vec<bool> = [s.watch >= 0]
+            for on in [false, true] {
+                let next = on_loopback()
+                next.enable_ip_notifier = on
+                s.apply(next)?
+                run_for(mut s, 20_000_000)?
+                watching.push(s.watch >= 0)
+            }
+            assert watching == [true, false, true]
+        }
+    }
+}

@@ -1,0 +1,955 @@
+/// A client for the terminal: downloads and seeds torrents, shows how they are doing, and takes orders by key.
+namespace btorrent.tools.client_test
+
+priv const USAGE: str = """
+usage: client_test [OPTIONS] [TORRENT|MAGNETURL]
+OPTIONS:
+
+CLIENT OPTIONS
+  -h                    print this message
+  -f <log file>         logs all events to the given file
+  -s <path>             sets the save path for downloads. This also determines
+                        the resume data save directory. Torrents from the resume
+                        directory are automatically added to the session on
+                        startup.
+  -m <path>             sets the .torrent monitor directory. torrent files
+                        dropped in the directory are added the session and the
+                        resume data directory, and removed from the monitor dir.
+  -t <seconds>          sets the scan interval of the monitor dir
+  -F <milliseconds>     sets the UI refresh rate. This is the number of
+                        milliseconds between screen refreshes.
+  -k                    enable high performance settings. This overwrites any other
+                        previous command line options, so be sure to specify this first
+  -G                    Add torrents in seed-mode (i.e. assume all pieces
+                        are present and check hashes on-demand)
+  -e <loops>            exit client after the specified number of iterations
+                        through the main loop
+  -O <log file>         print session stats counters to the specified log file
+  -1                    exit on first torrent completing (useful for benchmarks)
+  -i <disk-io>          specify which disk I/O back-end to use. One of:
+                        mmap, posix, pread, disabled
+
+LIBTORRENT SETTINGS
+  --<name-of-setting>=<value>
+                        set the libtorrent setting <name> to <value>
+  --list-settings       print all libtorrent settings and exit
+
+BITTORRENT OPTIONS
+  -T <limit>            sets the max number of connections per torrent
+  -U <rate>             sets per-torrent upload rate
+  -D <rate>             sets per-torrent download rate
+  -Q                    enables share mode. Share mode attempts to maximize
+                        share ratio rather than downloading
+  -r <IP:port>          connect to specified peer
+
+NETWORK OPTIONS
+  -x <file>             loads an emule IP-filter file
+  -Y                    Rate limit local peers
+
+DISK OPTIONS
+  -a <mode>             sets the allocation mode. [sparse|allocate]
+  -0                    disable disk I/O, read garbage and don't flush to disk
+
+TORRENT is a path to a .torrent file
+MAGNETURL is a magnet link
+
+alert mask flags:
+	error peer port_mapping storage tracker connect status ip_block
+	performance_warning dht session_log torrent_log peer_log incoming_request
+	dht_log dht_operation port_mapping_log picker_log file_progress piece_progress
+	upload block_progress all
+
+examples:
+  --alert_mask=error,port_mapping,tracker,connect,session_log
+  --alert_mask=error,session_log,torrent_log,peer_log
+  --alert_mask=error,dht,dht_log,dht_operation
+  --alert_mask=all
+
+"""
+
+priv const HELP: str = """
+HELP SCREEN (press any key to dismiss)
+
+CLIENT OPTIONS
+
+[q] quit client                                 [m] add magnet link
+
+TORRENT ACTIONS
+[p] pause/resume selected torrent               [W] remove all web seeds
+[s] toggle sequential download                  [j] force recheck
+[space] toggle session pause                    [c] clear error
+[v] scrape                                      [D] delete torrent and data
+[r] force reannounce                            [R] save resume data for all torrents
+[o] set piece deadlines (sequential dl)         [P] toggle auto-managed
+[k] toggle force-started                        [W] remove all web seeds
+ [  move queue position closer to beginning
+ ]  move queue position closer to end
+
+DISPLAY OPTIONS
+left/right arrow keys: select torrent filter
+up/down arrow keys: select torrent
+[i] toggle show peers                           [d] toggle show downloading pieces
+[P] show pad files (in file list)               [f] toggle show files
+[g] show DHT                                    [x] toggle disk cache stats
+[t] show trackers                               [l] toggle show log
+[y] toggle show piece matrix                    [I] toggle show peer flag legend
+[a] toggle show piece availability
+
+COLUMN OPTIONS
+[1] toggle IP column                            [2] toggle show peer connection attempts
+[3] toggle timers column                        [4] toggle block progress column
+[5] toggle print peak rates                     [6] toggle failures column
+[7] toggle send buffers column                  [8] toggle local IP column
+
+"""
+
+/// Keys and a terminal: how long to wait for one before looking whether the program is over.
+priv const LOOK: u64 = 100_000_000
+/// What a closed input counts as.
+priv const END: u16 = 256
+priv const ESCAPE: u16 = 27
+priv const KEPT_EVENTS: u64 = 20
+
+/// The exit code when the program ends early, and what it says then.
+priv struct Quit { code: u8, why: str }
+
+/// What the arguments ask for.
+priv struct Options {
+    settings: btorrent.Settings
+    /// Torrent files and magnet links.
+    torrents: Vec<str> = []
+    save_path: str = "."
+    monitor: str = ""
+    scan_every: i32 = 5
+    refresh: i32 = 500
+    loops: i32 = -1
+    log: str = ""
+    stats: str = ""
+    seed_mode: bool = false
+    share_mode: bool = false
+    once: bool = false
+    limit_locals: bool = false
+    allocate: bool = false
+    connections: i32 = 50
+    upload_limit: i32 = 0
+    download_limit: i32 = 0
+    peer: Option<std.sys.SocketAddr> = .None
+    filter: btorrent.policy.IpFilter = btorrent.policy.IpFilter.new()
+    /// There is nothing to run.
+    over: bool = false
+    /// The files of torrents are kept nowhere.
+    no_disk: bool = false
+}
+
+priv fn Options.read(args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio } fails { Quit } {
+    let error = btorrent.tools.ERRORS | btorrent.tools.PORT_MAPPING | btorrent.tools.STORAGE | btorrent.tools.STATUS | btorrent.tools.DHT | btorrent.tools.DHT_OPERATION
+    // Peers, trackers, connections, blocked addresses, performance, requests, the port mapping's log and files.
+    let mask = error | 2 | 16 | 32 | 256 | 512 | 65536 | 524288 | 2097152
+    let o = Options { settings: btorrent.Settings { user_agent: "client_test/2.1.2.0", alert_mask: mask } }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            o.torrents.push(a)
+            continue
+        }
+        if a == "--list-settings" {
+            list_settings()
+            o.over = true
+            return o
+        }
+        if a.starts_with("--") && a.contains("=") {
+            let equal = (try a.find("=")).ok() ?? 0
+            let name = a[2..equal].clone()
+            let value = a[equal + 1..].clone()
+            assign(mut o.settings, name, value)?
+            continue
+        }
+        let flag = if a.len() > 1 { a[1..2].clone() } else { "" }
+        match flag {
+            "k" => { o.settings = fast_seed(); continue },
+            "G" => { o.seed_mode = true; continue },
+            "1" => { o.once = true; continue },
+            "Q" => { o.share_mode = true; continue },
+            "Y" => { o.limit_locals = true; continue },
+            "0" => { o.no_disk = true; continue },
+            "h" => {
+                btorrent.tools.warn(USAGE)
+                o.over = true
+                return o
+            },
+            _ => {},
+        }
+        if i == args.len() { fail Quit { code: 1, why: "invalid command line argument or missing parameter: $a\n" } }
+        let value = args[i].clone()
+        i += 1
+        match flag {
+            "O" => o.stats = value,
+            "f" => o.log = value,
+            "s" => o.save_path = absolute(value),
+            "m" => o.monitor = absolute(value),
+            "U" => o.upload_limit = btorrent.tools.cut(btorrent.tools.atoi(value).to_i64() * 1000),
+            "D" => o.download_limit = btorrent.tools.cut(btorrent.tools.atoi(value).to_i64() * 1000),
+            "t" => o.scan_every = btorrent.tools.atoi(value),
+            "F" => o.refresh = btorrent.tools.atoi(value),
+            "T" => o.connections = btorrent.tools.atoi(value),
+            "e" => o.loops = btorrent.tools.atoi(value),
+            "a" => o.allocate = value != "sparse",
+            "r" => o.peer = peer_at(value),
+            "x" => read_filter(mut o.filter, value)?,
+            // btorrent has one way to reach the disk, whichever of libtorrent's is asked for.
+            "i" => if value == "disabled" { o.no_disk = true } else if value != "mmap" && value != "posix" && value != "pread" { fail Quit { code: 1, why: "unknown disk-io subsystem: \"$value\"\n" } },
+            _ => {},
+        }
+    }
+    o
+}
+
+/// The settings by kind, as libtorrent numbers them. The ones it does not have come last.
+priv fn list_settings() needs { std.sys.Stdio } {
+    let all = btorrent.Settings.names()
+    let kinds: Vec<(btorrent.SettingKind, str)> = [(btorrent.SettingKind.Text, "string"), (btorrent.SettingKind.Flag, "bool"), (btorrent.SettingKind.Number, "int")]
+    for kind in kinds {
+        for s in all { if s.kind == kind.0 { btorrent.tools.say("${s.name}=<${kind.1}>\n") } }
+    }
+}
+
+/// The names numbers go by, with their values.
+priv const NAMED: [(str, i64); 21] = [
+    ("no_piece_suggestions", 0), ("suggest_read_cache", 1), ("fixed_slots_choker", 0), ("rate_based_choker", 2), ("round_robin", 0), ("fastest_upload", 1), ("anti_leech", 2),
+    ("enable_os_cache", 0), ("disable_os_cache", 2), ("write_through", 3), ("prefer_tcp", 0), ("peer_proportional", 1), ("pe_forced", 0), ("pe_enabled", 1), ("pe_disabled", 2),
+    ("pe_plaintext", 1), ("pe_rc4", 2), ("pe_both", 3), ("none", 0), ("socks4", 1), ("socks5", 2),
+]
+priv const PROXIES: [(str, i64); 3] = [("socks5_pw", 3), ("http", 4), ("http_pw", 5)]
+priv const KINDS: [(str, i64); 23] = [
+    ("error", 1), ("peer", 2), ("port_mapping", 4), ("storage", 8), ("tracker", 16), ("connect", 32), ("status", 64), ("ip_block", 256), ("performance_warning", 512), ("dht", 1024),
+    ("session_log", 8192), ("torrent_log", 16384), ("peer_log", 32768), ("incoming_request", 65536), ("dht_log", 131072), ("dht_operation", 262144), ("port_mapping_log", 524288),
+    ("picker_log", 1048576), ("file_progress", 2097152), ("piece_progress", 4194304), ("upload", 8388608), ("block_progress", 16777216), ("all", 4294967295),
+]
+
+priv fn assign(mut s: btorrent.Settings, name: str, value: str) fails { Quit } {
+    if s.text(name).is_some() {
+        let _ = s.set_text(name, value)
+        return
+    }
+    if s.flag(name).is_some() {
+        let on = value == "1" || value == "on" || value == "true"
+        if !on && value != "0" && value != "off" && value != "false" { fail Quit { code: 1, why: "invalid value for \"$name\". expected 0 or 1\n" } }
+        let _ = s.set_flag(name, on)
+        return
+    }
+    if s.number(name).is_none() { fail Quit { code: 1, why: "unknown setting: \"$name\"\n" } }
+    if !s.set_number(name, number(name, value)?) { fail Quit { code: 1, why: "invalid value for \"$name\"\n" } }
+}
+
+/// A number, a name for one, or kinds of alerts with commas between them.
+priv fn number(name: str, value: str) -> i64 fails { Quit } {
+    for n in NAMED { if n.0 == value { return n.1 } }
+    for n in PROXIES { if n.0 == value { return n.1 } }
+    let bits: u64 = 0
+    if value.is_empty() { return 0 }
+    for part in std.text.split(value, ",") {
+        let found: Option<i64> = .None
+        for k in KINDS { if k.0 == part { found = .Some(k.1) } }
+        if found is .None {
+            let digits = part.trim()
+            let first = if digits.starts_with("-") || digits.starts_with("+") { 1u64 } else { 0u64 }
+            let b = std.bytes.of_str(digits)
+            if first >= b.len() || b[first] < '0' || b[first] > '9' { fail Quit { code: 1, why: "invalid value for \"$name\". expected integer or enum value\n" } }
+            found = .Some(btorrent.tools.atoi(part).to_i64())
+        }
+        bits |= ((found ?? 0) & 4294967295).to_u64()
+    }
+    btorrent.tools.cut(bits.to_i64()).to_i64()
+}
+
+/// libtorrent's settings for a machine that seeds a lot, fast.
+priv fn fast_seed() -> btorrent.Settings {
+    btorrent.Settings {
+        alert_mask: btorrent.tools.ERRORS, mixed_mode_algorithm: .PreferTcp, max_out_request_queue: 1500, max_allowed_in_request_queue: 2000, max_peer_recv_buffer_size: 5242880, alert_queue_size: 10000,
+        file_pool_size: 500, no_atime_storage: true, connection_speed: 500, connections_limit: 8000, listen_queue_size: 3000, unchoke_slots_limit: -1, max_queued_disk_bytes: 7340032,
+        allowed_fast_set_size: 0, suggest_mode: .ReadCache, close_redundant_connections: true, max_rejects: 10, send_not_sent_low_watermark: 524288, request_timeout: 10, peer_timeout: 20,
+        inactivity_timeout: 20, active_limit: 20000, active_tracker_limit: 2000, active_dht_limit: 600, active_seeds: 2000, choking_algorithm: .FixedSlots, send_buffer_watermark: 3145728,
+        send_buffer_watermark_factor: 150,
+    }
+}
+
+priv fn join(folder: str, name: str) -> str {
+    if folder.is_empty() || folder == "." { return name.clone() }
+    if name.is_empty() || name == "." { return folder.clone() }
+    if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" }
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } { if path.starts_with("/") { path.clone() } else { join((try std.sys.Fs.resolve(".")).ok() ?? "", path) } }
+
+/// An address and a port after the last colon.
+priv fn peer_at(text: str) -> Option<std.sys.SocketAddr> {
+    let .Ok(colon) = (try text.rfind(":")) else { return .None }
+    let port = btorrent.tools.atoi(text[colon + 1..])
+    if port <= 0 || port > 65535 { return .None }
+    let .Ok(ip) = (try std.sys.IpAddr.parse(text[..colon])) else { return .None }
+    .Some(std.sys.SocketAddr.from_ip(ip, port.to_u16()))
+}
+
+/// Reads eMule's list of addresses: a range and a number on each line, and up to 127 blocks it.
+priv fn read_filter(mut f: btorrent.policy.IpFilter, path: str) needs { std.sys.Fs } fails { Quit } {
+    let text = std.bytes.to_str((try std.sys.Fs.read(path)).ok() ?? []) ?? ""
+    let rules: Vec<(std.sys.IpAddr, std.sys.IpAddr, u32)> = []
+    for line in std.text.split(text, "\n") {
+        let .Ok(dash) = (try line.find("-")) else { continue }
+        let first = line[..dash].clone()
+        let rest = line[dash + 1..].clone()
+        let words: Vec<str> = []
+        for w in std.text.split(rest.replace("\t", " "), " ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() != 2 || line.ends_with(" ") || first.trim().is_empty() { continue }
+        if !made_of(first.trim(), true) || !made_of(words[0], true) || !made_of(words[1], false) { continue }
+        let a = try std.sys.IpAddr.parse(first.trim())
+        let b = try std.sys.IpAddr.parse(words[0])
+        match (a, b) {
+            (.Ok(x), .Ok(y)) => rules.push((x, y, if btorrent.tools.atoi(words[1]) <= 127 { btorrent.policy.BLOCKED } else { 0 })),
+            _ => fail Quit { code: 134, why: "terminate called after throwing an instance of 'boost::wrapexcept<boost::system::system_error>'\n  what():  Invalid argument [system:22]\n" },
+        }
+    }
+    let _ = f.add_rules(move rules)
+}
+
+priv fn made_of(text: str, dots: bool) -> bool {
+    for b in std.bytes.of_str(text) { if !(b >= '0' && b <= '9') && !(dots && b == '.') { return false } }
+    true
+}
+
+pub fn run(args: Vec<str>, reach: btorrent.tools.Reach = .Everyone) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    if args.len() < 2 {
+        btorrent.tools.warn(USAGE)
+        return 0
+    }
+    try {
+        let o = Options.read(args)?
+        if !o.over { operate(move o, reach)? }
+        0
+    } catch {
+        Quit { code, why } => {
+            btorrent.tools.warn(why)
+            code
+        },
+        btorrent.Error { message, .. } => {
+            btorrent.tools.warn("$message\n")
+            1
+        },
+    }
+}
+
+/// The program while it runs.
+priv struct Client {
+    options: Options
+    list: btorrent.tools.client_torrents.TorrentList
+    totals: btorrent.tools.client_torrents.Totals
+    show: btorrent.tools.client_details.Switches
+    /// Text for the terminal that is not printed yet.
+    out: str
+    /// The terminal hands over single keys, and does not move back to the first column by itself.
+    raw: bool
+    typed: std.sync.Shared<std.sync.Mutex<Vec<u16>>>
+    keys: Vec<u16>
+    alerts: Vec<btorrent.Posted>
+    events: Vec<str>
+    log: str
+    stats: str
+    counted: bool = false
+    added: u32 = 0
+    /// Resume data that was asked for and has not come.
+    saving: i64 = 0
+    buckets: Vec<btorrent.DhtBucket> = []
+    lookups: Vec<btorrent.DhtLookup> = []
+    started: u64
+    quit: bool = false
+}
+
+priv fn operate(move o: Options, reach: btorrent.tools.Reach) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { Quit, btorrent.Error } {
+    let started = std.sys.Clock.now()
+    let state = btorrent.SessionState.new()
+    let kept = (try std.sys.Fs.read(".ses_state")).ok() ?? []
+    if !kept.is_empty() { state = try { btorrent.SessionState.read(kept, btorrent.StateParts { settings: false, filter: false, extensions: false })? } catch { e => fail Quit { code: 134, why: btorrent.tools.uncaught(e) } } }
+    state.filter = o.filter.clone()
+    match (try std.sys.Fs.create_dir_mode(join(o.save_path, ".resume"), 0o777)) {
+        .Err(e) => if e.kind != .Exists {
+            let f = btorrent.Fault.system(e)
+            btorrent.tools.warn("failed to create resume file directory: (${f.code}) ${f.message}\n")
+        },
+        .Ok(_) => {},
+    }
+    let settings = if reach is .Everyone { o.settings.clone() } else { btorrent.tools.settings_from(o.settings, reach, o.settings.alert_mask) }
+    let no_disk = o.no_disk
+    let ctrl_c = btorrent.tools.CtrlC.open()?
+    defer ctrl_c.close()
+    let (s, lanes) = btorrent.start(btorrent.Config { settings, state: state.write(btorrent.StateParts {}) })?
+    defer lanes.close()
+    let typed = std.sync.Shared.new_mutex<Vec<u16>>([])
+    defer std.sync.Shared.release_mutex(move typed)
+    let over = std.sync.Atomic.new(false)
+    let looked = std.sync.Atomic.new(false)
+    let waker = s.waker()
+    defer waker.release()
+    let mode = raw_mode()
+    defer { if mode is .Some(m) { restore(m) } }
+    for path in [o.log.clone(), o.stats.clone()] { if !path.is_empty() { let _ = try btorrent.tools.store(path, []) } }
+    let c = Client {
+        options: o, list: btorrent.tools.client_torrents.TorrentList.new(), totals: btorrent.tools.client_torrents.Totals.new(), show: btorrent.tools.client_details.Switches {},
+        out: "", raw: mode.is_some(), typed: typed.share(), keys: [], alerts: [], events: [], log: "", stats: "", started,
+    }
+    defer c.close()
+    scope {
+        let work = fork { if no_disk { without_disk(lanes) } else { lanes.run() } }
+        defer work.join_ok()
+        defer s.stop()
+        let hands = fork { listen(typed, over, looked, waker, reach is .Everyone) }
+        defer hands.join_ok()
+        defer over.store(true, .Release)
+        c.begin(mut s)
+        // The first round already knows an input that ended before.
+        while !looked.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+        c.loops(mut s, ctrl_c)?
+        c.finish(mut s)?
+    }
+}
+
+/// Runs the lanes over files in memory that forget what is written to them.
+priv fn without_disk(lanes: btorrent.Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } {
+    provide { std.sys.MemFs } { forgetting(lanes) }
+}
+
+priv fn forgetting(lanes: btorrent.Lanes) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, btorrent.device.Device } {
+    provide { btorrent.tools.disk_io_stress_test.Nowhere } { lanes.run() }
+}
+
+/// Puts the terminal in a mode where each key comes at once, if the input is one.
+priv fn raw_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let got = try std.sys.Tty.raw_mode(fd)
+    let _ = std.os.into_raw(move fd)
+    got.ok()
+}
+
+priv fn restore(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let _ = try std.sys.Tty.restore(fd, mode)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Reads keys until `over` or the input ends, which counts as a key too. Only the real input is `pollable`. Sets
+/// `looked` once it has taken what was there from the start.
+priv fn listen(typed: std.sync.Shared<std.sync.Mutex<Vec<u16>>>, over: std.sync.Atomic<bool>, looked: std.sync.Atomic<bool>, waker: btorrent.Waker, pollable: bool) needs { std.sys.Stdio, std.sys.Poll } {
+    defer looked.store(true, .Release)
+    let .Ok(poller) = (try std.sys.Poll.open()) else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    // Files are always ready, and cannot be waited for.
+    let waits = pollable && (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    let ready: Vec<std.sys.PollEvent> = []
+    // Windows' console can't be waited for either, and has nothing until a key is pressed.
+    if !waits && std.os.target() is .Windows { looked.store(true, .Release) }
+    while !over.load(.Acquire) {
+        if waits {
+            let _ = try std.sys.Poll.wait(mut poller, mut ready, .Some(if looked.load(.Acquire) { LOOK } else { 0 }))
+            if ready.is_empty() {
+                looked.store(true, .Release)
+                continue
+            }
+        }
+        let into = std.bytes.Bytes.with_capacity(64)
+        let n = (try std.sys.Stdio.read_in_max(mut into, 64)).ok() ?? 0
+        let some: Vec<u16> = []
+        for b in into.view_of() { some.push(b.to_u16()) }
+        if n == 0 { some.push(END) }
+        std.sync.Shared.with_mutex<Vec<u16>, ()>(typed, |mut all: Vec<u16>| { for k in some { all.push(k) } })
+        looked.store(true, .Release)
+        waker.wake()
+        if n == 0 { return }
+    }
+}
+
+/// Prints what is waiting to be.
+priv fn Client.flush(mut c: Client) needs { std.sys.Stdio } {
+    btorrent.tools.say(if c.raw { c.out.replace("\n", "\r\n") } else { c.out.clone() })
+    c.out = ""
+}
+
+priv fn Client.say(mut c: Client, text: str) needs { std.sys.Stdio } {
+    c.out.push(text)
+    c.flush()
+}
+
+priv fn Client.close(move c: Client) {
+    let Client { typed, .. } = move c
+    std.sync.Shared.release_mutex(move typed)
+}
+
+/// Takes the keys that were pressed.
+priv fn Client.take_keys(mut c: Client) {
+    let some = std.sync.Shared.with_mutex<Vec<u16>, Vec<u16>>(c.typed, |mut all: Vec<u16>| { std.mem.take(mut all) })
+    for k in some { c.keys.push(k) }
+}
+
+/// Runs the session until a key is pressed or the time is over.
+priv fn Client.pump(mut c: Client, mut s: btorrent.Session, time: u64) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let end = std.sys.Clock.now() + time
+    loop {
+        c.take_keys()
+        let now = std.sys.Clock.now()
+        let time_left: u64 = if c.keys.is_empty() { end.saturating_sub(now) } else { 0 }
+        for p in move s.wait_alerts(time_left)? { c.alerts.push(p) }
+        c.take_keys()
+        if !c.keys.is_empty() || std.sys.Clock.now() >= end { return }
+    }
+}
+
+/// The next key, whenever it comes.
+priv fn Client.key(mut c: Client, mut s: btorrent.Session) -> u16 needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    while c.keys.is_empty() { c.pump(mut s, 1_000_000_000)? }
+    let k = c.keys[0]
+    let _ = try c.keys.remove(0)
+    k
+}
+
+/// A line that is typed, shown as it is.
+priv fn Client.typed_line(mut c: Client, mut s: btorrent.Session) -> str needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let out: Vec<u8> = []
+    loop {
+        let k = c.key(mut s)?
+        if k == END || k == 10 || k == 13 { break }
+        if k == 127 || k == 8 {
+            let _ = try out.pop()
+            if c.raw { c.say("\u{8} \u{8}") }
+            continue
+        }
+        out.push(k.to_u8())
+        if c.raw { c.say(std.bytes.to_str([k.to_u8()]) ?? "") }
+    }
+    if c.raw { c.say("\n") }
+    std.bytes.to_str(out) ?? ""
+}
+
+priv fn Client.resume_file(c: Client, h: btorrent.InfoHash) -> str { join(c.options.save_path, ".resume/${short(h)}.resume") }
+
+/// The hash that names a torrent: the first 20 bytes of the v2 one, or the v1 one.
+priv fn short(h: btorrent.InfoHash) -> str { if h.v2() is .Some(x) { x.hex()[..40].clone() } else { (h.v1() ?? btorrent.Sha1Hash.zero()).hex() } }
+
+/// Adds what the arguments name, and what an earlier run kept.
+priv fn Client.begin(mut c: Client, mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } {
+    if c.options.limit_locals {
+        let filter = btorrent.policy.IpFilter.new()
+        let _ = filter.add_rule(.V4(std.sys.Ipv4Addr.from_octets([0; 4])), .V4(std.sys.Ipv4Addr.from_octets([255; 4])), 1)
+        let _ = filter.add_rule(.V6(std.sys.Ipv6Addr.from_octets([0; 16])), .V6(std.sys.Ipv6Addr.from_octets([255; 16])), 1)
+        s.set_peer_class_filter(move filter)
+    }
+    for t in c.options.torrents.clone() { if t.starts_with("magnet:") { c.add_magnet(mut s, t) } else { let _ = c.add_file(mut s, t) } }
+    let folder = join(c.options.save_path, ".resume")
+    match (try std.sys.Fs.list(folder)) {
+        .Err(e) => {
+            let f = btorrent.Fault.system(e)
+            btorrent.tools.warn("failed to list resume directory \"$folder\": (system : ${f.code}) ${f.message}\n")
+        },
+        .Ok(all) => for e in all {
+            if e.name.len() != 47 || !e.name.ends_with(".resume") || !is_hex(e.name[..40]) { continue }
+            let path = join(folder, e.name)
+            match (try std.sys.Fs.read(path)) {
+                .Err(_) => c.say("  failed to load resume file \"$path\": Success\n"),
+                .Ok(bytes) => match (try btorrent.AddTorrent.from_resume_data(bytes)) {
+                    .Err(f) => c.say("  failed to parse resume data \"$path\": ${f.message}\n"),
+                    .Ok(p) => { let _ = try s.add(p) },
+                },
+            }
+        },
+    }
+}
+
+priv fn is_hex(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// The resume data of this torrent, if there is some that fits.
+priv fn Client.kept(mut c: Client, h: Option<btorrent.InfoHash>) -> Option<btorrent.AddTorrent> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(hash) = h else { return .None }
+    let .Ok(bytes) = (try std.sys.Fs.read(c.resume_file(hash))) else { return .None }
+    match (try btorrent.AddTorrent.from_resume_data(bytes)) {
+        .Ok(p) => .Some(p),
+        .Err(e) => {
+            c.say("  failed to load resume data: ${e.message}\n")
+            .None
+        },
+    }
+}
+
+priv fn Client.fill(c: Client, mut p: btorrent.AddTorrent) {
+    let o = c.options
+    p.max_connections = o.connections
+    p.max_uploads = -1
+    p.upload_limit = o.upload_limit
+    p.download_limit = o.download_limit
+    if o.seed_mode { p.flags.seed_mode = true }
+    if o.share_mode { p.flags.share_mode = true }
+    p.save_path = o.save_path.clone()
+    p.storage = if o.allocate { .Allocate } else { .Sparse }
+}
+
+priv fn Client.add_magnet(mut c: Client, mut s: btorrent.Session, link: str) needs { std.sys.Host, btorrent.device.Device } {
+    match (try btorrent.AddTorrent.from_magnet(std.bytes.of_str(link), ".")) {
+        .Err(e) => c.say("invalid magnet link \"$link\": ${e.message}\n"),
+        .Ok(given) => {
+            let p = if c.kept(given.info_hash) is .Some(old) { old } else { given }
+            c.fill(mut p)
+            c.say("adding magnet: $link\n")
+            let _ = try s.add(p)
+        },
+    }
+}
+
+/// False when the file cannot be used.
+priv fn Client.add_file(mut c: Client, mut s: btorrent.Session, path: str) -> bool needs { std.sys.Host, btorrent.device.Device } {
+    c.say("[${c.added}] $path\n")
+    c.added += 1
+    match (try btorrent.tools.load_torrent(path, btorrent.TorrentLimits {})) {
+        .Err(e) => {
+            c.say("failed to load torrent \"$path\": ${e.message}\n")
+            false
+        },
+        .Ok(given) => {
+            let p = if c.kept(given.info_hash) is .Some(old) { old } else { given }
+            c.fill(mut p)
+            p.flags.duplicate_is_error = false
+            let _ = try s.add(p)
+            true
+        },
+    }
+}
+
+/// Adds the torrent files in the folder that is watched, and removes them.
+priv fn Client.scan(mut c: Client, mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } {
+    let folder = c.options.monitor.clone()
+    match (try std.sys.Fs.list(folder)) {
+        .Err(e) => {
+            let f = btorrent.Fault.system(e)
+            btorrent.tools.warn("failed to list directory: (system : ${f.code}) ${f.message}\n")
+        },
+        .Ok(all) => for e in all {
+            if e.name.len() <= 8 || !e.name.ends_with(".torrent") { continue }
+            let path = join(folder, e.name)
+            if c.add_file(mut s, path) && (try std.sys.Fs.remove(path)) is .Err(_) { btorrent.tools.warn("failed to remove torrent file: \"$path\"\n") }
+        },
+    }
+}
+
+/// Asks for a torrent's resume data.
+priv fn Client.save(mut c: Client, mut s: btorrent.Session, id: btorrent.TorrentId, when: btorrent.SaveIf) needs { std.sys.Fs } { if (try s.save_resume_data(id, when, true)) is .Ok(_) { c.saving += 1 } }
+
+/// Acts on the alerts that came, and keeps the ones to show.
+priv fn Client.heed(mut c: Client, mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } {
+    let alerts = std.mem.take(mut c.alerts)
+    for p in move alerts {
+        if !c.shows(mut s, p) { continue }
+        let kind = p.alert.category()
+        let color = if kind & btorrent.tools.ERRORS != 0 { "\u{1b}[31m" } else if kind & (2 | btorrent.tools.STORAGE) != 0 { "\u{1b}[33m" } else { "" }
+        let text = p.message()
+        c.events.push("$color[${clock()}] $text\u{1b}[0m")
+        if c.events.len() >= KEPT_EVENTS { let _ = try c.events.remove(0) }
+        if !c.options.log.is_empty() { c.log.push("[${p.at.saturating_sub(c.started) / 1_000_000}] $text\n") }
+    }
+    write_down(c.options.log, mut c.log)
+    write_down(c.options.stats, mut c.stats)
+}
+
+/// Adds text to a file, if there is some.
+priv fn write_down(path: str, mut text: str) needs { std.sys.Fs } {
+    if path.is_empty() || text.is_empty() { return }
+    if (try std.sys.Fs.open(path, .Append)) is .Ok(fd) {
+        let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    text = ""
+}
+
+/// The date and time as C's `%b %d %X`.
+priv fn clock() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    "${std.time.month_short(t.date.month)} ${two(t.date.day.to_u64())} ${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())}:${two(t.time.second.to_u64())}"
+}
+
+priv fn two(n: u64) -> str { btorrent.tools.zeros("$n", 2) }
+
+/// Acts on an alert. False when it is not worth showing.
+priv fn Client.shows(mut c: Client, mut s: btorrent.Session, p: btorrent.Posted) -> bool needs { std.sys.Host, btorrent.device.Device } {
+    match p.alert {
+        .DhtStats { lookups, buckets, .. } => {
+            c.lookups = lookups.clone()
+            c.buckets = buckets.clone()
+            return false
+        },
+        .PeerConnect { .. } => return false,
+        // Only peers that were there are worth a word when they leave.
+        .PeerDisconnected { operation, error, .. } => if operation == .Connect || error == btorrent.Fault.of(.TimedOutNoHandshake) { return false },
+        .TorrentNeedCert { torrent } => c.certify(mut s, torrent),
+        .MetadataReceived { torrent } => c.save(mut s, torrent, .Always),
+        .AddTorrent { torrent, error, .. } => match torrent {
+            .Some(id) => if error is .None {
+                c.save(mut s, id, .Changed)
+                if c.options.peer is .Some(at) { let _ = try s.connect_peer(id, at) }
+            },
+            .None => if error is .Some(e) { btorrent.tools.warn("failed to add torrent: ${p.name} ${e.message}\n") },
+        },
+        .TorrentFinished { torrent } => {
+            let _ = try s.set_peer_limits(torrent, .None, if c.options.connections < 0 { .None } else { .Some((c.options.connections / 2).to_u32()) })
+            c.save(mut s, torrent, .Progressed)
+            if c.options.once { c.quit = true }
+        },
+        .SaveResumeData { data, .. } => {
+            c.saving -= 1
+            if p.info_hash is .Some(h) { let _ = try btorrent.tools.store(c.resume_file(h), data) }
+        },
+        .SaveResumeDataFailed { error, .. } => {
+            c.saving -= 1
+            return error != btorrent.Fault.of(.ResumeDataNotModified)
+        },
+        .TorrentPaused { torrent } => if !c.quit { c.save(mut s, torrent, .Always) },
+        _ => {},
+    }
+    true
+}
+
+/// Gives an SSL torrent the certificate in the folder `certificates`.
+priv fn Client.certify(mut c: Client, mut s: btorrent.Session, id: btorrent.TorrentId) needs { std.sys.Host, btorrent.device.Device } {
+    let hash = match (try s.info_hash(id)) { .Ok(h) => (h.v1() ?? btorrent.Sha1Hash.zero()).hex(), .Err(_) => return }
+    let mine = "certificates/$hash.pem"
+    let key = "certificates/${hash}_key.pem"
+    let fs: Vec<(str, str)> = [("certificate", mine.clone()), ("private key", key.clone())]
+    for f in fs {
+        if (try std.sys.Fs.stat(f.1)) is .Err(e) {
+            if !c.options.log.is_empty() { c.log.push("[${clock()}] ERROR. could not load ${f.0} ${f.1}: ${btorrent.Fault.system(e).message}\n\n") }
+            return
+        }
+    }
+    if !c.options.log.is_empty() { c.log.push("[${clock()}] loaded certificate $mine and key $key\n\n") }
+    let _ = try s.set_ssl_certificate(id, mine, key, "certificates/dhparams.pem", "1234")
+    let _ = try s.resume(id)
+}
+
+/// Shows the session again and again, and does what the keys say, until the program is to end.
+priv fn Client.loops(mut c: Client, mut s: btorrent.Session, ctrl_c: btorrent.tools.CtrlC) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let left = c.options.loops
+    let scan_at = std.sys.Clock.now()
+    while !c.quit && left != 0 {
+        if left > 0 { left -= 1 }
+        s.post_dht_stats()
+        let (width, height) = btorrent.tools.client_screen.terminal_size()
+        let top = std.num.min(height / 2, std.num.max(5, c.list.len() + 2))
+        c.list.resize(width, top, mut c.out)
+        c.flush()
+        c.pump(mut s, std.num.max(c.options.refresh, 0).to_u64() * 1_000_000)?
+        if ctrl_c.pressed() { c.quit = true }
+        while !c.keys.is_empty() && !c.quit { c.press(mut s)? }
+        if c.quit { break }
+        c.count(s, top, width)
+        let now: Vec<btorrent.TorrentStatus> = []
+        for id in s.torrents() { if (try s.status(id)) is .Ok(t) { now.push(move t) } }
+        c.list.update(move now, mut c.out)
+        c.heed(mut s)
+        c.describe(s, width, height)
+        c.flush()
+        if !c.options.monitor.is_empty() && scan_at < std.sys.Clock.now() {
+            c.scan(mut s)
+            scan_at = std.sys.Clock.now() + std.num.max(c.options.scan_every, 0).to_u64() * 1_000_000_000
+        }
+    }
+}
+
+/// Shows the session's counts, and writes them down if asked to.
+priv fn Client.count(mut c: Client, s: btorrent.Session, top: i64, width: i64) needs { std.sys.Clock } {
+    let counts = s.counters()
+    let now = std.sys.Clock.now()
+    if !c.options.stats.is_empty() {
+        let at = (now - c.started) / 1_000_000
+        if !c.counted {
+            c.counted = true
+            let all = btorrent.Metric.all()
+            let names: Vec<str> = Vec.filled(all.len(), "")
+            for m in all { names[m.number.to_u64()] = m.name.clone() }
+            c.stats.push("[$at] ${btorrent.Posted { alert: .SessionStatsHeader { names } }.message()}\n")
+        }
+        c.stats.push("[$at] ${btorrent.Posted { alert: .SessionStats { values: counts.numbered() } }.message()}\n")
+    }
+    c.totals.update(move counts, now)
+    c.totals.draw(top, width, mut c.out)
+}
+
+/// Draws what the switches ask for, below the list and the totals.
+priv fn Client.describe(mut c: Client, s: btorrent.Session, width: i64, height: i64) needs { std.sys.Host, btorrent.device.Device } {
+    let y = c.list.lines() + 3
+    let w = c.show
+    let now = std.sys.Clock.now()
+    let out = btorrent.tools.client_screen.at(0, y)
+    if w.dht { y += btorrent.tools.client_details.dht(c.buckets, c.lookups, now, mut out) }
+    // libtorrent prints these before the rest, so they come before the DHT too.
+    let first = ""
+    if c.list.picked() is .Some(i) {
+        let t = c.list.all[i]
+        let id = t.torrent
+        let peers = if w.peers || w.pieces > 0 { (try s.peers(id)).ok() ?? [] } else { [] }
+        if !w.matrix {
+            first.push("${btorrent.tools.client_screen.piece_bar(t.pieces, (width - 2).to_u64())}\u{1b}[K\n")
+            y += 1
+        }
+        if w.peers && !peers.is_empty() {
+            y += btorrent.tools.client_details.peers(w, (try s.peers(id)).ok() ?? [], height - y - 2, mut out)
+            if w.legend { y += btorrent.tools.client_details.legend(w, height - y - 2, mut out) }
+        }
+        if w.trackers { y += btorrent.tools.client_details.trackers(t, (try s.trackers(id)).ok() ?? [], now, height - y, mut out) }
+        if w.matrix {
+            let (text, lines) = btorrent.tools.client_screen.piece_matrix(t.pieces, width.to_u64())
+            first.push("$text\n")
+            y += lines
+        }
+        if w.availability {
+            let counts = (try s.piece_availability(id)).ok() ?? []
+            if !counts.is_empty() {
+                let some = btorrent.Bitfield.new(counts.len())
+                for k in 0..counts.len() { if counts[k] > 0 { some.insert(k) } }
+                let (text, lines) = btorrent.tools.client_screen.piece_matrix(some, width.to_u64())
+                first.push("$text\n")
+                y += lines
+            }
+        }
+        if w.pieces > 0 { y += btorrent.tools.client_details.pieces(w, (try s.downloading_pieces(id)).ok() ?? [], peers, width, height - y, mut out) }
+        if w.files && t.has_metadata && (try s.layout(id)) is .Ok(layout) { y += btorrent.tools.client_details.files(w, t, layout, (try s.file_status(id)).ok() ?? [], width, height - y, mut out) }
+    }
+    if w.log {
+        for e in c.events {
+            if y + 1 >= height { break }
+            out.push("$e\u{1b}[K\n")
+            y += 1
+        }
+    }
+    let start = btorrent.tools.client_screen.at(0, c.list.lines() + 3)
+    c.out.push("$start$first${out[start.len()..]}\u{1b}[J")
+}
+
+/// Does what the next key says.
+priv fn Client.press(mut c: Client, mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let k = c.key(mut s)?
+    if k == END || k == 3 {
+        c.quit = true
+        return
+    }
+    if k == ESCAPE {
+        if c.key(mut s)? != 91 { return }
+        match c.key(mut s)? {
+            65 => c.list.up(mut c.out),
+            66 => c.list.down(mut c.out),
+            67 => { let _ = c.list.turn(true, mut c.out) },
+            68 => { let _ = c.list.turn(false, mut c.out) },
+            END => c.quit = true,
+            _ => {},
+        }
+        return
+    }
+    let key = if k < 128 { std.bytes.to_str([k.to_u8()]) ?? "" } else { "" }
+    match key {
+        "q" => c.quit = true,
+        "<" => c.list.sort_by(false, mut c.out),
+        ">" => c.list.sort_by(true, mut c.out),
+        "t" => c.show.trackers = !c.show.trackers,
+        "i" => c.show.peers = !c.show.peers,
+        "I" => c.show.legend = !c.show.legend,
+        "l" => c.show.log = !c.show.log,
+        "d" => c.show.pieces = (c.show.pieces + 1) % 3,
+        "y" => c.show.matrix = !c.show.matrix,
+        "f" => c.show.files = !c.show.files,
+        "a" => c.show.availability = !c.show.availability,
+        "P" => c.show.pads = !c.show.pads,
+        "g" => c.show.dht = !c.show.dht,
+        "1" => c.show.address = !c.show.address,
+        "2" => c.show.connecting = !c.show.connecting,
+        "3" => c.show.timers = !c.show.timers,
+        "4" => c.show.block = !c.show.block,
+        "5" => c.show.peaks = !c.show.peaks,
+        "6" => c.show.failures = !c.show.failures,
+        "7" => c.show.buffers = !c.show.buffers,
+        "8" => c.show.local = !c.show.local,
+        "h" => {
+            c.say("\u{1b}[2J\u{1b}[1;1H$HELP")
+            let _ = c.key(mut s)?
+        },
+        "m" => {
+            c.say("Enter magnet link:\n\n")
+            let link = c.typed_line(mut s)?
+            if link.trim().is_empty() { c.say("failed to read magnet link\n") } else { c.add_magnet(mut s, link.trim()) }
+        },
+        "R" => for id in s.torrents() { c.save(mut s, id, .Always) },
+        _ => if c.list.picked() is .Some(i) { c.command(mut s, i, key)? },
+    }
+}
+
+/// Does what a key says to the torrent that is picked.
+priv fn Client.command(mut c: Client, mut s: btorrent.Session, i: u64, key: str) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    let id = c.list.all[i].torrent
+    let flags = c.list.all[i].flags
+    match key {
+        "W" => for url in (try s.web_seeds(id)).ok() ?? [] { let _ = try s.remove_web_seed(id, url) },
+        "D" => {
+            let name = c.list.all[i].name.clone()
+            let kept = c.resume_file(c.list.all[i].info_hash)
+            c.say("\n\nARE YOU SURE YOU WANT TO DELETE THE FILES FOR '$name'. THIS OPERATION CANNOT BE UNDONE. (y/N)")
+            if !c.typed_line(mut s)?.starts_with("y") { return }
+            if (try std.sys.Fs.remove(kept)) is .Err(_) { c.say("failed to delete resume file (\"$kept\")\n") }
+            let _ = try s.remove(id, true)
+        },
+        "j" => { let _ = try s.recheck(id) },
+        "r" => { let _ = try s.reannounce(id, .None) },
+        "v" => { let _ = try s.scrape(id, .None) },
+        "c" => { let _ = try s.clear_error(id) },
+        "[" => { let _ = try s.queue_up(id) },
+        "]" => { let _ = try s.queue_down(id) },
+        "s" => {
+            flags.sequential_download = !flags.sequential_download
+            let _ = try s.set_flags(id, flags)
+        },
+        "o" => for p in 0..std.num.min(c.list.all[i].num_pieces, 300) { let _ = try s.set_piece_deadline(id, p, (p.to_u64() + 5) * 1_000_000_000, true) },
+        "p" => {
+            let start = flags.paused && !flags.auto_managed
+            flags.auto_managed = start
+            let _ = try s.set_flags(id, flags)
+            if !start { let _ = try s.pause_gracefully(id) }
+        },
+        "k" => {
+            let managed = flags.auto_managed
+            flags.auto_managed = !managed
+            let _ = try s.set_flags(id, flags)
+            if managed && flags.paused { let _ = try s.resume(id) }
+        },
+        _ => {},
+    }
+}
+
+/// Saves everything before the program ends.
+priv fn Client.finish(mut c: Client, mut s: btorrent.Session) needs { std.sys.Host, btorrent.device.Device } fails { btorrent.Error } {
+    c.quit = true
+    s.pause_session()
+    c.say("saving resume data\n")
+    let n: u64 = 0
+    for id in s.torrents() {
+        c.save(mut s, id, .Always)
+        n += 1
+        if n % 32 == 0 { c.say("\r${c.saving}  ") }
+    }
+    c.say("\nwaiting for resume data [${c.saving}]\n")
+    loop {
+        c.heed(mut s)
+        if c.saving <= 0 { break }
+        for p in move s.wait_alerts(1_000_000_000)? { c.alerts.push(p) }
+    }
+    c.say("\nsaving session state\n")
+    btorrent.tools.dht_state.save(s, ".ses_state")
+    c.say("closing session\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, btorrent.device.System } { run(btorrent.tools.arguments()) } }

@@ -1,0 +1,160 @@
+/// What a program decides about its peers before the session goes on: whether a message counts, what may not end a
+/// connection, what else our extension handshake says, and whether a peer that names an unknown torrent may stay.
+/// In libtorrent the hooks of a plugin do this. Here the peer waits until the program answers, and all others go on.
+namespace btorrent
+
+/// A message that waits for `Session.answer`.
+pub struct Question {
+    pub torrent: TorrentId
+    pub peer: std.sys.SocketAddr
+    pub peer_id: PeerId
+    pub kind: btorrent.wire.MessageKind
+    /// The message with its numbers.
+    pub message: btorrent.wire.Message
+    /// Its bytes after the number that says what it is. Of a `Piece` only the block.
+    pub body: Vec<u8>
+    priv from: btorrent.lane.Peer
+}
+
+/// A peer that connected and named a torrent the session does not have. It waits for `Session.answer_stranger`.
+pub struct Stranger { pub hash: Sha1Hash, pub peer: std.sys.SocketAddr, priv from: btorrent.lane.Peer }
+
+/// How many strangers may wait. Anybody can send an unknown hash. Their lane closes them when the time for a
+/// handshake is over.
+priv const MOST_STRANGERS: u64 = 64
+
+struct Doubts { questions: Vec<Question>, hears: bool, strangers: Vec<btorrent.session.Early>, untold: Vec<Stranger>, streams: Vec<Stream> }
+
+fn Doubts.new() -> Doubts { Doubts { questions: [], hears: false, strangers: [], untold: [], streams: [] } }
+fn Doubts.wait(d: Doubts) -> bool { !d.questions.is_empty() || !d.untold.is_empty() || !d.streams.is_empty() }
+
+/// The connection is over.
+fn Doubts.forget(mut d: Doubts, peer: btorrent.lane.Peer) {
+    if !d.questions.is_empty() { d.questions.retain({ q => q.from != peer }) }
+    if !d.streams.is_empty() { d.streams.retain({ x => x.from != peer }) }
+    if d.strangers.is_empty() { return }
+    d.strangers.retain({ e => e.peer != peer })
+    d.untold.retain({ e => e.from != peer })
+}
+
+/// Whether the program wants to hear of peers whose torrent we don't have.
+fn Doubts.wants_strangers(d: Doubts) -> bool { d.hears }
+
+/// How many of them wait.
+fn Doubts.waiting(d: Doubts) -> u64 { d.strangers.len() }
+fn Doubts.holds(d: Doubts, peer: btorrent.lane.Peer) -> bool { d.strangers.any({ e => e.peer == peer }) }
+
+/// Has a peer with an unknown hash wait. False when it can't.
+fn Doubts.shelter(mut d: Doubts, move e: btorrent.session.Early) -> bool {
+    if !d.hears || d.strangers.len() >= MOST_STRANGERS { return false }
+    d.untold.push(Stranger { hash: e.hash, peer: e.address, from: e.peer })
+    d.strangers.push(move e)
+    true
+}
+
+/// Has the program decide about these kinds of message from every peer of the torrent, before they count.
+/// `Session.wait_alerts` returns when one came, and `take_questions` has it. The peer waits until `answer`, however
+/// long that takes, and nothing else does. With no kinds, which is how it starts, those that wait count.
+pub fn Session.ask_about(mut s: Session, id: TorrentId, kinds: [btorrent.wire.MessageKind]) needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    let set: u32 = 0
+    for k in kinds { set |= k.bit() }
+    s.torrents[i].asks = set
+    if s.torrents[i].attached { s.shape(i) }
+}
+
+/// The messages that wait and were not handed out before.
+pub fn Session.take_questions(mut s: Session) -> Vec<Question> { std.mem.take(mut s.doubts.questions) }
+
+/// Goes on with a peer. With `counts` its message does what it always does. Without, it is as if it had not come:
+/// a block is thrown away and stays asked for, and a request gets no answer. An unknown message that counts
+/// ends the connection. For an `Ask`, `counts` lets our request go out. Without, the peer is not asked, and the block
+/// is still waited for: the program sees to it. False when the peer is gone.
+pub fn Session.answer(mut s: Session, q: Question, counts: bool) -> bool {
+    if s.links.index(q.from) is .None { return false }
+    if q.kind != .Ask { s.links.send(q.from, .Decide { peer: q.from, counts }) } else if counts && q.message is .Request(request) { s.links.send(q.from, .AskNow { peer: q.from, request }) }
+    true
+}
+
+/// Keeps these faults from ending a connection of the torrent. Only those of `wire.SPARABLE` can be: that neither
+/// side wants anything, that a peer is silent, or that it asks while choked. False when there is another among them.
+pub fn Session.keep_despite(mut s: Session, id: TorrentId, faults: [Code]) -> bool needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    let .Some(set) = btorrent.wire.spared_set(faults) else { return false }
+    s.torrents[i].spares = set
+    if s.torrents[i].attached { s.shape(i) }
+    true
+}
+
+/// The same for one peer, whatever holds for its torrent. False also when there is no such peer.
+pub fn Session.keep_peer_despite(mut s: Session, id: TorrentId, at: std.sys.SocketAddr, faults: [Code]) -> bool fails { Error } {
+    let i = s.index(id)?
+    let .Some(set) = btorrent.wire.spared_set(faults) else { return false }
+    let .Some(k) = s.links.at(s.torrents[i].id, at) else { return false }
+    let peer = s.links.list[k].peer
+    s.links.list[k].spares = .Some(set)
+    s.links.send(peer, .Spare { peer, set: .Some(set) })
+    true
+}
+
+/// Whether the fault may end the connection to this peer. None when there is no such peer.
+pub fn Session.may_disconnect(s: Session, id: TorrentId, at: std.sys.SocketAddr, fault: Code) -> Option<bool> fails { Error } {
+    let i = s.index(id)?
+    let .Some(k) = s.links.at(s.torrents[i].id, at) else { return .None }
+    .Some(!btorrent.wire.is_in(s.links.list[k].spares ?? s.torrents[i].spares, fault))
+}
+
+/// Adds these keys to the extension handshake for peers of the torrent that connect from now on. `more` is a
+/// bencoded dictionary, and its keys win over ours. False when it is none, or has the key `m`, which
+/// `Session.add_extension` fills.
+pub fn Session.add_to_handshake(mut s: Session, id: TorrentId, more: [u8]) -> bool needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    let .Ok(d) = (try btorrent.codec.Node.parse(more, btorrent.codec.Limits {})) else { return false }
+    if more.len() > 65536 || !(d.kind() is .Some(.Dict)) { return false }
+    let all: Vec<(str, Vec<u8>)> = []
+    let next = d.root().first_pair()
+    while next is .Some(p) {
+        let .Ok(name) = (try std.text.from_utf8(p.name().to_vec())) else { return false }
+        if name == "m" { return false }
+        all.push((name.clone(), p.value.raw().to_vec()))
+        next = p.after()
+    }
+    s.torrents[i].more_hello = all
+    if s.torrents[i].attached { s.shape(i) }
+    true
+}
+
+/// Whether peers that name a torrent the session does not have wait for the program, instead of being turned away.
+/// They do so for as long as a handshake may take, and at most 64 at a time.
+pub fn Session.hear_strangers(mut s: Session, on: bool) needs { std.sys.Fs } {
+    s.doubts.hears = on
+    if !on { for e in s.doubts.strangers.clone() { s.settle_stranger(e.peer, false, 0) } }
+}
+
+/// The strangers that came since the last call.
+pub fn Session.take_strangers(mut s: Session) -> Vec<Stranger> { std.mem.take(mut s.doubts.untold) }
+
+/// Goes on with a stranger after the program added its torrent, or turns it away. A torrent that was added paused,
+/// as is the default, takes no peers yet, so add it with `paused` off. False when the stranger is gone.
+pub fn Session.answer_stranger(mut s: Session, x: Stranger, welcome: bool) -> bool needs { std.sys.Clock, std.sys.Fs } { s.settle_stranger(x.from, welcome, std.sys.Clock.now()) }
+
+priv fn Session.settle_stranger(mut s: Session, peer: btorrent.lane.Peer, welcome: bool, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(at) = s.doubts.strangers.find_index({ e => e.peer == peer }) else { return false }
+    let e = s.doubts.strangers[at].clone()
+    s.doubts.forget(peer)
+    let hears = s.doubts.hears
+    s.doubts.hears = false
+    if welcome { s.came_in(e.peer, e.address, e.socket, e.transport, e.hash, e.destination, e.extra, now) } else {
+        s.links.open(e.peer, .None, e.address, e.transport, false)
+        s.links.send(e.peer, .Accept { peer: e.peer, torrent: .None })
+    }
+    s.doubts.hears = hears
+    true
+}
+
+fn Session.heard_question(mut s: Session, peer: btorrent.lane.Peer, kind: btorrent.wire.MessageKind, message: btorrent.wire.Message, move body: Vec<u8>) {
+    let .Some(k) = s.links.index(peer) else { return }
+    let link = s.links.list[k]
+    let .Some(torrent) = link.torrent else { return }
+    s.doubts.questions.push(Question { torrent, peer: link.address, peer_id: link.id ?? PeerId { bytes: [0; 20] }, kind, message, body: move body, from: peer })
+}

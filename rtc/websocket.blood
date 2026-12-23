@@ -1,0 +1,209 @@
+/// The client's side of a WebSocket (RFC 6455): text messages over a connection that began as HTTP.
+namespace btorrent.rtc
+
+/// The longest message a tracker may send: two descriptions.
+priv const MAX_MESSAGE: u64 = 131072
+
+/// What a WebSocket fails with, under the numbers and texts of libtorrent's library, Boost.Beast.
+@derive(Copy, Eq, Show)
+pub enum WsError {
+    Closed, BufferOverflow, NoConnection, NoConnectionUpgrade, NoUpgrade, NoUpgradeWebsocket, NoAccept, BadAccept, Declined
+    BadOpcode, BadDataFrame, BadContinuation, BadReservedBits, BadControlFragment, BadControlSize, BadMaskedFrame, BadSize, BadPayload
+    BadCloseCode, BadCloseSize, BadClosePayload
+}
+
+pub fn WsError.fault(e: WsError) -> btorrent.Fault {
+    let (code, text): (i32, str) = match e {
+        .Closed => (1, "stream was gracefully closed at both endpoints")
+        .BufferOverflow => (2, "operation caused a dynamic buffer overflow")
+        .NoConnection => (8, "handshake Connection field is missing")
+        .NoConnectionUpgrade => (9, "handshake Connection field is missing the upgrade token")
+        .NoUpgrade => (10, "handshake Upgrade field is missing")
+        .NoUpgradeWebsocket => (11, "handshake Upgrade field is missing the websocket token")
+        .NoAccept => (16, "handshake Sec-WebSocket-Accept field is missing")
+        .BadAccept => (17, "handshake Sec-WebSocket-Accept field is invalid")
+        .Declined => (18, "handshake was declined by the remote peer")
+        .BadOpcode => (19, "frame contained an illegal opcode")
+        .BadDataFrame => (20, "data frame was unexpected")
+        .BadContinuation => (21, "continuation frame was unexpected")
+        .BadReservedBits => (22, "frame contained illegal reserved bits")
+        .BadControlFragment => (23, "control frame was fragmented")
+        .BadControlSize => (24, "control frame size was invalid")
+        .BadMaskedFrame => (26, "frame was masked")
+        .BadSize => (27, "frame size was not canonical")
+        .BadPayload => (28, "frame payload was not valid utf8")
+        .BadCloseCode => (29, "close frame reason code was invalid")
+        .BadCloseSize => (30, "close frame payload size was invalid")
+        .BadClosePayload => (31, "close frame payload was not valid utf8")
+    }
+    btorrent.Fault { category: "boost.beast.websocket", code, message: "The WebSocket $text" }
+}
+
+priv const FRAME_TEXT: u8 = 1
+priv const FRAME_BINARY: u8 = 2
+priv const FRAME_CLOSE: u8 = 8
+priv const FRAME_PING: u8 = 9
+priv const FRAME_PONG: u8 = 10
+
+pub struct WebSocket {
+    priv seed: [u8; 32]
+    priv drawn: u64 = 0
+    priv key: str
+    priv head: btorrent.http.Parser
+    priv open: bool = false
+    priv closing: bool = false
+    priv closed: bool = false
+    /// Bytes of a frame that is not whole yet.
+    priv rx: std.bytes.Bytes
+    /// The frames so far of a message that comes in several, and which kind it is.
+    priv message: std.bytes.Bytes
+    priv kind: u8 = 0
+}
+
+/// `seed` must be 32 fresh random bytes.
+pub fn WebSocket.new(seed: [u8; 32]) -> WebSocket {
+    let key: str = std.enc.base64_str(btorrent.tls.v12.draw(seed, "websocket key")[0..16], .Standard)
+    WebSocket { seed, key, head: btorrent.http.Parser.new(), rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() }
+}
+
+/// Whether the other side agreed to speak WebSocket, and nobody has said goodbye.
+pub fn WebSocket.is_open(w: WebSocket) -> bool { w.open && !w.closing && !w.closed }
+/// Whether the other side said goodbye.
+pub fn WebSocket.is_closed(w: WebSocket) -> bool { w.closed }
+
+/// Appends the request that opens the connection.
+pub fn WebSocket.greet(w: WebSocket, url: btorrent.http.Url, user_agent: str, mut out: std.bytes.Bytes) {
+    out.push_str("GET ${url.path} HTTP/1.1\r\nHost: ${url.host_header()}\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Key: ${w.key}\r\nSec-WebSocket-Version: 13\r\n")
+    if !user_agent.is_empty() { out.push_str("User-Agent: $user_agent\r\n") }
+    out.push_str("\r\n")
+}
+
+/// What a server answers to `key` (§1.3).
+priv fn accept_of(key: str) -> str { std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard) }
+
+priv fn has_token(value: str, token: str) -> bool { value.split(",").any { t => std.bytes.eq_ignore_ascii_case(t.trim(), 0, t.trim().len(), token) && t.trim().len() == token.len() } }
+
+priv fn WebSocket.agreed(w: WebSocket) fails { WsError } {
+    if w.head.head.status != 101 { fail WsError.Declined }
+    let connection: str = w.head.head.get("connection") ?? fail WsError.NoConnection
+    if !has_token(connection, "upgrade") { fail WsError.NoConnectionUpgrade }
+    let upgrade: str = w.head.head.get("upgrade") ?? fail WsError.NoUpgrade
+    if !has_token(upgrade, "websocket") { fail WsError.NoUpgradeWebsocket }
+    let accept: str = w.head.head.get("sec-websocket-accept") ?? fail WsError.NoAccept
+    if accept != accept_of(w.key) { fail WsError.BadAccept }
+}
+
+/// Takes bytes from the connection. Whole messages go to the end of `messages`, and what has to be
+/// answered at once to `out`.
+pub fn WebSocket.feed(mut w: WebSocket, data: [u8], mut messages: Vec<Vec<u8>>, mut out: std.bytes.Bytes) fails { btorrent.Fault } {
+    let at: u64 = 0
+    while !w.open {
+        match w.head.next(data, mut at)? {
+            .More => return
+            .Head => {
+                try { w.agreed()? } catch { e => fail e.fault() }
+                w.open = true
+            }
+            _ => fail WsError.Declined.fault()
+        }
+    }
+    w.rx.push_bytes(data[at..data.len])
+    let used: u64 = 0
+    while !w.closed {
+        let more: bool = try { w.frame(mut used, mut messages, mut out)? } catch { e => fail e.fault() }
+        if !more { break }
+    }
+    w.rx.consume(used)
+}
+
+/// Takes the frame at `rx[at..]`, or answers `false` if it is not whole.
+priv fn WebSocket.frame(mut w: WebSocket, mut at: u64, mut messages: Vec<Vec<u8>>, mut out: std.bytes.Bytes) -> bool fails { WsError } {
+    let left: u64 = w.rx.len() - at
+    if left < 2 { return false }
+    let first: u8 = w.rx.byte(at)
+    let second: u8 = w.rx.byte(at + 1)
+    let last: bool = first & 0x80 != 0
+    let kind: u8 = first & 0x0f
+    if first & 0x70 != 0 { fail WsError.BadReservedBits }
+    if second & 0x80 != 0 { fail WsError.BadMaskedFrame }
+    let len: u64 = second.to_u64()
+    let from: u64 = 2
+    if kind >= 8 {
+        if kind > FRAME_PONG { fail WsError.BadOpcode }
+        if !last { fail WsError.BadControlFragment }
+        if len > 125 { fail WsError.BadControlSize }
+    } else {
+        if kind > FRAME_BINARY { fail WsError.BadOpcode }
+        if kind == 0 && w.kind == 0 { fail WsError.BadContinuation }
+        if kind != 0 && w.kind != 0 { fail WsError.BadDataFrame }
+    }
+    if len == 126 {
+        if left < 4 { return false }
+        from = 4
+        len = std.bytes.load_u16_be(w.rx, at + 2).to_u64()
+        if len < 126 { fail WsError.BadSize }
+    } else if len == 127 {
+        if left < 10 { return false }
+        from = 10
+        len = std.bytes.load_u64_be(w.rx, at + 2)
+        if len < 65536 || len >> 63 != 0 { fail WsError.BadSize }
+    }
+    if len > MAX_MESSAGE || w.message.len() + len > MAX_MESSAGE { fail WsError.BufferOverflow }
+    if left - from < len { return false }
+    let body: Vec<u8> = w.rx.view_range(at + from, at + from + len).to_vec()
+    at += from + len
+    match kind {
+        FRAME_PING => { if !w.closing { w.push_frame(FRAME_PONG, body, mut out) } }
+        FRAME_PONG => {}
+        FRAME_CLOSE => {
+            if len == 1 { fail WsError.BadCloseSize }
+            if len >= 2 {
+                let code: u16 = std.bytes.load_u16_be(body, 0)
+                if code < 1000 || code >= 5000 || (code >= 1004 && code <= 1006) || (code >= 1015 && code < 3000) { fail WsError.BadCloseCode }
+                if !std.bytes.is_valid_utf8(body.view_of()[2..len]) { fail WsError.BadClosePayload }
+            }
+            if !w.closing { w.push_frame(FRAME_CLOSE, body, mut out) }
+            w.closed = true
+        }
+        _ => {
+            if kind != 0 { w.kind = kind }
+            w.message.push_bytes(body)
+            if last {
+                let whole: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut w.message, std.bytes.Bytes.new())
+                if w.kind == FRAME_TEXT && !std.bytes.is_valid_utf8(whole.view_of()) { fail WsError.BadPayload }
+                w.kind = 0
+                messages.push(whole.into_vec())
+            }
+        }
+    }
+    true
+}
+
+/// Appends a frame. A client hides what it says under a key (§5.3), so that nobody can make it send
+/// bytes of their choosing through a proxy that takes them for something else.
+priv fn WebSocket.push_frame(mut w: WebSocket, kind: u8, body: [u8], mut out: std.bytes.Bytes) {
+    w.drawn += 1
+    let key: [u8; 32] = btorrent.tls.v12.draw(w.seed, "websocket mask ${w.drawn}")
+    out.push_byte(0x80 | kind)
+    if body.len < 126 { out.push_byte(0x80 | body.len.to_u8()) } else if body.len < 65536 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(body.len)
+    }
+    out.push_bytes(key[0..4])
+    for i in 0..body.len { out.push_byte(body[i] ^ key[i & 3]) }
+}
+
+/// Appends a text message.
+pub fn WebSocket.send(mut w: WebSocket, text: [u8], mut out: std.bytes.Bytes) { if w.is_open() { w.push_frame(FRAME_TEXT, text, mut out) } }
+
+/// Appends a question whether the other side is still there.
+pub fn WebSocket.ping(mut w: WebSocket, mut out: std.bytes.Bytes) { if w.is_open() { w.push_frame(FRAME_PING, "", mut out) } }
+
+/// Appends a goodbye.
+pub fn WebSocket.close(mut w: WebSocket, mut out: std.bytes.Bytes) {
+    if w.is_open() { w.push_frame(FRAME_CLOSE, "", mut out) }
+    w.closing = true
+}

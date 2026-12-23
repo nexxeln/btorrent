@@ -1,0 +1,218 @@
+namespace btorrent.carrier
+
+priv struct Pair {
+    a: Mse
+    b: Mse
+    a_rc4: bool
+    b_rc4: bool
+    a_plain: std.bytes.Bytes
+    b_plain: std.bytes.Bytes
+    a_fault: Option<btorrent.Fault> = .None
+    b_fault: Option<btorrent.Fault> = .None
+}
+
+priv const HELLO: str = "\u{13}BitTorrent protocol-the rest of the handshake, 68 bytes in all....."
+
+priv fn the_hash() -> btorrent.Sha1Hash { btorrent.Sha1Hash { bytes: bytes20(77) } }
+
+/// Runs both ends against each other, moving `step` bytes at a time.
+priv fn shake(ours: CryptoOptions, theirs: CryptoOptions, first: str, step: u64, seed: u64) -> Pair {
+    let to_b = std.bytes.Bytes.new()
+    let to_a = std.bytes.Bytes.new()
+    let a = Mse.start(Keys.new(bytes20(seed)), the_hash(), first, ours, bytes20(seed + 1), mut to_b)
+    let b = Mse.accept(Keys.new(bytes20(seed + 2)), theirs, bytes20(seed + 3))
+    let known = Skeys.new()
+    known.insert(.V1(the_hash()))
+    let p = Pair { a, b, a_rc4: false, b_rc4: false, a_plain: std.bytes.Bytes.new(), b_plain: std.bytes.Bytes.new() }
+    let a_at: u64 = 0
+    let b_at: u64 = 0
+    while p.a_fault.is_none() && p.b_fault.is_none() && (a_at < to_a.len() || b_at < to_b.len()) {
+        let b_to = if b_at + step > to_b.len() { to_b.len() } else { b_at + step }
+        let chunk = to_b.view_range(b_at, b_to).to_vec()
+        b_at = b_to
+        try {
+            if p.b.feed(chunk, mut to_a, mut p.b_plain)? is .Torrent(name) {
+                let .Some(h) = known.find(name) else { fail Mse.unknown() }
+                let _ = p.b.found(h, mut to_a, mut p.b_plain)?
+            }
+        } catch { btorrent.Fault { category, code, message } => { p.b_fault = .Some(btorrent.Fault { category, code, message }) } }
+        let a_to = if a_at + step > to_a.len() { to_a.len() } else { a_at + step }
+        let back = to_a.view_range(a_at, a_to).to_vec()
+        a_at = a_to
+        try { let _ = p.a.feed(back, mut to_b, mut p.a_plain)? } catch { btorrent.Fault { category, code, message } => { p.a_fault = .Some(btorrent.Fault { category, code, message }) } }
+    }
+    p.a_rc4 = p.a.rc4
+    p.b_rc4 = p.b.rc4
+    p
+}
+
+test "both ends agree on RC4 or the clear, whatever each prefers" {
+    let levels: [btorrent.EncryptionLevel; 3] = [.Plaintext, .Rc4, .Both]
+    let seed: u64 = 1000
+    for x in levels {
+        for y in levels {
+            for prefer in 0u64..2 {
+                for step in [1u64, 7, 100000] {
+                    seed += 10
+                    let p = shake(CryptoOptions { level: x }, CryptoOptions { level: y, prefer_rc4: prefer == 1 }, HELLO, step, seed)
+                    let common = x.to_int().to_u64() & y.to_int().to_u64()
+                    if common == 0 {
+                        assert p.b_fault == .Some(btorrent.Fault.of(.UnsupportedEncryptionMode))
+                        continue
+                    }
+                    assert p.a_fault == .None
+                    assert p.b_fault == .None
+                    assert p.a.phase == .Finished
+                    assert p.b.phase == .Finished
+                    assert p.b_plain.to_str()? == HELLO
+                    assert p.a_plain.len() == 0
+                    assert p.a_rc4 == (common == 2 || (common == 3 && prefer == 1))
+                    assert p.b_rc4 == p.a_rc4
+                    let c = p.a.finish()
+                    let d = p.b.finish()
+                    assert c.is_some() == p.a_rc4
+                    let .Some(near) = c else { continue }
+                    let .Some(far) = d else { continue }
+                    let text = std.bytes.of_str("a piece of a film")
+                    near.encrypt(mut text)
+                    far.decrypt(mut text)
+                    assert text == std.bytes.of_str("a piece of a film")
+                    far.encrypt(mut text)
+                    near.decrypt(mut text)
+                    assert text == std.bytes.of_str("a piece of a film")
+                }
+            }
+        }
+    }
+}
+
+test "an empty first message leaves the peer's handshake to the stream" {
+    let p = shake(CryptoOptions { level: .Rc4 }, CryptoOptions {}, "", 100, 5)
+    assert p.b_fault == .None
+    assert p.b.phase == .Finished
+    assert p.b_plain.len() == 0
+    assert p.b_rc4
+}
+
+test "bytes that come with the end of the handshake are decrypted" {
+    let p = shake(CryptoOptions { level: .Rc4 }, CryptoOptions {}, HELLO, 100, 9)
+    let text = std.bytes.of_str("hello from b")
+    p.b.cipher.encrypt(mut text)
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    assert p.a.feed(text, mut out, mut plain)? == .Done
+    assert plain.to_str()? == "hello from b"
+}
+
+test "a peer that never sends the mark is dropped after 512 bytes of padding" {
+    for outgoing in 0u64..2 {
+        let out = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let m = if outgoing == 1 { Mse.start(Keys.new(bytes20(1)), the_hash(), HELLO, CryptoOptions {}, bytes20(2), mut out) } else { Mse.accept(Keys.new(bytes20(1)), CryptoOptions {}, bytes20(2)) }
+        let _ = m.feed(Keys.new(bytes20(3)).public, mut out, mut plain)?
+        let mark: u64 = if outgoing == 1 { 8 } else { 20 }
+        for _ in 0..512 + mark - 1 { assert m.feed(b"x", mut out, mut plain)? == .More }
+        let fault = (try m.feed(b"x", mut out, mut plain)).err()
+        assert fault == .Some(btorrent.Fault.of(if outgoing == 1 { .InvalidEncryptionConstant } else { .SyncHashNotFound }))
+        assert Mse.operation(fault ?? Mse.unknown()) == .Encryption
+    }
+}
+
+test "a degenerate key ends the handshake" {
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let m = Mse.accept(Keys.new(bytes20(1)), CryptoOptions {}, bytes20(2))
+    assert (try m.feed(number96("00"), mut out, mut plain)).err() == .Some(btorrent.Fault.of(.InvalidEncryptHandshake))
+}
+
+/// What an outgoing side would send after its key, with the fields to choose. Answers the fault.
+priv fn answer_to(padding: u64, zeros: u64, ways: u32, more: u16, more_sent: u64, first: u16, wrong: bool) -> Option<btorrent.Fault> {
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let ours = Keys.new(bytes20(50))
+    let b = Mse.accept(Keys.new(bytes20(51)), CryptoOptions {}, bytes20(52))
+    let a = Mse.accept(ours, CryptoOptions {}, bytes20(53))
+    a.outgoing = true
+    a.torrent = the_hash()
+    let .Some(secret) = ours.shared(Keys.new(bytes20(51)).public) else { return .None }
+    a.secret = secret
+    a.cipher = keyed(a)
+    let msg = std.bytes.Bytes.new()
+    msg.push_bytes(ours.public)
+    for _ in 0..padding { msg.push_byte(0) }
+    msg.push_bytes(hash3("req1", secret, b""))
+    let mask = hash3("req3", secret, b"")
+    for i in 0u64..20 { msg.push_byte(skey(the_hash()).bytes[i] ^ mask[i]) }
+    let from = msg.len()
+    msg.push_u64_be(zeros)
+    msg.push_u32_be(ways)
+    msg.push_u16_be(more)
+    for _ in 0..more_sent { msg.push_byte(9) }
+    msg.push_u16_be(first)
+    a.cipher.encrypt(mut msg.slice_mut(from, msg.len()))
+    let known = Skeys.new()
+    known.insert(if wrong { .V1(btorrent.Sha1Hash.zero()) } else { .V1(the_hash()) })
+    try {
+        if b.feed(msg, mut out, mut plain)? is .Torrent(name) {
+            let .Some(h) = known.find(name) else { fail Mse.unknown() }
+            let _ = b.found(h, mut out, mut plain)?
+        }
+        .None
+    } catch { btorrent.Fault { category, code, message } => .Some(btorrent.Fault { category, code, message }) }
+}
+
+test "each broken field of an encrypted handshake gets libtorrent's error" {
+    assert answer_to(0, 0, 3, 0, 0, 68, false) == .None
+    assert answer_to(512, 0, 3, 512, 512, 0, false) == .None
+    assert answer_to(513, 0, 3, 0, 0, 68, false) == .Some(btorrent.Fault.of(.SyncHashNotFound))
+    assert answer_to(10, 0, 3, 0, 0, 68, true) == .Some(btorrent.Fault.of(.InvalidInfoHash))
+    assert answer_to(10, 1, 3, 0, 0, 68, false) == .Some(btorrent.Fault.of(.InvalidEncryptionConstant))
+    assert answer_to(10, 0, 4, 0, 0, 68, false) == .Some(btorrent.Fault.of(.UnsupportedEncryptionMode))
+    assert answer_to(10, 0, 3, 513, 0, 68, false) == .Some(btorrent.Fault.of(.InvalidPadSize))
+    assert answer_to(10, 0, 3, 0xffff, 0, 68, false) == .Some(btorrent.Fault.of(.InvalidPadSize))
+    assert answer_to(10, 0, 3, 3, 3, 69, false) == .Some(btorrent.Fault.of(.InvalidEncryptHandshake))
+}
+
+test "a peer that chooses no way to go on is refused" {
+    for (ways, fault) in [(1u32, Option<btorrent.Code>.None), (2, .None), (0, .Some(.UnsupportedEncryptionModeSelected)), (4, .Some(.UnsupportedEncryptionModeSelected))] {
+        let out = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let theirs = Keys.new(bytes20(61))
+        let a = Mse.start(Keys.new(bytes20(60)), the_hash(), HELLO, CryptoOptions {}, bytes20(62), mut out)
+        let b = Mse.accept(theirs, CryptoOptions {}, bytes20(63))
+        b.torrent = the_hash()
+        b.secret = theirs.shared(Keys.new(bytes20(60)).public).get()?
+        let cipher = keyed(b)
+        let msg = std.bytes.Bytes.new()
+        msg.push_bytes(theirs.public)
+        msg.push_u64_be(0)
+        msg.push_u32_be(ways)
+        msg.push_u16_be(0)
+        cipher.encrypt(mut msg.slice_mut(96, msg.len()))
+        let got = (try a.feed(msg, mut out, mut plain)).err()
+        assert got == (match fault { .Some(c) => .Some(btorrent.Fault.of(c)), .None => .None })
+    }
+}
+
+test "a hybrid torrent is found by both of its hashes" {
+    let v1 = btorrent.Sha1Hash { bytes: [1; 20] }
+    let v2 = btorrent.Sha256Hash { bytes: [2; 32] }
+    let k = Skeys.new()
+    k.insert(.Hybrid { v1, v2 })
+    assert k.find(skey(v1)) == .Some(v1)
+    assert k.find(skey(v2.truncated())) == .Some(v2.truncated())
+    k.remove(.Hybrid { v1, v2 })
+    assert k.find(skey(v1)) == .None
+}
+
+test "the policies choose how connections open" {
+    assert Opening.plan(.Forced, false, false).encrypt
+    assert !Opening.plan(.Forced, true, true).encrypt
+    assert !Opening.plan(.Disabled, true, false).encrypt
+    assert Opening.plan(.Enabled, true, false) == Opening { encrypt: true, supports: false, reconnect: true }
+    assert Opening.plan(.Enabled, false, false) == Opening { encrypt: false, supports: true, reconnect: false }
+    assert (try admit(.Disabled, true)).err() == .Some(btorrent.Fault.of(.NoIncomingEncrypted))
+    assert (try admit(.Forced, false)).err() == .Some(btorrent.Fault.of(.NoIncomingRegular))
+    assert (try admit(.Enabled, true)).err() == .None
+    assert (try admit(.Enabled, false)).err() == .None
+}

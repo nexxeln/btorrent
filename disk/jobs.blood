@@ -1,0 +1,551 @@
+/// What a torrent's files go through besides reading and writing: made ready, moved, renamed, skipped
+/// or wanted again, cut to size and deleted. Each has the files to itself while it runs.
+namespace btorrent.disk
+
+/// What [[Store.prepare]] found.
+@derive(Eq, Show)
+pub struct Ready {
+    /// Whether the pieces have to be checked before any of them can be trusted.
+    pub check: bool
+    /// Files that are longer on disk than in the torrent. The first write to one cuts it.
+    pub oversized: Vec<u32>
+    /// Why the resume data is not believed: the file that is missing or too short.
+    pub rejected: Option<Failure> = .None
+}
+
+/// How far earlier knowledge of a torrent's pieces can be trusted.
+pub struct Resume {
+    /// The pieces that resume data says are there. `None` when there is no resume data.
+    pub have: Option<btorrent.Bitfield> = .None
+    /// Every piece is there because the user says so. Without `have`, each still has to pass [[prove]].
+    pub seed: bool = false
+    /// Pieces whose blocks were all written before, but whose hash nobody checked.
+    pub whole: Vec<u32> = []
+    /// Blocks that were written before, of pieces that lack others.
+    pub started: Vec<btorrent.PartialPiece> = []
+    /// For each file the path of an identical one to share by hard link, or empty.
+    pub links: Vec<str> = []
+    /// The setting `no_recheck_incomplete_resume`: never ask for a check.
+    pub trust: bool = false
+}
+
+/// Makes empty files and the torrent's own links, and says whether what is on disk can hold the
+/// pieces `r` claims. Call it before anything else.
+pub fn Store.prepare(s: Store, r: Resume) -> Ready needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    gate_shut(s.gate)?
+    defer gate_reopen(s.gate)
+    let oversized: Vec<u32> = []
+    for i in 0..s.layout.files.len() {
+        let file = i.to_u32()
+        let f = s.layout.files[i]
+        if f.pad { continue }
+        let skipped = s.priority(file) == btorrent.Priority.SKIP
+        let there = if f.symlink is .Some(_) { Option<std.sys.Stat>.None } else {
+            // What is wrong with a file matters once it is wanted.
+            match (try look_at(s, file)) { .Ok(x) => x, .Err(e) => if skipped { Option<std.sys.Stat>.None } else { fail e.clone() } }
+        }
+        let size = if there is .Some(x) { x.len } else { 0 }
+        if size > f.size && !skipped { oversized.push(file) }
+        if skipped {
+            if size > 0 { clear_bit(s.parted, file) } else { set_bit(s.parted, file) }
+            continue
+        }
+        if f.symlink is .Some(target) { make_link(s, file, target)? } else if f.size == 0 && there is .None {
+            let fd = open_file(s, file, true)?
+            shut(move fd)
+        }
+    }
+    let linked = link_files(s, r.links)?
+    let wrong = misses(s, r)?
+    let fits = wrong is .None && (!linked || claims_all(s, r))
+    let check = if r.trust { false } else if r.have.is_none() && !r.seed { has_any_file(s) } else { !fits }
+    if s.mode == .Allocate { for i in 0..s.layout.files.len() { if s.priority(i.to_u32()) != btorrent.Priority.SKIP { allocate(s, i.to_u32())? } } }
+    s.looked.store(true, .Release)
+    Ready { check, oversized, rejected: if check && (r.have is .Some(_) || r.seed) { move wrong } else { .None } }
+}
+
+/// Finds the skipped files that are on disk, for a store that was opened again and never prepared. Their
+/// pieces are read from there, not from the part file.
+fn Store.look_for_skipped(s: Store) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    if s.looked.load(.Acquire) { return }
+    gate_shut(s.gate)?
+    defer gate_reopen(s.gate)
+    if s.looked.load(.Acquire) { return }
+    for i in 0..s.layout.files.len() {
+        let file = i.to_u32()
+        if s.layout.files[i].pad || s.layout.files[i].symlink is .Some(_) || s.priority(file) != btorrent.Priority.SKIP { continue }
+        if (try look_at(s, file)) is .Ok(.Some(x)) && x.len > 0 { clear_bit(s.parted, file) }
+    }
+    s.looked.store(true, .Release)
+}
+
+/// Whether a call failed only because the system or the file system does not have it.
+priv fn can_do_without(e: std.sys.IoError) -> bool {
+    let c = btorrent.Fault.system(e).code
+    c == std.os.ENOTSUP || c == std.os.EINVAL || c == std.os.ENOSYS
+}
+
+/// Bytes written at a time to take up space where the system cannot reserve it.
+priv const ZEROS: u64 = 1048576
+
+/// Makes a file with its full size and takes up its space, so that the disk cannot fill up later.
+/// What was in the file stays, and so do the holes in that part.
+priv fn allocate(s: Store, file: u32) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    let f = s.layout.files[file]
+    if f.pad || f.symlink is .Some(_) || f.size == 0 { return }
+    let had = if look_at(s, file)? is .Some(x) { x.len } else { 0 }
+    if had >= f.size { return }
+    begin_file(s, file)
+    // The file grows as it is filled, so one that was cut short here goes on where it stopped.
+    // Windows looks at what the program may do when it opens the file.
+    let trusts = s.files.with { x => x.trusts.load(.Relaxed) }
+    if trusts { let _ = try btorrent.device.Device.allow_trust() }
+    let (base, name) = place_of(s, file)
+    let fd = io(try open_below(base, name, true, f.executable, s.links), .FileOpen, .Some(file))?
+    defer shut(move fd)
+    if !(io(try std.sys.Fs.stat_fd(fd), .FileStat, .Some(file))?.kind is .File) { fail refused(.MismatchingFileType, .FileOpen, .Some(file)) }
+    match (try btorrent.device.Device.allocate(fd, f.size)) {
+        .Ok(_) => return
+        .Err(e) => if !can_do_without(e) { fail failed(e, .FileFallocate, .Some(file)) }
+    }
+    if trusts {
+        io(try std.sys.Fs.truncate(fd, f.size), .FileTruncate, .Some(file))?
+        if (try btorrent.device.Device.trust_length(fd, f.size)).is_ok() { return }
+        // A file that is as long as it should be is taken for filled.
+        io(try std.sys.Fs.truncate(fd, had), .FileTruncate, .Some(file))?
+    }
+    let zeros: Vec<u8> = Vec.filled(ZEROS, 0)
+    let at = had
+    while at < f.size {
+        let n = std.num.min(ZEROS, f.size - at)
+        let _ = io(try std.sys.Fs.write_at(fd, at, zeros[0..n]), .FileFallocate, .Some(file))?
+        at += n
+    }
+}
+
+/// The priority of a file.
+pub fn Store.priority(s: Store, file: u32) -> btorrent.Priority { s.place.with { mut p => p.priorities.get_cloned(file.to_u64()) ?? btorrent.Priority.NORMAL } }
+pub fn Store.priorities(s: Store) -> Vec<btorrent.Priority> { s.place.with { mut p => p.priorities.clone() } }
+
+/// The save folder, and the path of a file, which is absolute when the file was moved out of it.
+pub fn Store.folder(s: Store) -> str { s.place.with { mut p => p.base.clone() } }
+pub fn Store.path_of(s: Store, file: u32) -> str { s.place.with { mut p => p.renamed.get_cloned(file) ?? s.layout.files[file].path.clone() } }
+
+priv fn look_at(s: Store, file: u32) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Failure } {
+    let (base, name) = place_of(s, file)
+    io(try look_below(base, name, s.links), .FileStat, if file == PART_FILE { .None } else { .Some(file) })?
+}
+
+/// What is at `name` below `base`, or `None` when that or a folder on the way is missing.
+priv fn look_below(base: str, name: str, links: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move (try parent_of(base, name, false, links)) {
+        .Err(e) => if e.kind is .NotFound { .None } else { fail e.clone() }
+        .Ok(d) => {
+            defer Folder.close(move d)
+            d.look(leaf_of(name))?
+        }
+    }
+}
+
+priv fn has_any_file(s: Store) -> bool needs { std.sys.Fs } {
+    for i in 0..s.layout.files.len() {
+        if s.layout.files[i].pad || s.layout.files[i].symlink is .Some(_) { continue }
+        match (try look_at(s, i.to_u32())) {
+            .Ok(there) => if there is .Some(x) && x.len > 0 { return true }
+            .Err(_) => return false
+        }
+    }
+    match (try look_at(s, PART_FILE)) { .Ok(there) => there is .Some(_), .Err(_) => false }
+}
+
+priv fn claims_all(s: Store, r: Resume) -> bool {
+    r.seed || (if r.have is .Some(b) { b.len() == s.layout.pieces().to_u64() && b.is_full() } else { false })
+}
+
+/// The first file that a claimed piece reaches into and that is not there, or not whole for a seed.
+priv fn misses(s: Store, r: Resume) -> Option<Failure> needs { std.sys.Fs } fails { Failure } {
+    let seed = claims_all(s, r)
+    for i in 0..s.layout.files.len() {
+        let file = i.to_u32()
+        let f = s.layout.files[i]
+        if f.pad || f.symlink is .Some(_) || (!seed && f.size == 0) { continue }
+        if s.priority(file) == btorrent.Priority.SKIP && !r.seed { continue }
+        if !seed && !(if r.have is .Some(b) { claims(s, b, file) } else { false }) { continue }
+        match look_at(s, file)? {
+            .None => return .Some(refused(.MismatchingFileSize, .FileStat, .Some(file)))
+            .Some(x) => if seed && x.len < f.size { return .Some(refused(.MismatchingFileSize, .CheckResume, .Some(file))) }
+        }
+    }
+    .None
+}
+
+priv fn claims(s: Store, have: btorrent.Bitfield, file: u32) -> bool {
+    let (from, to) = s.layout.piece_range(file, 0, s.layout.files[file].size)
+    match have.next_set(from.to_u64()) { .Some(i) => i < to, .None => false }
+}
+
+/// Those of `started` whose files, or the part file for skipped ones, are there and long enough.
+pub fn Store.still_there(s: Store, started: Vec<btorrent.PartialPiece>) -> Vec<btorrent.PartialPiece> needs { std.sys.Fs } fails { Failure } {
+    let sizes: Map<u32, u64> = Map.new()
+    let out: Vec<btorrent.PartialPiece> = []
+    for x in started {
+        if x.piece < s.layout.pieces() && x.blocks.count() > 0 && holds(s, x, mut sizes)? { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn holds(s: Store, x: btorrent.PartialPiece, mut sizes: Map<u32, u64>) -> bool needs { std.sys.Fs } fails { Failure } {
+    let size = s.layout.piece_size(x.piece).to_u64()
+    let at = x.piece.to_u64() * s.layout.piece_length.to_u64()
+    for i in 0..std.num.min(x.blocks.len(), s.layout.blocks(x.piece).to_u64()) {
+        if !x.blocks.has(i) { continue }
+        let from = i * btorrent.BLOCK.to_u64()
+        for part in s.layout.slices(at + from, std.num.min(btorrent.BLOCK.to_u64(), size - from)) {
+            let spot = match (try spot_of(s, x.piece, part, false)) {
+                .Ok(p) => p,
+                .Err(e) => if is_missing(e) { return false } else { fail e.clone() },
+            }
+            if spot is .At { file, offset } {
+                if !sizes.contains(file) { sizes.insert(file, if look_at(s, file)? is .Some(st) { st.len } else { 0 }) }
+                if (sizes.get_cloned(file) ?? 0) < offset + part.size { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Makes a link the torrent declares. It leads to a place below the save folder, by a path relative
+/// to its own folder.
+priv fn make_link(s: Store, file: u32, target: str) needs { std.sys.Fs } fails { Failure } {
+    let (base, name) = place_of(s, file)
+    let d = io(try parent_of(base, name, true, s.links), .Mkdir, .Some(file))?
+    defer Folder.close(move d)
+    let to = link_target(s, base, name, target)
+    let made = try d.symlink(leaf_of(name), to)
+    if made is .Err(e) {
+        if e.kind is .Exists && (try d.read_link(leaf_of(name))).ok() == .Some(to) { return }
+        fail failed(e, .Symlink, .Some(file))
+    }
+}
+
+priv fn link_target(s: Store, base: str, name: str, own: str) -> str {
+    let target = s.place.with { mut p => if p.names.ascii { p.names.ways.get_cloned(own) ?? ascii_path(own) } else { own.clone() } }
+    if is_whole(name) { below(base, target) } else { way_to(above(name) ?? "", target) }
+}
+
+priv fn link_files(s: Store, links: Vec<str>) -> bool needs { std.sys.Fs } fails { Failure } {
+    let any = false
+    for i in 0..std.num.min(links.len(), s.layout.files.len()) {
+        if links[i].is_empty() { continue }
+        let (base, name) = place_of(s, i.to_u32())
+        let d = io(try parent_of(base, name, true, s.links), .Mkdir, .Some(i.to_u32()))?
+        defer Folder.close(move d)
+        match (try d.hard_link(leaf_of(name), links[i])) {
+            .Ok(_) => any = true
+            // The torrent downloads the file instead, after a look at what is there.
+            .Err(e) => if !(e.kind is .Exists) { return true }
+        }
+    }
+    any
+}
+
+/// Cuts files that are longer than the torrent says.
+pub fn Store.truncate(s: Store) needs { std.sys.Fs } fails { Failure } {
+    gate_shut(s.gate)?
+    defer gate_reopen(s.gate)
+    for i in 0..s.layout.files.len() {
+        let f = s.layout.files[i]
+        let file = i.to_u32()
+        if f.pad || f.symlink is .Some(_) { continue }
+        if look_at(s, file)? is .Some(x) && x.len > f.size {
+            let fd = open_file(s, file, true)?
+            defer shut(move fd)
+            io(try std.sys.Fs.truncate(fd, f.size), .FileTruncate, .Some(file))?
+        }
+    }
+}
+
+/// Sets the first priorities of the list, one for each file. A file that is wanted again gets its
+/// bytes out of the part file. One that is skipped stays where it is when it is on disk already.
+///
+/// On failure the files before the one that failed have their new priority, and the others keep
+/// theirs: see [[Store.priorities]].
+pub fn Store.set_priorities(s: Store, priorities: [btorrent.Priority]) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    gate_shut(s.gate)?
+    defer gate_reopen(s.gate)
+    let done = try change_priorities(s, priorities)
+    flush_slots(s)?
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn change_priorities(s: Store, priorities: [btorrent.Priority]) needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    for i in 0..std.num.min(priorities.len(), s.layout.files.len()) {
+        let file = i.to_u32()
+        if s.layout.files[i].pad { continue }
+        let (was, now) = (s.priority(file) == btorrent.Priority.SKIP, priorities[i] == btorrent.Priority.SKIP)
+        if was && !now {
+            if s.mode == .Allocate { allocate(s, file)? }
+            if bit(s.parted, file) { take_out(s, file)? } else {
+                let fd = open_file(s, file, true)?
+                shut(move fd)
+            }
+        } else if !was && now {
+            if look_at(s, file)? is .None { set_bit(s.parted, file) }
+        }
+        s.place.with { mut p => { p.priorities[i] = priorities[i] } }
+    }
+}
+
+/// Moves a file's bytes from the part file to the file itself, and gives up the slots of pieces that
+/// no other skipped file needs.
+priv fn take_out(s: Store, file: u32) needs { std.sys.Fs } fails { Failure } {
+    let f = s.layout.files[file]
+    let to = open_file(s, file, true)?
+    defer shut(move to)
+    let size = s.layout.piece_length.to_u64()
+    let (first, end) = s.layout.piece_range(file, 0, f.size)
+    let buf = std.bytes.Bytes.new()
+    let moved: Vec<u32> = []
+    for piece in first..end {
+        let slot = try slot_of(s, piece, file, false)
+        if slot is .Err(e) { if is_missing(e) { continue } else { fail e.clone() } }
+        let .Ok(at) = slot else { continue }
+        let start = piece.to_u64() * size
+        let from = std.num.max(start, f.offset)
+        let n = std.num.min(start + size, f.offset + f.size) - from
+        buf.clear()
+        let h = (s.files.with { t => try files_take(t, s, PART_FILE, false) })?
+        defer let_go(move h)
+        let got = io(try with_fd(h, |fd| std.sys.Fs.read_at(fd, at + from - start, n, mut buf)?), .PartfileRead, .Some(file))?
+        if got < n && s.has(piece) { fail refused(.FileTooShort, .PartfileRead, .Some(file)) }
+        let _ = io(try std.sys.Fs.write_at(to, from - f.offset, buf), .PartfileWrite, .Some(file))?
+        moved.push(piece)
+    }
+    clear_bit(s.parted, file)
+    s.slots.with { mut have => {
+        if std.mem.replace(mut have, .None) is .Some(slots) {
+            for piece in moved { if !is_parted(s, piece) { slots_release(mut slots, piece) } }
+            have = .Some(move slots)
+        }
+    } }
+}
+
+/// Whether some skipped file has bytes of the piece in the part file.
+priv fn is_parted(s: Store, piece: u32) -> bool {
+    for x in s.layout.slices(piece.to_u64() * s.layout.piece_length.to_u64(), s.layout.piece_size(piece).to_u64()) {
+        if bit(s.parted, x.file) { return true }
+    }
+    false
+}
+
+/// Gives a file another name, below the save folder unless `Options.absolute` allows any place. A
+/// file that is there already moves, on to another file system if need be. Nothing is replaced.
+pub fn Store.rename(s: Store, file: u32, name: str) needs { std.sys.Fs } fails { Failure } {
+    if file >= s.layout.files.len() || s.layout.files[file].pad || !is_allowed(name, s.absolute) { fail refused(.TorrentInvalidName, .FileRename, .Some(file)) }
+    gate_shut(s.gate)?
+    defer gate_reopen(s.gate)
+    s.files.with { f => files_drop_where(f) { o => o.store == s.id && o.file == file } }
+    let (base, old) = place_of(s, file)
+    let new = s.place.with { mut p => names_change(mut p.names, s.layout, name, file) }
+    let .Some(new) = new else { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileRename, .Some(file)) }
+    if new != old && entry_at(s, base, old, file)? {
+        if entry_at(s, base, new, file)? { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileRename, .Some(file)) }
+        if move_entry(s, base, old, base, new, file)? is .Copied { let _ = remove_below(base, old, s.links, .Some(file))? }
+    }
+    s.place.with { mut p => {
+        names_set(mut p.names, file, new)
+        p.renamed.insert(file, name.clone())
+    } }
+}
+
+/// Whether anything is there, a link that leads nowhere included.
+priv fn entry_at(s: Store, base: str, name: str, file: u32) -> bool needs { std.sys.Fs } fails { Failure } {
+    match move (try parent_of(base, name, false, s.links)) {
+        .Err(e) => if e.kind is .NotFound { false } else { fail failed(e, .FileStat, .Some(file)) }
+        .Ok(d) => {
+            defer Folder.close(move d)
+            io(try d.peek(leaf_of(name)), .FileStat, .Some(file))? is .Some(_)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Went { Missing, Renamed, Copied }
+
+/// Moves one entry. A copy leaves the original for the caller to remove.
+priv fn move_entry(s: Store, base: str, name: str, new_base: str, new_name: str, file: u32) -> Went needs { std.sys.Fs } fails { Failure } {
+    let what: Option<u32> = if file == PART_FILE { .None } else { .Some(file) }
+    let from = match move (try parent_of(base, name, false, s.links)) {
+        .Err(e) => { if e.kind is .NotFound { return .Missing }; fail failed(e, .FileStat, what) }
+        .Ok(d) => move d
+    }
+    defer Folder.close(move from)
+    let .Some(st) = io(try from.peek(leaf_of(name)), .FileStat, what)? else { return .Missing }
+    let to = io(try parent_of(new_base, new_name, true, s.links), .Mkdir, what)?
+    defer Folder.close(move to)
+    let (old, new) = (leaf_of(name), leaf_of(new_name))
+    let done = try from.rename(old, to, new)
+    let .Err(e) = done else { return .Renamed }
+    if e.kind is .NotFound { return .Missing }
+    if e.kind is .Invalid || e.kind is .Denied { fail failed(e, if file == PART_FILE { .PartfileMove } else { .FileRename }, what) }
+    let target = if file == PART_FILE { Option<str>.None } else { s.layout.files[file].symlink.clone() }
+    if (st.kind is .Symlink) != target.is_some() { fail refused(.MismatchingFileType, .FileStat, what) }
+    match target {
+        .Some(t) => io(try to.symlink(new, link_target(s, new_base, new_name, t)), .Symlink, what)?
+        .None => io(try from.duplicate(old, to, new), .FileCopy, what)?
+    }
+    .Copied
+}
+
+/// What happens to files that are in the new folder already.
+@derive(Copy, Eq, Show)
+pub enum MoveMode {
+    /// They are replaced.
+    Replace
+    /// The move fails before it changes anything.
+    Refuse
+    /// They stay and become the torrent's, and the torrent's own stay behind.
+    Keep
+    /// No file moves. The torrent only looks for its files there from now on.
+    Reset
+    /// Like `Reset`, and the pieces are taken to be there.
+    ResetUnchecked
+}
+
+/// Moves the torrent to another save folder, making it when it is missing. Answers whether the pieces
+/// have to be checked again. On failure everything is back where it was.
+///
+/// Files renamed to an absolute path stay where they are.
+pub fn Store.move_to(s: Store, to: str, mode: MoveMode) -> bool needs { std.sys.Fs } fails { Failure } {
+    gate_shut(s.gate)?
+    defer gate_reopen(s.gate)
+    flush_slots(s)?
+    s.files.with { f => files_drop_where(f) { o => o.store == s.id } }
+    let folder = disk_folder(s, to)
+    let base = disk_folder(s, s.folder())
+    if mode is .Refuse {
+        for i in 0..s.layout.files.len() {
+            let name = disk_name(s, i.to_u32())
+            if s.layout.files[i].pad || is_whole(name) { continue }
+            if entry_at(s, folder, name, i.to_u32())? { fail failed(std.sys.io_of(std.os.EEXIST, name), .FileStat, .Some(i.to_u32())) }
+        }
+    }
+    // libtorrent finds out about a file in the folder's place when it moves the first file, and names that.
+    if (try std.sys.Fs.resolve(folder)) is .Ok(place) && (try std.sys.Fs.stat(place)) is .Ok(st) && !(st.kind is .Dir) {
+        let first = s.layout.files.find_index { f => !f.pad }
+        fail failed(std.sys.io_of(std.os.ENOTDIR, folder), .FileRename, if first is .Some(i) { .Some(i.to_u32()) } else { .None })
+    }
+    io(try std.sys.Fs.make_dir_all(folder), .Mkdir, .None)?
+    let check = mode is .Reset
+    if !(mode is .Reset || mode is .ResetUnchecked) { check = move_files(s, base, folder, mode is .Keep)? }
+    for i in 0..s.layout.files.len() { clear_bit(s.sized, i.to_u32()) }
+    let _ = s.slots.with { mut have => { have = .None } }
+    s.place.with { mut p => { p.base = to.clone() } }
+    check
+}
+
+priv fn move_files(s: Store, base: str, folder: str, keep: bool) -> bool needs { std.sys.Fs } fails { Failure } {
+    let went: Vec<Went> = []
+    let kept = false
+    let done = try move_each(s, base, folder, keep, mut went, mut kept)
+    if done is .Err(e) {
+        for i in 0..went.len() {
+            let name = disk_name(s, i.to_u32())
+            match went[i] {
+                .Missing => ()
+                .Renamed => { let _ = try move_entry(s, folder, name, base, name, i.to_u32()) }
+                .Copied => { let _ = try remove_below(folder, name, s.links, .None) }
+            }
+        }
+        fail e.clone()
+    }
+    for i in 0..went.len() { if went[i] is .Copied { let _ = try remove_below(base, disk_name(s, i.to_u32()), s.links, .None) } }
+    if !is_same_folder(base, folder) { for i in 0..went.len() { remove_folders(s, base, disk_name(s, i.to_u32())) } }
+    kept
+}
+
+priv fn move_each(s: Store, base: str, folder: str, keep: bool, mut went: Vec<Went>, mut kept: bool) needs { std.sys.Fs } fails { Failure } {
+    for i in 0..s.layout.files.len() {
+        let file = i.to_u32()
+        let name = disk_name(s, file)
+        let how: Went = .Missing
+        if !s.layout.files[i].pad && !is_whole(name) {
+            if keep && entry_at(s, folder, name, file)? { kept = true } else { how = move_entry(s, base, name, folder, name, file)? }
+        }
+        went.push(how)
+    }
+    let (_, part) = place_of(s, PART_FILE)
+    if is_whole(part) { return }
+    if move_entry(s, base, part, folder, part, PART_FILE)? is .Copied { let _ = try remove_below(base, part, s.links, .None) }
+}
+
+priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    match ((try std.sys.Fs.resolve(a)).ok(), (try std.sys.Fs.resolve(b)).ok()) { (.Some(x), .Some(y)) => x == y, _ => false }
+}
+
+/// Removes the folders above `name` that are empty now, up to the save folder.
+priv fn remove_folders(s: Store, base: str, name: str) needs { std.sys.Fs } {
+    if is_whole(name) { return }
+    let at = above(name)
+    while at is .Some(dir) {
+        if (try remove_folder(s, base, dir)).is_err() { return }
+        at = above(dir)
+    }
+}
+
+/// Removes a folder if it is there. Anything else of that name stays.
+priv fn remove_folder(s: Store, base: str, dir: str) needs { std.sys.Fs } fails { Failure } {
+    let d = match move (try parent_of(base, dir, false, s.links)) {
+        .Err(e) => { if e.kind is .NotFound { return }; fail failed(e, .FileRemove, .None) }
+        .Ok(d) => move d
+    }
+    defer Folder.close(move d)
+    let there = io(try d.peek(leaf_of(dir)), .FileRemove, .None)?
+    if there is .Some(x) && x.kind is .Dir { io(try d.remove(leaf_of(dir)), .FileRemove, .None)? }
+}
+
+/// Every folder of the torrent below the save folder, those inside others first.
+priv fn folders_of(s: Store) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..s.layout.files.len() {
+        let name = disk_name(s, i.to_u32())
+        if s.layout.files[i].pad || is_whole(name) { continue }
+        let at = above(name)
+        while at is .Some(dir) && !seen.contains(dir) {
+            at = above(dir)
+            seen.insert(dir, true)
+        }
+    }
+    let all = seen.keys()
+    all.sort()
+    all.reverse()
+    all
+}
+
+/// Deletes the torrent's part file, and with `files` also everything it downloaded and the folders
+/// that leaves empty. After it every other call but [[Store.finish]] fails as busy, so that nothing
+/// comes back. The first failure is the answer, after everything that can go is gone.
+pub fn Store.delete(s: Store, files: bool) needs { std.sys.Fs } fails { Failure } {
+    gate_shut(s.gate)?
+    s.files.with { f => files_drop_where(f) { o => o.store == s.id } }
+    let first: Option<Failure> = .None
+    if files {
+        let base = disk_folder(s, s.folder())
+        for i in 0..s.layout.files.len() {
+            if s.layout.files[i].pad { continue }
+            let r = try remove_below(base, disk_name(s, i.to_u32()), s.links, .Some(i.to_u32()))
+            if r is .Err(e) && first.is_none() { first = .Some(e.clone()) }
+        }
+        for dir in folders_of(s) {
+            let r = try remove_folder(s, base, dir)
+            if r is .Err(e) && first.is_none() { first = .Some(e.clone()) }
+        }
+    }
+    let r = try remove_part_file(s)
+    if r is .Err(e) && first.is_none() { first = .Some(e.clone()) }
+    s.slots.with { mut have => { have = .None } }
+    if first is .Some(e) { fail e.clone() }
+}
+
+/// The files that are open, for `Alert.FileStatus`.
+pub fn Store.open_files(s: Store) -> Vec<btorrent.OpenFile> { s.files.with { f => files_of(f, s.id) } }

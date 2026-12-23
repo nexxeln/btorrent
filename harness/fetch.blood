@@ -1,0 +1,127 @@
+/// A download with btorrent, measured like the libtorrent peer's in `docs/harness.md`.
+namespace btorrent.harness
+
+/// What to download: `torrent` is a file or a magnet link, and `offset` and `first` are a range of the first file, in
+/// bytes, that has to come before the rest.
+pub struct Fetch { pub torrent: str, pub save_path: str, pub listen: str, pub offset: u64, pub first: u64, pub peers: Vec<std.sys.SocketAddr>, pub lanes: u32 }
+
+/// The settings the client runs with, which are the reference client's but for what `docs/harness.md` lists.
+/// With `many` torrents it asks for fewer alerts.
+pub fn client_settings(listen: str, many: bool) -> btorrent.Settings {
+    // Errors and status, and for one torrent also trackers, connections and finished pieces.
+    let mask: i64 = if many { 1 | 64 } else { 1 | 16 | 32 | 64 | 4194304 }
+    btorrent.Settings {
+        listen_interfaces: listen.clone(), alert_mask: mask, alert_queue_size: 200000
+        enable_dht: false, enable_lsd: false, enable_upnp: false, enable_natpmp: false
+        // The seeds of a benchmark on one machine share its address.
+        allow_multiple_connections_per_ip: true
+        enable_outgoing_utp: false, enable_incoming_utp: false
+        out_enc_policy: .Disabled, unchoke_slots_limit: 100
+    }
+}
+
+/// Prints every setting of the client as `name=value`, sorted, like the reference client's `settings`.
+pub fn show_settings(listen: str, many: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = client_settings(listen, many)
+    let lines: Vec<str> = []
+    for n in btorrent.Settings.names() {
+        let value = match n.kind {
+            .Text => s.text(n.name) ?? "",
+            .Flag => "${s.flag(n.name) ?? false}",
+            .Number => "${s.number(n.name) ?? 0}",
+        }
+        lines.push("${n.name}=$value")
+    }
+    lines.sort()
+    for l in lines { std.sys.Stdio.write_out("$l\n")? }
+}
+
+/// Downloads everything, prints one line of JSON, and then uploads for `linger` seconds. With `None` it
+/// stops as soon as the range is here.
+pub fn fetch(f: Fetch, linger: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let magnet = f.torrent.starts_with("magnet:")
+    let params = if magnet { btorrent.AddTorrent.from_magnet(std.bytes.of_str(f.torrent), f.save_path)? } else { btorrent.AddTorrent.from_torrent(std.sys.Fs.read(f.torrent)?, f.save_path)? }
+    params.flags.paused = false
+    params.flags.auto_managed = false
+    params.peers = f.peers.clone()
+    let total: u64 = 0
+    if params.metainfo is .Some(m) { total = m.layout.total }
+    let (session, lanes) = btorrent.start(btorrent.Config { settings: client_settings(f.listen, false), lanes: f.lanes })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer session.stop()
+        let start = std.sys.Clock.now()
+        let torrent = session.add(move params)?.torrent
+        let ready = f.first == 0
+        let ready_at: u64 = 0
+        let early: u64 = 0
+        let metadata_at: u64 = 0
+        if !ready && !magnet { let _ = session.want_range(torrent, 0, f.offset, f.first)? }
+        let done = false
+        while !done {
+            for a in session.wait_alerts(1_000_000_000)? {
+                match a.alert {
+                    .MetadataReceived { .. } => {
+                        metadata_at = std.sys.Clock.now() - start
+                        total = session.layout(torrent)?.total
+                        if !ready { let _ = session.want_range(torrent, 0, f.offset, f.first)? }
+                    },
+                    .TorrentFinished { .. } => { done = true },
+                    .PieceFinished { .. } => {
+                        if ready { continue }
+                        if session.want_range(torrent, 0, f.offset, f.first)? < f.first { continue }
+                        ready = true
+                        ready_at = std.sys.Clock.now() - start
+                        early = session.status(torrent)?.total_done
+                        if linger is .None { done = true }
+                    },
+                    .HashFailed { .. } | .PeerDisconnected { .. } | .TorrentError { .. } | .FileError { .. } | .ListenFailed { .. } => std.sys.Stdio.eprintln(a.alert.name()),
+                    _ => {},
+                }
+            }
+            if session.status(torrent)?.error is .Some(e) { fail e.clone() }
+        }
+        let took = std.sys.Clock.now() - start
+        let rate = total * 1000 / std.num.max(took, 1)
+        std.sys.Stdio.write_out("{\"client\":\"btorrent\",\"mb\":${total / 1000000},\"seconds\":${took.to_f64() / 1e9},\"first_s\":${ready_at.to_f64() / 1e9},\"ms\":${took / 1000000},\"mb_per_s\":$rate,\"metadata_ms\":${metadata_at / 1000000},\"first_ms\":${ready_at / 1000000},\"mb_when_first\":${early / 1000000}}\n")?
+        let stop = std.sys.Clock.now() + (linger ?? 0) * 1_000_000_000
+        while std.sys.Clock.now() < stop { let _ = session.wait_alerts(500_000_000)? }
+    }
+}
+
+/// Adds `count` torrents from `folder`, which `make` wrote, and downloads one from each peer. The
+/// others run with nobody to talk to. Prints one line of JSON once the downloads are done.
+pub fn library(folder: str, save_path: str, listen: str, count: u32, lanes: u32, peers: Vec<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, btorrent.Fault, btorrent.Error } {
+    let (session, all) = btorrent.start(btorrent.Config { settings: client_settings(listen, true), lanes })?
+    defer all.close()
+    scope {
+        let work = fork { all.run() }
+        defer work.join_ok()
+        defer session.stop()
+        let start = std.sys.Clock.now()
+        for i in 0..count {
+            let params = btorrent.AddTorrent.from_torrent(std.sys.Fs.read("$folder/$i.torrent")?, "$save_path/$i")?
+            params.flags.paused = false
+            params.flags.auto_managed = false
+            if i.to_u64() < peers.len() { params.peers = [peers[i]] }
+            let _ = session.add(move params)?
+        }
+        let added = std.sys.Clock.now() - start
+        let left = peers.len()
+        // With nothing to download, it only has to settle.
+        let until = if left == 0 { start + 5_000_000_000 } else { 0 }
+        while left > 0 || std.sys.Clock.now() < until {
+            for a in session.wait_alerts(1_000_000_000)? {
+                match a.alert {
+                    .TorrentFinished { .. } => { left -= 1 },
+                    .HashFailed { .. } | .TorrentError { .. } | .FileError { .. } | .ListenFailed { .. } => std.sys.Stdio.eprintln(a.alert.name()),
+                    _ => {},
+                }
+            }
+        }
+        let took = std.sys.Clock.now() - start
+        std.sys.Stdio.write_out("{\"client\":\"btorrent\",\"torrents\":$count,\"added_s\":${added.to_f64() / 1e9},\"seconds\":${took.to_f64() / 1e9}}\n")?
+    }
+}

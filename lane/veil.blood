@@ -1,0 +1,260 @@
+/// TLS with the peers of SSL torrents. It lies between the socket and the peer protocol, where RC4 lies
+/// for other torrents. A connection has no way to the torrent's swarm until both sides showed a
+/// certificate that the torrent's own one signed, and `Badges` says which torrents that is for.
+namespace btorrent.lane
+
+/// TLS on one connection.
+priv struct Veil {
+    slot: u64
+    /// At most one, until both sides have proved themselves.
+    handshake: Vec<btorrent.tls.Handshake>
+    /// At most one, from then on.
+    conn: Vec<btorrent.tls.Conn>
+    /// The start of a record whose rest has not come.
+    rest: std.bytes.Bytes
+    /// The torrent whose certificate was asked for.
+    torrent: Option<btorrent.TorrentId>
+}
+
+/// What came of some bytes.
+@derive(Copy)
+priv struct Unveiled {
+    /// The handshake ended with these bytes.
+    ready: bool = false
+    /// The peer said goodbye.
+    closed: bool = false
+}
+
+pub fn is_tls(t: btorrent.Transport) -> bool { t == .TcpSsl || t == .UtpSsl }
+pub fn is_utp(t: btorrent.Transport) -> bool { t == .Utp || t == .UtpSsl }
+/// The same with TCP in the place of uTP.
+pub fn over_tcp(t: btorrent.Transport) -> btorrent.Transport { if t == .Utp { .Tcp } else if t == .UtpSsl { .TcpSsl } else { t } }
+/// What a connection through this proxy is called. uTP keeps its name.
+pub fn over_proxy(t: btorrent.Transport, proxy: btorrent.ProxyType) -> btorrent.Transport {
+    if proxy == .None || (t != .Tcp && t != .TcpSsl) { return t }
+    if proxy is .Http | .HttpPassword { if t == .Tcp { .Http } else { .HttpSsl } } else if t == .Tcp { .Socks5 } else { .Socks5Ssl }
+}
+
+priv fn Veil.end(move v: Veil) {
+    let Veil { handshake, conn, .. } = move v
+    handshake.drain_with({ move h => h.abort() })
+    conn.drain_with({ move c => c.end() })
+}
+
+fn close_veils(move all: Vec<Veil>) { all.drain_with({ move v => v.end() }) }
+
+/// Why a connection cannot carry this torrent, if it can't.
+fn Lane.unfit(l: Lane, slot: u64, torrent: btorrent.TorrentId) -> Option<btorrent.Fault> {
+    let needed = l.badges.with({ b => b.has(torrent) })
+    let .Some(k) = l.conns[slot].veil else { return if needed || is_tls(l.conns[slot].transport) { .Some(btorrent.Fault.of(.RequiresSslConnection)) } else { .None } }
+    let v = l.veils.view_linear()[k]
+    if !needed || v.conn.len_linear() == 0 || v.torrent != .Some(torrent) { .Some(btorrent.Fault.of(.InvalidSslCert)) } else { .None }
+}
+
+priv fn Lane.add_veil(mut l: Lane, slot: u64, move hs: btorrent.tls.Handshake, torrent: Option<btorrent.TorrentId>) {
+    let handshake = Vec.new_linear<btorrent.tls.Handshake>()
+    handshake.push_linear(move hs)
+    l.conns[slot].veil = .Some(l.veils.len_linear())
+    l.conns[slot].phase = .Veiling
+    l.veils.push_linear(Veil { slot, handshake: move handshake, conn: Vec.new_linear<btorrent.tls.Conn>(), rest: std.bytes.Bytes.new(), torrent })
+}
+
+/// Forgets the keys of a connection that is over.
+fn Lane.drop_veil(mut l: Lane, slot: u64) {
+    let .Some(k) = l.conns[slot].veil else { return }
+    l.conns[slot].veil = .None
+    match move (try l.veils.swap_remove(k)) { .Ok(v) => v.end(), .Err(_) => {} }
+    if k < l.veils.len_linear() {
+        let moved = l.veils.view_linear()[k].slot
+        l.conns[moved].veil = .Some(k)
+    }
+}
+
+fn Lane.unix_now(l: Lane) -> i64 { (l.b.now / 1_000_000_000).to_i64() + l.unix }
+
+/// Waits for the other side of an incoming connection to begin. False when TLS cannot be used.
+fn Lane.await_veil(mut l: Lane, slot: u64) -> bool {
+    if !l.armed { return false }
+    let hs = btorrent.tls.Handshake.accept(l.shields.draw(), l.unix_now())
+    l.add_veil(slot, move hs, .None)
+    true
+}
+
+/// Begins TLS on an outgoing connection. False when that failed.
+fn Lane.start_veil(mut l: Lane, slot: u64, torrent: btorrent.TorrentId, held: Vec<Held>, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !l.armed {
+        l.close(slot, btorrent.Fault.of(.NoEntropy), .SslHandshake, held, mut poller)
+        return false
+    }
+    let (seed, unix) = (l.shields.draw(), l.unix_now())
+    match move l.badges.with({ b => b.connect(torrent, seed, unix) }) {
+        .Some(hs) => l.add_veil(slot, move hs, .Some(torrent)),
+        .None => {
+            l.close(slot, btorrent.Fault.of(.InvalidSslCert), .SslHandshake, held, mut poller)
+            return false
+        },
+    }
+    let plain = std.bytes.Bytes.new()
+    match l.lift(slot, [], mut plain) {
+        .Ok(_) => true,
+        .Err(f) => {
+            l.close(slot, f, .SslHandshake, held, mut poller)
+            false
+        },
+    }
+}
+
+/// Takes received bytes and appends what they say to `plain`. What TLS has to answer, alerts included,
+/// goes to the connection's buffer.
+priv fn Lane.lift(mut l: Lane, slot: u64, input: [u8], mut plain: std.bytes.Bytes) -> Result<Unveiled, btorrent.Fault> {
+    let .Some(k) = l.conns[slot].veil else { return .Ok(Unveiled {}) }
+    // Records go out in the order they were sealed, so what is still plain is sealed first.
+    if l.encode(slot) is .Err(f) { return .Err(f) }
+    let went = l.lift_at(k, slot, input, mut plain)
+    l.conns[slot].coded = l.conns[slot].out.len()
+    went
+}
+
+priv fn Lane.lift_at(mut l: Lane, k: u64, slot: u64, input: [u8], mut plain: std.bytes.Bytes) -> Result<Unveiled, btorrent.Fault> {
+    let found = Unveiled {}
+    if l.veils[k].conn.len_linear() == 0 {
+        l.veils[k].rest.push_bytes(input)
+        while (try l.veils[k].handshake.pop_linear()) is .Ok(hs) {
+            match move (try hs.step(mut l.veils[k].rest, mut l.conns[slot].out)) {
+                .Ok(.More { hs: next }) => {
+                    l.veils[k].handshake.push_linear(move next)
+                    return .Ok(found)
+                },
+                .Ok(.Asked { hs: next, name }) => {
+                    let torrent = l.badges.with({ b => b.admit(name, mut next) })
+                    if torrent is .None { return .Err(next.refuse(mut l.conns[slot].out).fault()) }
+                    l.veils[k].torrent = torrent
+                    l.veils[k].handshake.push_linear(move next)
+                },
+                .Ok(.Check { hs: next }) => {
+                    next.abort()
+                    return .Err(btorrent.Fault.of(.InvalidSslCert))
+                },
+                .Ok(.Done { conn }) => {
+                    l.veils[k].conn.push_linear(move conn)
+                    found.ready = true
+                },
+                .Err(e) => return .Err(e.reason.fault()),
+            }
+        }
+        if l.veils[k].conn.len_linear() == 0 { return .Ok(found) }
+    }
+    // The handshake took what came with its end.
+    let left = if found.ready { [] } else { input }
+    match (try l.veils[k].open(left, mut plain, mut l.conns[slot].out)) {
+        .Ok(closed) => {
+            found.closed = closed
+            .Ok(found)
+        },
+        .Err(e) => .Err(e.reason.fault()),
+    }
+}
+
+/// Opens every whole record and keeps the start of the next one. True once the peer said goodbye.
+priv fn Veil.open(mut v: Veil, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool fails { btorrent.tls.Broken } {
+    let from: u64 = 0
+    // Only the record that is under way is put together. All others are opened where they are.
+    while v.rest.len() > 0 {
+        let at: u64 = 0
+        loop {
+            let (what, n) = v.conn[0].open_at(v.rest, at, mut plain, mut out)?
+            at += n
+            if what == .Closed { return true }
+            if what == .More { break }
+        }
+        v.rest.consume(at)
+        if v.rest.len() == 0 || from == input.len { break }
+        let head = tls.RECORD_HEADER_LEN
+        let whole = if v.rest.len() < head { head } else { head + std.bytes.load_u16_be(v.rest, head - 2).to_u64() }
+        let n = std.num.min(whole - v.rest.len(), input.len - from)
+        v.rest.push_bytes(input[from..from + n])
+        from += n
+    }
+    if v.rest.len() > 0 { return v.conn[0].is_closed() }
+    loop {
+        let (what, n) = v.conn[0].open_at(input, from, mut plain, mut out)?
+        from += n
+        if what == .Closed { return true }
+        if what == .More { break }
+    }
+    v.rest.push_bytes(input[from..input.len])
+    false
+}
+
+/// Takes bytes of a connection with TLS, and hands on what is in them.
+fn Lane.unveil(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, input: [u8], mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    let shaking = l.conns[slot].phase == .Veiling
+    let plain = std.mem.take(mut l.plain)
+    plain.clear()
+    let went = l.lift(slot, input, mut plain)
+    if went is .Ok(u) && u.ready {
+        l.conns[slot].phase = .Shaking
+        if l.conns[slot].p.outgoing { let _ = l.greet(slot, held, mut poller) } else { l.arrived(slot) }
+    }
+    if plain.len() > 0 && l.conns[slot].live {
+        l.count_in(slot, plain.len())
+        l.hear(slot, held, homes, mut plain, input.len, mut poller)
+    }
+    l.plain = move plain
+    if !l.conns[slot].live { return }
+    match went {
+        .Ok(u) => if u.closed { l.close(slot, end_of_file(), .SockRead, held, mut poller) },
+        .Err(f) => {
+            // The peer should hear why.
+            let _ = l.put(slot)
+            l.close(slot, f, if shaking { .SslHandshake } else { .SockRead }, held, mut poller)
+        },
+    }
+}
+
+/// Readies what waits in the buffer for the socket: sealed, encrypted or as it is.
+pub fn Lane.encode(mut l: Lane, slot: u64) -> Result<(), btorrent.Fault> {
+    if l.conns[slot].handed.outgoing {
+        l.hand_plain(slot)
+        return .Ok(())
+    }
+    let .Some(k) = l.conns[slot].veil else {
+        l.conns[slot].encode()
+        return .Ok(())
+    }
+    let (sent, coded, n) = (l.conns[slot].sent, l.conns[slot].coded, l.conns[slot].out.len())
+    if coded == n { return .Ok(()) }
+    if l.veils[k].conn.len_linear() == 0 {
+        // The handshake wrote this, and nothing else may.
+        l.conns[slot].coded = n
+        return .Ok(())
+    }
+    // What is sealed goes to the lane's spare buffer, and then the two change places.
+    let next = std.mem.take(mut l.veiled)
+    next.clear()
+    next.push_bytes(l.conns[slot].out.view_range(sent, coded))
+    let went = try { l.veils[k].conn[0].seal(l.conns[slot].out.view_range(coded, n), mut next)? }
+    l.conns[slot].inside += n - coded
+    std.mem.swap(mut l.conns[slot].out, mut next)
+    l.veiled = move next
+    l.conns[slot].sent = 0
+    l.conns[slot].coded = l.conns[slot].out.len()
+    match went { .Ok(_) => .Ok(()), .Err(e) => .Err(e.reason.fault()) }
+}
+
+/// Says goodbye before a connection closes, so that the peer can tell it from one that was cut.
+fn Lane.leave_veil(mut l: Lane, slot: u64) needs { std.sys.Net } {
+    let .Some(k) = l.conns[slot].veil else { return }
+    if l.veils[k].conn.len_linear() == 0 || !l.veils.view_linear()[k].conn.view_linear()[0].is_alive() { return }
+    // It would come in the middle of a record that is only partly sent.
+    if l.conns[slot].queued() > 0 { return }
+    l.veils[k].conn[0].close(mut l.conns[slot].out)
+    l.conns[slot].coded = l.conns[slot].out.len()
+    let _ = l.put(slot)
+}
+
+/// What the end of the stream means: with TLS and no goodbye, somebody may have cut it.
+fn Lane.end_of_stream(l: Lane, slot: u64) -> btorrent.Fault {
+    if l.conns[slot].veil is .None { return end_of_file() }
+    btorrent.Fault { category: "asio.ssl.stream", code: 1, message: "stream truncated" }
+}

@@ -1,0 +1,620 @@
+/// libtorrent's C interface. The functions of `include/libtorrent.h` that take tags are inline there: they
+/// collect the tags here, because Blood has no functions with a variable number of arguments.
+///
+/// What a program holds is a number, also where the header says pointer. `std.hot` checks each one, so a
+/// session that was closed, a torrent that was removed and an alert of an earlier batch are answered with
+/// an error, where libtorrent would read memory it has freed.
+///
+/// A box of `std.hot` has a number of 64 bits: 28 that are the same for every box of the process, 20 that
+/// count how often its slot was used, and 16 for the slot. A torrent has to fit an `int` and an alert needs
+/// room for its place in the batch, so those leave out the first 28, and `image` puts them back.
+namespace btorrent.c
+
+/// Tags a program passed, in its order.
+priv struct Tag { tag: i32, number: i64, bytes: Vec<u8> }
+priv struct Tags { list: Vec<Tag> }
+
+/// A session as C programs hold it.
+priv struct Client {
+    desk: u64
+    /// The number of each torrent the program was given.
+    torrents: Map<u32, i32>
+    /// Alerts that did not fit the last time. libtorrent loses them.
+    left: Vec<btorrent.Posted>
+    /// The alerts the program holds.
+    batch: u64
+}
+
+/// Whether the program has set a limit. libtorrent tells -1 until then, and 0 for no limit after.
+priv struct Torrent { client: u64, id: u32, upload_set: bool, download_set: bool }
+
+priv struct Batch {
+    client: u64
+    alerts: Vec<btorrent.Posted>
+    /// Memory with the counters of the alerts that were asked for them.
+    counters: Vec<(u64, u64)>
+}
+
+priv struct Probe {}
+
+priv const TAGS: std.hot.BoxKey<Tags> = std.hot.box_key<Tags>()
+priv const CLIENT: std.hot.BoxKey<Client> = std.hot.box_key<Client>()
+priv const TORRENT: std.hot.BoxKey<Torrent> = std.hot.box_key<Torrent>()
+priv const BATCH: std.hot.BoxKey<Batch> = std.hot.box_key<Batch>()
+
+priv const MOST_TORRENT: u64 = 100_000_000
+/// libtorrent's word for no limit on connections and uploads.
+priv const NO_LIMIT: i64 = 16777215
+priv const NO_TORRENT: i32 = -1
+
+shareable extern service Memory {
+    fn malloc(size: std.ffi.CSize) -> std.Option<std.ffi.MutPtr<i64>> = "malloc";
+    fn free(at: std.ffi.MutPtr<i64>) = "free";
+}
+
+/// Does something with what a number stands for. Another thread may be at it, for a moment.
+priv fn held<T: std.Storable, R>(raw: u64, key: std.hot.BoxKey<T>, f: |mut T| -> R) -> Option<R> needs { std.sys.Clock } {
+    for _ in 0u32..50000 {
+        match std.hot.try_box_lease<T>(raw, key) {
+            .Claimed { value } => {
+                let (lease, x) = move value
+                let out = f(mut x)
+                std.hot.box_restore(move lease, move x)
+                return .Some(move out)
+            },
+            .Invalid => return .None,
+            .Busy => std.sys.Clock.sleep(std.time.nanos(20000)),
+        }
+    }
+    .None
+}
+
+/// Takes what a number stands for, which then stands for nothing.
+priv fn taken<T: std.Storable>(raw: u64, key: std.hot.BoxKey<T>) -> Option<T> needs { std.sys.Clock } {
+    for _ in 0u32..50000 {
+        match std.hot.try_box_lease<T>(raw, key) {
+            .Claimed { value } => {
+                let (lease, x) = move value
+                std.hot.box_retire(move lease)
+                return .Some(move x)
+            },
+            .Invalid => return .None,
+            .Busy => std.sys.Clock.sleep(std.time.nanos(20000)),
+        }
+    }
+    .None
+}
+
+/// The part that the numbers of all boxes share.
+priv fn image() -> u64 {
+    match std.hot.try_box_new_shared<Probe>(Probe {}) {
+        .Ok(raw) => { let _ = std.hot.try_box_drop<Probe>(raw); raw >> 36 << 36 },
+        .Err(_) => 0,
+    }
+}
+
+priv fn torrent_box(tor: i32) -> u64 { if tor <= 0 { 0 } else { image() | tor.to_u64() } }
+
+/// The box of the alert's batch, and the alert's place in it.
+priv fn alert_place(alert: u64) -> (u64, u64) { if alert == 0 { (0, 0) } else { (image() | (alert & 0xF_FFFF_FFFF), alert >> 36) } }
+
+/// Gives a torrent a number that fits an `int`. A slot that was used too often is left alone.
+priv fn number_torrent(client: u64, id: u32) -> i32 {
+    let spent: Vec<u64> = []
+    let out = NO_TORRENT
+    for _ in 0u32..1000 {
+        match std.hot.try_box_new_shared_with_key<Torrent>(Torrent { client, id, upload_set: false, download_set: false }, TORRENT) {
+            .Ok(raw) => {
+                let low = raw & 0xF_FFFF_FFFF
+                if low <= 2147483647 { out = low.to_i32(); break }
+                spent.push(raw)
+            },
+            .Err(_) => break,
+        }
+    }
+    for raw in spent { let _ = std.hot.try_box_drop<Torrent>(raw) }
+    out
+}
+
+/// Asks a session on its own thread.
+priv fn call(desk: u64, move w: btorrent.codec.Writer) -> Answer needs { std.sys.Clock } {
+    let .Some(d) = desk_of(desk) else { return Answer { code: BAD_HANDLE, bytes: [] } }
+    let request = w.into_vec()
+    let a = d.with({ x => x.ask(request) })
+    Desk.release(move d)
+    a
+}
+
+priv fn request(op: str) -> btorrent.codec.Writer {
+    let w = btorrent.codec.Writer.new()
+    w.begin_list()
+    w.text(std.bytes.of_str(op))
+    w
+}
+
+priv fn desk_number(client: u64) -> u64 needs { std.sys.Clock } { held<Client, u64>(client, CLIENT, { mut c => c.desk }) ?? 0 }
+
+/// The session's desk and the torrent's id.
+priv fn torrent_of(tor: i32) -> Option<(u64, u32)> needs { std.sys.Clock } {
+    let .Some((client, id)) = held<Torrent, (u64, u32)>(torrent_box(tor), TORRENT, { mut t => (t.client, t.id) }) else { return .None }
+    .Some((desk_number(client), id))
+}
+
+// Tags
+
+@export("bt_tags_new")
+pub fn bt_tags_new() -> u64 {
+    match std.hot.try_box_new_shared_with_key<Tags>(Tags { list: [] }, TAGS) { .Ok(raw) => raw, .Err(_) => 0 }
+}
+
+@export("bt_tags_drop")
+pub fn bt_tags_drop(tags: u64) { let _ = provide { std.sys.Clock.Live } { taken<Tags>(tags, TAGS) } }
+
+@export("bt_tag_number")
+pub fn bt_tag_number(tags: u64, tag: i32, value: i64) {
+    let _ = provide { std.sys.Clock.Live } { held<Tags, bool>(tags, TAGS, { mut t => t.list.push(Tag { tag, number: value, bytes: [] }); true }) }
+}
+
+@export("bt_tag_bytes")
+pub fn bt_tag_bytes(tags: u64, tag: i32, value: [u8]) {
+    let _ = provide { std.sys.Clock.Live } { held<Tags, bool>(tags, TAGS, { mut t => t.list.push(Tag { tag, number: 0, bytes: value.to_vec() }); true }) }
+}
+
+// Sessions
+
+@export("bt_c_session_create")
+pub fn bt_c_session_create(tags: u64) -> u64 {
+    provide { Threads, Entry, std.sys.Clock.Live } {
+        let .Some(t) = taken<Tags>(tags, TAGS) else { return 0 }
+        let config = btorrent.Config {}
+        for x in t.list { x.set(mut config.settings) }
+        let desk: u64 = 0
+        let a = open(move config, mut desk)
+        if a.code != OK { return 0 }
+        match std.hot.try_box_new_shared_with_key<Client>(Client { desk, torrents: Map.new<u32, i32>(), left: [], batch: 0 }, CLIENT) {
+            .Ok(raw) => raw,
+            .Err(_) => { let _ = close(desk); 0 },
+        }
+    }
+}
+
+priv fn Tag.set(x: Tag, mut s: btorrent.Settings) {
+    let .Some(name) = setting_name(x.tag) else { return }
+    if s.text(name) is .Some(_) {
+        let _ = s.set_text(name, btorrent.codec.repair(x.bytes.clone()))
+    } else if s.flag(name) is .Some(_) {
+        let _ = s.set_flag(name, x.number != 0)
+    } else {
+        let _ = s.set_number(name, x.number)
+    }
+}
+
+@export("session_close")
+pub fn session_close(ses: u64) {
+    provide { Threads, Memory, std.sys.Clock.Live, std.Unsafe } {
+        let .Some(c) = taken<Client>(ses, CLIENT) else { return }
+        for tor in c.torrents.values() { let _ = taken<Torrent>(torrent_box(tor), TORRENT) }
+        drop_batch(c.batch)
+        let _ = close(c.desk)
+    }
+}
+
+priv fn drop_batch(raw: u64) needs { Memory, std.sys.Clock, std.Unsafe } {
+    let .Some(b) = taken<Batch>(raw, BATCH) else { return }
+    for x in b.counters { Memory.free(std.ffi.MutPtr.from_raw<i64>(x.1)) }
+}
+
+@export("bt_c_session_set")
+pub fn bt_c_session_set(ses: u64, tags: u64) -> i32 {
+    provide { std.sys.Clock.Live } {
+        let .Some(t) = taken<Tags>(tags, TAGS) else { return -1 }
+        let w = request("apply")
+        w.begin_list()
+        for x in t.list {
+            let .Some(name) = setting_name(x.tag) else { continue }
+            w.text(std.bytes.of_str(name))
+            if x.tag < 0x1200 { w.text(std.bytes.of_str(btorrent.codec.repair(x.bytes.clone()))) } else { w.int(x.number) }
+        }
+        w.end()
+        w.end()
+        // libtorrent answers 0 whatever it makes of the settings.
+        if call(desk_number(ses), move w).code == BAD_HANDLE { -1 } else { 0 }
+    }
+}
+
+/// Writes a value as libtorrent does: -2 when there is no room, and then nothing changes.
+priv fn give(value: Option<std.ffi.MutPtr<u8>>, size: Option<std.ffi.MutPtr<i32>>, bytes: [u8]) -> i32 needs { std.Unsafe } {
+    let .Some(value) = value else { return -1 }
+    let .Some(size) = size else { return -1 }
+    if size.read().to_i64() < bytes.len.to_i64() { return -2 }
+    for i in 0..bytes.len { value.write_at(i, bytes[i]) }
+    size.write(bytes.len.to_i32())
+    0
+}
+
+@export("session_get_setting")
+pub fn session_get_setting(ses: u64, tag: i32, value: Option<std.ffi.MutPtr<u8>>, value_size: Option<std.ffi.MutPtr<i32>>) -> i32 {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        let .Some(name) = setting_name(tag) else { return -1 }
+        let w = request("setting")
+        w.text(std.bytes.of_str(name))
+        w.end()
+        let a = call(desk_number(ses), move w)
+        if a.code != OK { return -1 }
+        give(value, value_size, a.bytes)
+    }
+}
+
+// Torrents
+
+priv fn params_of(list: Vec<Tag>) -> btorrent.AddTorrent needs { std.sys.Fs } fails { btorrent.Fault } {
+    let p = btorrent.AddTorrent { save_path: "" }
+    for x in list {
+        match x.tag {
+            0x100 => {
+                let b = match (try std.sys.Fs.read_regular_bounded(btorrent.codec.repair(x.bytes.clone()), MOST_TORRENT)) {
+                    .Ok(b) => b.into_vec(),
+                    .Err(e) => fail btorrent.Fault.system(e),
+                }
+                p = btorrent.AddTorrent.from_torrent(b, "")?
+            },
+            0x101 => { p = btorrent.AddTorrent.from_torrent(x.bytes, "")? },
+            0x103 => { p.info_hash = btorrent.InfoHash.of(btorrent.Sha1Hash.read(x.bytes), .None) },
+            // A link that says nothing leaves nothing, and adding that fails.
+            0x104 => { p = (try btorrent.AddTorrent.from_magnet(x.bytes, "")).ok() ?? btorrent.AddTorrent { save_path: "" } },
+            0x105 => p.trackers.push(btorrent.Tracker { url: btorrent.codec.repair(x.bytes.clone()) }),
+            0x106 => { p = btorrent.AddTorrent.from_resume_data(x.bytes)? },
+            0x108 => {
+                if !std.bytes.is_valid_utf8(x.bytes) { fail no_text() }
+                p.save_path = btorrent.codec.repair(x.bytes.clone())
+            },
+            0x109 => { p.name = btorrent.codec.repair(x.bytes.clone()) },
+            0x10a => { p.flags = flags_of(x.number.to_u64()) },
+            0x10c => { p.storage = if x.number == 0 { .Allocate } else { .Sparse } },
+            _ => {},
+        }
+    }
+    p
+}
+
+/// The torrent's number, or -1. The header makes -1 of a 0 too, which is what a trap here gives.
+@export("bt_c_add_torrent")
+pub fn bt_c_add_torrent(ses: u64, tags: u64) -> i32 {
+    provide { std.sys.Host } {
+        let .Some(t) = taken<Tags>(tags, TAGS) else { return NO_TORRENT }
+        let .Ok(p) = (try params_of(t.list)) else { return NO_TORRENT }
+        let w = request("add")
+        put_add_torrent(mut w, p)
+        w.end()
+        let a = call(desk_number(ses), move w)
+        if a.code != OK { return NO_TORRENT }
+        let r = Reader { data: a.bytes, at: 0 }
+        let .Ok(id) = (try { r.open()?; r.number(1, 4294967295)?.to_u32() }) else { return NO_TORRENT }
+        // Numbered while the session's box is held, so that two threads cannot number one torrent twice.
+        held<Client, i32>(ses, CLIENT, { mut c =>
+            match (try c.torrents.get(id)).ok() {
+                .Some(tor) => tor,
+                .None => {
+                    let tor = number_torrent(ses, id)
+                    if tor != NO_TORRENT { let _ = c.torrents.insert(id, tor) }
+                    tor
+                },
+            }
+        }) ?? NO_TORRENT
+    }
+}
+
+@export("session_remove_torrent")
+pub fn session_remove_torrent(ses: u64, tor: i32, flags: i32) {
+    provide { std.sys.Clock.Live } {
+        let .Some(t) = taken<Torrent>(torrent_box(tor), TORRENT) else { return }
+        let _ = held<Client, bool>(t.client, CLIENT, { mut c => c.torrents.remove(t.id) is .Some(_) })
+        let w = request("remove")
+        w.int(t.id.to_i64())
+        w.int(if flags & 1 != 0 { 2 } else if flags & 2 != 0 { 1 } else { 0 })
+        w.end()
+        let _ = call(desk_number(ses), move w)
+    }
+}
+
+@export("torrent_get_status")
+pub fn torrent_get_status(tor: i32, s: Option<std.ffi.MutPtr<u8>>, struct_size: i32) -> i32 {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        let .Some(s) = s else { return -1 }
+        let .Some((desk, id)) = torrent_of(tor) else { return -1 }
+        let w = request("c_status")
+        w.int(id.to_i64())
+        w.end()
+        let a = call(desk, move w)
+        if a.code != OK || struct_size.to_i64() != a.bytes.len().to_i64() { return -1 }
+        for i in 0..a.bytes.len() { s.write_at(i, a.bytes[i]) }
+        0
+    }
+}
+
+@export("bt_c_torrent_set")
+pub fn bt_c_torrent_set(tor: i32, tags: u64) -> i32 {
+    provide { std.sys.Clock.Live } {
+        let .Some(t) = taken<Tags>(tags, TAGS) else { return -1 }
+        let .Some((desk, id)) = torrent_of(tor) else { return -1 }
+        let w = request("c_set")
+        w.int(id.to_i64())
+        w.begin_list()
+        for x in t.list { w.int(x.tag.to_i64()); w.int(x.number) }
+        w.end()
+        w.end()
+        if call(desk, move w).code != OK { return -1 }
+        let _ = held<Torrent, bool>(torrent_box(tor), TORRENT, { mut o =>
+            for x in t.list { if x.tag == 0x401 { o.upload_set = true } else if x.tag == 0x402 { o.download_set = true } }
+            true
+        })
+        0
+    }
+}
+
+@export("torrent_get_setting")
+pub fn torrent_get_setting(tor: i32, tag: i32, value: Option<std.ffi.MutPtr<u8>>, value_size: Option<std.ffi.MutPtr<i32>>) -> i32 {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        let .Some((desk, id)) = torrent_of(tor) else { return -1 }
+        if tag < 0x400 || tag > 0x404 { return -2 }
+        let w = request("c_get")
+        w.int(id.to_i64())
+        w.int(tag.to_i64())
+        w.end()
+        let a = call(desk, move w)
+        let r = Reader { data: a.bytes, at: 0 }
+        if a.code != OK { return -1 }
+        let .Ok(n) = (try r.number(std.i64.MIN, std.i64.MAX)) else { return -1 }
+        let (up, down) = held<Torrent, (bool, bool)>(torrent_box(tor), TORRENT, { mut t => (t.upload_set, t.download_set) }) ?? (true, true)
+        if n == 0 && (tag == 0x401 && !up || tag == 0x402 && !down) { n = -1 }
+        give(value, value_size, le(n, 4))
+    }
+}
+
+// Alerts
+
+@export("session_pop_alerts")
+pub fn session_pop_alerts(ses: u64, dest: Option<std.ffi.MutPtr<u64>>, array_size: Option<std.ffi.MutPtr<i32>>) -> i32 {
+    provide { Memory, std.sys.Clock.Live, std.Unsafe } {
+        let .Some(array_size) = array_size else { return -1 }
+        let .Some(dest) = dest else { return -1 }
+        let room = array_size.read()
+        if room < 0 { return -1 }
+        if room == 0 { return 0 }
+        let .Some(d) = desk_of(desk_number(ses)) else { return -1 }
+        let tray = d.with({ x => x.take() })
+        Desk.release(move d)
+        let made = held<Client, (u64, u64, u64)>(ses, CLIENT, { mut c =>
+            let got = std.mem.take(mut tray.alerts)
+            for a in move got { c.left.push(move a) }
+            let n = std.num.min(c.left.len(), room.to_u64())
+            let now: Vec<btorrent.Posted> = []
+            let rest: Vec<btorrent.Posted> = []
+            let all = std.mem.take(mut c.left)
+            for a in move all { if now.len() < n { now.push(move a) } else { rest.push(move a) } }
+            c.left = move rest
+            let old = c.batch
+            c.batch = match std.hot.try_box_new_shared_with_key<Batch>(Batch { client: ses, alerts: move now, counters: [] }, BATCH) { .Ok(raw) => raw, .Err(_) => 0 }
+            (old, c.batch, if c.batch == 0 { 0 } else { n })
+        })
+        let .Some((old, batch, n)) = made else { return -1 }
+        drop_batch(old)
+        for i in 0..n { dest.write_at(i, i << 36 | (batch & 0xF_FFFF_FFFF)) }
+        array_size.write(n.to_i32())
+        0
+    }
+}
+
+priv fn with_alert<R>(alert: u64, f: |btorrent.Posted| -> R) -> Option<R> needs { std.sys.Clock } {
+    let (batch, i) = alert_place(alert)
+    let found = held<Batch, Option<R>>(batch, BATCH, { mut b => if i < b.alerts.len() { .Some(f(b.alerts[i])) } else { .None } })
+    match move found { .Some(x) => move x, .None => .None }
+}
+
+@export("alert_message")
+pub fn alert_message(alert: u64, buf: Option<std.ffi.MutPtr<u8>>, size: i32) -> i32 {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        let .Some(buf) = buf else { return -1 }
+        if size <= 0 { return -1 }
+        let text = with_alert<str>(alert, { a => a.message() }) ?? ""
+        let b: [u8] = std.bytes.of_str(text)
+        let n = std.num.min(b.len, size.to_u64() - 1)
+        for i in 0..n { buf.write_at(i, b[i]) }
+        buf.write_at(n, 0)
+        0
+    }
+}
+
+@export("alert_timestamp")
+pub fn alert_timestamp(alert: u64) -> i64 { provide { std.sys.Clock.Live } { with_alert<i64>(alert, { a => whole(a.at / 1000) }) ?? 0 } }
+
+@export("alert_type")
+pub fn alert_type(alert: u64) -> i32 { provide { std.sys.Clock.Live } { with_alert<i32>(alert, { a => a.alert.number().to_i32() }) ?? -1 } }
+
+@export("alert_category")
+pub fn alert_category(alert: u64) -> u32 { provide { std.sys.Clock.Live } { with_alert<u32>(alert, { a => (a.alert.category() & 0xFFFFFFFF).to_u32() }) ?? 0 } }
+
+/// Whether libtorrent's function looks for the torrent of alerts with this number.
+priv fn names_torrent(alert: u32) -> bool {
+    alert >= 3 && alert <= 45 || alert == 53 || alert == 54 || alert >= 57 && alert <= 61
+        || alert == 64 || alert == 65 || alert == 67 || alert == 80 || alert == 81 || alert == 84 || alert == 89 || alert == 94
+}
+
+@export("alert_torrent_handle")
+pub fn alert_torrent_handle(alert: u64) -> i32 {
+    provide { std.sys.Clock.Live } {
+        let id = with_alert<Option<u32>>(alert, { a =>
+            if !names_torrent(a.alert.number()) { return .None }
+            match a.alert.torrent() { .Some(t) => .Some(t.number), .None => .None }
+        }) ?? .None
+        let .Some(id) = id else { return NO_TORRENT }
+        let client = held<Batch, u64>(alert_place(alert).0, BATCH, { mut b => b.client }) ?? 0
+        held<Client, i32>(client, CLIENT, { mut c => c.torrents.get(id) ?? NO_TORRENT }) ?? NO_TORRENT
+    }
+}
+
+/// The address of the counters in a `session_stats` alert, which last as long as the alert, or 0.
+@export("alert_stats_counters")
+pub fn alert_stats_counters(alert: u64, count: Option<std.ffi.MutPtr<i32>>) -> u64 {
+    provide { Memory, std.sys.Clock.Live, std.Unsafe } {
+        let (batch, i) = alert_place(alert)
+        let found = held<Batch, (u64, u64)>(batch, BATCH, { mut b =>
+            if i >= b.alerts.len() { return (0, 0) }
+            let .SessionStats { values } = b.alerts[i].alert else { return (0, 0) }
+            for x in b.counters { if x.0 == i { return (x.1, values.len()) } }
+            let .Some(at) = Memory.malloc(std.ffi.CSize.from_u64(values.len() * 8 + 8)) else { return (0, 0) }
+            for k in 0..values.len() { at.write_at(k, values[k]) }
+            b.counters.push((i, at.raw()))
+            (at.raw(), values.len())
+        }) ?? (0, 0)
+        if found.0 != 0 && count is .Some(n) { n.write(found.1.to_i32()) }
+        found.0
+    }
+}
+
+@export("find_metric_idx")
+pub fn find_metric_idx(name: Option<std.ffi.Ptr<u8>>) -> i32 {
+    let .Some(name) = name else { return -1 }
+    let wanted: Vec<u8> = []
+    provide { std.Unsafe } {
+        // No metric has a name this long.
+        for i in 0u64..200 {
+            let c = name.read_at(i)
+            if c == 0 { break }
+            wanted.push(c)
+        }
+    }
+    for m in btorrent.Metric.all() { if std.bytes.of_str(m.name) == wanted { return m.number.to_i32() } }
+    -1
+}
+
+// What the session's thread does for these
+
+priv fn bit(bits: u64, n: u64) -> bool { bits >> n & 1 == 1 }
+
+/// The bits of `torrent_flags_t`.
+fn flags_of(bits: u64) -> btorrent.TorrentFlags {
+    btorrent.TorrentFlags {
+        seed_mode: bit(bits, 0), upload_mode: bit(bits, 1), share_mode: bit(bits, 2), apply_ip_filter: bit(bits, 3), paused: bit(bits, 4), auto_managed: bit(bits, 5),
+        duplicate_is_error: bit(bits, 6), update_subscribe: bit(bits, 7), super_seeding: bit(bits, 8), sequential_download: bit(bits, 9), stop_when_ready: bit(bits, 10),
+        need_save_resume: bit(bits, 13), disable_dht: bit(bits, 19), disable_lsd: bit(bits, 20), disable_pex: bit(bits, 21), no_verify_files: bit(bits, 22),
+        default_dont_download: bit(bits, 23), i2p_torrent: bit(bits, 24), disable_v1_hashes: bit(bits, 25),
+    }
+}
+
+/// The bits libtorrent tells of a torrent. Those that only say how to add one are not among them.
+fn bits_of(f: btorrent.TorrentFlags) -> u64 {
+    let out: u64 = 0
+    for (n, on) in [
+        (0u64, f.seed_mode), (1, f.upload_mode), (2, f.share_mode), (3, f.apply_ip_filter), (4, f.paused), (5, f.auto_managed),
+        (7, f.update_subscribe), (8, f.super_seeding), (9, f.sequential_download), (10, f.stop_when_ready),
+        (19, f.disable_dht), (20, f.disable_lsd), (21, f.disable_pex), (24, f.i2p_torrent),
+    ] { if on { out |= 1 << n } }
+    out
+}
+
+/// The low bytes of a number, as they lie in memory. Every machine this is built for is little-endian.
+fn le(n: i64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rest = n
+    for _ in 0..size {
+        out.push((rest & 255).to_u8())
+        rest >>= 8
+    }
+    out
+}
+
+/// `struct torrent_status` in memory: every field after enough bytes to be aligned.
+priv struct Record { out: Vec<u8> }
+priv fn Record.align(mut r: Record, n: u64) { while r.out.len() % n != 0 { r.out.push(0) } }
+priv fn Record.int(mut r: Record, v: i64) {
+    r.align(4)
+    for b in le(std.num.clamp(v, -2147483648, 2147483647), 4) { r.out.push(b) }
+}
+priv fn Record.long(mut r: Record, v: u64) {
+    r.align(8)
+    for b in le(whole(v), 8) { r.out.push(b) }
+}
+priv fn Record.float(mut r: Record, v: f32) {
+    r.align(4)
+    for b in le(v.to_bits().to_i64(), 4) { r.out.push(b) }
+}
+/// Text in an array of `size`, cut when it does not fit.
+priv fn Record.text(mut r: Record, s: str, size: u64) {
+    let b: [u8] = std.bytes.of_str(s)
+    let n = std.num.min(b.len, size - 1)
+    for i in 0..size { r.out.push(if i < n { b[i] } else { 0 }) }
+}
+
+priv fn or_none(n: Option<u32>) -> i64 { match n { .Some(x) => x.to_i64(), .None => -1 } }
+
+fn status_record(s: btorrent.TorrentStatus, now: u64) -> Vec<u8> {
+    let r = Record { out: [] }
+    let ppm: u64 = if s.total_wanted > 0 { s.total_wanted_done * 1000000 / s.total_wanted } else if s.has_metadata && (s.state is .Finished || s.state is .Seeding) { 1000000 } else { 0 }
+    r.int(match s.state { .CheckingFiles => 1, .DownloadingMetadata => 2, .Downloading => 3, .Finished => 4, .Seeding => 5, .CheckingResumeData => 7 })
+    r.float(ppm.to_f32() / 1000000.0)
+    // libtorrent's word for no error.
+    r.text(if s.error is .Some(e) { e.message } else { "Success" }, 1024)
+    r.int(if s.next_announce > now { ((s.next_announce - now) / 1_000_000_000).to_i64() } else { 0 })
+    r.text(s.current_tracker, 512)
+    for n in [s.total_download, s.total_upload, s.total_payload_download, s.total_payload_upload, s.total_failed_bytes, s.total_redundant_bytes] { r.long(n) }
+    for n in [s.download_rate, s.upload_rate, s.payload_download_rate, s.payload_upload_rate] { r.float(n.to_f32()) }
+    r.int(s.seeds.to_i64())
+    r.int(s.peers.to_i64())
+    r.int(or_none(s.scrape_complete))
+    r.int(or_none(s.scrape_incomplete))
+    r.int(s.known_seeds.to_i64())
+    r.int(s.known_peers.to_i64())
+    r.int(s.connect_candidates.to_i64())
+    r.int(s.num_pieces.to_i64())
+    for n in [s.total_done, s.total_wanted_done, s.total_wanted] { r.long(n) }
+    // libtorrent forgets how many copies there are once it has every piece.
+    r.float(if s.state is .Seeding { -1.0 } else { s.distributed_copies.to_f32() / 1000.0 })
+    r.int(if s.has_metadata { 16384 } else { 0 })
+    r.int(s.uploads.to_i64())
+    r.int(s.connections.to_i64())
+    r.int(or_none(s.uploads_limit))
+    r.int(or_none(s.connections_limit))
+    r.int(s.upload_queue.to_i64())
+    r.int(s.download_queue.to_i64())
+    r.long(s.all_time_upload)
+    r.long(s.all_time_download)
+    r.int(s.seed_rank.to_i64())
+    r.int(if s.has_incoming { 1 } else { 0 })
+    r.align(8)
+    r.out
+}
+
+/// One of a torrent's settings, by its tag.
+fn torrent_setting(s: btorrent.TorrentStatus, tag: i64) -> i64 {
+    match tag {
+        0x400 => if s.connections_limit is .Some(n) { n.to_i64() } else { NO_LIMIT },
+        0x401 => whole(s.upload_limit),
+        0x402 => whole(s.download_limit),
+        0x403 => if s.uploads_limit is .Some(n) { n.to_i64() } else { NO_LIMIT },
+        _ => bits_of(s.flags).to_i64(),
+    }
+}
+
+priv fn some_limit(n: i64) -> Option<u32> { if n <= 0 || n >= NO_LIMIT { .None } else { .Some(n.to_u32()) } }
+
+fn set_torrent(mut s: btorrent.Session, id: btorrent.TorrentId, mut r: Reader) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { Malformed, btorrent.Error } {
+    let now = s.status(id)?
+    let flags: Option<u64> = .None
+    let mask: u64 = std.u64.MAX
+    r.open()?
+    while r.more() {
+        let tag = r.number(-2147483648, 2147483647)?
+        let n = r.number(-2147483648, 2147483647)?
+        match tag {
+            0x400 => { now.connections_limit = some_limit(n); s.set_peer_limits(id, now.uploads_limit, now.connections_limit)? },
+            0x401 => { now.upload_limit = std.num.max(n, 0).to_u64(); s.set_limits(id, now.download_limit, now.upload_limit)? },
+            0x402 => { now.download_limit = std.num.max(n, 0).to_u64(); s.set_limits(id, now.download_limit, now.upload_limit)? },
+            0x403 => { now.uploads_limit = some_limit(n); s.set_peer_limits(id, now.uploads_limit, now.connections_limit)? },
+            0x404 => { flags = .Some((n & 0xFFFFFFFF).to_u64()) },
+            0x405 => { mask = (n & 0xFFFFFFFF).to_u64() },
+            _ => {},
+        }
+    }
+    if flags is .Some(f) { s.set_flags(id, flags_of(bits_of(now.flags) & ~mask | f & mask))? }
+}

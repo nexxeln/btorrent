@@ -1,0 +1,157 @@
+/// A lane that reaches peers of which only some speak uTP, some only TCP, and some neither.
+namespace btorrent.lane
+
+/// The peer to reach.
+@derive(Copy)
+priv struct Target { utp: bool, tcp: bool }
+
+/// What both sides reported, and how long it took.
+priv struct Outcome {
+    /// The transport of the first connection that shook hands with the peer.
+    came: Option<btorrent.Transport> = .None
+    incoming: u32 = 0
+    ready: bool = false
+    fell_back: Option<bool> = .None
+    closed: Option<btorrent.Fault> = .None
+    time: u64 = 0
+}
+
+/// Connects a lane to the target until the handshake is done or the connection failed, and a moment longer.
+priv fn reach(target: Target, fallback: Option<u64>, encrypt: bool, settings: btorrent.Settings) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, btorrent.device.Device, std.tasks.Tasks } fails { std.sys.IoError } {
+    let there = Side.new()?
+    defer there.close()
+    let here = Side.new()?
+    defer here.close()
+    let info: btorrent.InfoHash = .V1(btorrent.Sha1Hash { bytes: [9; 20] })
+    there.homes.put(Home.new(TORRENT, info, btorrent.PeerId { bytes: [1; 20] }, .None))
+    here.homes.put(Home.new(TORRENT, info, btorrent.PeerId { bytes: [2; 20] }, .None))
+    let port = free_port()?
+    let address = std.sys.SocketAddr.localhost(port)
+    // Takes the packets of a peer that does not speak uTP, and never answers.
+    let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(if target.utp { 0 } else { port }))?
+    defer std.sys.Net.close_quiet(move mute)
+    // Has the port, so that no other test listens there, and refuses what connects.
+    let shut = std.sys.Net.socket(.V4, .Stream)?
+    defer std.sys.Net.close_quiet(move shut)
+    std.sys.Net.bind(shut, if target.tcp { std.sys.SocketAddr.localhost(0) } else { address })?
+    let own = std.sys.SocketAddr.localhost(free_port()?)
+    let session = std.sys.Poll.open()?
+    let waker = session.waker(std.sys.WAKE_TOKEN)?
+    defer waker.release()
+    let out = Outcome {}
+    scope {
+        let a = fork { there.run(waker) }
+        let b = fork { here.run(waker) }
+        let none = btorrent.Bitfield.new(0)
+        there.tell([.Configure { settings: std.Box.new(btorrent.Settings {}) }, .Attach { torrent: TORRENT, done: none.clone() }])
+        if target.utp { there.tell([.Listen { address, transport: .Utp }]) }
+        if target.tcp { there.tell([.Listen { address, transport: .Tcp }]) }
+        here.tell([.Configure { settings: std.Box.new(settings.clone()) }, .Attach { torrent: TORRENT, done: none.clone() }, .Listen { address: own, transport: .Utp }])
+        let seen: Vec<std.sys.PollEvent> = []
+        let open: u32 = 1 + (if target.utp { 1 } else { 0 }) + (if target.tcp { 1 } else { 0 })
+        let peer = Peer { number: 0 }
+        let begun: u64 = 0
+        let stop = std.sys.Clock.now() + 15_000_000_000
+        while std.sys.Clock.now() < stop {
+            let _ = try { std.sys.Poll.wait(mut session, mut seen, .Some(50_000_000))? } catch { _ => 0 }
+            while there.events.try_recv() is .Ok(batch) {
+                for e in batch {
+                    match e {
+                        .Listening { .. } => { open -= 1 },
+                        .Incoming { peer: p, transport, .. } => {
+                            out.incoming += 1
+                            if out.came is .None { out.came = .Some(transport) }
+                            there.tell([.Accept { peer: p, torrent: .Some(TORRENT) }])
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            while here.events.try_recv() is .Ok(batch) {
+                for e in batch {
+                    match e {
+                        .Listening { .. } => { open -= 1 },
+                        .FellBack { failed, .. } => { out.fell_back = .Some(failed) },
+                        .Ready { .. } => {
+                            out.ready = true
+                            out.time = std.sys.Clock.now() - begun
+                            stop = std.sys.Clock.now() + 300_000_000
+                        },
+                        .Closed { fault, .. } => {
+                            out.closed = .Some(fault.clone())
+                            stop = 0
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if open == 0 && begun == 0 {
+                begun = std.sys.Clock.now()
+                here.tell([.Connect { peer, torrent: TORRENT, address, transport: .Utp, encrypt, fallback, patience: 15_000_000_000 }])
+            }
+        }
+        there.tell([.Stop])
+        here.tell([.Stop])
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    std.sys.Poll.close(mut session)?
+    out
+}
+
+priv const MS: u64 = 1_000_000
+
+test "a peer that never answers over uTP is reached over TCP after the wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for encrypt in [false, true] {
+            let o = reach(Target { utp: false, tcp: true }, .Some(250 * MS), encrypt, btorrent.Settings {})?
+            assert o.ready && o.came == .Some(.Tcp) && o.incoming == 1 && o.closed is .None
+            assert o.fell_back == .Some(false)
+            assert o.time >= 250 * MS && o.time < 2000 * MS
+        }
+    }
+}
+
+test "without a race, TCP takes over once uTP has given up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = reach(Target { utp: false, tcp: true }, .Some(std.u64.MAX), false, btorrent.Settings { utp_connect_timeout: 600 })?
+        assert o.ready && o.came == .Some(.Tcp) && o.closed is .None
+        assert o.fell_back == .Some(true)
+        assert o.time >= 600 * MS
+    }
+}
+
+test "uTP goes on when TCP is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = reach(Target { utp: true, tcp: false }, .Some(0), false, btorrent.Settings {})?
+        assert o.ready && o.came == .Some(.Utp) && o.incoming == 1
+        assert o.fell_back is .None && o.closed is .None
+    }
+}
+
+test "a peer that speaks both gets one connection, and it is uTP when that answers in time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let even = reach(Target { utp: true, tcp: true }, .Some(0), false, btorrent.Settings {})?
+        assert even.ready && even.incoming == 1 && even.closed is .None
+        assert (even.fell_back is .Some(_)) == (even.came == .Some(.Tcp))
+        let late = reach(Target { utp: true, tcp: true }, .Some(5000 * MS), false, btorrent.Settings {})?
+        assert late.ready && late.incoming == 1 && late.came == .Some(.Utp) && late.fell_back is .None
+    }
+}
+
+test "a peer that answers neither way fails once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = btorrent.Settings { utp_connect_timeout: 600 }
+        for wait in [0u64, 250 * MS, std.u64.MAX] {
+            let o = reach(Target { utp: false, tcp: false }, .Some(wait), false, settings)?
+            assert !o.ready && o.incoming == 0 && o.closed is .Some(_)
+        }
+    }
+}
+
+test "uTP alone is not followed by TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = reach(Target { utp: false, tcp: true }, .None, false, btorrent.Settings { utp_connect_timeout: 600 })?
+        assert !o.ready && o.incoming == 0 && o.closed is .Some(_) && o.fell_back is .None
+    }
+}

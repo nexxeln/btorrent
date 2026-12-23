@@ -1,0 +1,94 @@
+/// A session in share mode between a seed and three sessions that download, which know nobody else.
+namespace btorrent
+
+/// Where the sharing session listens, how many are done, and whether all should stop.
+priv struct Hub { port: std.sync.Atomic<u32>, whole: std.sync.Atomic<u32>, over: std.sync.Atomic<bool> }
+
+/// One of the four others.
+priv fn meet_at(p: AddTorrent, h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        while h.port.load(.Acquire) == 0 && !h.over.load(.Acquire) { let _ = s.wait_alerts(1_000_000)? }
+        let q = p.clone()
+        q.peers = [std.sys.SocketAddr.localhost(h.port.load(.Acquire).to_u16())]
+        q.flags.disable_pex = true
+        let t = s.add(q)?.torrent
+        let whole = false
+        while !h.over.load(.Acquire) {
+            let _ = s.wait_alerts(1_000_000)?
+            if whole || p.have_pieces is .Some(_) || s.status(t)?.state != .Seeding { continue }
+            whole = true
+            let _ = h.whole.fetch_add(1, .AcqRel)
+        }
+    }
+}
+
+/// What the sharing session did: the most bytes it had more than `target` times fewer sent, how often it sent
+/// the torrent, how many pieces it has, and how many of the others have the torrent.
+priv struct Shared { ahead: i64, sent: f64, pieces: u64, whole: u32 }
+
+priv fn share_between(target: i64, time: u64) -> Shared needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-leech")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let whole = sample_torrent(from.path(), .V1)?
+    let parts: Vec<AddTorrent> = [whole.clone()]
+    let bare = whole.clone()
+    bare.have_pieces = .None
+    for i in 0..4 { parts.push(saved_to(bare, to.join("$i")?)) }
+    let h = Hub { port: std.sync.Atomic.new(0u32), whole: std.sync.Atomic.new(0u32), over: std.sync.Atomic.new(false) }
+    let settings = direct()
+    settings.allow_multiple_connections_per_ip = true
+    settings.share_mode_target = target
+    let out = Shared { ahead: 0, sent: 0.0, pieces: 0, whole: 0 }
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..4 { all.push_linear(fork { let _: Option<()> = try meet_at(parts[i], h) }) }
+        defer all.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+        defer h.over.store(true, .Release)
+        let p = parts[4].clone()
+        p.flags.share_mode = true
+        let t = s.add(p)?.torrent
+        while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+        h.port.store(s.listen_port().to_u32(), .Release)
+        let end = std.sys.Clock.now() + time
+        while h.whole.load(.Acquire) < 3 && s.status(t)?.pieces.count() < 69 && std.sys.Clock.now() < end {
+            let _ = s.wait_alerts(1_000_000)?
+            let now = s.status(t)?
+            let whole: u64 = 0
+            for f in now.files { whole += f.verified }
+            // The first piece is free.
+            out.ahead = std.num.max(out.ahead, (whole.to_i64() - 65536) * target - now.total_payload_upload.to_i64())
+        }
+        out.sent = s.status(t)?.total_payload_upload.to_f64() / 4_520_001.0
+        out.pieces = s.status(t)?.pieces.count()
+        out.whole = h.whole.load(.Acquire)
+    }
+    out
+}
+
+test "share mode takes a piece only when it was paid back three times" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let x = share_between(3, 20_000_000_000)?
+        // Near the end the others lack no more than the seed can give them, so it takes nothing more.
+        assert x.ahead <= 0 && x.pieces >= 60 && x.sent > 2.5
+    }
+}
+
+test "share mode takes nothing when too few peers would want it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        // Three others can take a piece from us, not four.
+        let x = share_between(4, 3_000_000_000)?
+        assert x.whole == 0 && x.pieces == 0 && x.sent == 0.0
+    }
+}

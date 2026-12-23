@@ -1,0 +1,465 @@
+/// What callers may ask, by name. A request is a list: the name, then its arguments.
+namespace btorrent.c
+
+/// Work that fails with one of btorrent's errors, or because the request makes no sense.
+const NO_CALL: str = "no such call"
+
+/// An error as callers get it: its kind, its words, and the fault behind it if there is one.
+pub fn refusal(e: btorrent.Error) -> Answer {
+    let w = btorrent.codec.Writer.new()
+    w.begin_list()
+    w.int(match e.kind { .UnknownTorrent => 1, .NoMetadata => 2, .InvalidInput => 3, .Native => 4 })
+    w.text(std.bytes.of_str(e.message))
+    if e.fault is .Some(f) { put_fault(mut w, f) }
+    w.end()
+    Answer { code: FAILED, bytes: w.into_vec() }
+}
+
+fn done(move w: btorrent.codec.Writer) -> Answer { Answer { code: OK, bytes: w.into_vec() } }
+
+/// An answer that is no bencoding.
+priv fn raw(move bytes: Vec<u8>) -> btorrent.codec.Writer {
+    let w = btorrent.codec.Writer.new()
+    w.raw(bytes)
+    w
+}
+
+fn malformed(path: bool) -> Answer { if path { refusal(btorrent.Error.native(no_text())) } else { Answer { code: BAD_REQUEST, bytes: [] } } }
+
+priv fn levels(mut r: Reader) -> Vec<btorrent.Priority> fails { Malformed } {
+    let out: Vec<btorrent.Priority> = []
+    r.open()?
+    while r.more() { out.push(btorrent.Priority { level: r.number(0, 7)?.to_u8() }) }
+    out
+}
+
+priv fn a_class(mut r: Reader) -> btorrent.policy.ClassId fails { Malformed } { btorrent.policy.ClassId { number: r.number(0, 4294967295)?.to_u32() } }
+
+priv fn put_levels(mut w: btorrent.codec.Writer, list: Vec<btorrent.Priority>) {
+    w.begin_list()
+    for p in list { w.int(p.level.to_i64()) }
+    w.end()
+}
+
+/// Settings as a dictionary, all of them.
+fn put_settings(mut w: btorrent.codec.Writer, s: btorrent.Settings) {
+    w.begin_dict()
+    for n in btorrent.Settings.names() {
+        w.key(std.bytes.of_str(n.name))
+        match n.kind {
+            .Text => w.text(std.bytes.of_str(s.text(n.name) ?? "")),
+            .Flag => w.flag(s.flag(n.name) ?? false),
+            .Number => w.int(s.number(n.name) ?? 0),
+        }
+    }
+    w.end()
+}
+
+/// Changes the settings a request names, as a list of names and values.
+fn take_settings(mut r: Reader, mut s: btorrent.Settings) fails { Malformed } {
+    r.open()?
+    while r.more() {
+        let name = r.words()?
+        if s.text(name) is .Some(_) {
+            let _ = s.set_text(name, r.words()?)
+        } else if s.flag(name) is .Some(_) {
+            let _ = s.set_flag(name, r.number(std.i64.MIN, std.i64.MAX)? != 0)
+        } else {
+            if !s.set_number(name, r.number(std.i64.MIN, std.i64.MAX)?) { fail Malformed {} }
+        }
+    }
+}
+
+/// Answers one request to a session.
+fn answer(mut s: btorrent.Session, d: Desk, request: [u8]) -> Answer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, btorrent.device.Device } {
+    let r = Reader { data: request, at: 0 }
+    try { done(reply(mut s, d, mut r)?) } catch {
+        Malformed { path } => malformed(path),
+        btorrent.Error { kind, message, fault } => refusal(btorrent.Error { kind, message: message.clone(), fault: fault.clone() }),
+    }
+}
+
+priv fn reply(mut s: btorrent.Session, d: Desk, mut r: Reader) -> btorrent.codec.Writer needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, btorrent.device.Device } fails { Malformed, btorrent.Error } {
+    let w = btorrent.codec.Writer.new()
+    r.open()?
+    let op = r.words()?
+    let known = match op {
+        "settings" => { put_settings(mut w, s.settings()); true },
+        "setting" => {
+            let name = r.words()?
+            let all = s.settings()
+            let value: Vec<u8> = []
+            if all.text(name) is .Some(t) {
+                value = std.bytes.of_str(t)
+                value.push(0)
+            } else {
+                let n = if all.flag(name) is .Some(on) { if on { 1i64 } else { 0 } } else { all.number(name) ?? 0 }
+                value = le(n, 4)
+            }
+            return raw(move value)
+        },
+        "apply" => {
+            let settings = s.settings()
+            take_settings(mut r, mut settings)?
+            d.room.store(std.num.max(settings.alert_queue_size, 0).to_u64(), .Release)
+            let moved = settings.listen_interfaces != s.settings().listen_interfaces
+            s.apply(move settings)?
+            if moved { d.settle(mut s)? }
+            true
+        },
+        "torrents" => {
+            w.begin_list()
+            for id in s.torrents() { w.int(id.number.to_i64()) }
+            w.end()
+            true
+        },
+        "find" => {
+            if s.find(btorrent.Sha1Hash { bytes: r.bytes_20()? }) is .Some(id) { w.int(id.number.to_i64()) } else { w.int(0) }
+            true
+        },
+        "add" => {
+            let added = s.add(take_add_torrent(mut r)?)?
+            w.begin_list()
+            w.int(added.torrent.number.to_i64())
+            w.flag(added.existed)
+            w.end()
+            true
+        },
+        "listen_port" => { w.int(s.listen_port().to_i64()); true },
+        "set_class_filter" => { s.set_peer_class_filter(take_filter(mut r)?); true },
+        "set_ip_filter" => { s.set_ip_filter(take_filter(mut r)?); true },
+        "set_class_types" => {
+            let f = btorrent.policy.ClassTypeFilter.new()
+            r.open()?
+            for t in [btorrent.Transport.Tcp, .Utp, .TcpSsl, .UtpSsl, .I2p] {
+                let keep = r.number(0, 4294967295)?.to_u32()
+                let put = r.number(0, 4294967295)?.to_u32()
+                for n in 0u32..32 {
+                    let id = btorrent.policy.ClassId { number: n }
+                    if keep >> n & 1 == 0 { f.disallow(t, id) }
+                    if put >> n & 1 == 1 { f.add(t, id) }
+                }
+            }
+            r.close()?
+            s.set_peer_class_type_filter(f)
+            true
+        },
+        "create_class" => { w.int(s.create_peer_class(r.words()?).number.to_i64()); true },
+        "delete_class" => { s.delete_peer_class(a_class(mut r)?); true },
+        "class" => {
+            w.begin_list()
+            if s.peer_class(a_class(mut r)?) is .Some(c) {
+                w.flag(c.ignore_unchoke_slots)
+                w.text(std.bytes.of_str(c.label))
+                for n in [c.connection_limit_factor, c.upload_limit, c.download_limit, c.upload_priority, c.download_priority] { w.int(n) }
+            }
+            w.end()
+            true
+        },
+        "set_class" => {
+            let id = a_class(mut r)?
+            let ignore = r.number(0, 1)? == 1
+            let c = btorrent.policy.PeerClass { label: r.words()?, ignore_unchoke_slots: ignore }
+            c.connection_limit_factor = r.number(-2147483648, 2147483647)?
+            c.upload_limit = r.number(-2147483648, 2147483647)?
+            c.download_limit = r.number(-2147483648, 2147483647)?
+            c.upload_priority = r.number(-2147483648, 2147483647)?
+            c.download_priority = r.number(-2147483648, 2147483647)?
+            let _ = s.set_peer_class(id, move c)
+            true
+        },
+        "turn" => { d.turn(mut s)?; true },
+        "pause_session" => { s.pause_session(); true },
+        "resume_session" => { s.resume_session(); true },
+        "is_paused" => { w.flag(s.is_paused()); true },
+        "ssl_listen_port" => { w.int(s.ssl_listen_port().to_i64()); true },
+        "dht_nodes" => { w.int(s.dht_nodes().to_i64()); true },
+        "reopen_network_sockets" => { s.reopen_network_sockets(r.number(0, 1)? == 1); true },
+        "add_port_mapping" => {
+            let protocol: btorrent.nat.Protocol = match r.number(0, 2)? { 0 => .None, 1 => .Tcp, _ => .Udp }
+            let external = r.number(0, 65535)?.to_u16()
+            w.begin_list()
+            for n in s.add_port_mapping(protocol, external, r.number(0, 65535)?.to_u16()) { w.int(n.to_i64()) }
+            w.end()
+            true
+        },
+        "delete_port_mapping" => { s.delete_port_mapping(r.number(0, 4294967295)?.to_u32()); true },
+        "ip_filter" => { put_filter(mut w, s.ip_filter()); true },
+        "is_dht_running" => { w.flag(s.is_dht_running()); true },
+        "add_dht_node" => {
+            let host = r.words()?
+            s.add_dht_node(host, r.number(0, 65535)?.to_u16())
+            true
+        },
+        // Without a DHT these do nothing, as in libtorrent. That is the only way they fail.
+        "dht_get_peers" => {
+            let hash = btorrent.Sha1Hash { bytes: r.bytes_20()? }
+            let _ = try s.dht_get_peers(hash)
+            true
+        },
+        "dht_announce" => {
+            let hash = btorrent.Sha1Hash { bytes: r.bytes_20()? }
+            let port = r.number(0, 65535)?.to_u16()
+            let flags = r.number(0, 255)?
+            let _ = try s.dht_announce(hash, port, btorrent.dht.AnnounceOptions { seed: flags & 1 != 0, implied_port: flags & 2 != 0 })
+            true
+        },
+        "dht_get_item" => {
+            let target = btorrent.Sha1Hash { bytes: r.bytes_20()? }
+            let _ = try s.dht_get_item(target)
+            true
+        },
+        "dht_get_signed_item" => {
+            let key = r.bytes_32()?
+            let salt = r.bytes()?
+            let _ = try s.dht_get_signed_item(key, salt)
+            true
+        },
+        "dht_put_signed_item" => {
+            let secret = btorrent.dht.SecretKey { bytes: [0; 64] }
+            let given = r.bytes()?
+            if given.len() != 64 { fail Malformed {} }
+            for i in 0u64..64 { secret.bytes[i] = given[i] }
+            let public = r.bytes()?
+            let salt = r.bytes()?
+            let value = r.bytes()?
+            // Every node refuses what another key signed, so then there is nothing to send.
+            if secret.public()[..] == public {
+                // Too much for the DHT is an error. Without a DHT this does nothing, as in libtorrent.
+                let put = try s.dht_put_item_signed_with(secret, salt, value)
+                if put is .Err(e) && (!btorrent.dht.is_storable(value) || salt.len() > btorrent.dht.MAX_SALT) { fail btorrent.Error { kind: e.kind, message: e.message.clone(), fault: e.fault.clone() } }
+            }
+            true
+        },
+        "dht_put_item" => {
+            let value = r.bytes()?
+            let put = try s.dht_put_item(value)
+            if put is .Err(e) && !btorrent.dht.is_storable(value) { fail btorrent.Error { kind: e.kind, message: e.message.clone(), fault: e.fault.clone() } }
+            w.text(std.crypto.sha1(value))
+            true
+        },
+        "dht_sample_infohashes" => {
+            let address = r.address()?
+            let target = btorrent.Sha1Hash { bytes: r.bytes_20()? }
+            let _ = try s.dht_sample_infohashes(address, target)
+            true
+        },
+        "dht_live_nodes" => {
+            let node = btorrent.Sha1Hash { bytes: r.bytes_20()? }
+            let _ = try s.dht_live_nodes(node)
+            true
+        },
+        "post_dht_stats" => { s.post_dht_stats(); true },
+        "restart_dht" => { s.restart_dht()?; true },
+        "save_state" => { w.text(s.save_state()?); true },
+        "counters" => {
+            w.begin_list()
+            for v in s.counters().all() { w.int(v) }
+            w.end()
+            true
+        },
+        "post_updates" => { d.post(.StateUpdate { status: d.changed(s)? }); true },
+        "post_stats" => {
+            if !d.headed.swap(true, .AcqRel) { d.post(.SessionStatsHeader { names: btorrent.Metric.all().map({ m => m.name.clone() }) }) }
+            d.post(.SessionStats { values: s.counters().numbered() })
+            true
+        },
+        _ => false,
+    }
+    if known { return w }
+    let id = btorrent.TorrentId { number: r.number(0, 4294967295)?.to_u32() }
+    match op {
+        "c_status" => return raw(status_record(s.status(id)?, std.sys.Clock.now())),
+        "c_get" => w.int(torrent_setting(s.status(id)?, r.number(0, 65535)?)),
+        "c_set" => set_torrent(mut s, id, mut r)?,
+        "info_hash" => put_info_hash(mut w, s.info_hash(id)?),
+        "remove" => {
+            let what = r.number(0, 2)?
+            if what == 1 { s.remove_with_part_file(id)? } else { s.remove(id, what == 2)? }
+        },
+        "pause" => s.pause(id)?,
+        "pause_gracefully" => s.pause_gracefully(id)?,
+        "resume" => s.resume(id)?,
+        "queue_up" => s.queue_up(id)?,
+        "queue_down" => s.queue_down(id)?,
+        "queue_top" => s.queue_top(id)?,
+        "queue_bottom" => s.queue_bottom(id)?,
+        "set_queue_position" => s.set_queue_position(id, r.number(0, 4294967295)?.to_u32())?,
+        "set_flags" => s.set_flags(id, take_torrent_flags(mut r)?)?,
+        "recheck" => s.recheck(id)?,
+        "flush_cache" => s.flush_cache(id)?,
+        "rename_file" => {
+            let file = r.number(0, 4294967295)?.to_u32()
+            s.rename_file(id, file, r.path()?)?
+        },
+        "move_storage" => {
+            let folder = r.path()?
+            let mode: btorrent.disk.MoveMode = match r.number(0, 4)? { 0 => .Replace, 1 => .Refuse, 2 => .Keep, 3 => .Reset, _ => .ResetUnchecked }
+            s.move_storage(id, folder, mode)?
+        },
+        "reannounce" => {
+            let tracker = r.number(-1, 4294967295)?
+            let seconds = r.number(0, 2147483647)?.to_u64()
+            let flags = r.number(0, 3)?
+            s.reannounce(id, if tracker < 0 { .None } else { .Some(tracker.to_u32()) }, flags & 1 != 0, flags & 2 != 0, seconds * 1_000_000_000)?
+        },
+        "scrape" => {
+            let tracker = r.number(-1, 4294967295)?
+            s.scrape(id, if tracker < 0 { .None } else { .Some(tracker.to_u32()) })?
+        },
+        "replace_trackers" => {
+            let trackers: Vec<btorrent.Tracker> = []
+            r.open()?
+            while r.more() { trackers.push(take_tracker(mut r)?) }
+            s.replace_trackers(id, trackers)?
+            d.turn(mut s)?
+        },
+        "announce_to_dht" => s.announce_to_dht(id)?,
+        "connect_peer" => {
+            let address = r.address()?
+            let from = r.number(0, 255)?
+            let flags = r.number(0, 255)?
+            let source = btorrent.PeerSource { tracker: from & 1 != 0, dht: from & 2 != 0, pex: from & 4 != 0, lsd: from & 8 != 0, resume_data: from & 16 != 0, incoming: from & 32 != 0 }
+            s.connect_peer(id, address, source, btorrent.policy.Hints { encryption: flags & 1 != 0, seed: flags & 2 != 0, utp: flags & 4 != 0, holepunch: flags & 8 != 0, v2: flags & 128 != 0 })?
+        },
+        "set_ssl_certificate" => {
+            let certificate = r.words()?
+            let key = r.words()?
+            let parameters = r.words()?
+            s.set_ssl_certificate(id, certificate, key, parameters, r.words()?)?
+        },
+        "set_ssl_certificate_buffer" => {
+            let certificate = r.bytes()?
+            let key = r.bytes()?
+            s.set_ssl_certificate_buffer(id, certificate, key, r.bytes()?)?
+        },
+        "clear_error" => s.clear_error(id)?,
+        "set_metadata" => { let _ = s.set_metadata(id, r.bytes()?)? },
+        "add_piece" => {
+            let piece = r.number(0, 4294967295)?.to_u32()
+            let data = r.bytes()?
+            s.add_piece(id, piece, move data, r.number(0, 1)? == 1)?
+        },
+        "set_peer_limits" => {
+            let uploads = r.number(-1, 2147483647)?
+            let connections = r.number(-1, 2147483647)?
+            s.set_peer_limits(id, if uploads < 0 { .None } else { .Some(uploads.to_u32()) }, if connections < 0 { .None } else { .Some(connections.to_u32()) })?
+        },
+        "remove_web_seed" => s.remove_web_seed(id, r.words()?)?,
+        "web_seeds" => {
+            w.begin_list()
+            for u in s.web_seeds(id)? { w.text(std.bytes.of_str(u)) }
+            w.end()
+        },
+        "add_web_seed" => s.add_web_seed(id, r.words()?)?,
+        "add_tracker" => { s.add_tracker(id, take_tracker(mut r)?)?; d.turn(mut s)? },
+        "set_limits" => {
+            let down = r.number(0, std.i64.MAX)?.to_u64()
+            s.set_limits(id, down, r.number(0, std.i64.MAX)?.to_u64())?
+        },
+        "save_resume_data" => {
+            // Three more for the same with the info dictionary.
+            let n = r.number(0, 5)?
+            let save: btorrent.SaveIf = match n % 3 { 0 => .Always, 1 => .Progressed, _ => .Changed }
+            s.save_resume_data(id, save, n > 2)?
+        },
+        "metainfo" => w.text(s.metainfo(id)?),
+        "info_dictionary" => w.text(s.info_dictionary(id)?),
+        "layout" => put_file_layout(mut w, s.layout(id)?),
+        "status" => put_torrent_status(mut w, s.status(id)?),
+        "post_status" => { let status: Vec<btorrent.TorrentStatus> = [s.status(id)?]; d.post(.StateUpdate { status }) },
+        "post_peers" => { let peers = s.peers(id)?; d.post_of(s, id, .PeerInfo { torrent: id, peers })? },
+        "post_trackers" => { let trackers = s.trackers(id)?; d.post_of(s, id, .TrackerList { torrent: id, trackers })? },
+        "file_progress" => {
+            w.begin_list()
+            for n in s.file_progress(id, r.number(0, 1)? == 1)? { w.int(n.to_i64()) }
+            w.end()
+        },
+        "post_file_progress" => s.post_file_progress(id, r.number(0, 1)? == 1)?,
+        "peers" => {
+            w.begin_list()
+            for p in s.peers(id)? { put_peer_info(mut w, p) }
+            w.end()
+        },
+        "trackers" => {
+            w.begin_list()
+            for t in s.trackers(id)? { put_tracker_status(mut w, t) }
+            w.end()
+        },
+        "file_status" => {
+            w.begin_list()
+            for f in s.file_status(id)? { put_open_file(mut w, f) }
+            w.end()
+        },
+        "read_piece" => s.read_piece(id, r.number(0, 4294967295)?.to_u32())?,
+        "file_priorities" => put_levels(mut w, s.file_priorities(id)?),
+        "set_file_priorities" => s.set_file_priorities(id, levels(mut r)?)?,
+        "set_file_priority" => {
+            let file = r.number(0, 4294967295)?.to_u32()
+            s.set_file_priority(id, file, btorrent.Priority { level: r.number(0, 7)?.to_u8() })?
+        },
+        "post_file_priorities" => s.post_file_priorities(id)?,
+        "piece_priorities" => put_levels(mut w, s.piece_priorities(id)?),
+        "set_piece_priorities" => {
+            let changes: Vec<(u32, btorrent.Priority)> = []
+            r.open()?
+            while r.more() {
+                let piece = r.number(0, 4294967295)?.to_u32()
+                changes.push((piece, btorrent.Priority { level: r.number(0, 7)?.to_u8() }))
+            }
+            s.set_piece_priorities(id, changes)?
+        },
+        "set_piece_deadline" => {
+            let piece = r.number(0, 4294967295)?.to_u32()
+            let within = r.number(0, std.i64.MAX)?.to_u64()
+            s.set_piece_deadline(id, piece, within, r.number(0, 1)? == 1)?
+        },
+        "clear_piece_deadline" => s.clear_piece_deadline(id, r.number(0, 4294967295)?.to_u32())?,
+        "clear_piece_deadlines" => s.clear_piece_deadlines(id)?,
+        "piece_availability" => {
+            w.begin_list()
+            for n in s.piece_availability(id)? { w.int(n.to_i64()) }
+            w.end()
+        },
+        "post_piece_availability" => s.post_piece_availability(id)?,
+        "downloading_pieces" => {
+            w.begin_list()
+            for p in s.downloading_pieces(id)? { put_downloading_piece(mut w, p) }
+            w.end()
+        },
+        "post_downloading_pieces" => s.post_downloading_pieces(id)?,
+        _ => fail btorrent.Error.invalid(NO_CALL),
+    }
+    w
+}
+
+/// Files an alert that a caller asked for, whatever the alert mask says.
+priv fn Desk.post(d: Desk, move alert: btorrent.Alert) needs { std.sys.Clock } { d.file([btorrent.Posted { alert: move alert, at: std.sys.Clock.now() }]) }
+
+priv fn Desk.post_of(d: Desk, s: btorrent.Session, id: btorrent.TorrentId, move alert: btorrent.Alert) needs { std.sys.Clock } fails { btorrent.Error } {
+    let status = s.status(id)?
+    d.file([btorrent.Posted { alert: move alert, at: std.sys.Clock.now(), name: status.name.clone(), info_hash: .Some(status.info_hash) }])
+}
+
+/// The status of every torrent that is subscribed to updates and changed since the last call. Time that
+/// only passes is no change.
+priv fn Desk.changed(d: Desk, s: btorrent.Session) -> Vec<btorrent.TorrentStatus> fails { btorrent.Error } {
+    let out: Vec<btorrent.TorrentStatus> = []
+    let now: Map<u32, u64> = Map.new()
+    for id in s.torrents() {
+        let status = s.status(id)?
+        if !status.flags.update_subscribe { continue }
+        let still = status.clone()
+        still.active_seconds = 0
+        still.finished_seconds = 0
+        still.seeding_seconds = 0
+        still.next_announce = 0
+        let w = btorrent.codec.Writer.new()
+        put_torrent_status(mut w, still)
+        let print = std.hash.xxh64(w.into_vec(), 0)
+        if d.seen.with({ mut old => (try old.get(id.number)).ok() }) != .Some(print) { out.push(move status) }
+        now.insert(id.number, print)
+    }
+    d.seen.with({ mut old => std.mem.swap(mut old, mut now) })
+    out
+}

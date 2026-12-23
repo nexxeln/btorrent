@@ -1,0 +1,341 @@
+namespace btorrent.nat
+
+priv fn document(name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read_regular_bounded("nat/testdata/$name", 1_000_000)? }
+
+test "a D-Link router's description gives its control address" {
+    provide { std.sys.SystemFs } {
+        assert Description.read(document("parser1.xml")?.view_of()) == Description {
+            url_base: "http://192.168.0.1:5678", control_url: "/WANIPConnection",
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1", model: "D-Link Router",
+        }
+    }
+}
+
+test "a Linksys router's description gives its control address" {
+    provide { std.sys.SystemFs } {
+        assert Description.read(document("parser2.xml")?.view_of()) == Description {
+            url_base: "http://192.168.1.1:49152", control_url: "/upnp/control/WANPPPConn1",
+            service_type: "urn:schemas-upnp-org:service:WANPPPConnection:1", model: "Wireless-G ADSL Home Gateway",
+        }
+    }
+}
+
+test "an error's number is read from an answer" {
+    provide { std.sys.SystemFs } { assert Answer.read(document("parser3.xml")?.view_of()) == Answer { error: .Some(402) } }
+}
+
+test "the router's address is read from an answer" {
+    provide { std.sys.SystemFs } { assert Answer.read(document("parser4.xml")?.view_of()) == Answer { address: "123.10.20.30" } }
+}
+
+test "of several services the first that forwards ports is taken" {
+    provide { std.sys.SystemFs } {
+        let d = Description.read(document("parser5.xml")?.view_of())
+        assert d.url_base == "http://192.168.1.1:49152"
+        assert d.control_url == "/wipc_cont"
+        assert d.service_type == "urn:schemas-upnp-org:service:WANIPConnection:1"
+    }
+}
+
+test "only XML content types count" {
+    for t in ["text/xml", "Text/XML", " text/xml; charset=\"utf-8\"", "application/soap+xml; charset=utf-8", "application/xml", "text/soap+xml"] {
+        assert is_xml_content_type(t)
+    }
+    for t in ["text/html;charset=utf-8", "x-text/xml", "application/json"] { assert !is_xml_content_type(t) }
+}
+
+test "UPnP's errors have libtorrent's numbers and words" {
+    let all: [(UpnpError, i32); 11] = [
+        (.NoError, 0), (.InvalidArgument, 402), (.ActionFailed, 501), (.ValueNotInArray, 714), (.SourceIpCannotBeWildcarded, 715),
+        (.ExternalPortCannotBeWildcarded, 716), (.PortMappingConflict, 718), (.InternalPortMustMatchExternal, 724),
+        (.OnlyPermanentLeasesSupported, 725), (.RemoteHostMustBeWildcard, 726), (.ExternalPortMustBeWildcard, 727),
+    ]
+    for (e, n) in all {
+        assert e.number() == n
+        let f = upnp_fault(n)
+        assert f.category == "upnp" && f.code == n && !f.message.starts_with("unknown")
+    }
+    assert upnp_fault(402).message == "Invalid Arguments"
+    assert upnp_fault(727).message == "ExternalPort must be a wildcard and cannot be a specific port "
+    assert upnp_fault(-1).message == "unknown UPnP error (-1)"
+}
+
+/// A router made of a description and a pile of answers, which hears every request.
+priv struct FakeRouter {
+    root: str
+    /// Answers to the requests that change something, the last one for good.
+    answers: Vec<str>
+    heard: Vec<str> = []
+    events: Vec<str> = []
+    logs: Vec<str> = []
+    searches: u64 = 0
+    connections: u64 = 0
+}
+
+priv const ROUTER_AT: str = "10.0.0.1"
+priv fn my_address() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]) }
+
+priv fn http_ok(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+priv fn http_500(body: str) -> str { "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/xml\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+priv fn upnp_problem(code: i32) -> str {
+    http_500("<s:Envelope><s:Body><s:Fault><faultcode>s:Client</faultcode><detail><UPnPError><errorCode>$code</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+}
+
+priv const FOUND: str = "HTTP/1.1 200 OK\r\nST:upnp:rootdevice\r\nUSN:uuid:000f-66d6-7296000099dc::upnp:rootdevice\r\nLocation: http://10.0.0.1:4711/upnp.xml\r\nServer: Custom/1.0 UPnP/1.0 Proc/Ver\r\nEXT:\r\nCache-Control:max-age=180\r\nDATE: Fri, 02 Jan 1970 08:10:38 GMT\r\n\r\n"
+
+/// Does what `u` asks for until it asks for nothing more. True when it answers searches.
+priv fn FakeRouter.serve(mut f: FakeRouter, mut u: Upnp, mut out: Vec<MapStep>, now: u64, answers_search: bool) {
+    while out.len() > 0 {
+        let steps: Vec<MapStep> = []
+        std.mem.swap(mut steps, mut out)
+        for s in steps {
+            match s {
+                .Search { .. } => {
+                    f.searches += 1
+                    if answers_search { u.received(.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1900), FOUND, now, mut out) }
+                },
+                .Http { router, step } => match step {
+                    .Connect(d) => {
+                        assert d.address == .Some(ip(ROUTER_AT)) && d.port == 4711 && !d.tls && !d.tunnel
+                        f.connections += 1
+                        u.connected(router, now, mut out)
+                    },
+                    .Send(b) => {
+                        let text = std.text.from_utf8_lossy(b.view_of())
+                        let answer = f.answer(text)
+                        // Bytes that come one by one read the same.
+                        for i in 0..answer.len() { u.feed(router, answer[i..i + 1], now, mut out) }
+                    },
+                    _ => {},
+                },
+                .Mapped { mapping, protocol, address, port } => f.events.push("mapped $mapping ${protocol.text()} ${if address is .Some(a) { a.text() } else { "?" }} $port"),
+                .Unmapped { mapping, protocol } => f.events.push("unmapped $mapping ${protocol.text()}"),
+                .Failed { mapping, fault, .. } => f.events.push("failed $mapping ${fault.message}"),
+                .Log(line) => f.logs.push(line.clone()),
+                .Closed => f.events.push("closed"),
+                .Send { .. } => assert false,
+            }
+        }
+    }
+}
+
+priv fn FakeRouter.answer(mut f: FakeRouter, request: str) -> str {
+    if request.starts_with("GET /upnp.xml HTTP/1.1\r\n") { return http_ok(f.root) }
+    f.heard.push(request.clone())
+    if request.contains("#GetExternalIPAddress\"") {
+        return http_ok("<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>5.6.7.8</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>")
+    }
+    let a = f.answers[0].clone()
+    if f.answers.len() > 1 { let _ = f.answers.remove(0) ?? "" }
+    a
+}
+
+priv struct UpnpRig { u: Upnp, f: FakeRouter, out: Vec<MapStep> }
+
+priv fn upnp_rig(root: str, move answers: Vec<str>) -> UpnpRig {
+    let out: Vec<MapStep> = []
+    let u = Upnp.start(my_address(), std.sys.Ipv4Addr.from_octets([255, 255, 255, 0]), 3600, "me & <you>", false, true, 1, 0, mut out)
+    UpnpRig { u: move u, f: FakeRouter { root: root.clone(), answers: move answers }, out: move out }
+}
+
+/// A description of a router at `ROUTER_AT`.
+priv const SIMPLE: str = "<root><device><modelName>M</modelName><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service></device></root>"
+
+/// What libtorrent's own test does with each router: find it, map two ports, close.
+priv fn whole_run(root_file: str, control: str, version: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.text.from_utf8_lossy(document(root_file)?.view_of()).replace("%s", ROUTER_AT).replace("%d", "4711")
+    let service = "urn:schemas-upnp-org:service:WANIPConnection:$version"
+    let r = upnp_rig(root, [http_ok("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"$service\"></u:AddPortMapping></s:Body></s:Envelope>")])
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.u.router_model() != ""
+    assert r.u.add(.Tcp, 500, 500, 0, mut r.out) == .Some(0)
+    assert r.u.add(.Udp, 501, 501, 0, mut r.out) == .Some(1)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events == ["mapped 0 TCP 5.6.7.8 500", "mapped 1 UDP 5.6.7.8 501"]
+    r.u.close(0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events.len() == 5
+    assert r.f.events[2] == "unmapped 0 TCP" && r.f.events[3] == "unmapped 1 UDP" && r.f.events[4] == "closed"
+    assert r.f.heard.len() == 5
+    for h in r.f.heard { assert h.starts_with("POST /$control HTTP/1.1\r\n") && h.contains("Host: 10.0.0.1:4711\r\n") && h.contains("xmlns:u=\"$service\"") }
+}
+
+test "ports are mapped and unmapped on a router with full control addresses" {
+    provide { std.sys.SystemFs } { whole_run("root1.xml", "wipconn", 1)? }
+}
+
+test "ports are mapped and unmapped on a router with a base address" {
+    provide { std.sys.SystemFs } { whole_run("root2.xml", "WANIPConnection", 1)? }
+}
+
+test "ports are mapped and unmapped on a router of the second version" {
+    provide { std.sys.SystemFs } { whole_run("root3.xml", "WANIPConnection", 2)? }
+}
+
+test "fifty mappings fit and no more" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    for i in 0u32..50 { assert r.u.add(.Tcp, (500 + i).to_u16(), (500 + i).to_u16(), 0, mut r.out) == .Some(i) }
+    assert r.u.add(.Tcp, 600, 600, 0, mut r.out) is .None
+}
+
+test "mappings asked for before a router is found reach it" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 600, 0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events == ["mapped 0 TCP 5.6.7.8 500"]
+    let h = r.f.heard[1]
+    assert h.contains("Soapaction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"\r\n")
+    assert h.ends_with("<?xml version=\"1.0\"?>\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewRemoteHost></NewRemoteHost><NewExternalPort>500</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>600</NewInternalPort><NewInternalClient>10.0.0.7</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>me &amp; &lt;you&gt;</NewPortMappingDescription><NewLeaseDuration>3600</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>")
+}
+
+test "a mapping is renewed at three quarters of its life" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    while (r.u.next_deadline() ?? 0) < 60 * SECOND { let t = r.u.next_deadline() ?? 0; r.u.tick(t, mut r.out); r.f.serve(mut r.u, mut r.out, t, true) }
+    assert r.f.events.len() == 1
+    assert r.f.searches == 4
+    assert r.u.next_deadline() == .Some(2700 * SECOND)
+    r.u.tick(2700 * SECOND, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 2700 * SECOND, true)
+    assert r.f.events == ["mapped 0 TCP 5.6.7.8 500", "mapped 0 TCP 5.6.7.8 500"]
+}
+
+test "a router that only keeps mappings for ever gets one" {
+    let r = upnp_rig(SIMPLE, [upnp_problem(725), http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events == ["mapped 0 TCP 5.6.7.8 500"]
+    assert r.f.heard[2].contains("<NewLeaseDuration>0</NewLeaseDuration>")
+}
+
+test "a taken port is exchanged for another, four times at most" {
+    let r = upnp_rig(SIMPLE, [upnp_problem(718), upnp_problem(501), http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events.len() == 1
+    let port = r.u.mapping(0) is .Some(m) && m.external_port >= 40000 && m.external_port < 50000 && m.local_port == 500
+    assert port
+
+    let s = upnp_rig(SIMPLE, [upnp_problem(718)])
+    let _ = s.u.add(.Tcp, 500, 500, 0, mut s.out)
+    s.f.serve(mut s.u, mut s.out, 0, true)
+    assert s.f.events == ["failed 0 The port mapping entry specified conflicts with a mapping assigned previously to another client"]
+    assert s.f.heard.len() == 6
+}
+
+test "without a router the search ends after twelve tries" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    let now: u64 = 0
+    while r.u.next_deadline() is .Some(t) {
+        now = t
+        r.f.serve(mut r.u, mut r.out, now, false)
+        r.u.tick(now, mut r.out)
+    }
+    r.f.serve(mut r.u, mut r.out, now, false)
+    assert r.f.searches == 12
+    assert now == 156 * SECOND
+    assert r.f.events == ["failed 0 no router found", "closed"]
+    assert r.u.add(.Tcp, 500, 500, 0, mut r.out) is .None
+}
+
+priv fn answer_from(location: str) -> str { FOUND.replace("http://10.0.0.1:4711/upnp.xml", location) }
+
+test "a router can't point us at this machine, the link or a group" {
+    for bad in ["http://127.0.0.1:80/a", "http://169.254.169.254/latest", "http://0.0.0.0/", "http://239.255.255.250/", "http://[::1]/", "http://[fe80::1]/", "http://[::ffff:127.0.0.1]/", "https://10.0.0.1/", "ftp://10.0.0.1/", "http://10.0.0.1:0/", "nonsense"] {
+        let r = upnp_rig(SIMPLE, [http_ok("")])
+        r.out.clear()
+        r.u.received(.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1900), answer_from(bad), 0, mut r.out)
+        assert r.u.routers.len() == 0
+    }
+    let r = upnp_rig(SIMPLE.replace("/ctl", "http://127.0.0.1:631/admin"), [http_ok("")])
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.connections == 1 && r.f.heard.len() == 0
+}
+
+test "answers from other networks can be left out" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    r.out.clear()
+    r.u.only_local = true
+    r.u.received(.v4(std.sys.Ipv4Addr.from_octets([10, 0, 1, 1]), 1900), FOUND, 0, mut r.out)
+    assert r.u.routers.len() == 0
+    r.u.received(.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1900), FOUND, 0, mut r.out)
+    assert r.u.routers.len() == 1
+}
+
+test "at most fifty routers are kept" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    for i in 0..60 { r.u.received(.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1900), answer_from("http://10.0.0.1/$i"), 0, mut r.out) }
+    assert r.u.routers.len() == 50
+}
+
+test "a mapping no router was asked for just goes, and its number is used again" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    r.u.delete(0, 0, mut r.out)
+    assert r.u.mapping(0) is .None
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events.len() == 0
+    assert r.u.add(.Udp, 501, 501, 0, mut r.out) == .Some(0)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    r.u.delete(0, 0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    assert r.f.events == ["mapped 0 UDP 5.6.7.8 501", "unmapped 0 UDP"]
+    assert r.u.mapping(0) is .None
+}
+
+test "closing waits for the routers, but not for ever" {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    r.f.serve(mut r.u, mut r.out, 0, true)
+    r.u.close(0, mut r.out)
+    assert !r.out.any { s => s is .Closed }
+    assert r.u.next_deadline() == .Some(10 * SECOND)
+    r.out.clear()
+    r.u.tick(10 * SECOND, mut r.out)
+    assert r.out.any { s => s is .Closed }
+    assert r.u.next_deadline() is .None
+}
+
+/// Feeds `input` to a mapper as libtorrent's fuzzer does: packets, descriptions and answers.
+priv fn feed_upnp(input: [u8]) {
+    let r = upnp_rig(SIMPLE, [http_ok("")])
+    let _ = r.u.add(.Tcp, 500, 500, 0, mut r.out)
+    r.out.clear()
+    let from = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1900)
+    r.u.received(from, input, 0, mut r.out)
+    r.u.received(from, FOUND, 0, mut r.out)
+    let now: u64 = 0
+    let last = (std.num.max(r.u.routers.len(), 1) - 1).to_u32()
+    let at: u64 = 0
+    for _ in 0..12 {
+        r.out.clear()
+        r.u.connected(last, now, mut r.out)
+        let end = std.num.min(at + 1 + input.len() / 3, input.len())
+        r.u.feed(last, input[at..end], now, mut r.out)
+        at = if end == input.len() { 0 } else { end }
+        r.u.connection_closed(last, now, mut r.out)
+        if r.u.next_deadline() is .Some(t) { now = std.num.max(now, t); r.u.tick(now, mut r.out) }
+        assert r.out.len() < 200
+    }
+    r.u.close(now, mut r.out)
+}
+
+priv const PIECES: [str; 24] = [
+    "HTTP/1.1 200 OK\r\n", "NOTIFY * HTTP/1.1\r\n", "Location: http://10.0.0.1:80/x\r\n", "Content-Type: text/xml\r\n", "Content-Length: 40\r\n", "\r\n", "<service>", "</service>",
+    "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>", "<controlURL>/a</controlURL>", "<URLBase>http://10.0.0.1/</URLBase>", "<device>", "<modelName>x</modelName>",
+    "<errorCode>718</errorCode>", "<errorCode>725</errorCode>", "<errorCode>99999999999</errorCode>", "<NewExternalIPAddress>1.2.3.4</NewExternalIPAddress>", "<controlURL>", "Location:", "<", "\0", "HTTP/1.1 500 X\r\n", "</", "Transfer-Encoding: chunked\r\n",
+]
+
+test "anything a router says is survived" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    for _ in 0..150 {
+        let input = std.bytes.Bytes.new()
+        for _ in 0..g.below(24) { input.push_str(PIECES[g.below(24)]) }
+        for _ in 0..g.below(3) { if input.len() > 0 { input.set(g.below(input.len()), g.below(256).to_u8()) } }
+        feed_upnp(input.view_of())
+        let _ = Description.read(input.view_of())
+        let _ = Answer.read(input.view_of())
+    }
+}

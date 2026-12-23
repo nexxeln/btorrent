@@ -1,0 +1,188 @@
+/// Whether a certificate lets its owner into an SSL torrent: it must be signed by the certificate
+/// in the torrent, directly or through others the peer sends, and name the torrent or `*`.
+///
+/// This is not the check a web server gets, which `tls` makes against the system's trust store.
+namespace btorrent.tls
+
+/// Certificates between a peer's own and the torrent's.
+priv const MAX_DEPTH: u64 = 8
+
+/// What an SSL torrent asks of its peers.
+pub struct Club {
+    /// The torrent's certificate, in DER.
+    priv root: Vec<u8>
+    /// The torrent's name, which a peer's certificate has to carry unless it carries `*`. Empty
+    /// while a magnet's metadata is missing.
+    pub name: str
+}
+
+/// Reads the certificate of a torrent (`ssl-cert`, or a magnet's), which is PEM text.
+pub fn Club.new(root_certificate: str, name: str) -> Club fails { btorrent.Fault } {
+    let root: Vec<u8> = pem_find(root_certificate, "CERTIFICATE") ?? fail no_start_line()
+    try { let _ = tls.Cert.parse_anchor(root)? } catch { tls.CertRejected { .. } => fail wrong_tag() }
+    Club { root, name: name.clone() }
+}
+
+/// What web servers of the torrent are checked against: its certificate and no other. Their own have to
+/// carry the host, not the torrent's name.
+pub fn Club.roots(c: Club) -> tls.TrustStore {
+    let store = tls.TrustStore.new()
+    let _: Option<()> = try store.insert_der(c.root)
+    store
+}
+
+/// Which end of the connection the certificate's owner is.
+@derive(Copy, Eq)
+priv enum End { Client, Server }
+
+/// A certificate that passed: its key signs the handshake.
+priv struct Member { priv der: Vec<u8>, priv key: tls.PublicKey }
+
+/// Checks the certificates of one Certificate message, the peer's own first.
+priv fn club_admit(club: Club, certs: Vec<Vec<u8>>, end: End, now: i64) -> Member fails { Broken } {
+    if certs.is_empty() { fail Broken { reason: .NoPeerCertificate } }
+    let parsed: Vec<tls.Cert> = []
+    for i in 0..std.num.min<u64>(certs.len(), MAX_DEPTH) {
+        parsed.push(try { tls.Cert.parse(certs[i])? } catch {
+            // What follows the peer's own certificate only helps to find a path, so it may be bad.
+            tls.CertRejected { fault, .. } => { if i == 0 { fail refused(fault, 0) }; break }
+        })
+    }
+    let root: tls.Cert = try { tls.Cert.parse_anchor(club.root)? } catch { tls.CertRejected { fault, .. } => fail refused(fault, 0) }
+    in_time(root, now, 1)?
+    club_path(club.root, root, certs, parsed, now)?
+    let own: tls.Cert = parsed[0]
+    if own.eku is .Some(use) {
+        let fits: bool = use.any_eku || (if end == End.Client { use.client_auth } else { use.server_auth })
+        if !fits { fail refused(.ExtendedKeyUsage, 0) }
+    }
+    if own.key_usage is .Some(use) { if !use.digital_signature { fail refused(.KeyUsage, 0) } }
+    if !names_torrent(certs[0], own, club.name) { fail refused(.NameMismatch, 0) }
+    Member { der: certs[0].clone(), key: own.key }
+}
+
+priv fn refused(fault: tls.CertError, depth: u64) -> Broken { Broken { reason: .Cert { fault, depth: depth.to_u8() } } }
+
+priv fn in_time(cert: tls.Cert, now: i64, depth: u64) fails { Broken } {
+    if now < cert.not_before { fail refused(.NotYetValid, depth) }
+    if now > cert.not_after { fail refused(.Expired, depth) }
+}
+
+/// Follows the issuers from the first certificate to the root, each step signed by the next.
+priv fn club_path(root_der: [u8], root: tls.Cert, certs: Vec<Vec<u8>>, parsed: Vec<tls.Cert>, now: i64) fails { Broken } {
+    let used: Vec<bool> = [false for _ in 0..parsed.len()]
+    let at: u64 = 0
+    let depth: u64 = 0
+    loop {
+        used[at] = true
+        let der: [u8] = certs[at]
+        let cert: tls.Cert = parsed[at]
+        in_time(cert, now, depth)?
+        if std.bytes.eq(span_of(der, cert.issuer), span_of(root_der, root.subject)) {
+            if root.path_len is .Some(most) { if depth > most { fail refused(.PathLenExceeded, depth + 1) } }
+            signed_by(der, cert, root_der, root, depth)?
+            return
+        }
+        let next: Option<u64> = .None
+        for i in 0..parsed.len() {
+            if next is .None && !used[i] && std.bytes.eq(span_of(der, cert.issuer), span_of(certs[i], parsed[i].subject)) { next = .Some(i) }
+        }
+        let .Some(up) = next else { fail refused(.UnknownIssuer, depth) }
+        let issuer: tls.Cert = parsed[up]
+        if !issuer.ca { fail refused(.NotCa, depth + 1) }
+        if issuer.key_usage is .Some(use) { if !use.key_cert_sign { fail refused(.KeyUsage, depth + 1) } }
+        if issuer.path_len is .Some(most) { if depth > most { fail refused(.PathLenExceeded, depth + 1) } }
+        // Limits on names are for certificates on the web. No torrent needs them, and skipping one
+        // would let in what its issuer meant to keep out.
+        if issuer.name_constraints is .Some(_) { fail refused(.NameConstraints, depth + 1) }
+        signed_by(der, cert, certs[up], issuer, depth)?
+        at = up
+        depth += 1
+    }
+}
+
+priv fn signed_by(der: [u8], cert: tls.Cert, issuer_der: [u8], issuer: tls.Cert, depth: u64) fails { Broken } {
+    try {
+        tls.verify_signature(cert.sig_alg, issuer.key, issuer_der, span_of(der, cert.tbs), span_of(der, cert.signature))?
+    } catch { tls.BadSignature {} => fail refused(.BadSignature, depth) }
+}
+
+/// Whether the certificate carries `*` or the torrent's name, as an alternative name or as the last
+/// common name of its subject. No other wildcard counts.
+priv fn names_torrent(der: [u8], cert: tls.Cert, name: str) -> bool {
+    try { carries(der, cert, name)? } catch { tls.BadDer { .. } => false }
+}
+
+priv fn carries(der: [u8], cert: tls.Cert, name: str) -> bool fails { tls.BadDer } {
+    if cert.san is .Some(span) {
+        let list: [u8] = span_of(der, span)
+        let r = tls.DerReader.new(list)
+        while !r.done() {
+            let item = r.next(list)?
+            // dNSName (RFC 5280 §4.2.1.6).
+            if item.tag == 0x82 && is_name(span_of(list, item.body), name) { return true }
+        }
+    }
+    let subject: [u8] = span_of(der, cert.subject)
+    let top = tls.DerReader.new(subject)
+    let parts = top.enter(top.expect(subject, 0x30)?)?
+    let common: [u8] = ""
+    while !parts.done() {
+        let set = parts.enter(parts.expect(subject, 0x31)?)?
+        while !set.done() {
+            let pair = set.enter(set.expect(subject, 0x30)?)?
+            let kind: [u8] = span_of(subject, pair.expect(subject, 0x06)?.body)
+            let value = pair.next(subject)?
+            if std.bytes.eq(kind, [0x55, 0x04, 0x03]) { common = span_of(subject, value.body) }
+        }
+    }
+    is_name(common, name)
+}
+
+priv fn is_name(found: [u8], name: [u8]) -> bool { found.len > 0 && (std.bytes.eq(found, "*") || std.bytes.eq(found, name)) }
+
+priv const TEST_NOW: i64 = 1800000000
+
+priv fn test_club(name: str) -> Club needs { std.sys.Fs } fails { std.sys.IoError, btorrent.Fault } {
+    let root = std.bytes.Bytes.from_vec(test_file("root_ca_cert.pem")?).into_str_lossy()
+    Club.new(root, name)?
+}
+
+priv fn admitted(club: Club, certs: Vec<Vec<u8>>, now: i64) -> Option<Reason> {
+    try { let _ = club_admit(club, certs, .Client, now)?; Option<Reason>.None } catch { Broken { reason } => .Some(reason) }
+}
+
+test "a certificate signed by the torrent's gets in, and others do not" {
+    provide { std.sys.Host } {
+        let club = test_club("temporary")?
+        let good: Vec<u8> = pem_find(test_file("peer_certificate.pem")?, "CERTIFICATE") ?? []
+        let bad: Vec<u8> = pem_find(test_file("invalid_peer_certificate.pem")?, "CERTIFICATE") ?? []
+        assert admitted(club, [good.clone()], TEST_NOW) is .None
+        assert admitted(club, [bad], TEST_NOW) is .Some(.Cert { .. })
+        assert admitted(club, [], TEST_NOW) == .Some(.NoPeerCertificate)
+        assert admitted(club, [good.clone()], 1500000000) == .Some(.Cert { fault: .NotYetValid, depth: 1 })
+        let torn: Vec<u8> = good.clone()
+        let last: u64 = torn.len() - 1
+        torn[last] = torn[last] ^ 1
+        assert admitted(club, [torn], TEST_NOW) == .Some(.Cert { fault: .BadSignature, depth: 0 })
+    }
+}
+
+/// A torrent root, an intermediate-free leaf for `name`, made here.
+priv fn made_leaf(name: str) -> (Club, Vec<u8>) fails { btorrent.Fault } {
+    let life = tls.CertValidity { not_before: std.time.Timestamp { ns: 1700000000000000000 }, not_after: std.time.Timestamp { ns: 1900000000000000000 } }
+    let scalar: [u8; 32] = [7; 32]
+    let serial: [u8; 16] = [1; 16]
+    let ca: Vec<u8> = try { tls.cert_ca_p256(tls.CertAuthority { common_name: "root", key: scalar, serial, validity: life })? } catch { _ => fail bad_decrypt() }
+    let leaf: Vec<u8> = try { tls.cert_leaf_p256(name, life, ca, scalar, [9; 32], serial)? } catch { _ => fail bad_decrypt() }
+    let root: str = std.bytes.Bytes.from_vec(pem_write(ca, "CERTIFICATE")).into_str_lossy()
+    (Club.new(root, "a.torrent")?, leaf)
+}
+
+test "a certificate for another torrent stays out" {
+    let (club, leaf): (Club, Vec<u8>) = made_leaf("a.torrent")?
+    let (_, other): (Club, Vec<u8>) = made_leaf("b.torrent")?
+    let why: Option<Reason> = try { let _ = club_admit(club, [leaf], .Server, TEST_NOW)?; Option<Reason>.None } catch { Broken { reason } => .Some(reason) }
+    assert why is .None
+    assert admitted(club, [other], TEST_NOW) is .Some(.Cert { .. })
+}

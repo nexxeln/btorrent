@@ -1,0 +1,149 @@
+/// A download with nothing but the work the bytes need. It says how fast this machine could go: no
+/// picker, no session, no other torrent, and it stops at the first thing that goes wrong.
+namespace btorrent.harness
+
+/// How much of a real download's work to do with each byte.
+@derive(Copy, Eq)
+pub enum Work { Drop, Hash, Write }
+
+pub fn Work.parse(s: str) -> Option<Work> {
+    match s { "drop" => .Some(.Drop), "hash" => .Some(.Hash), "write" => .Some(.Write), _ => .None }
+}
+
+/// Bytes that go to the file in one call.
+priv const CHUNK: u64 = 262144
+
+pub struct PullFailed { pub why: str }
+
+/// Downloads the sample over one connection for each task, spread over `seeds`, and answers how long
+/// it took in nanoseconds. `window` is how many bytes each connection keeps asked for.
+pub fn pull(sample: Sample, target: str, seeds: Vec<std.sys.SocketAddr>, tasks: u32, window: u64, work: Work) -> u64
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, PullFailed } {
+    let files = open_parts(sample, target)?
+    defer close_parts(move files)
+    let start = std.sys.Clock.now()
+    let failed: Option<str> = .None
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), PullFailed>>()
+        for i in 0..tasks {
+            all.push_linear(fork { pull_some(sample, files, seeds, i, tasks, window, work)? })
+        }
+        all.drain_with({ move t => if std.tasks.Task.join(move t) is .Err(e) { failed = .Some(e.why.clone()) } })
+    }
+    if failed is .Some(why) { fail PullFailed { why: why.clone() } }
+    std.sys.Clock.now() - start
+}
+
+priv fn pull_some(sample: Sample, files: Vec<std.os.Fd>, seeds: Vec<std.sys.SocketAddr>, i: u32, tasks: u32, window: u64, work: Work) needs { std.sys.Net, std.sys.Fs } fails { PullFailed } {
+    let count = sample.count().to_u64()
+    let share = Share { next: count * i.to_u64() / tasks.to_u64(), end: count * (i.to_u64() + 1) / tasks.to_u64() }
+    try { pull_pieces(sample, files, seeds[i.to_u64() % seeds.len()], share, window, work)? } catch {
+        PullFailed { why } => fail PullFailed { why },
+        btorrent.Fault { message, .. } => fail PullFailed { why: message },
+        std.sys.IoError { kind, path } => fail PullFailed { why: "$kind $path" },
+    }
+}
+
+/// The pieces one connection fetches, one after the other. Each connection has a run of its own, so
+/// that no two write to one file at once when there is more than one file.
+@derive(Copy)
+priv struct Share { next: u64, end: u64 }
+
+/// Asks for every block of the next piece. False when none is left.
+priv fn ask(sample: Sample, mut share: Share, mut out: std.bytes.Bytes, mut asked: u64) -> bool {
+    if share.next == share.end { return false }
+    let piece = share.next
+    share.next += 1
+    let size = sample.piece_size(piece.to_u32())
+    let start: u32 = 0
+    while start < size {
+        let left = size - start
+        let length = if left < btorrent.BLOCK { left } else { btorrent.BLOCK }
+        btorrent.wire.write_request(mut out, btorrent.Request { piece: piece.to_u32(), start, length })
+        start += length
+    }
+    asked += size.to_u64()
+    true
+}
+
+priv fn pull_pieces(sample: Sample, files: Vec<std.os.Fd>, address: std.sys.SocketAddr, move share: Share, window: u64, work: Work) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, PullFailed, btorrent.Fault } {
+    let fd = std.sys.Net.connect(address, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_handshake(mut out, btorrent.wire.Features { bits: 4 }, sample.hash, btorrent.PeerId.new("-HP0001-", [9; 20]))
+    btorrent.wire.write_interested(mut out)
+    let asked: u64 = 0
+    let more = ask(sample, mut share, mut out, mut asked)
+    std.sys.Net.send(fd, out)?
+    out.clear()
+    let input = std.bytes.Bytes.with_capacity(524288)
+    while input.len() < btorrent.wire.HANDSHAKE { if std.sys.Net.recv_upto(fd, mut input, 4096)? == 0 { fail PullFailed { why: "closed in the handshake" } } }
+    let reader = btorrent.wire.Reader.new(btorrent.wire.Rules { fast: true, pieces: .Some(sample.count()) })
+    let at: u64 = btorrent.wire.HANDSHAKE
+    let sha = std.crypto.Sha1.new()
+    // Neighbouring blocks go to the file in one call, because each call takes the file's lock.
+    let held = std.bytes.Bytes.with_capacity(CHUNK + btorrent.BLOCK.to_u64())
+    while asked > 0 || more {
+        while more && asked < window { more = ask(sample, mut share, mut out, mut asked) }
+        if !out.is_empty() {
+            std.sys.Net.send(fd, out)?
+            out.clear()
+        }
+        while reader.next(input, mut at)? is .Some(m) {
+            if m is .Payload { piece, start, from, to, done } {
+                let size = to - from
+                asked -= size.to_u64()
+                let data = input.view_range(from.to_u64(), to.to_u64())
+                if work != .Drop { sha.update(data) }
+                if work == .Write {
+                    held.push_bytes(data)
+                    let end = start + size
+                    if held.len() >= CHUNK || end == sample.piece_size(piece) {
+                        sample.write(files, piece.to_u64() * sample.piece_length.to_u64() + end.to_u64() - held.len(), held)?
+                        held.clear()
+                    }
+                }
+                if done && work != .Drop && start + size == sample.piece_size(piece) {
+                    let got = sha.finish()
+                    let want = piece.to_u64() * 20
+                    if !sample.pieces.view_of()[want..want + 20].eq(got) { fail PullFailed { why: "piece $piece is wrong" } }
+                    sha = std.crypto.Sha1.new()
+                }
+            }
+        }
+        if asked == 0 && !more { break }
+        input.clear()
+        at = 0
+        if std.sys.Net.recv_upto(fd, mut input, 524288)? == 0 { fail PullFailed { why: "closed early" } }
+    }
+}
+
+/// Megabytes each second that this many tasks reach together, when each does nothing but hash or
+/// write. They write to new pages of one file.
+pub fn processor(target: str, tasks: u32, bytes: u64, work: Work) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(target, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    let start = std.sys.Clock.now()
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+        for i in 0..tasks { all.push_linear(fork { work_alone(file, i.to_u64() * bytes, bytes, work)? }) }
+        all.drain_with({ move t => let _ = std.tasks.Task.join(move t) })
+    }
+    let took = std.sys.Clock.now() - start
+    tasks.to_u64() * bytes / (took / 1000 + 1)
+}
+
+priv fn work_alone(file: std.os.Fd, base: u64, bytes: u64, work: Work) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = Vec.filled(262144, 171u8)
+    let sha = std.crypto.Sha1.new()
+    let done: u64 = 0
+    while done < bytes {
+        if work == .Hash { sha.update(data) }
+        if work == .Write {
+            let at: u64 = 0
+            while at < data.len() { at += std.sys.Fs.write_at(file, base + done + at, data.view_of()[at..data.len()])? }
+        }
+        done += data.len()
+    }
+    let _ = sha.finish()
+}

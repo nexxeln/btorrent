@@ -1,0 +1,236 @@
+/// What reaches a program that listens to a session, and when.
+namespace btorrent
+
+/// Whether the session warns of its optimistic slots soon.
+priv fn slots_warned(mut s: Session) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while std.sys.Clock.now() < end { for a in s.wait_alerts(5_000_000)? { if a.alert is .Performance { warning, .. } && warning == .TooManyOptimisticUnchokeSlots { return true } } }
+    false
+}
+
+test "a session takes new settings, and warns of too many optimistic slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let _ = until(mut s, "listen_succeeded")?
+            let next = direct()
+            next.num_optimistic_unchoke_slots = 10
+            next.unchoke_slots_limit = 10
+            next.resolver_cache_timeout = 1000
+            s.apply(next.clone())?
+            assert slots_warned(mut s)?
+            for slots in [0i64, -1, 8] {
+                next.unchoke_slots_limit = slots
+                s.apply(next.clone())?
+                assert s.settings().unchoke_slots_limit == slots && s.settings().resolver_cache_timeout == 1000
+            }
+            next.resolver_cache_timeout = 1001
+            s.apply(next)?
+            assert s.settings().resolver_cache_timeout == 1001
+        }
+    }
+}
+
+test "the names of the metrics come once, and their values each time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = direct()
+        // They answer a call, so no mask holds them back.
+        settings.alert_mask = 0
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        defer s.stop()
+        let _ = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", flags: TorrentFlags { paused: true, auto_managed: false } })?
+        let _ = s.wait_alerts(0)?
+        s.post_counters()
+        s.post_counters()
+        let got = s.wait_alerts(0)?
+        assert got.len() == 3
+        let .SessionStatsHeader { names } = got[0].alert else { assert false; return }
+        assert names.len() == METRICS && names[0] == "peer.error_peers" && names.all({ n => n.len > 0 })
+        for i in [1u64, 2] {
+            let .SessionStats { values } = got[i].alert else { assert false; return }
+            assert values.len() == METRICS
+            let .Some(at) = Metric.find("ses.num_stopped_torrents") else { assert false; return }
+            assert values[at.to_u64()] == 1
+        }
+    }
+}
+
+test "a session keeps as many alerts as alert_queue_size, says which it dropped, and follows alert_mask" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = direct()
+        settings.alert_queue_size = 3
+        settings.alert_mask = 0
+        let (s, lanes) = start(Config { settings: settings.clone(), lanes: 1 })?
+        defer lanes.close()
+        defer s.stop()
+        let t = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [1; 20] })), save_path: "/tmp", flags: TorrentFlags { paused: true, auto_managed: false } })?.torrent
+        let _ = s.wait_alerts(0)?
+        s.resume(t)?
+        s.pause(t)?
+        assert s.wait_alerts(0)?.is_empty()
+        settings.alert_mask = 64
+        s.apply(settings.clone())?
+        for _ in 0..10 {
+            s.resume(t)?
+            s.pause(t)?
+        }
+        let got = s.wait_alerts(0)?
+        // Both kinds are important, for which there is twice the room.
+        assert got.len() == 7
+        assert got[0].alert is .TorrentResumed { .. }
+        assert got[6].alert is .AlertsDropped { .. } && got[6].message().starts_with("dropped alerts: torrent_")
+        settings.alert_queue_size = 1000
+        s.apply(settings)?
+        for _ in 0..10 {
+            s.resume(t)?
+            s.pause(t)?
+        }
+        assert s.wait_alerts(0)?.len() == 20
+    }
+}
+
+test "waiting for alerts ends when one comes, when somebody wakes the session, and when the time is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = direct()
+        settings.alert_mask = 0
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        defer s.stop()
+        let start = std.sys.Clock.now()
+        assert s.wait_alerts(200_000_000)?.is_empty()
+        assert std.sys.Clock.now() - start >= 200_000_000
+        start = std.sys.Clock.now()
+        s.post_counters()
+        assert s.wait_alerts(10_000_000_000)?.len() == 2
+        assert std.sys.Clock.now() - start < 5_000_000_000
+        let waker = s.waker()
+        defer waker.release()
+        start = std.sys.Clock.now()
+        scope {
+            let other = fork {
+                std.sys.Clock.sleep(std.time.millis(50))
+                waker.wake()
+            }
+            defer other.join_ok()
+            assert s.wait_alerts(10_000_000_000)?.is_empty()
+        }
+        assert std.sys.Clock.now() - start < 5_000_000_000
+        // It was woken once only.
+        start = std.sys.Clock.now()
+        assert s.wait_alerts(100_000_000)?.is_empty()
+        assert std.sys.Clock.now() - start >= 100_000_000
+    }
+}
+
+test "a torrent resumes on its own while the whole session is paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let dir = std.r#test.TempDir.with_prefix("btorrent-paused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = sample_torrent(dir.path(), .V1)?
+        p.flags = TorrentFlags { paused: true, auto_managed: false }
+        let (s, lanes) = start(Config { settings: direct(), lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            s.pause_session()
+            let t = s.add(p)?.torrent
+            assert s.status(t)?.flags.paused
+            s.resume(t)?
+            assert !s.status(t)?.flags.paused && s.is_paused()
+            s.resume_session()
+            assert !s.is_paused() && s.torrents() == [t]
+        }
+    }
+}
+
+/// Hands a torrent over as `add_torrent` in libtorrent's test does, and answers what came of it. `wrong` spoils
+/// one of the hashes that go along, `magnet` leaves the metadata out and hands it over afterwards.
+priv fn adds(name: str, v1: bool, v2: bool, wrong: u8, magnet: bool) -> str needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let p = AddTorrent.from_torrent(std.sys.Fs.read("codec/testdata/$name.torrent")?, "/tmp")?
+    let .Some(m) = p.metainfo.clone() else { return "no metadata" }
+    let one: Option<Sha1Hash> = if wrong == 1 { .Some(Sha1Hash { bytes: [97; 20] }) } else if v1 { m.info_hash.v1() } else { .None }
+    let two: Option<Sha256Hash> = if wrong == 2 { .Some(Sha256Hash { bytes: [97; 32] }) } else if v2 { m.info_hash.v2() } else { .None }
+    p.info_hash = match one { .Some(a) => match two { .Some(b) => .Some(.Hybrid { v1: a, v2: b }), .None => .Some(.V1(a)) }, .None => match two { .Some(b) => .Some(.V2(b)), .None => .None } }
+    if magnet { p.metainfo = .None }
+    let settings = direct()
+    settings.alert_mask = 65
+    let (s, lanes) = start(Config { settings, lanes: 1 })?
+    defer lanes.close()
+    defer s.stop()
+    let t = match (try s.add(p)) { .Ok(a) => a.torrent, .Err(e) => { return if e.fault is .Some(f) { "${f.code}" } else { e.message.clone() } } }
+    if magnet { let _ = s.set_metadata(t, m.info)? }
+    let said = ""
+    for a in s.wait_alerts(0)? { match a.alert {
+        .MetadataFailed { error, .. } => { said = "${error.code}" },
+        .TorrentError { error, .. } => { said = "${error.code}" },
+        .MetadataReceived { .. } => { said = "received" },
+        .AddTorrent { error, .. } => if said.is_empty() { said = if error is .None { "added" } else { "failed" } },
+        _ => {},
+    } }
+    said
+}
+
+test "a torrent is added with any of its hashes, and refused with a wrong one or without any" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let out: Vec<str> = []
+        for name in ["v2", "v2_hybrid", "base"] { for magnet in [false, true] {
+            let line = "$name $magnet:"
+            for (v1, v2, wrong) in [(false, false, 0u8), (true, false, 0), (false, true, 0), (true, true, 0), (false, false, 1), (false, false, 2)] { line.push(" ${adds(name, v1, v2, wrong, magnet)?}") }
+            out.push(line)
+        } }
+        let bad = Fault.of(.MismatchingInfoHash).code
+        let none = Fault.of(.MissingInfoHashInUri).code
+        assert out == [
+            "v2 false: added added added added $bad $bad"
+            "v2 true: $none received received received $bad $bad"
+            "v2_hybrid false: added added added added $bad $bad"
+            "v2_hybrid true: $none received received received $bad $bad"
+            "base false: added added added added $bad $bad"
+            "base true: $none received $none received $bad $bad"
+        ]
+    }
+}
+
+/// The torrents in the next `Alert.StateUpdate`, by name.
+priv fn changed(mut s: Session) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    s.post_updates()
+    let out: Vec<str> = []
+    for a in s.wait_alerts(0)? { if a.alert is .StateUpdate { status } { for x in status { out.push(x.name.clone()) } } }
+    out
+}
+
+test "only torrents that changed are in an update, and only those that are to be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let settings = direct()
+        settings.alert_mask = 0
+        let (s, lanes) = start(Config { settings, lanes: 1 })?
+        defer lanes.close()
+        defer s.stop()
+        let ids: Vec<TorrentId> = []
+        for (name, n) in [("one", 1u8), ("two", 2), ("quiet", 3)] {
+            let flags = TorrentFlags { paused: true, auto_managed: false, update_subscribe: name != "quiet" }
+            ids.push(s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [n; 20] })), name: name.clone(), save_path: "/tmp", flags })?.torrent)
+        }
+        assert changed(mut s)? == ["one", "two"]
+        assert changed(mut s)? == []
+        s.set_limits(ids[1], 5000, 0)?
+        s.set_limits(ids[2], 5000, 0)?
+        assert changed(mut s)? == ["two"]
+        s.resume(ids[0])?
+        assert changed(mut s)? == ["one"]
+        // Nobody is asked for peers.
+        assert s.status(ids[0])?.next_announce == 0
+        s.connect_peer(ids[0], std.sys.SocketAddr.localhost(2))?
+        assert changed(mut s)? == ["one"]
+        s.remove(ids[1], false)?
+        let _ = s.wait_alerts(0)?
+        assert !changed(mut s)?.contains("two")
+    }
+}

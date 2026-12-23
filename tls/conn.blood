@@ -1,0 +1,231 @@
+/// Data over an established connection (RFC 8446 §5). One to a web server that has no TLS 1.3 is
+/// carried by `btorrent.tls.v12`.
+namespace btorrent.tls
+
+/// Protects data both ways. It exists only once a handshake has checked the peer.
+pub struct Conn {
+    priv suite: tls.CipherSuite
+    priv read: tls.HalfConn
+    priv write: tls.HalfConn
+    priv read_secret: [u8; 48]
+    priv write_secret: [u8; 48]
+    priv alive: bool
+    priv peer_closed: bool
+    /// Handshake content after the handshake that is not yet a whole message.
+    priv inbox: std.bytes.Bytes
+    priv idle: u8
+    /// Whether the peer has been asked for a new key since it last changed its own.
+    priv asked: bool
+    /// Whether the peer wants to see a new key from this side. It is sent ahead of the next data, so
+    /// that a peer that only asks cannot fill `tx`.
+    priv owes: bool
+    /// Whether the version is 1.2, whose keys are in `old`. The keys above are blank then.
+    priv older: bool
+    priv old: btorrent.tls.v12.Session
+}
+
+priv fn conn_new(suite: tls.CipherSuite, mine: [u8; 48], theirs: [u8; 48]) -> Conn {
+    let read = blank_half()
+    let write = blank_half()
+    install(mut read, suite, theirs)
+    install(mut write, suite, mine)
+    Conn { suite, read, write, read_secret: theirs, write_secret: mine, alive: true, peer_closed: false, inbox: std.bytes.Bytes.new(), idle: 0, asked: false, owes: false, older: false, old: btorrent.tls.v12.Session.blank() }
+}
+
+priv fn conn_old(move old: btorrent.tls.v12.Session) -> Conn {
+    Conn { suite: .Aes128GcmSha256, read: blank_half(), write: blank_half(), read_secret: [0; 48], write_secret: [0; 48], alive: true, peer_closed: false, inbox: std.bytes.Bytes.new(), idle: 0, asked: false, owes: false, older: true, old }
+}
+
+/// What one `open` found.
+@derive(Copy, Eq, Show)
+pub enum Opened {
+    /// No whole record is there: read more.
+    More
+    /// A record was taken, and its data, if it had any, is at the end of `plain`.
+    Took
+    /// The peer said goodbye. Nothing follows.
+    Closed
+}
+
+/// The most `seal` appends for `n` bytes of data.
+pub fn sealed_len(n: u64) -> u64 { std.num.max<u64>(tls.sealed_len(n) + 27, btorrent.tls.v12.sealed_len(n)) }
+
+/// Appends `plain` to `tx`, protected. Fails once the connection has failed or closed.
+pub fn Conn.seal(mut c: Conn, plain: [u8], mut tx: std.bytes.Bytes) fails { Broken } {
+    if !c.alive { fail Broken.rule(.SeqOverflow) }
+    if c.older {
+        return try { c.old.seal(plain, mut tx)? } catch { error => {
+            c.fail_now()
+            fail Broken { reason: reason_of(error) }
+        } }
+    }
+    if c.owes || c.write.is_spent() { conn_new_key(mut c, false, mut tx) }
+    tx.reserve(sealed_len(plain.len))
+    let at: u64 = 0
+    while at < plain.len {
+        let to: u64 = std.num.min<u64>(plain.len, at + MAX_PLAIN)
+        c.write.seal(.ApplicationData, plain[at..to], mut tx)
+        at = to
+    }
+}
+
+/// Tells the peer that this side changes its key, and changes it (§4.6.3).
+priv fn conn_new_key(mut c: Conn, ask: bool, mut tx: std.bytes.Bytes) {
+    c.write.seal(.Handshake, [KEY_UPDATE, 0, 0, 1, if ask { 1 } else { 0 }], mut tx)
+    c.write_secret = expand(c.suite.hash(), c.write_secret, "traffic upd", "")
+    install(mut c.write, c.suite, c.write_secret)
+    c.owes = false
+}
+
+/// Takes one record off the front of `rx[from..]` and answers how many bytes it was. A caller with a
+/// full buffer opens record after record and drops them all at once.
+pub fn Conn.open_at(mut c: Conn, rx: [u8], from: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> (Opened, u64) fails { Broken } {
+    if c.peer_closed { return (.Closed, 0) }
+    if !c.alive { fail Broken.rule(.SeqOverflow) }
+    if c.older { return open_old(mut c, rx, from, mut plain, mut tx)? }
+    try { conn_open(mut c, rx[from..rx.len], mut plain, mut tx)? } catch {
+        broken => {
+            if broken.reason.alert() is .Some(code) { c.write.seal(.Alert, [2, code], mut tx) }
+            c.fail_now()
+            fail broken
+        }
+    }
+}
+
+priv fn open_old(mut c: Conn, rx: [u8], from: u64, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> (Opened, u64) fails { Broken } {
+    let (what, len): (tls.Opened, u64) = try { c.old.open_at(rx, from, mut plain, mut tx)? } catch { error => {
+        c.fail_now()
+        fail Broken { reason: reason_of(error) }
+    } }
+    match what {
+        tls.Opened.NeedMore => (.More, len)
+        tls.Opened.PeerClosed => {
+            c.peer_closed = true
+            (.Closed, len)
+        }
+        _ => (.Took, len)
+    }
+}
+
+/// Takes every whole record off `rx`.
+pub fn Conn.open(mut c: Conn, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Opened fails { Broken } {
+    let at: u64 = 0
+    let took: bool = false
+    loop {
+        let (what, len): (Opened, u64) = c.open_at(rx.view_of(), at, mut plain, mut tx)?
+        at += len
+        if what == .Took {
+            took = true
+            continue
+        }
+        rx.consume(at)
+        return if what == .Closed { .Closed } else if took { .Took } else { .More }
+    }
+}
+
+priv fn conn_open(mut c: Conn, rx: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> (Opened, u64) fails { Broken } {
+    let frame: tls.Frame = lift(try { tls.record_frame(rx)? })?
+    let tls.Frame.Whole { kind: outer, len } = frame else { return (.More, 0) }
+    let whole: u64 = tls.RECORD_HEADER_LEN + len
+    if !(outer is tls.RecordKind.ApplicationData) { fail Broken.rule(.UnexpectedMessage) }
+    let mark: u64 = plain.len()
+    let kind: tls.RecordKind = lift(try { c.read.open(rx[0..whole], mut plain)? })?
+    // Ask for a new key well before this one has opened as much as it may (§5.5).
+    if c.read.is_spent() && !c.asked {
+        c.asked = true
+        conn_new_key(mut c, true, mut tx)
+    }
+    // Nothing may come between the parts of a message (§5.1).
+    if c.inbox.len() != 0 && !(kind is tls.RecordKind.Handshake) {
+        plain.truncate_zeroize(mark)
+        fail unexpected()
+    }
+    if kind is tls.RecordKind.ApplicationData {
+        if plain.len() > mark { c.idle = 0 } else { idle(mut c.idle)? }
+        return (.Took, whole)
+    }
+    let content: Vec<u8> = plain.view_range(mark, plain.len()).to_vec()
+    plain.truncate_zeroize(mark)
+    if kind is tls.RecordKind.Handshake {
+        idle(mut c.idle)?
+        if c.inbox.len() + content.len() > MAX_MESSAGE { fail decode() }
+        c.inbox.push_bytes(content)
+        conn_messages(mut c)?
+        return (.Took, whole)
+    }
+    if content.len() != 2 { fail decode() }
+    if !is_level(content[0]) { fail Broken.rule(.IllegalParameter) }
+    // close_notify, and user_canceled, which one follows.
+    if content[1] == 0 {
+        c.peer_closed = true
+        return (.Closed, whole)
+    }
+    if content[1] == 90 && content[0] == 1 {
+        idle(mut c.idle)?
+        return (.Took, whole)
+    }
+    fail Broken { reason: .Alert { code: content[1] } }
+}
+
+/// Session tickets are dropped, a new key is taken, and nothing else may come.
+priv fn conn_messages(mut c: Conn) fails { Broken } {
+    while c.inbox.len() >= 4 {
+        let kind: u8 = c.inbox.byte(0)
+        let len: u64 = std.bytes.load_u24_be(c.inbox, 1).to_u64()
+        if kind != SESSION_TICKET && kind != KEY_UPDATE { fail unexpected() }
+        if len > MAX_MESSAGE { fail decode() }
+        if c.inbox.len() < 4 + len { return }
+        if kind == KEY_UPDATE {
+            if len != 1 { fail decode() }
+            let ask: u8 = c.inbox.byte(4)
+            if ask > 1 { fail Broken.rule(.IllegalParameter) }
+            if c.inbox.len() != 5 { fail Broken.rule(.KeyBoundary) }
+            c.read_secret = expand(c.suite.hash(), c.read_secret, "traffic upd", "")
+            install(mut c.read, c.suite, c.read_secret)
+            c.asked = false
+            if ask == 1 { c.owes = true }
+        }
+        if kind == SESSION_TICKET { check_ticket(c.inbox.view_range(4, 4 + len))? }
+        c.inbox.consume(4 + len)
+    }
+}
+
+/// Reads a ticket (§4.6.1), only to refuse one that is not.
+priv fn check_ticket(msg: [u8]) fails { Broken } {
+    let c: Cut = Cut.over(msg)
+    let _ = c.take(8)?
+    let _ = c.vec(msg, 1)?
+    if c.vec(msg, 2)?.len() == 0 { fail decode() }
+    let _ = read_extensions(msg, mut c)?
+    c.finish()?
+}
+
+/// Whether data can still be sent.
+pub fn Conn.is_alive(c: Conn) -> bool { c.alive }
+
+/// Whether the peer said goodbye, so that nothing is missing.
+pub fn Conn.is_closed(c: Conn) -> bool { c.peer_closed }
+
+/// Drops the keys of a connection that failed or was cut. `end` still has to follow.
+pub fn Conn.fail_now(mut c: Conn) {
+    c.read.retire()
+    c.write.retire()
+    c.old.mark_failed()
+    std.mem.volatile_zero(mut c.read_secret)
+    std.mem.volatile_zero(mut c.write_secret)
+    c.alive = false
+}
+
+/// Appends a goodbye to `tx`, so that the peer can tell an end from a cut.
+pub fn Conn.close(mut c: Conn, mut tx: std.bytes.Bytes) {
+    if c.older { c.old.close_notify_in_place(mut tx) } else if c.alive { c.write.seal(.Alert, [1, 0], mut tx) }
+    c.fail_now()
+}
+
+pub fn Conn.end(move c: Conn) {
+    c.fail_now()
+    let Conn { read, write, old, .. } = c
+    old.abort()
+    read.wipe()
+    write.wipe()
+}

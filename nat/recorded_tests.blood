@@ -1,0 +1,160 @@
+/// Replays what libtorrent 2.1.2 and a router said to each other, and asks that we say the same.
+///
+/// The files hold one packet or HTTP message in a line, `>` for libtorrent's and `<` for the
+/// router's. The router is miniupnpd 2.3.4 for PCP and UPnP, and for NAT-PMP a script that knows no
+/// PCP. In each, libtorrent maps TCP and UDP port 6881 from 10.0.0.7 and closes.
+namespace btorrent.nat
+
+priv struct Recording { asked: Vec<std.bytes.Bytes>, answered: Vec<std.bytes.Bytes> }
+
+priv fn recording(name: str) -> Recording needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = Recording { asked: [], answered: [] }
+    for line in std.text.from_utf8_lossy(document(name)?.view_of()).split("\n") {
+        if line.len() < 2 { continue }
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(std.enc.hex_decode_vec(line[2..line.len()])?.view_of())
+        if line.starts_with(">") { r.asked.push(move b) } else { r.answered.push(move b) }
+    }
+    r
+}
+
+/// The packets among `out`, as text, and what the router's mapping became.
+priv fn replay_natpmp(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = recording(name)?
+    // A PCP request has its mapping's random number at byte 24.
+    let nonces: Vec<[u8; 12]> = []
+    for a in r.asked {
+        if a.len() < 60 { continue }
+        let n: [u8; 12] = [0; 12]
+        for i in 0..12 { n[i] = a.view_of()[24 + i] }
+        if !nonces.any({ x => x == n }) { nonces.push(n) }
+    }
+    if nonces.len() == 1 { nonces.push([9; 12]) }
+
+    let router = Scoped { ip: .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])) }
+    let out: Vec<MapStep> = []
+    let n = Natpmp.new(ip("10.0.0.7"), router, 3600, false, mut out)
+    assert n.add(.Tcp, 6881, 6881, nonces[0], 0, mut out) == .Some(0)
+    assert n.add(.Udp, 6881, 6881, nonces[1], 0, mut out) == .Some(1)
+    let asked: Vec<str> = []
+    let mapped: u64 = 0
+    let closed = false
+    while out.len() > 0 {
+        let steps: Vec<MapStep> = []
+        std.mem.swap(mut steps, mut out)
+        for s in steps {
+            match s {
+                .Send { to, bytes } => {
+                    assert to == router.with_port(NATPMP_PORT)
+                    let text = std.enc.hex_str(bytes.view_of())
+                    asked.push(text.clone())
+                    // The answer that came to the same words.
+                    let at = r.asked.find_index { a => std.slice.eq(a.view_of(), bytes.view_of()) } ?? r.asked.len()
+                    assert at < r.asked.len()
+                    n.received(to, answer_to(r, at), 0, mut out)
+                },
+                .Mapped { address, port, .. } => {
+                    assert address is .None || address == .Some(ip("5.6.7.8"))
+                    assert port == 6881
+                    mapped += 1
+                },
+                .Closed => { closed = true },
+                _ => assert false,
+            }
+        }
+        if out.len() == 0 && mapped == 2 && !closed {
+            assert n.mapping(1) == .Some(Mapping { protocol: .Udp, local_port: 6881, external_port: 6881 })
+            // libtorrent removes both by closing. One at a time asks for the same.
+            if n.mapping(0).is_some() { n.delete(0, 0, mut out) } else { n.close(0, mut out) }
+        }
+    }
+    assert mapped == 2 && closed
+    // Every request, each as often. The order of the address question may differ.
+    let theirs: Vec<str> = []
+    for a in r.asked { theirs.push(std.enc.hex_str(a.view_of())) }
+    theirs.sort()
+    asked.sort()
+    assert asked == theirs
+}
+
+/// The router's answer to request `at`. A PCP answer comes back with the request's number in it, a
+/// NAT-PMP one in turn.
+priv fn answer_to(r: Recording, at: u64) -> std.bytes.Bytes {
+    if r.asked[at].len() < 60 || r.answered[at].len() < 60 { return r.answered[at].clone() }
+    let q = r.asked[at].view_of()
+    let i = r.answered.find_index { a =>
+        a.len() == 60 && std.slice.eq(a.view_of()[24..36], q[24..36]) && std.slice.eq(a.view_of()[4..8], q[4..8])
+    } ?? at
+    r.answered[i].clone()
+}
+
+test "PCP asks a real router what libtorrent asks, and maps, keeps and removes the same" {
+    provide { std.sys.SystemFs } { replay_natpmp("libtorrent-pcp.txt")? }
+}
+
+test "NAT-PMP asks what libtorrent asks after a router refused PCP" {
+    provide { std.sys.SystemFs } { replay_natpmp("libtorrent-natpmp.txt")? }
+}
+
+priv fn message(b: std.bytes.Bytes) -> (btorrent.http.Head, str) {
+    let p = btorrent.http.Parser.new()
+    let at: u64 = 0
+    let body = ""
+    while at < b.len() {
+        let event = try p.next(b.view_of(), mut at)
+        assert event.is_ok()
+        if p.has_head() { break }
+    }
+    let end = (std.text.from_utf8_lossy(b.view_of()).find("\r\n\r\n") ?? b.len()) + 4
+    body = std.text.from_utf8_lossy(b.view_of()[std.num.min(end, b.len())..b.len()])
+    (p.head.clone(), body)
+}
+
+priv fn replay_upnp(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = recording(name)?
+    let out: Vec<MapStep> = []
+    let u = Upnp.start(std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]), std.sys.Ipv4Addr.from_octets([255, 255, 255, 0]), 3600, "libtorrent/2.1.2.0", true, false, 1, 0, mut out)
+    let _ = u.add(.Tcp, 6881, 6881, 0, mut out)
+    let _ = u.add(.Udp, 6881, 6881, 0, mut out)
+    let turn: u64 = 0
+    let mapped: u64 = 0
+    let unmapped: u64 = 0
+    let closed = false
+    while out.len() > 0 {
+        let steps: Vec<MapStep> = []
+        std.mem.swap(mut steps, mut out)
+        for s in steps {
+            match s {
+                .Search { bytes, .. } => {
+                    assert std.slice.eq(bytes.view_of(), r.asked[0].view_of())
+                    turn = 1
+                    u.received(.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1900), r.answered[0].view_of(), 0, mut out)
+                },
+                .Http { router, step } => match step {
+                    .Connect(d) => { assert d.address == .Some(ip("10.0.0.1")); u.connected(router, 0, mut out) },
+                    .Send(b) => {
+                        let (ours, our_body) = message(b)
+                        let (theirs, their_body) = message(r.asked[turn])
+                        assert ours.method == theirs.method && ours.path == theirs.path && our_body == their_body
+                        for h in ["host", "content-type", "content-length", "soapaction"] { assert ours.get(h) == theirs.get(h) }
+                        u.feed(router, r.answered[turn].view_of(), 0, mut out)
+                        turn += 1
+                    },
+                    _ => {},
+                },
+                .Mapped { address, port, .. } => { assert address == .Some(ip("5.6.7.8")) && port == 6881; mapped += 1 },
+                .Unmapped { .. } => { unmapped += 1 },
+                .Closed => { closed = true },
+                _ => assert false,
+            }
+        }
+        if out.len() == 0 && mapped == 2 && !closed {
+            assert u.mapping(1) == .Some(Mapping { protocol: .Udp, local_port: 6881, external_port: 6881 })
+            if u.mapping(0).is_some() { u.delete(0, 0, mut out) } else { u.close(0, mut out) }
+        }
+    }
+    assert mapped == 2 && unmapped == 2 && closed && turn == r.asked.len()
+}
+
+test "UPnP asks a real router of the first version what libtorrent asks" { provide { std.sys.SystemFs } { replay_upnp("libtorrent-upnp1.txt")? } }
+test "UPnP asks a real router of the second version what libtorrent asks" { provide { std.sys.SystemFs } { replay_upnp("libtorrent-upnp2.txt")? } }

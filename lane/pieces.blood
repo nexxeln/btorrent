@@ -1,0 +1,470 @@
+/// Which blocks of the pieces in progress are written, and how far each piece is hashed.
+///
+/// No block waits in memory. Bytes are hashed as they arrive and written at once. A block that
+/// arrives before its turn is written, and read back when the blocks before it are hashed. All lanes
+/// share one table for a torrent, so blocks of one piece may arrive on any of them.
+///
+/// Only one connection at a time may write a block. That keeps a second copy of it, from a slow or hostile
+/// peer, from overwriting bytes that were already checked. Between two reads a connection that is in the middle
+/// of a block lets go of it, so that whoever has all of it first can take it over. A second copy waits in memory
+/// until then.
+namespace btorrent.lane
+
+@derive(Copy, Eq)
+priv enum Mark {
+    Free
+    Taken
+    /// A connection sent a part of it and waits for the rest. It has to ask before it writes on.
+    Idle
+    Written
+    /// The piece started over while a connection was sending this block. It is free once that ends, so
+    /// that late bytes can't land on checked ones.
+    Late
+}
+
+/// A piece's blocks.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub blocks: u32 = 0
+    /// Blocks before this one hold data. Those from it on are padding that nobody sends.
+    pub data: u32 = 0
+    /// Leaves of the piece's v2 merkle tree, with the empty ones that fill it up. 0 without v2.
+    pub width: u32 = 0
+    /// Bytes that its v1 hash covers.
+    pub size: u64 = 0
+}
+
+priv struct Open {
+    /// Tells this attempt at the piece from later ones.
+    turn: u32
+    marks: Vec<Mark>
+    /// Who sent each block.
+    from: Vec<Peer>
+    /// Blocks not written yet.
+    left: u32
+    /// The SHA-1 state after the first `hashed` blocks.
+    sha: Digest
+    hashed: u32
+    /// Its bytes.
+    size: u64
+    /// Someone is hashing the block after `hashed`.
+    held: bool
+    /// The SHA-256 of each block, for v2 torrents.
+    leaves: Vec<btorrent.Sha256Hash>
+    width: u32
+    /// What the finished piece hashed to, while its v2 hash is not known yet.
+    root: Option<btorrent.Sha256Hash>
+}
+
+/// The pieces of one torrent.
+pub struct Pieces {
+    priv open: Map<u32, Open>
+    priv done: btorrent.Bitfield
+    priv v1: bool
+    /// A whole piece counts without a check, because the program turned hash checks off.
+    pub trusts: bool
+    /// The v2 hash of each piece, zero while it is not known. Empty without v2.
+    priv layers: Vec<btorrent.Sha256Hash>
+    priv turn: u32
+}
+
+/// Whether a connection may write a block.
+pub enum Claim {
+    /// It may. `sha` holds the piece's hash so far when this block is the next to hash.
+    /// `turn` names this attempt at the piece.
+    Ours { turn: u32, sha: Option<Digest> }
+    /// The block is here already, or on its way from another peer.
+    Taken
+}
+
+/// What to do after a block is written or hashed.
+pub enum Step {
+    Nothing
+    /// Read these blocks back, hash them and call `Pieces.hashed`.
+    Read { first: u32, count: u32, sha: Digest }
+    /// The piece is whole, but some of its blocks were written in an earlier session, and nobody has their
+    /// v2 hashes. Read all of it with `Content.prove`, which settles it.
+    Prove
+    /// The piece is whole and hash checks are off. Settle it as right.
+    Trust
+    /// The piece is whole. Compare its v1 hash, find its v2 root and call `Pieces.settle`.
+    Check { sha: Option<btorrent.Sha1Hash>, leaves: Vec<btorrent.Sha256Hash>, width: u32 }
+}
+
+/// What became of a whole piece.
+@derive(Eq, Show)
+pub enum Verdict {
+    Passed { from: Vec<Peer> }
+    Failed { from: Vec<Peer> }
+    /// The v1 and v2 hashes of a hybrid torrent describe different data.
+    Inconsistent
+    /// Its v2 hash is not known yet. `Pieces.learn` decides.
+    Waiting
+}
+
+/// Forgets every unfinished piece and which are done, but not the v2 hashes it learned.
+pub fn Pieces.begin(mut p: Pieces, done: btorrent.Bitfield) {
+    p.open = Map.new()
+    p.done = done.clone()
+}
+
+/// Readies the table for lanes that take the torrent up again. Written blocks stay without their hashes, and blocks that were on
+/// their way are free. Late bytes for those change nothing, because every piece gets a new turn.
+pub fn Pieces.go_on(mut p: Pieces, done: btorrent.Bitfield) {
+    p.done = done.clone()
+    for piece in p.open.keys() {
+        let keep = false
+        if !p.done.has(piece.to_u64()) {
+            p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+            let turn = p.turn
+            let _ = p.open.modify(piece, |mut o| { keep = o.go_on(turn) })
+        }
+        if !keep { let _ = p.open.remove(piece) }
+    }
+}
+
+/// Lets go of everyone who had to do with the piece. False when no block of it is here.
+priv fn Open.go_on(mut o: Open, turn: u32) -> bool {
+    let data = o.from.len()
+    for i in 0..data { o.from[i] = OURSELVES }
+    // One that only waits for its v2 hash has all it needs.
+    if o.root is .Some(_) { return true }
+    o.turn = turn
+    // The files may change before the torrent goes on, so the blocks are read again, as after a restart.
+    o.sha = Digest.new()
+    o.hashed = 0
+    o.held = false
+    if o.width > 0 { o.leaves = Vec.filled(data, btorrent.Sha256Hash.zero()) }
+    for i in 0..data { if o.marks[i] != .Written { o.marks[i] = .Free } }
+    o.reopen()
+}
+
+/// Counts what is left to write. A check only follows a write, so of a piece with all its blocks the last is
+/// fetched again. False when no block is here.
+priv fn Open.reopen(mut o: Open) -> bool {
+    let data = o.from.len()
+    let here: u64 = 0
+    for i in 0..data { if o.marks[i] == .Written { here += 1 } }
+    if here == data && here > 0 {
+        o.marks[data - 1] = .Free
+        here -= 1
+    }
+    o.left = (data - here).to_u32()
+    here > 0
+}
+
+/// Opens a piece with blocks that an earlier session wrote. Only their places are believed: the piece is
+/// read again and checked once it is whole. Nothing happens to a piece that is done or open.
+pub fn Pieces.bring_back(mut p: Pieces, piece: u32, blocks: btorrent.Bitfield, x: Shape) {
+    if piece.to_u64() >= p.done.len() || p.knows(piece) || x.data == 0 { return }
+    let marks: Vec<Mark> = Vec.filled(x.blocks.to_u64(), .Free)
+    for i in 0..x.blocks.to_u64() { if i >= x.data || (i < blocks.len() && blocks.has(i)) { marks[i] = .Written } }
+    let leaves: Vec<btorrent.Sha256Hash> = if x.width > 0 { Vec.filled(x.data.to_u64(), btorrent.Sha256Hash.zero()) } else { [] }
+    p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+    let o = Open { turn: p.turn, marks: move marks, from: Vec.filled(x.data.to_u64(), OURSELVES), left: x.data, sha: Digest.new(), hashed: 0, size: x.size, held: false, leaves: move leaves, width: x.width, root: .None }
+    if o.reopen() { p.open.insert(piece, move o) }
+}
+
+/// The blocks that are in the files, of every piece that is not done. Padding is left out.
+pub fn Pieces.written(p: Pieces) -> Vec<btorrent.PartialPiece> {
+    let out: Vec<btorrent.PartialPiece> = []
+    for piece in p.open.keys() {
+        let .Some(o) = p.open.get_view(piece) else { continue }
+        let blocks = btorrent.Bitfield.new(o.marks.len())
+        for i in 0..o.from.len() { if o.marks[i] == .Written { blocks.insert(i) } }
+        if blocks.count() > 0 { out.push(btorrent.PartialPiece { piece, blocks }) }
+    }
+    out.sort_by { a, b => a.piece.cmp(b.piece) }
+    out
+}
+
+/// `done` holds the pieces that need no blocks. `layers` is empty for a torrent without v2.
+pub fn Pieces.new(done: btorrent.Bitfield, v1: bool, move layers: Vec<btorrent.Sha256Hash>) -> Pieces {
+    Pieces { open: Map.new(), done: done.clone(), v1, trusts: false, layers: move layers, turn: 0 }
+}
+
+pub fn Pieces.is_done(p: Pieces, piece: u32) -> bool { p.done.has(piece.to_u64()) }
+
+/// The pieces that need no blocks.
+pub fn Pieces.finished(p: Pieces) -> btorrent.Bitfield { p.done.clone() }
+
+/// Pieces with some blocks here.
+pub fn Pieces.in_progress(p: Pieces) -> u64 { p.open.len() }
+
+/// Whether `claim` needs no shape, because blocks of the piece are here or it is done.
+pub fn Pieces.knows(p: Pieces, piece: u32) -> bool { p.done.has(piece.to_u64()) || p.open.contains(piece) }
+
+/// Takes a block for `peer`. `x` describes the piece, and may be empty if `knows` is true.
+pub fn Pieces.claim(mut p: Pieces, piece: u32, block: u32, peer: Peer, x: Shape) -> Claim { p.take(piece, block, peer, x, true) }
+
+/// Like `claim`. With `hash` false the block is hashed after it is written, so the hash so far stays here.
+pub fn Pieces.take(mut p: Pieces, piece: u32, block: u32, peer: Peer, x: Shape, hash: bool) -> Claim {
+    if p.done.has(piece.to_u64()) { return .Taken }
+    if !p.open.contains(piece) {
+        if block >= x.data { return .Taken }
+        let n = x.blocks.to_u64()
+        let marks: Vec<Mark> = Vec.filled(n, .Free)
+        for i in x.data..x.blocks { marks[i.to_u64()] = .Written }
+        let leaves: Vec<btorrent.Sha256Hash> = if x.width > 0 { Vec.filled(x.data.to_u64(), btorrent.Sha256Hash.zero()) } else { [] }
+        p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+        p.open.insert(piece, Open { turn: p.turn, marks: move marks, from: Vec.filled(x.data.to_u64(), peer), left: x.data, sha: Digest.new(), hashed: 0, size: x.size, held: false, leaves: move leaves, width: x.width, root: .None })
+    }
+    let (v1, trusts) = (p.v1, p.trusts)
+    let claim: Claim = .Taken
+    let _ = p.open.modify(piece, |mut o| {
+        let i = block.to_u64()
+        if i < o.marks.len() && o.marks[i] == .Free {
+            o.marks[i] = .Taken
+            o.from[i] = peer
+            // Bytes come in parts of any length here, and what was hashed with other pieces takes only whole rows of 64.
+            let next = hash && v1 && !trusts && !o.held && o.hashed == block && !o.sha.is_shared()
+            if next { o.held = true }
+            claim = .Ours { turn: o.turn, sha: if next { .Some(o.sha) } else { .None } }
+        }
+    })
+    claim
+}
+
+/// Whether some of the block is here and its writer waits for the rest or is writing.
+pub fn Pieces.is_coming(p: Pieces, piece: u32, block: u32) -> bool {
+    let .Some(o) = p.open.get_view(piece) else { return false }
+    block.to_u64() < o.marks.len() && o.marks[block.to_u64()] is .Taken | .Idle
+}
+
+/// The writer of a block has used all that came of it. Until `regain`, another peer may finish it.
+pub fn Pieces.park(mut p: Pieces, piece: u32, turn: u32, block: u32) {
+    let _ = p.open.modify(piece, |mut o| { if o.turn == turn && o.marks[block.to_u64()] == .Taken { o.marks[block.to_u64()] = .Idle } })
+}
+
+/// More of a parked block came. False when somebody else finished it or its piece started over: then the
+/// rest must not be written.
+pub fn Pieces.regain(mut p: Pieces, piece: u32, turn: u32, block: u32, peer: Peer) -> bool {
+    let mine = false
+    let _ = p.open.modify(piece, |mut o| {
+        let i = block.to_u64()
+        mine = o.turn == turn && o.marks[i] == .Idle && o.from[i] == peer
+        if mine { o.marks[i] = .Taken }
+    })
+    mine
+}
+
+/// Like `take`, for a peer that has the whole block. It also gets one that another peer has parked.
+pub fn Pieces.overtake(mut p: Pieces, piece: u32, block: u32, peer: Peer, x: Shape, hash: bool) -> Claim {
+    let _ = p.open.modify(piece, |mut o| {
+        if block.to_u64() >= o.marks.len() || o.marks[block.to_u64()] != .Idle { return }
+        o.marks[block.to_u64()] = .Free
+        // Whoever sent the first part of the next block to hash had the hash so far.
+        if o.held && o.hashed == block { o.held = false }
+    })
+    p.take(piece, block, peer, x, hash)
+}
+
+/// Gives back a block whose connection closed before it was whole. `hashing` says whether `claim`
+/// handed out the piece's hash with it.
+pub fn Pieces.release(mut p: Pieces, piece: u32, turn: u32, block: u32, hashing: bool) {
+    let _ = p.open.modify(piece, |mut o| {
+        if o.turn == turn {
+            o.marks[block.to_u64()] = .Free
+            if hashing { o.held = false }
+        } else { o.late_done(block) }
+    })
+}
+
+/// The connection that was sending a block when the piece started over is done with it.
+priv fn Open.late_done(mut o: Open, block: u32) { if o.marks[block.to_u64()] == .Late { o.marks[block.to_u64()] = .Free } }
+
+/// Notes that a claimed block is written. `sha` is the piece's hash with this block added, if
+/// `claim` handed it out. `leaf` is the block's own SHA-256, for a v2 torrent.
+pub fn Pieces.wrote(mut p: Pieces, piece: u32, turn: u32, block: u32, sha: Option<Digest>, leaf: Option<btorrent.Sha256Hash>) -> Step {
+    let (v1, trusts) = (p.v1, p.trusts)
+    let step: Step = .Nothing
+    let _ = p.open.modify(piece, |mut o| {
+        if block.to_u64() >= o.marks.len() { return }
+        if o.turn == turn {
+            o.marks[block.to_u64()] = .Written
+            o.left -= 1
+            if leaf is .Some(h) && o.leaves.len() > 0 { o.leaves[block.to_u64()] = h }
+            if sha is .Some(s) {
+                o.sha = s
+                o.hashed = block + 1
+                o.held = false
+            }
+            step = o.advance(v1, trusts)
+        } else { o.late_done(block) }
+    })
+    step
+}
+
+/// Notes that neighbouring claimed blocks from `first` on are written, all without the piece's hash.
+/// `leaves` holds their own SHA-256, or nothing for v1. They are hashed once the whole piece is
+/// written, so that several pieces can be hashed at once.
+pub fn Pieces.wrote_run(mut p: Pieces, piece: u32, turn: u32, first: u32, leaves: [Option<btorrent.Sha256Hash>]) -> Step {
+    let (v1, trusts) = (p.v1, p.trusts)
+    let step: Step = .Nothing
+    let _ = p.open.modify(piece, |mut o| {
+        for i in 0..leaves.len() {
+            let block = first.to_u64() + i
+            if o.turn != turn {
+                o.late_done(block.to_u32())
+                continue
+            }
+            o.marks[block] = .Written
+            o.left -= 1
+            if leaves[i] is .Some(h) && o.leaves.len() > 0 { o.leaves[block] = h }
+        }
+        if o.turn == turn && o.left == 0 { step = o.advance(v1, trusts) }
+    })
+    step
+}
+
+/// The piece's hash so far, for whoever has just written `block` and still has its bytes, if that is the next
+/// to hash. Give it back with `keep_hash`, before `wrote_run`.
+pub fn Pieces.lend_hash(mut p: Pieces, piece: u32, turn: u32, block: u32) -> Option<Digest> {
+    if !p.v1 || p.trusts { return .None }
+    let sha: Option<Digest> = .None
+    let _ = p.open.modify(piece, |mut o| {
+        if o.turn == turn && !o.held && o.hashed == block {
+            o.held = true
+            sha = .Some(o.sha)
+        }
+    })
+    sha
+}
+
+/// The hash so far of a piece whose hash was lent out or can be, without taking it.
+fn Pieces.can_share(p: Pieces, piece: u32, turn: u32, block: u32) -> bool {
+    let .Some(o) = p.open.get_view(piece) else { return false }
+    p.v1 && !p.trusts && o.turn == turn && !o.held && o.hashed == block && (o.sha.is_shared() || (block == 0 && o.size % btorrent.BLOCK.to_u64() == 0))
+}
+
+/// Takes the hash that `lend_hash` gave, with the blocks before `to` added.
+pub fn Pieces.keep_hash(mut p: Pieces, piece: u32, turn: u32, to: u32, sha: Digest) {
+    let _ = p.open.modify(piece, |mut o| {
+        if o.turn == turn {
+            o.sha = sha
+            o.hashed = to
+            o.held = false
+        }
+    })
+}
+
+/// Notes that the blocks a `Step.Read` named are hashed.
+pub fn Pieces.hashed(mut p: Pieces, piece: u32, turn: u32, to: u32, sha: Digest) -> Step {
+    let trusts = p.trusts
+    let step: Step = .Nothing
+    let _ = p.open.modify(piece, |mut o| {
+        if o.turn == turn {
+            o.sha = sha
+            o.hashed = to
+            o.held = false
+            step = o.advance(true, trusts)
+        }
+    })
+    step
+}
+
+/// Forgets every block of a piece whose data the disk could not take or give. A block still on its way
+/// is dropped when it ends, and nobody else gets it before.
+pub fn Pieces.reset(mut p: Pieces, piece: u32, turn: u32) {
+    p.turn = if p.turn == std.u32.MAX { 0 } else { p.turn + 1 }
+    let next = p.turn
+    let _ = p.open.modify(piece, |mut o| {
+        if o.turn == turn {
+            o.turn = next
+            let data = o.from.len()
+            for i in 0..data { o.marks[i] = if o.marks[i] is .Taken | .Late { .Late } else { .Free } }
+            o.left = data.to_u32()
+            o.sha = Digest.new()
+            o.hashed = 0
+            o.held = false
+            o.root = .None
+            o.leaves = if o.width > 0 { Vec.filled(data, btorrent.Sha256Hash.zero()) } else { [] }
+        }
+    })
+}
+
+/// Forgets the blocks of an unfinished piece, so that all can be written again. It does nothing while one
+/// is on its way.
+pub fn Pieces.start_over(mut p: Pieces, piece: u32) {
+    let idle = false
+    let _ = p.open.modify(piece, |mut o| { idle = !o.held && !o.marks.any({ m => m is .Taken | .Idle | .Late }) })
+    if idle { let _ = p.open.remove(piece) }
+}
+
+/// Whether `root` is the v2 hash of a piece. None when that hash is not known.
+pub fn Pieces.expects(p: Pieces, piece: u32, root: btorrent.Sha256Hash) -> Option<bool> {
+    if piece >= p.layers.len() || p.layers[piece.to_u64()] == btorrent.Sha256Hash.zero() { return .None }
+    .Some(p.layers[piece.to_u64()] == root)
+}
+
+priv fn Open.advance(mut o: Open, v1: bool, trusts: bool) -> Step {
+    if trusts { return if o.left == 0 { .Trust } else { .Nothing } }
+    if v1 && o.held { return .Nothing }
+    if o.left == 0 && o.leaves.any({ h => h == btorrent.Sha256Hash.zero() }) { return .Prove }
+    if v1 {
+        let to = o.hashed
+        while to.to_u64() < o.marks.len() && o.marks[to.to_u64()] == .Written { to += 1 }
+        if to > o.hashed {
+            o.held = true
+            // What was hashed with other pieces goes on alone at a quarter of the speed of starting again.
+            if o.sha.is_shared() && (to - o.hashed) * 4 > to {
+                o.sha = Digest.new()
+                o.hashed = 0
+            }
+            return .Read { first: o.hashed, count: to - o.hashed, sha: o.sha }
+        }
+    }
+    if o.left > 0 { return .Nothing }
+    let sha: Option<btorrent.Sha1Hash> = if v1 {
+        let last = o.sha
+        .Some(last.finish(o.size))
+    } else { .None }
+    .Check { sha, leaves: std.mem.take(mut o.leaves), width: o.width }
+}
+
+/// Like [[Pieces.settle]], for whoever wrote or hashed the last block in `turn`. A piece that was begun
+/// anew since then is left alone.
+pub fn Pieces.judge(mut p: Pieces, piece: u32, turn: u32, sha: Option<bool>, root: Option<btorrent.Sha256Hash>) -> Verdict {
+    let current = if p.open.get_view(piece) is .Some(o) { o.turn == turn && o.left == 0 } else { false }
+    if current { p.settle(piece, sha, root) } else { .Waiting }
+}
+
+/// Judges a whole piece. `sha` says whether its v1 hash is right, `root` is its v2 hash; each is
+/// `None` when the torrent has no such hashes. A piece that failed starts over.
+pub fn Pieces.settle(mut p: Pieces, piece: u32, sha: Option<bool>, root: Option<btorrent.Sha256Hash>) -> Verdict {
+    if root is .Some(r) {
+        let want = if piece < p.layers.len() { p.layers[piece.to_u64()] } else { btorrent.Sha256Hash.zero() }
+        if want == btorrent.Sha256Hash.zero() {
+            // The v1 hash alone decides for a hybrid torrent whose v2 hashes never came.
+            if sha is .None {
+                let _ = p.open.modify(piece, |mut o| { o.root = .Some(r) })
+                return .Waiting
+            }
+        } else if sha is .Some(ok) && ok != (r == want) {
+            let _ = p.open.remove(piece)
+            return .Inconsistent
+        } else if r != want {
+            return .Failed(p.finish(piece, false))
+        }
+    }
+    if sha ?? true { .Passed(p.finish(piece, true)) } else { .Failed(p.finish(piece, false)) }
+}
+
+/// Takes the v2 hash of a piece that came after the metadata. Judges the piece if it waited for it.
+pub fn Pieces.learn(mut p: Pieces, piece: u32, hash: btorrent.Sha256Hash) -> Verdict {
+    if piece >= p.layers.len() { return .Waiting }
+    p.layers[piece.to_u64()] = hash
+    let root: Option<btorrent.Sha256Hash> = .None
+    let _ = p.open.modify(piece, |mut o| { root = o.root })
+    if root is .None { return .Waiting }
+    p.settle(piece, .None, root)
+}
+
+/// Closes a piece and answers who sent it.
+priv fn Pieces.finish(mut p: Pieces, piece: u32, passed: bool) -> Vec<Peer> {
+    if passed { p.done.insert(piece.to_u64()) }
+    let from: Vec<Peer> = match move p.open.remove(piece) { .Some(o) => o.from.clone(), .None => [] }
+    from.sort()
+    from.dedup()
+    from
+}

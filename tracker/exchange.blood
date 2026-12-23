@@ -1,0 +1,120 @@
+namespace btorrent.tracker
+
+/// The name of the exchange in the extension handshake.
+pub const EXCHANGE_NAME: str = "lt_tex"
+/// The most trackers one torrent takes from its peers.
+pub const MAX_EXCHANGED: u64 = 50
+/// The longest address taken from a peer.
+priv const MAX_SHARED_URL: u64 = 1024
+/// Between two messages to a peer.
+priv const EXCHANGE_EVERY: u64 = 120 * SECOND
+priv const EXCHANGE_FIRST: u64 = 5 * SECOND
+
+/// Peers of one public torrent telling each other of its trackers (BEP 28).
+///
+/// libtorrent had this until 2016 and dropped it. Private torrents neither send nor take trackers, and
+/// neither do torrents that wait for their metadata, which might say that they are private.
+pub struct Exchange {
+    /// Every tracker that was ever told to a peer, in the order it was found.
+    priv known: Vec<str>
+    priv hash: btorrent.Sha1Hash
+    priv taken: u64
+}
+
+/// How far one peer has been told.
+@derive(Copy, Eq)
+pub struct ExchangePeer { priv sent: u64, priv next: u64 }
+
+/// Whether peers may hear of a tracker: it came with the torrent or has worked, and holds no login.
+priv fn may_share(e: Entry) -> bool {
+    if e.fail_limit != 0 && !e.verified { return false }
+    if (try btorrent.http.Url.parse(e.url)) is .Ok(u) { u.auth.is_empty() && !e.i2p } else { false }
+}
+
+/// Whether a peer may add this tracker. An address on somebody's own network is refused, because
+/// asking it would reach machines the peer cannot.
+priv fn may_take(url: [u8]) -> bool {
+    if url.len() > MAX_SHARED_URL || !btorrent.codec.is_tracker_url(url) { return false }
+    for c in url { if c >= 128 { return false } }
+    let .Ok(u) = (try btorrent.http.Url.parse(std.text.from_utf8_lossy(url))) else { return false }
+    if !(u.scheme == "udp" || u.scheme == "http" || u.scheme == "https") || u.port == .Some(0) || !u.auth.is_empty() { return false }
+    if (try std.sys.IpAddr.parse(u.host)) is .Ok(ip) { return btorrent.http.is_global(ip) }
+    u.host.contains(".") && !u.host.ends_with(".local") && !u.host.ends_with(".i2p")
+}
+
+priv fn takes_part(a: Announcer, m: Moment) -> bool { !a.traits.private && m.progress.left.is_some() }
+
+pub fn Exchange.new() -> Exchange { Exchange { known: [], hash: btorrent.Sha1Hash { bytes: std.crypto.sha1([]) }, taken: 0 } }
+
+/// Adds the trackers that may be told by now. Call it before `hash` and `message`.
+pub fn Exchange.refresh(mut x: Exchange, a: Announcer) {
+    let before = x.known.len()
+    for e in a.list.entries { if may_share(e) && !x.known.contains(e.url) { x.known.push(e.url.clone()) } }
+    if x.known.len() == before { return }
+    let sorted = x.known.clone()
+    sorted.sort_by { p, q => p.cmp(q) }
+    let all = std.bytes.Bytes.new()
+    for u in sorted { all.push_str(u) }
+    x.hash = btorrent.Sha1Hash { bytes: std.crypto.sha1(all) }
+}
+
+/// What goes under `tr` in our extension handshake.
+pub fn Exchange.hash(x: Exchange) -> btorrent.Sha1Hash { x.hash }
+
+/// Call it when a peer's extension handshake names `lt_tex`. `theirs` is its `tr`: a peer with our
+/// list hears only of what is added later.
+pub fn Exchange.greet(x: Exchange, theirs: [u8], now: u64) -> ExchangePeer {
+    let same = btorrent.Sha1Hash.read(theirs) == .Some(x.hash)
+    ExchangePeer { sent: if same { x.known.len() } else { 0 }, next: now + EXCHANGE_FIRST }
+}
+
+pub fn ExchangePeer.next_deadline(p: ExchangePeer) -> u64 { p.next }
+
+/// The next message for a peer, when it is time and there is something to tell.
+pub fn Exchange.message(x: Exchange, a: Announcer, mut p: ExchangePeer, m: Moment) -> Option<Vec<u8>> {
+    if m.now < p.next { return .None }
+    p.next = m.now + EXCHANGE_EVERY
+    if !takes_part(a, m) { return .None }
+    let w = btorrent.codec.Writer.new()
+    w.begin_dict()
+    w.key(b"added")
+    w.begin_list()
+    let count: u64 = 0
+    while p.sent < x.known.len() && count < MAX_EXCHANGED {
+        let url = x.known[p.sent].clone()
+        p.sent += 1
+        if a.list.find(url).is_none() { continue }
+        w.text(std.bytes.of_str(url))
+        count += 1
+    }
+    w.end()
+    w.end()
+    if count == 0 { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(w.out)
+    .Some(out)
+}
+
+/// Takes a peer's message and gives back how many trackers it added. They come after all others, and
+/// are not asked again once they fail. Disconnect the peer on a fault.
+pub fn Exchange.received(mut x: Exchange, mut a: Announcer, body: [u8], m: Moment, mut out: Vec<Event>) -> u64 fails { btorrent.Fault } {
+    let parsed = try btorrent.codec.Node.parse(body, btorrent.codec.Limits { depth: 10, tokens: 5000 })
+    let .Ok(doc) = parsed else { fail btorrent.Fault.of(.InvalidLtTrackerMessage) }
+    if !(doc.kind() is .Some(.Dict)) { fail btorrent.Fault.of(.InvalidLtTrackerMessage) }
+    if !takes_part(a, m) { return 0 }
+    let .Some(added) = doc.get_list(b"added") else { return 0 }
+    let count: u64 = 0
+    let at = added.first()
+    while at is .Some(n) {
+        if x.taken >= MAX_EXCHANGED { break }
+        if n.text() is .Some(url) && may_take(url) {
+            let t = btorrent.Tracker { url: std.text.from_utf8_lossy(url), tier: 255, fail_limit: 1 }
+            if a.add(t, btorrent.TrackerSource { exchange: true }, m, mut out) {
+                x.taken += 1
+                count += 1
+            }
+        }
+        at = n.after()
+    }
+    count
+}

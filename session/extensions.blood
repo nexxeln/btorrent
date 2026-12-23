@@ -1,0 +1,106 @@
+/// Extension messages of the program's own (BEP 10). A program does with these, and with the alerts and
+/// calls of the session, what it writes a plugin for in libtorrent.
+namespace btorrent
+
+/// A message from a peer under a name the program gave to `Session.add_extension`.
+@derive(Eq)
+pub struct PeerMessage { pub torrent: TorrentId, pub peer: std.sys.SocketAddr, pub peer_id: PeerId, pub extension: str, pub body: Vec<u8> }
+
+/// What may wait for the program. More than that is dropped, so a peer can't make it grow for ever.
+priv const MOST_BYTES: u64 = 16_777_216
+priv const MOST_MESSAGES: u64 = 10_000
+
+/// The address of a peer that a torrent was told of. `known` says that it had it before, and `refused` that a
+/// filter or a full list kept it out.
+@derive(Copy, Eq, Show)
+pub struct MetAddress { pub torrent: TorrentId, pub peer: std.sys.SocketAddr, pub source: PeerSource, pub known: bool, pub refused: bool }
+
+struct Inbox { names: Vec<str>, waiting: Vec<PeerMessage>, bytes: u64, met: Option<Vec<MetAddress>>, pauses: Vec<PauseCall> }
+
+fn Inbox.new() -> Inbox { Inbox { names: [], waiting: [], bytes: 0, met: .None, pauses: [] } }
+
+/// Starts or stops keeping every address that a tracker, the DHT, a peer or the program tells of, for
+/// `Session.take_addresses`.
+pub fn Session.note_addresses(mut s: Session, on: bool) { s.inbox.met = if on { .Some([]) } else { .None } }
+
+/// The addresses that came since the last call. Those beyond 10,000 are dropped.
+pub fn Session.take_addresses(mut s: Session) -> Vec<MetAddress> {
+    if s.inbox.met is .None { return [] }
+    std.mem.replace(mut s.inbox.met, .Some([])) ?? []
+}
+
+fn Session.note_address(mut s: Session, torrent: TorrentId, peer: std.sys.SocketAddr, source: PeerSource, known: bool, refused: bool) {
+    let .Some(met) = std.mem.replace(mut s.inbox.met, .None) else { return }
+    let all = move met
+    if all.len() < MOST_MESSAGES { all.push(MetAddress { torrent, peer, source, known, refused }) }
+    s.inbox.met = .Some(move all)
+}
+
+fn Session.note_pause(mut s: Session, c: PauseCall) { if s.inbox.pauses.len() < MOST_MESSAGES { s.inbox.pauses.push(c) } }
+
+/// Offers an extension to the peers of every torrent that connect from now on. False when it is there
+/// already, has the name of a built-in one, or there are 64.
+pub fn Session.add_extension(mut s: Session, name: str) -> bool needs { std.sys.Clock } {
+    if name.is_empty() || s.inbox.names.contains(name) || s.inbox.names.len() >= btorrent.wire.MAX_OWN || btorrent.wire.is_built_in(name) { return false }
+    s.inbox.names.push(name.clone())
+    for i in 0..s.torrents.len() { if s.torrents[i].attached { s.shape(i) } }
+    true
+}
+
+/// Sends a message to a peer. False when there is no such peer, or it does not know the extension.
+pub fn Session.send_extension(mut s: Session, id: TorrentId, to: std.sys.SocketAddr, name: str, body: [u8]) -> bool fails { Error } {
+    let i = s.index(id)?
+    let .Some(k) = s.links.at(s.torrents[i].id, to) else { return false }
+    let .Some(place) = s.inbox.names.find_index({ n => n == name }) else { return false }
+    let .Some(number) = s.links.list[k].theirs.own_number(place) else { return false }
+    if body.len() + 2 > btorrent.wire.MAX_MESSAGE.to_u64() { return false }
+    let out = std.bytes.Bytes.new()
+    btorrent.wire.write_extended(mut out, number, body)
+    let peer = s.links.list[k].peer
+    s.links.send(peer, .Send { peer, messages: out })
+    true
+}
+
+/// The messages that came since the last call. `Session.wait_alerts` returns when there are some.
+pub fn Session.take_messages(mut s: Session) -> Vec<PeerMessage> {
+    s.inbox.bytes = 0
+    std.mem.take(mut s.inbox.waiting)
+}
+
+/// Sends bytes to a peer as they are, whole messages after its handshake. False when there is no such peer.
+/// Nothing checks them, and a peer that finds them wrong hangs up.
+pub fn Session.send_bytes(mut s: Session, id: TorrentId, to: std.sys.SocketAddr, bytes: [u8]) -> bool fails { Error } {
+    let i = s.index(id)?
+    let .Some(k) = s.links.at(s.torrents[i].id, to) else { return false }
+    let peer = s.links.list[k].peer
+    s.links.send(peer, .Send { peer, messages: std.bytes.Bytes.from_vec(bytes.to_vec()) })
+    true
+}
+
+/// Puts a line of the program's own into a peer's log. False when nobody reads that log, so ask with an empty
+/// line before putting together a long one, or when there is no such peer.
+pub fn Session.note_peer(mut s: Session, id: TorrentId, at: std.sys.SocketAddr, event: str, message: str) -> bool fails { Error } {
+    let i = s.index(id)?
+    if !s.alerts.wants(32768) { return false }
+    let .Some(k) = s.links.at(s.torrents[i].id, at) else { return false }
+    if !message.is_empty() { s.log_peer(k, .Info, event, message) }
+    true
+}
+
+/// Closes the connection to a peer. False when there is none.
+pub fn Session.disconnect_peer(mut s: Session, id: TorrentId, at: std.sys.SocketAddr, why: Fault) -> bool needs { std.sys.Clock } fails { Error } {
+    let i = s.index(id)?
+    let .Some(k) = s.links.at(s.torrents[i].id, at) else { return false }
+    s.part(s.links.list[k].peer, why, false, std.sys.Clock.now())
+    true
+}
+
+fn Session.heard_own(mut s: Session, peer: btorrent.lane.Peer, index: u64, move body: Vec<u8>) {
+    let .Some(k) = s.links.index(peer) else { return }
+    let link = s.links.list[k]
+    let .Some(torrent) = link.torrent else { return }
+    if link.parted is .Some(_) { return }
+    if index >= s.inbox.names.len() || s.inbox.waiting.len() >= MOST_MESSAGES || s.inbox.bytes + body.len() > MOST_BYTES { return }
+    s.inbox.bytes += body.len()
+    s.inbox.waiting.push(PeerMessage { torrent, peer: link.address, peer_id: link.id ?? PeerId { bytes: [0; 20] }, extension: s.inbox.names[index].clone(), body: move body })
+}

@@ -1,0 +1,321 @@
+/// Reads the log of a DHT node: how its lookups went, where announces went, how long nodes stayed and
+/// which clients they were. Draws what it counted.
+namespace btorrent.tools.parse_dht_log
+
+/// A time in the log, or milliseconds since the lookup began once that is known.
+@derive(Eq)
+priv enum When { Text { text: str }, After { ms: i64 } }
+
+priv struct Step { at: When, event: str, distance: Option<i64>, node: str, address: str, source: str }
+
+priv struct Lookup { began: str, kind: str, steps: Vec<Step> }
+
+priv struct Log {
+    open: Map<str, Lookup> = Map.new()
+    done: Vec<Lookup> = []
+    /// How many announces were this far from their target.
+    announces: Map<i64, u64> = Map.new()
+    uptimes: Map<i64, u64> = Map.new()
+    seen: Set<str> = Set.new()
+    versions: Map<str, u64> = Map.new()
+    clients: Map<str, u64> = Map.new()
+    us: str = ""
+    /// The address that answered last in the lookup begun last.
+    answered: str = ""
+}
+
+priv const PLOT: str = """
+set term png size 1200,700 small
+set output "dht_lookup_times_cdf.png"
+set title "portion of lookups that have received at least one data response"
+set ylabel "portion of lookups"
+set xlabel "time from start of lookup (ms)"
+set grid
+plot "dht_lookup_times_cdf.txt" using 1:3 with lines title "time to first result",     "dht_lookup_times_cdf.txt" using 2:3 with lines title "time to last result"
+
+set terminal postscript
+set output "dht_lookup_times_cdf.ps"
+replot
+
+set term png size 1200,700 small
+set xtics 100
+set xrange [0:2000]
+set output "dht_min_lookup_times_cdf.png"
+plot "dht_lookup_times_cdf.txt" using 1:3 with lines title "time to first result"
+
+set terminal postscript
+set output "dht_min_lookup_times_cdf.ps"
+replot
+
+set term png size 1200,700 small
+set output "dht_node_uptime_cdf.png"
+set xrange [0:*]
+set title "node up time"
+set ylabel "portion of nodes being offline"
+set xlabel "time from first seeing the node (minutes)"
+set xtics 10
+unset grid
+plot  "dht_node_uptime_cdf.txt" using 1:2 title "nodes" with lines
+
+set term png size 1200,700 small
+set output "dht_announce_distribution.png"
+set xrange [0:30]
+set xtics 1
+set title "bucket # announces are made against relative to target node-id"
+set ylabel "# of announces"
+set boxwidth 1
+set xlabel "bit prefix of nodes in announces"
+set style fill solid border -1 pattern 2
+plot  "dht_announce_distribution.dat" using 1:2 title "announces" with boxes
+
+set terminal postscript
+set output "dht_announce_distribution.ps"
+replot
+
+set term png size 1200,700 small
+set output "dht_lookup_distance_cdf.png"
+set title "portion of lookups that have reached a certain distance in their lookups"
+set ylabel "portion of lookups"
+set xlabel "time from start of lookup (ms)"
+set xrange [0:2000]
+set xtics 100
+set grid
+plot 
+"""
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try {
+        let log = Log {}
+        for line in btorrent.tools.read_lines(btorrent.tools.needed(args, 1)?)? {
+            let words = std.text.split(line, " ")
+            try { log.read(line, words)? } catch { s => btorrent.tools.say("${s.why}\n${btorrent.tools.listed(words)}\n") }
+        }
+        log.report()?
+        btorrent.tools.shell("gnuplot dht.gnuplot")
+        0
+    } catch { s => btorrent.tools.give_up(s) }
+}
+
+priv fn Log.read(mut l: Log, line: str, words: Vec<str>) needs { std.sys.Stdio } fails { btorrent.tools.Stop } {
+    if line.contains("starting DHT tracker with node id:") { l.us = btorrent.tools.after(words, "id:")?.trim() }
+    if words.len() > 4 && words[2] == "<==" && words[1] == "[dht_tracker]" { let _ = try l.meet(line, words[3]) }
+    if line.contains("announce-distance:") {
+        let d = btorrent.tools.to_int(btorrent.tools.after(words, "announce-distance:")?.trim())?
+        l.announces.insert(d, (l.announces.lookup(d) ?? 0) + 1)
+    }
+    if line.contains("NODE FAILED") {
+        if btorrent.tools.to_int(btorrent.tools.after(words, "fails:")?.trim())? != 1 { return }
+        let up = btorrent.tools.to_int(btorrent.tools.after(words, "up-time:")?.trim())?
+        up -= ((up % 500) + 500) % 500
+        l.uptimes.insert(up, (l.uptimes.lookup(up) ?? 0) + 1)
+    }
+    let id = btorrent.tools.part(words, 2)?
+    let event = btorrent.tools.part(words, 3)?
+    let at: When = .Text { text: words[0].clone() }
+    match event {
+        "RESPONSE" => {
+            let step = step_of(words, at, event)?
+            l.answered = step.address.clone()
+            l.add(id, step)?
+        },
+        "NEW" => {
+            let step = Step { at, event, distance: .Some(0), node: btorrent.tools.after(words, "target:")?, address: "", source: "" }
+            l.open.insert(id, Lookup { began: words[0].clone(), kind: "", steps: [step] })
+            l.answered = ""
+        },
+        "INVOKE" | "ADD" | "1ST_TIMEOUT" | "TIMEOUT" | "PEERS" => {
+            if !l.open.contains(id) {
+                btorrent.tools.say("orphaned event: $line\n")
+                return
+            }
+            let step = step_of(words, at, event)?
+            if event == "ADD" {
+                if l.answered.is_empty() { return }
+                step.source = l.answered.clone()
+            }
+            l.add(id, step)?
+        },
+        "ABORTED" => l.add(id, Step { at, event, distance: .None, node: "", address: "", source: "" })?,
+        "COMPLETED" => {
+            let distance = btorrent.tools.to_int(btorrent.tools.after(words, "distance:")?)?
+            let kind = btorrent.tools.after(words, "type:")?.trim()
+            l.add(id, Step { at, event, distance: .Some(distance), node: "", address: "", source: "" })?
+            let .Some(s) = l.open.remove(id) else { return }
+            s.kind = kind
+            let _ = try s.count_from_start()
+            l.done.push(s)
+        },
+        _ => {},
+    }
+}
+
+priv fn step_of(words: Vec<str>, at: When, event: str) -> Step fails { btorrent.tools.Stop } {
+    let _ = btorrent.tools.to_int(btorrent.tools.after(words, "invoke-count:")?)?
+    let distance = btorrent.tools.to_int(btorrent.tools.after(words, "distance:")?)?
+    let node = btorrent.tools.after(words, "id:")?
+    let address = btorrent.tools.after(words, "addr:")?
+    Step { at: at.clone(), event: event.clone(), distance: .Some(distance), node, address, source: "" }
+}
+
+priv fn Log.add(mut l: Log, id: str, step: Step) fails { btorrent.tools.Stop } {
+    let .Some(s) = l.open.lookup(id) else { fail btorrent.tools.Stop { why: btorrent.tools.quoted(id) } }
+    s.steps.push(step.clone())
+    l.open.insert(id.clone(), s)
+}
+
+/// Counts the client behind a packet, once for each address.
+priv fn Log.meet(mut l: Log, line: str, from: str) fails { btorrent.tools.Stop } {
+    let ip = std.text.split(from, ":")[0].clone()
+    if !l.seen.insert(ip) { return }
+    if from.is_empty() { fail btorrent.tools.Stop { why: "empty separator" } }
+    let rest = btorrent.tools.part(std.text.split(line, from), 1)?
+    let version = std.text.split(btorrent.tools.part(std.text.split(rest, "'v': '"), 1)?, "'")[0].clone()
+    let letters: Vec<u32> = []
+    for c in version.chars() { letters.push(c.to_u64().to_u32()) }
+    let name = "unknown"
+    if letters.len() == 4 {
+        name = "${text_of(letters.slice(0, 2))}-${letters[2] * 256 + letters[3]}"
+    } else if letters.len() == 8 {
+        let first = btorrent.tools.from_hex(text_of(letters.slice(0, 2)))?
+        let second = btorrent.tools.from_hex(text_of(letters.slice(2, 4)))?
+        if first < 0 || second < 0 { fail btorrent.tools.Stop { why: "chr() arg not in range(0x110000)" } }
+        name = "${text_of([first.to_u32(), second.to_u32()])}-${btorrent.tools.from_hex(text_of(letters.slice(4, 8)))?}"
+    }
+    let client = btorrent.tools.start_of(name, 2)
+    l.versions.insert(name.clone(), (l.versions.lookup(name) ?? 0) + 1)
+    l.clients.insert(client.clone(), (l.clients.lookup(client) ?? 0) + 1)
+}
+
+priv fn text_of(letters: [u32]) -> str {
+    let out = ""
+    for c in letters { out.push_scalar(c) }
+    out
+}
+
+/// Milliseconds since midnight for a time such as `12:00:01.250`.
+priv fn clock(w: When) -> i64 fails { btorrent.tools.Stop } {
+    let .Text { text } = w else { fail btorrent.tools.Stop { why: "not a time" } }
+    let parts = std.text.split(text, ".")
+    let hms = std.text.split(parts[0], ":")
+    let seconds = btorrent.tools.to_int(hms[0])? * 3600 + btorrent.tools.to_int(btorrent.tools.part(hms, 1)?)? * 60 + btorrent.tools.to_int(btorrent.tools.part(hms, 2)?)?
+    seconds * 1000 + btorrent.tools.to_int(btorrent.tools.part(parts, 1)?)?
+}
+
+/// Makes the times count from the first. It ends at one that cannot be read, and leaves the rest as they are.
+priv fn Lookup.count_from_start(mut s: Lookup) fails { btorrent.tools.Stop } {
+    let start = clock(s.steps[0].at)?
+    for i in 0..s.steps.len() { s.steps[i].at = .After { ms: clock(s.steps[i].at)? - start } }
+}
+
+/// Times in order, for the file at `path`. A time that could not be read is still a text. Python cannot
+/// order texts among numbers, and can order texts alone but not print them as numbers, which leaves the file empty.
+priv fn sorted(all: Vec<When>, path: str) -> Vec<i64> needs { std.sys.Fs } fails { btorrent.tools.Stop } {
+    let out: Vec<i64> = []
+    for w in all { if w is .After { ms } { out.push(ms) } }
+    if out.len() < all.len() {
+        if out.is_empty() { btorrent.tools.put(path, "")? }
+        fail btorrent.tools.Stop { why: "a time in the log cannot be read" }
+    }
+    out.sort()
+    out
+}
+
+priv fn Step.far(s: Step) -> i64 fails { btorrent.tools.Stop } {
+    let .Some(d) = s.distance else { fail btorrent.tools.Stop { why: "'d'" } }
+    160 - d
+}
+
+priv fn share(n: u64, of: u64) -> str { btorrent.tools.fixed(n.to_f64() / of.to_f64(), 6) }
+
+priv fn Log.report(l: Log) needs { std.sys.Fs, std.sys.Stdio } fails { btorrent.tools.Stop } {
+    let first: Vec<When> = []
+    let last: Vec<When> = []
+    // When lookups first knew nodes this close to their target.
+    let reached: Vec<Vec<When>> = Vec.filled(15, [])
+    for s in l.done {
+        for e in s.steps {
+            let far = e.far()?
+            for j in 0i64..15 { if j <= far { reached[j.to_u64()].push(e.at.clone()) } }
+            if e.event != "PEERS" { continue }
+            first.push(e.at.clone())
+            break
+        }
+        for i in 0..s.steps.len() {
+            let e = s.steps[s.steps.len() - 1 - i]
+            if e.event != "PEERS" { continue }
+            last.push(e.at.clone())
+            break
+        }
+    }
+    let from = sorted(first, "dht_lookup_times_cdf.txt")?
+    let to = sorted(last, "dht_lookup_times_cdf.txt")?
+    let out = ""
+    for i in 0..from.len() { out.push("${from[i]}\t${to[i]}\t${share(i + 1, from.len())}\n") }
+    btorrent.tools.put("dht_lookup_times_cdf.txt", out)?
+    for d in 0..reached.len() {
+        let times = sorted(reached[d], "dht_lookup_distance_$d.txt")?
+        let rows = ""
+        for i in 0..times.len() { rows.push("${times[i]}\t${share(i + 1, times.len())}\n") }
+        btorrent.tools.put("dht_lookup_distance_$d.txt", rows)?
+    }
+    let story = ""
+    for s in l.done { for e in s.steps { story.push(s.tell(e, l.us)?) } }
+    btorrent.tools.put("dht_lookups.txt", story)?
+    btorrent.tools.say("announce distribution items: ${l.announces.len()}\n")
+    let spread = ""
+    for k in l.announces.keys_view() { spread.push("$k ${l.announces.lookup(k) ?? 0}\n") }
+    btorrent.tools.say(spread)
+    btorrent.tools.put("dht_announce_distribution.dat", spread)?
+    let total: u64 = 0
+    let ups: Vec<i64> = []
+    for k in l.uptimes.keys_view() {
+        total += l.uptimes.lookup(k) ?? 0
+        ups.push(k)
+    }
+    ups.sort()
+    let so_far: u64 = 0
+    let ages = ""
+    for k in ups {
+        so_far += l.uptimes.lookup(k) ?? 0
+        ages.push("${btorrent.tools.fixed(k.to_f64() / 60.0, 6)} ${share(so_far, total)}\n")
+    }
+    btorrent.tools.say(ages)
+    btorrent.tools.put("dht_node_uptime_cdf.txt", ages)?
+    btorrent.tools.say("clients by version\n${pretty(l.versions)}\nclients\n${pretty(l.clients)}\n")
+    let script = "\n${PLOT.trim_end()} "
+    for d in 0..reached.len() {
+        if d > 0 { script.push(", ") }
+        script.push("\"dht_lookup_distance_$d.txt\" using 1:2 title \"$d\" with lines")
+    }
+    btorrent.tools.put("dht.gnuplot", script)?
+}
+
+/// A step of a lookup as parse_lookup_log reads it.
+priv fn Lookup.tell(s: Lookup, e: Step, us: str) -> str fails { btorrent.tools.Stop } {
+    let at = match e.at { .Text { text } => text.clone(), .After { ms } => "$ms" }
+    if e.event == "ABORTED" { return "abort\n" }
+    if e.event == "NEW" { return "=== ${s.began} ${s.kind} ===\n<>  0 $us ${e.node}\n" }
+    let far = e.far()?
+    match e.event {
+        "INVOKE" => " -> $at $far ${e.node} ${e.address}\n",
+        "1ST_TIMEOUT" => " x  $at $far ${e.node} ${e.address}\n",
+        "TIMEOUT" => " X  $at $far ${e.node} ${e.address}\n",
+        "ADD" => " +  $at $far ${e.node} ${e.address} ${e.source}\n",
+        "RESPONSE" | "PEERS" => " <- $at $far ${e.node} ${e.address}\n",
+        _ => "*** $at $far \n\n",
+    }
+}
+
+/// Counts from the highest, as Python's `pprint` shows a list of pairs with an indent of 4.
+priv fn pretty(counts: Map<str, u64>) -> str {
+    let all: Vec<(str, u64)> = []
+    for k in counts.keys_view() { all.push((k.clone(), counts.lookup(k) ?? 0)) }
+    all.sort_by { a, b => b.1.cmp(a.1) }
+    let shown: Vec<str> = []
+    for a in all { shown.push("(${btorrent.tools.quoted(a.0)}, ${a.1})") }
+    let line = "[${std.text.join(shown, ", ")}]"
+    if line.char_count() <= 80 { return line }
+    "[   ${std.text.join(shown, ",\n    ")}]"
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { run(btorrent.tools.arguments()) }

@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Runs libtorrent's own Python tests on this module.
+
+    run.py                 runs the tests named in passing.txt, and fails unless every one of them passes
+    run.py <name>...       the same, for the names that start with one of these, such as alert_test
+    run.py --all           runs every test, and shows what happened to it
+    run.py --record        runs every test three times, and writes the ones that always pass to passing.txt
+    run.py --used          shows which of the module's names the passing tests use
+
+Tests of one class share a process and nothing else does, so a test that hangs or crashes takes only its
+own class along. A test that libtorrent skips is run too and counts as passed when it passes: many are
+skipped for a bug of libtorrent's. BTORRENT_LIBRARY names the library to test.
+"""
+
+import collections
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PASSING = os.path.join(HERE, "passing.txt")
+LIMIT = 120
+
+
+class Told(unittest.TestResult):
+    """Prints what happened to each test, as soon as it is known."""
+
+    used = None
+
+    def tell(self, test, what, why=""):
+        if self.used is not None:
+            why = " ".join(sorted(self.used))
+        print("RESULT " + json.dumps([test.id(), what, why]), flush=True)
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.bad = None
+        if self.used is not None:
+            self.used.clear()
+
+    def note(self, test, what, err):
+        if self.bad is None:
+            self.bad = what
+            self.tell(test, what, "%s: %s" % (err[0].__name__, str(err[1]).split("\n")[0][:200]))
+
+    def addSuccess(self, test):
+        if self.bad is None:
+            self.tell(test, "passed")
+
+    def addError(self, test, err):
+        self.note(test, "failed", err)
+
+    def addFailure(self, test, err):
+        self.note(test, "failed", err)
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self.note(test, "failed", err)
+
+    def addSkip(self, test, reason):
+        self.tell(test, "skipped", reason)
+
+    def addExpectedFailure(self, test, err):
+        self.tell(test, "failed", "it expects to fail")
+
+    def addUnexpectedSuccess(self, test):
+        self.tell(test, "passed")
+
+
+def watch(used):
+    """Notes every name of the module that a test asks for, as `name` or `class.name`."""
+    import types
+
+    import libtorrent
+
+    def asked_by_test():
+        return os.path.dirname(sys._getframe(2).f_code.co_filename) == HERE
+
+    class Module(types.ModuleType):
+        def __getattribute__(self, name):
+            if not name.startswith("_") and asked_by_test():
+                used.add(name)
+            return super().__getattribute__(name)
+
+    def watched(cls):
+        plain = cls.__getattribute__
+
+        def get(self, name):
+            if not name.startswith("__") and asked_by_test():
+                for c in type(self).__mro__:
+                    if name in c.__dict__:
+                        used.add(c.__name__ + "." + name)
+                        break
+            return plain(self, name)
+
+        return get
+
+    for x in list(vars(libtorrent).values()):
+        if isinstance(x, type) and x.__module__.startswith("libtorrent") and not issubclass(x, int):
+            x.__getattribute__ = watched(x)
+    libtorrent.__class__ = Module
+
+
+def run_here(name):
+    """Runs one class in this process."""
+    unittest.skip = lambda reason: lambda test: test
+    import warnings
+
+    warnings.simplefilter("ignore")
+    told = Told()
+    suite = unittest.defaultTestLoader.loadTestsFromName(name)
+    if os.environ.get("BTORRENT_WATCH"):
+        told.used = set()
+        watch(told.used)
+    suite.run(told)
+
+
+def classes():
+    """Every test there is, by class."""
+    out = collections.OrderedDict()
+
+    def walk(s):
+        for t in s:
+            if isinstance(t, unittest.TestSuite):
+                walk(t)
+            else:
+                name, _, _ = t.id().rpartition(".")
+                out.setdefault(name, []).append(t.id())
+
+    walk(unittest.defaultTestLoader.discover(HERE, "*_test.py", os.path.dirname(HERE)))
+    return out
+
+
+def run_apart(name, tests):
+    """Runs one class in a process of its own. Answers with what happened to each of its tests."""
+    found = {t: ("lost", "the process ended before it said") for t in tests}
+    command = [sys.executable, os.path.abspath(__file__), "--class", name]
+    try:
+        p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LIMIT, cwd=os.path.dirname(HERE))
+        out = p.stdout
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or b""
+    for line in out.decode("utf-8", "replace").splitlines():
+        at = line.find("RESULT ")
+        if at >= 0:
+            test, what, why = json.loads(line[at + 7 :])
+            found[test] = (what, why)
+    return found
+
+
+def main(args):
+    # Behind PYTHONPATH, so that another module can be put to the same tests.
+    sys.path.append(os.path.dirname(HERE))
+    os.chdir(os.path.dirname(HERE))
+    if args[:1] == ["--class"]:
+        run_here(args[1])
+        return 0
+    everything = args[:1] in (["--all"], ["--record"])
+    if args[:1] == ["--used"]:
+        os.environ["BTORRENT_WATCH"] = "1"
+    with open(PASSING) as f:
+        wanted = {line.strip() for line in f if line.strip() and not line.startswith("#")}
+    names = tuple("tests." + a for a in args if not a.startswith("--"))
+    if names:
+        wanted = {t for t in wanted if t.startswith(names)}
+        if not wanted and not everything:
+            print("passing.txt has no such test")
+            return 1
+    known = classes()
+    todo = {
+        c: t for c, t in known.items()
+        if (everything and (not names or c.startswith(names) or any(x.startswith(names) for x in t))) or wanted.intersection(t)
+    }
+    missing = [] if everything else sorted(wanted.difference(*known.values()))
+    found = {}
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+        for r in pool.map(lambda c: run_apart(c, todo[c]), list(todo) * (3 if args[:1] == ["--record"] else 1)):
+            found.update({t: x for t, x in r.items() if t not in found or x[0] != "passed"})
+    if args[:1] == ["--used"]:
+        used = {}
+        for t in sorted(found):
+            if t in wanted and found[t][0] == "passed":
+                for name in found[t][1].split():
+                    used.setdefault(name, t)
+        for name in sorted(used):
+            print(name, used[name])
+        return 0
+    wrong = 0
+    for t in missing:
+        wrong += 1
+        print("gone     %s" % t)
+    for t in sorted(found):
+        what, why = found[t]
+        if t in wanted and what != "passed":
+            wrong += 1
+        if what != "passed" and (everything or t in wanted):
+            print("%-8s %s  %s" % (what, t, why))
+    good = sum(1 for t in found if found[t][0] == "passed" and (everything or t in wanted))
+    print("%d of %d passed" % (good, len(found) if everything else len(wanted)))
+    if args[:1] == ["--record"]:
+        if names:
+            print("--record takes no names")
+            return 1
+        with open(PASSING, "w") as f:
+            f.write("# The tests of libtorrent's that this module passes. run.py fails when one of them does not.\n")
+            f.writelines(t + "\n" for t in sorted(found) if found[t][0] == "passed")
+        return 0
+    return 1 if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

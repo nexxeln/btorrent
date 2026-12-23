@@ -1,0 +1,200 @@
+/// The order in which a torrent changes its state and says so, compared with recordings of libtorrent.
+namespace btorrent
+
+/// Alerts whose order is compared. Those of pieces and files are only counted.
+priv const HEARD: [str; 22] = [
+    "add_torrent", "torrent_finished", "torrent_checked", "torrent_paused", "torrent_resumed", "metadata_received", "metadata_failed", "torrent_removed", "torrent_deleted", "torrent_delete_failed", "save_resume_data", "save_resume_data_failed",
+    "fastresume_rejected", "file_error", "torrent_error", "hash_failed", "cache_flushed", "storage_moved", "storage_moved_failed", "file_renamed", "file_rename_failed", "oversized_file",
+]
+
+priv fn state_name(s: State) -> str {
+    match s {
+        .CheckingFiles => "checking_files", .DownloadingMetadata => "downloading_metadata", .Downloading => "downloading",
+        .Finished => "finished", .Seeding => "seeding", .CheckingResumeData => "checking_resume_data",
+    }
+}
+
+/// What a torrent has said so far.
+priv struct Tale { lines: Vec<str>, pieces: u32, files: u32, last: u64, met: bool }
+
+priv fn Tale.count_pieces(mut t: Tale) {
+    if t.pieces + t.files > 0 { t.lines.push("pieces ${t.pieces} files ${t.files}") }
+    t.pieces = 0
+    t.files = 0
+}
+
+priv fn Tale.hear(mut t: Tale, a: Alert, now: u64) {
+    let name = a.name()
+    if a is .PieceFinished { .. } { t.pieces += 1 } else if a is .FileCompleted { .. } { t.files += 1 } else if a is .StateChanged { from, to, .. } {
+        t.count_pieces()
+        t.lines.push("state_changed ${state_name(from)} ${state_name(to)}")
+    } else if HEARD[..].any({ x => x == name }) {
+        t.count_pieces()
+        if a is .MetadataReceived { .. } { t.met = true }
+        t.lines.push(name)
+    } else { return }
+    t.last = now
+}
+
+priv fn Tale.act(mut t: Tale, what: str, now: u64) {
+    t.count_pieces()
+    t.lines.push("-- $what")
+    t.last = now
+}
+
+/// Lays the files that a case starts with below `dir`.
+priv fn lay_part(dir: str, disk: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if disk == "none" { return }
+    lay_files(dir)?
+    if disk == "part" {
+        std.sys.Fs.write(std.path.join(dir, "test_resume/tmp2"), Vec.filled(131072, 120u8))?
+        std.sys.Fs.remove(std.path.join(dir, "test_resume/tmp3"))?
+    }
+}
+
+/// Listens until the torrent has said nothing for a while.
+priv fn listen_to(mut s: Session, mut seed: Session, id: TorrentId, mut t: Tale, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    t.last = std.sys.Clock.now()
+    let end = t.last + 10_000_000_000
+    while std.sys.Clock.now() < end && std.sys.Clock.now() - t.last < 250_000_000 {
+        for a in s.wait_alerts(5_000_000)? { t.hear(a.alert, std.sys.Clock.now()) }
+        let _ = seed.wait_alerts(1_000_000)?
+        if t.met && script == "pausemeta" {
+            t.met = false
+            s.pause(id)?
+        }
+    }
+    t.count_pieces()
+}
+
+/// Plays one case and gives what the torrent said, as in the recording.
+priv fn play_order(line: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.NotFound } {
+    let w = line.split(" ")
+    let (format, source, disk, want, script) = (w[0].clone(), w[1].clone(), w[2].clone(), w[3].clone(), w[4].clone())
+    let there = std.r#test.TempDir.with_prefix("btorrent-seed")?
+    defer std.r#test.TempDir.close_quiet(move there)
+    let here = std.r#test.TempDir.with_prefix("btorrent-order")?
+    defer std.r#test.TempDir.close_quiet(move here)
+    lay_files(there.path())?
+    lay_part(std.path.join(here.path(), "me"), disk)?
+    let p = true_files(if format == "v1" { .V1 } else if format == "v2" { .V2 } else { .Hybrid })?
+    p.save_path = there.path()
+    p.flags = TorrentFlags { seed_mode: true, ..no_flags() }
+    let .Some(m) = p.metainfo.clone() else { fail std.NotFound {} }
+    let q = p.clone()
+    q.save_path = std.path.join(here.path(), "me")
+    q.flags = no_flags()
+    if source == "set" || source == "magnet" { q = AddTorrent { info_hash: .Some(m.info_hash), save_path: q.save_path.clone(), flags: no_flags() } }
+    if want == "nothing" { q.file_priorities = Vec.filled(3, Priority.SKIP) }
+    if want == "first" { q.file_priorities = [Priority.NORMAL, Priority.SKIP, Priority.SKIP] }
+    q.flags.default_dont_download = want == "default"
+    q.flags.paused = script == "paused" || script == "pausedstop"
+    q.flags.seed_mode = script == "seed_mode"
+    q.flags.stop_when_ready = script == "stop" || script == "pausedstop"
+    q.flags.upload_mode = script == "upload"
+    if script == "have" { q.have_pieces = .Some(Bitfield.full(10)) }
+    let t = Tale { lines: [], pieces: 0, files: 0, last: 0, met: false }
+    let (seed, others) = start(local())?
+    defer others.close()
+    scope {
+        let more = fork { others.run() }
+        defer more.join_ok()
+        defer seed.stop()
+        if source == "swarm" || source == "magnet" {
+            let up = seed.add(move p)?.torrent
+            while seed.listen_port() == 0 || seed.status(up)?.state != .Seeding { let _ = seed.wait_alerts(1_000_000)? }
+            q.peers = [std.sys.SocketAddr.localhost(seed.listen_port())]
+        }
+        let (s, lanes) = start(local())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            if script == "quietsession" { s.pause_session() }
+            let id = s.add(move q)?.torrent
+            if source == "set" { let _ = s.set_metadata(id, m.info)? }
+            listen_to(mut s, mut seed, id, mut t, script)?
+            let now = std.sys.Clock.now()
+            match script {
+                "paused" | "pausedstop" => { t.act("resume", now); s.resume(id)? },
+                "recheck" => { t.act("recheck", now); s.recheck(id)? },
+                "remove" => { t.act("remove", now); s.remove(id, false)? },
+                "delete" => { t.act("delete", now); s.remove(id, true)? },
+                "want" => { t.act("want", now); s.set_file_priorities(id, Vec.filled(3, Priority.NORMAL))? },
+                "unwant" => { t.act("unwant", now); s.set_file_priorities(id, Vec.filled(3, Priority.SKIP))? },
+                "pause" => { t.act("pause", now); s.pause(id)? },
+                "save" => { t.act("save", now); s.save_resume_data(id, .Always)?; s.pause(id)? },
+                "move" => { t.act("move", now); s.move_storage(id, std.path.join(here.path(), "there"), .Replace)? },
+                "flush" => { t.act("flush", now); s.flush_cache(id)? },
+                "quietsession" => { t.act("resume session", now); s.resume_session() },
+                "quietrecheck" => { t.act("pause session", now); s.pause_session(); s.recheck(id)? },
+                "quiettwice" => { t.act("pause session", now); s.pause_session() },
+                "pauserecheck" => { t.act("pause", now); s.pause(id)?; s.recheck(id)? },
+                _ => {},
+            }
+            if script != "-" { listen_to(mut s, mut seed, id, mut t, script)? }
+            if script == "pause" || script == "pauserecheck" {
+                t.act("resume", now)
+                s.resume(id)?
+                listen_to(mut s, mut seed, id, mut t, script)?
+            }
+            if script == "quiettwice" {
+                t.act("pause", now)
+                s.pause(id)?
+                listen_to(mut s, mut seed, id, mut t, script)?
+            }
+            if script == "quietrecheck" || script == "quiettwice" {
+                t.act("resume session", now)
+                s.resume_session()
+                listen_to(mut s, mut seed, id, mut t, script)?
+            }
+            if script == "quiettwice" {
+                t.act("resume", now)
+                s.resume(id)?
+                listen_to(mut s, mut seed, id, mut t, script)?
+            }
+            if script != "remove" && script != "delete" {
+                let st = s.status(id)?
+                let done = if st.state == .Finished || st.state == .Seeding { "1" } else { "0" }
+                let complete = if st.completed_time != 0 { "1" } else { "0" }
+                t.lines.push("state ${state_name(st.state)} complete $complete finished_at $done")
+            }
+        }
+    }
+    t.lines.clone()
+}
+
+/// Plays the recorded cases whose metadata comes from one of `sources`.
+priv fn off_order(sources: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, std.Malformed, Fault, Error, std.NotFound } {
+    let out: Vec<str> = []
+    for block in std.sys.Fs.read_text("session/testdata/order.txt")?.split("== ") {
+        let lines = std.text.lines(block)
+        if lines.is_empty() || lines[0].is_empty() { continue }
+        let name = lines[0].clone()
+        if !sources.contains(name.split(" ")[1].clone()) { continue }
+        // Without a look at the files libtorrent is done before it says that the torrent was added.
+        if name.ends_with("blind") { continue }
+        let want = [l.clone() for l in lines[1..] if !l.is_empty()]
+        // Whether a pause in the middle of all this comes before the files are closed is chance, in libtorrent too.
+        let got = [l.clone() for l in play_order(name)? if !name.ends_with("pausemeta") || l != "cache_flushed"]
+        if got != want { out.push("$name\n  libtorrent: ${std.text.join(want, ", ")}\n  btorrent:   ${std.text.join(got, ", ")}\n") }
+    }
+    out
+}
+
+test "a torrent from a file changes its state in libtorrent's order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert std.text.join(off_order(["file"])?, "\n") == "" }
+}
+
+test "a torrent whose metadata is handed over changes its state in libtorrent's order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert std.text.join(off_order(["set"])?, "\n") == "" }
+}
+
+test "a torrent that downloads changes its state in libtorrent's order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert std.text.join(off_order(["swarm"])?, "\n") == "" }
+}
+
+test "a magnet link changes its state in libtorrent's order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } { assert std.text.join(off_order(["magnet"])?, "\n") == "" }
+}

@@ -1,0 +1,130 @@
+namespace btorrent.rtc
+
+/// A packet on its way in `Net`.
+priv struct Flying { at: u64, to_a: bool, from: std.sys.SocketAddr, data: Vec<u8> }
+
+/// Two peers, each behind a router that lets in only who was written to first, and a STUN server that
+/// both can reach. One millisecond is a step.
+priv struct Net {
+    g: std.rand.Rng
+    a: Agent
+    b: Agent
+    now: u64
+    /// Of 100 packets, how many are lost.
+    loss: u64
+    /// Whether the peers share a network, and so reach each other's own address.
+    near: bool
+    flying: Vec<Flying> = []
+    /// Who each peer wrote to, as its router remembers.
+    open_a: Vec<std.sys.SocketAddr> = []
+    open_b: Vec<std.sys.SocketAddr> = []
+}
+
+priv fn addr(s: str) -> std.sys.SocketAddr { try { std.sys.SocketAddr.parse(s)? } catch { _ => std.sys.SocketAddr.unspecified(1) } }
+
+priv fn net_new(seed: u64, loss: u64, near: bool, both_control: bool) -> Net {
+    let g = std.rand.seeded(seed)
+    let s1: [u8; 32] = [0; 32]
+    let s2: [u8; 32] = [0; 32]
+    for i in 0u64..32 { s1[i] = g.below(256).to_u8(); s2[i] = g.below(256).to_u8() }
+    let servers: Vec<std.sys.SocketAddr> = [addr("9.9.9.9:3478")]
+    Net {
+        g, now: SECOND, loss, near
+        a: Agent.new(true, [Local { id: 1, address: addr("10.0.0.2:1000") }], servers, s1, 1, SECOND)
+        b: Agent.new(both_control, [Local { id: 2, address: addr("10.0.0.3:1000") }], servers, s2, 2, SECOND)
+    }
+}
+
+priv fn net_carry(mut n: Net, from_a: bool, packets: Vec<Packet>) {
+    let own: std.sys.SocketAddr = addr(if from_a { "10.0.0.2:1000" } else { "10.0.0.3:1000" })
+    let public: std.sys.SocketAddr = addr(if from_a { "1.1.1.1:5555" } else { "2.2.2.2:6666" })
+    for p in packets {
+        if n.g.below(100) < n.loss { continue }
+        let at: u64 = n.now + (1 + n.g.below(30)) * MILLI
+        if p.to == addr("9.9.9.9:3478") {
+            let .Some(m) = Stun.read(p.data) else { continue }
+            let out = std.bytes.Bytes.new()
+            Stun { kind: .Success, id: m.id, mapped: .Some(public) }.write("", mut out)
+            n.flying.push(Flying { at, to_a: from_a, from: p.to, data: out.into_vec() })
+        } else if n.near && p.to == addr(if from_a { "10.0.0.3:1000" } else { "10.0.0.2:1000" }) {
+            n.flying.push(Flying { at, to_a: !from_a, from: own, data: p.data.clone() })
+        } else {
+            if from_a { n.open_a.push(p.to) } else { n.open_b.push(p.to) }
+            if p.to != addr(if from_a { "2.2.2.2:6666" } else { "1.1.1.1:5555" }) { continue }
+            let let_in: bool = if from_a { n.open_b.contains(public) } else { n.open_a.contains(public) }
+            if let_in { n.flying.push(Flying { at, to_a: !from_a, from: public, data: p.data.clone() }) }
+        }
+    }
+}
+
+priv fn net_step(mut n: Net) {
+    n.now += MILLI
+    let due: Vec<Flying> = std.mem.replace<Vec<Flying>>(mut n.flying, [])
+    for f in due {
+        if f.at > n.now { n.flying.push(f.clone()); continue }
+        let out: Vec<Packet> = []
+        if f.to_a { n.a.receive(1, f.from, f.data, n.now, mut out) } else { n.b.receive(2, f.from, f.data, n.now, mut out) }
+        net_carry(mut n, f.to_a, out)
+    }
+    if n.a.next_deadline() is .Some(t) && t <= n.now {
+        let out: Vec<Packet> = []
+        n.a.tick(n.now, mut out)
+        net_carry(mut n, true, out)
+    }
+    if n.b.next_deadline() is .Some(t) && t <= n.now {
+        let out: Vec<Packet> = []
+        n.b.tick(n.now, mut out)
+        net_carry(mut n, false, out)
+    }
+}
+
+/// Lets both gather, swaps their descriptions as a tracker would, and runs until both have a path.
+/// Answers the milliseconds it took from the swap.
+priv fn net_connect(mut n: Net) -> Option<u64> {
+    for _ in 0u64..5000 { if n.a.is_gathered() && n.b.is_gathered() { break }; net_step(mut n) }
+    let (ua, pa, ca) = (n.a.user(), n.a.password(), n.a.candidates())
+    let (ub, pb, cb) = (n.b.user(), n.b.password(), n.b.candidates())
+    n.b.connect(ua, pa, ca, n.now)
+    for _ in 0u64..50 { net_step(mut n) }
+    n.a.connect(ub, pb, cb, n.now)
+    for ms in 0u64..30000 {
+        if n.a.path() is .Some(_) && n.b.path() is .Some(_) { return .Some(ms) }
+        net_step(mut n)
+    }
+    .None
+}
+
+test "peers behind two routers find a path by the addresses a STUN server told them" {
+    let n = net_new(1, 0, false, false)
+    let took = net_connect(mut n)
+    assert took is .Some(ms) && ms < 1500
+    assert n.a.path() == .Some(Path { socket: 1, to: addr("2.2.2.2:6666") })
+    assert n.b.path() == .Some(Path { socket: 2, to: addr("1.1.1.1:5555") })
+}
+
+test "peers on one network pick the direct path" {
+    let n = net_new(2, 0, true, false)
+    assert net_connect(mut n) is .Some(ms) && ms < 500
+    assert n.a.path() == .Some(Path { socket: 1, to: addr("10.0.0.3:1000") })
+    assert n.b.path() == .Some(Path { socket: 2, to: addr("10.0.0.2:1000") })
+}
+
+test "a path is found with packets lost and both peers claiming control" (seed: u64) {
+    let n = net_new(seed, 20, seed % 2 == 0, seed % 3 == 0)
+    assert net_connect(mut n) is .Some(_)
+    let heard: u64 = n.now
+    for _ in 0u64..60000 { net_step(mut n) }
+    assert n.now > heard && !n.a.is_dead(n.now) && !n.b.is_dead(n.now)
+    n.loss = 100
+    for _ in 0u64..60000 { net_step(mut n) }
+    assert n.a.is_dead(n.now) && n.b.is_dead(n.now)
+}
+
+test "a peer with the wrong password never gets a path" {
+    let n = net_new(3, 0, true, false)
+    for _ in 0u64..3000 { net_step(mut n) }
+    n.b.connect(n.a.user(), n.a.password(), n.a.candidates(), n.now)
+    n.a.connect(n.b.user(), "0123456789012345678901", n.b.candidates(), n.now)
+    for _ in 0u64..30000 { net_step(mut n) }
+    assert n.a.path() is .None && n.a.is_dead(n.now)
+}

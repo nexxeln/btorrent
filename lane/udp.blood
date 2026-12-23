@@ -1,0 +1,603 @@
+/// The UDP ports of a lane: uTP connections, and the datagrams of everyone else on the port.
+///
+/// A datagram belongs to the lane its uTP connection id names, `id % lanes`, and one that is not uTP
+/// to lane 0. The system can sort them that way itself when each lane has a socket on the port. Where
+/// it can't, lane 0 reads for all and hands the others theirs. Every lane sends for itself.
+namespace btorrent.lane
+
+/// Room for the largest run of datagrams the system joins.
+priv const DATAGRAMS: u64 = 65535
+/// Runs of datagrams read before connections get their turn.
+priv const RUNS: u32 = 64
+/// The kernel's buffers on a UDP port. A burst for many connections has to fit.
+priv const UDP_BUFFER: u32 = 4_194_304
+/// Datagrams that wait for another lane. More get lost, as they would in a full socket.
+priv const WAITING: u64 = 8192
+/// No slot.
+priv const NOBODY: u64 = std.u64.MAX
+
+/// A datagram that is not uTP, or one on its way to another lane.
+pub struct Datagram { pub peer: std.sys.SocketAddr, pub bytes: Vec<u8> }
+
+/// One UDP address, as the lanes find it in `Homes`. The last lane to leave closes it.
+priv struct Net {
+    address: std.sys.SocketAddr
+    /// One socket for each lane, or one for all.
+    sockets: Vec<i32>
+    joined: u32
+}
+
+/// Datagrams one lane hands to another.
+priv struct Mail { address: std.sys.SocketAddr, relayed: bool, datagrams: Vec<Datagram> }
+
+priv struct Bell { lane: u32, waker: std.sys.Waker }
+
+/// What lanes share to use one UDP port together.
+pub struct Harbor {
+    nets: std.sync.Mutex<Vec<Net>>
+    /// What waits for each lane.
+    mail: std.sync.Mutex<Vec<Vec<Mail>>>
+    bells: std.sync.Mutex<Vec<Bell>>
+}
+
+pub fn Harbor.new() -> Harbor { Harbor { nets: std.sync.Mutex.new([]), mail: std.sync.Mutex.new([]), bells: std.sync.Mutex.new(Vec.new_linear<Bell>()) } }
+
+pub fn Harbor.close(move h: Harbor) {
+    let Harbor { nets, mail, bells } = move h
+    let _ = std.sync.Mutex.into_inner(move nets)
+    let _ = std.sync.Mutex.into_inner(move mail)
+    let all = std.sync.Mutex.into_inner(move bells)
+    all.drain_with({ move b => drop_bell(move b) })
+}
+
+priv fn drop_bell(move b: Bell) {
+    let Bell { lane: _, waker } = move b
+    waker.release()
+}
+
+/// Lets other lanes wake this one with `waker`.
+pub fn Harbor.enroll(h: Harbor, lane: u32, move waker: std.sys.Waker) {
+    let b = Bell { lane, waker: move waker }
+    h.bells.with({ mut v => v.push_linear(move b) })
+}
+
+pub fn Harbor.withdraw(h: Harbor, lane: u32) {
+    let gone = Vec.new_linear<Bell>()
+    h.bells.with({ mut v =>
+        for i in 0..v.len_linear() {
+            if v.view_linear()[i].lane == lane {
+                match move (try v.swap_remove(i)) { .Ok(b) => gone.push_linear(move b), .Err(_) => {} }
+                return
+            }
+        }
+    })
+    gone.drain_with({ move b => drop_bell(move b) })
+}
+
+pub fn Harbor.post(h: Harbor, lane: u32, move m: Mail) {
+    let kept = h.mail.with({ mut v =>
+        while v.len() <= lane { v.push([]) }
+        let waiting: u64 = 0
+        for x in v[lane.to_u64()] { waiting += x.datagrams.len() }
+        let room = waiting + m.datagrams.len() <= WAITING
+        if room { v[lane.to_u64()].push(move m) }
+        room
+    })
+    if kept { h.ring(lane) }
+}
+
+/// Wakes a lane.
+pub fn Harbor.ring(h: Harbor, lane: u32) { h.bells.with({ v => for b in v.view_linear() { if b.lane == lane { b.waker.wake() } } }) }
+
+pub fn Harbor.collect(h: Harbor, lane: u32) -> Vec<Mail> {
+    h.mail.with({ mut v => if lane < v.len() { std.mem.take(mut v[lane.to_u64()]) } else { [] } })
+}
+
+/// Joins a lane to an address and answers its socket, and whether only this lane reads it. The first
+/// lane to come opens the sockets of all, because the system counts them in the order they are bound.
+priv fn join(mut nets: Vec<Net>, address: std.sys.SocketAddr, post: btorrent.carrier.Post, lane: u32, lanes: u32) -> (i32, bool) needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let at = nets.len()
+    for i in 0..nets.len() { if nets[i].address == address { at = i } }
+    if at == nets.len() {
+        let sockets: Vec<i32> = if lanes > 1 { open_each(address, post, lanes) } else { [] }
+        if sockets.is_empty() { sockets.push(open_socket(address, post, false)?) }
+        nets.push(Net { address, sockets: move sockets, joined: 0 })
+    }
+    nets[at].joined += 1
+    if nets[at].sockets.len() > 1 { (nets[at].sockets[lane.to_u64()], true) } else { (nets[at].sockets[0], lane == 0) }
+}
+
+/// One socket for each lane, with the system sorting the datagrams. Empty when it can't.
+priv fn open_each(address: std.sys.SocketAddr, post: btorrent.carrier.Post, lanes: u32) -> Vec<i32> needs { std.sys.Net, btorrent.device.Device } {
+    let out: Vec<i32> = []
+    let ready = try {
+        for _ in 0..lanes { out.push(open_socket(address, post, true)?) }
+        steer(out[0], lanes)?
+    }
+    if ready is .Err(_) {
+        for raw in out { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        out.clear()
+    }
+    out
+}
+
+priv fn steer(raw: i32, lanes: u32) needs { btorrent.device.Device } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    btorrent.device.Device.steer_utp(fd, lanes)?
+}
+
+priv fn leave(mut nets: Vec<Net>, address: std.sys.SocketAddr) needs { std.sys.Net } {
+    for i in 0..nets.len() {
+        if nets[i].address != address { continue }
+        nets[i].joined -= 1
+        if nets[i].joined > 0 { return }
+        for raw in nets[i].sockets { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        let _ = try nets.remove(i)
+        return
+    }
+}
+
+pub struct Port {
+    address: std.sys.SocketAddr
+    /// `Utp`, or `UtpSsl` for a port that only peers of SSL torrents use.
+    transport: btorrent.Transport
+    post: btorrent.carrier.Post
+    fd: i32
+    /// The socket is this lane's own. Otherwise lane 0 reads it.
+    own: bool
+    u: btorrent.utp.Sockets
+    out: btorrent.utp.Output
+    /// How far `out.packets` is sent.
+    run: u64
+    at: u64
+    /// The socket was full.
+    blocked: bool
+    /// The connection in each of the slots of `u`.
+    slots: Vec<u64>
+    /// Datagrams for other lanes, and those of them that came from the relay.
+    away: Vec<Vec<Datagram>>
+    away_relayed: Vec<Vec<Datagram>>
+    strange: Vec<Datagram>
+    /// The same from the relay.
+    relayed: Vec<Datagram>
+    /// The SOCKS 5 relay for this port, while there is one.
+    relay: Option<std.sys.SocketAddr>
+    /// Which way uTP leaves, and has to come in.
+    way: btorrent.carrier.UdpRoute
+    /// Whether anything but uTP may come in without the relay.
+    open: bool
+    /// The session's own datagrams, as they leave and where to.
+    own_mail: Vec<Datagram>
+    /// Room to put the relay's header before each datagram.
+    wrapped: std.bytes.Bytes
+}
+
+/// Follows what the settings say about proxies, with the relay there is.
+fn Port.obey_proxy(mut p: Port, s: btorrent.Settings) {
+    p.way = btorrent.carrier.UdpRoute.out(s, .Peers, p.relay)
+    p.open = btorrent.carrier.UdpRoute.into(s, p.address, .None) is .Direct
+}
+
+/// Whether a proxy can carry uTP from here.
+fn Lane.has_relay(l: Lane) -> bool { l.ports.any({ p => p.fd >= 0 && p.way is .Relayed(_) }) }
+
+/// A port has another relay, or none. uTP connections end when theirs goes, since peers knew us by it.
+fn Lane.use_relay(mut l: Lane, address: std.sys.SocketAddr, to: Option<std.sys.SocketAddr>, held: Vec<Held>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for p in 0..l.ports.len() {
+        if l.ports[p].fd < 0 || l.ports[p].address != address || l.ports[p].relay == to { continue }
+        let was = l.ports[p].way
+        l.ports[p].relay = to
+        l.ports[p].obey_proxy(l.settings)
+        if !(was is .Relayed(_)) { continue }
+        for slot in 0..l.conns.len() {
+            if l.conns[slot].live && l.conns[slot].utp is .Some((q, _)) && q == p { l.close(slot, btorrent.Fault.system(std.sys.io_of(std.os.ENETUNREACH, "")), .SockWrite, held, mut poller) }
+        }
+    }
+}
+
+priv fn open_socket(address: std.sys.SocketAddr, post: btorrent.carrier.Post, shared: bool) -> i32 needs { std.sys.Net, btorrent.device.Device } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(post.udp(address, shared)?)
+    let fd = std.os.from_raw(raw)
+    defer keep(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        fail e
+    }
+    let _ = try btorrent.device.Device.buffers(fd, UDP_BUFFER, UDP_BUFFER)
+    let _ = btorrent.device.Device.coalesce(fd, true)
+    raw
+}
+
+priv fn keep(move fd: std.os.Fd) { let _ = std.os.into_raw(move fd) }
+
+/// Takes the lane's place on a UDP port.
+pub fn Lane.open_port(mut l: Lane, address: std.sys.SocketAddr, post: btorrent.carrier.Post, homes: Homes, mut poller: std.sys.Poller, transport: btorrent.Transport = .Utp) needs { std.sys.Net, std.sys.Poll, std.sys.Random, btorrent.device.Device } {
+    for x in l.ports { if x.address == address { return } }
+    let (index, lanes) = (l.index, l.lanes)
+    let joined = homes.harbor.nets.with({ mut v => try join(mut v, address, post, index, lanes) })
+    let (fd, own) = match joined {
+        .Ok(x) => x,
+        .Err(e) => {
+            l.b.events.push(.ListenFailed { address, transport, operation: .SockBind, fault: btorrent.Fault.system(e) })
+            return
+        },
+    }
+    let key: [u8; 16] = [0; 16]
+    let failed: Option<btorrent.Fault> = try {
+        let r = try { std.sys.Random.bytes(16)? } catch { _ => [] }
+        if r.len() < 16 { fail btorrent.Fault.of(.NoEntropy) }
+        for i in 0u64..16 { key[i] = r[i] }
+        .None
+    } catch { f => .Some(f) }
+    if failed is .None {
+        let watch = if own { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+        try { rewatch(mut poller, fd, std.sys.Token { raw: PORTS + l.ports.len() }, std.sys.Interest.empty(), watch)? } catch { e => { failed = .Some(btorrent.Fault.system(e)) } }
+    }
+    if failed is .Some(f) {
+        homes.harbor.nets.with({ mut v => leave(mut v, address) })
+        l.b.events.push(.ListenFailed { address, transport, operation: .SockBind, fault: f.clone() })
+        return
+    }
+    let away: Vec<Vec<Datagram>> = []
+    for _ in 0..lanes { away.push([]) }
+    tune(fd, l.settings)
+    let away_relayed = away.clone()
+    let port = Port { address, transport, post: post.clone(), fd, own, u: btorrent.utp.Sockets.new(l.utp_options(), key), out: btorrent.utp.Output.new(), run: 0, at: 0, blocked: false, slots: [], away: move away, away_relayed: move away_relayed, strange: [], relayed: [], relay: .None, way: .Refused, open: false, own_mail: [], wrapped: std.bytes.Bytes.new() }
+    port.obey_proxy(l.settings)
+    l.ports.push(move port)
+    l.b.events.push(.Listening { address, transport })
+}
+
+/// The uTP part of the settings, with ids that bring answers back to this lane.
+pub fn Lane.utp_options(l: Lane) -> btorrent.utp.Options {
+    let o = btorrent.utp.Options.of(l.settings)
+    o.lane = l.index
+    o.lanes = l.lanes
+    o
+}
+
+/// Closes a port and every connection on it.
+pub fn Lane.close_port(mut l: Lane, p: u64, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    if l.ports[p].fd < 0 { return }
+    for slot in 0..l.conns.len() {
+        if l.conns[slot].live && (l.web_over(slot, p) || (l.conns[slot].utp is .Some((q, _)) && q == p)) { l.close(slot, btorrent.Fault.of(.SessionIsClosing), .Bittorrent, held, mut poller) }
+    }
+    l.ports[p].u.flush(l.b.now, mut l.ports[p].out)
+    l.ports[p].send_out(l.b.now)
+    if l.ports[p].own || l.ports[p].blocked { let _ = try { std.sys.Poll.deregister(mut poller, l.ports[p].fd)? } catch { _ => () } }
+    let address = l.ports[p].address
+    l.ports[p].fd = -1
+    l.ports[p].address = std.sys.SocketAddr.unspecified(0)
+    homes.harbor.nets.with({ mut v => leave(mut v, address) })
+}
+
+/// Opens a uTP connection for a slot, from a port that reaches the peer.
+pub fn Lane.connect_utp(mut l: Lane, slot: u64) -> bool {
+    let .Some(p) = l.port_towards(l.conns[slot].address, is_tls(l.conns[slot].transport), slot.to_u32()) else { return false }
+    let id = l.ports[p].u.connect(l.conns[slot].address, l.b.now, mut l.ports[p].out)
+    l.seat(slot, p, id)
+    true
+}
+
+/// The port on the peer's own network, or one of those that lead to the internet. `turn` spreads peers
+/// over them.
+priv fn Lane.port_towards(l: Lane, to: std.sys.SocketAddr, tls: bool, turn: u32) -> Option<u64> {
+    let out: Vec<u64> = []
+    for p in 0..l.ports.len() {
+        let x = l.ports[p]
+        if x.fd < 0 || is_tls(x.transport) != tls || x.way is .Refused || !l.exits.allows(x.address.ip(), x.post.device) { continue }
+        // A relay reaches both kinds of address.
+        if x.way is .Relayed(_) {
+            out.push(p)
+            continue
+        }
+        if x.address.is_v4() != to.is_v4() { continue }
+        if x.post.is_near(x.address, to) { return .Some(p) }
+        if !x.post.local { out.push(p) }
+    }
+    if out.is_empty() { .None } else { .Some(out[turn.to_u64() % out.len()]) }
+}
+
+/// Ties a uTP connection to its slot.
+pub fn Lane.seat(mut l: Lane, slot: u64, p: u64, id: btorrent.utp.Id) {
+    l.conns[slot].utp = .Some((p, id))
+    l.conns[slot].live = true
+    while l.ports[p].slots.len() <= id.slot { l.ports[p].slots.push(NOBODY) }
+    l.ports[p].slots[id.slot.to_u64()] = slot
+}
+
+/// The slot of a uTP connection that is still open.
+pub fn Lane.seat_of(l: Lane, p: u64, id: btorrent.utp.Id) -> Option<u64> {
+    if id.slot >= l.ports[p].slots.len() { return .None }
+    let slot = l.ports[p].slots[id.slot.to_u64()]
+    if slot == NOBODY || !l.conns[slot].live || l.conns[slot].utp != .Some((p, id)) { return .None }
+    .Some(slot)
+}
+
+/// Reads what waits on a port and sorts it.
+pub fn Lane.read_port(mut l: Lane, p: u64) needs { btorrent.device.Device } {
+    if l.ports[p].fd < 0 || !l.ports[p].own { return }
+    l.b.desk.counters.add(.OnUdpCounter, 1)
+    let rx = std.mem.take(mut l.datagrams)
+    if rx.len() < DATAGRAMS { rx.resize(DATAGRAMS, 0) }
+    for _ in 0..RUNS {
+        let got = match (try l.ports[p].receive(mut rx)) {
+            .Ok(g) => g,
+            .Err(e) => {
+                if !is_empty(e) { l.b.events.push(.PortFailed { address: l.ports[p].address, fault: btorrent.Fault.system(e) }) }
+                break
+            },
+        }
+        if got.segment == 0 { break }
+        let from: u64 = 0
+        while from < got.len {
+            let to = std.num.min(from + got.segment.to_u64(), got.len)
+            if !l.web_packet(p, got.from, rx.view_of()[from..to]) { l.ports[p].take(got.from, rx.view_of()[from..to], l.index, l.b.now) }
+            from = to
+        }
+    }
+    l.datagrams = move rx
+}
+
+priv fn Port.receive(p: Port, mut rx: std.bytes.Bytes) -> btorrent.device.Received needs { btorrent.device.Device } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(p.fd)
+    defer keep(move fd)
+    btorrent.device.Device.receive_segments(fd, mut rx.slice_mut(0, DATAGRAMS))?
+}
+
+/// Whether only nothing was there to read. A datagram that is longer than any can be is not an error of the port either.
+priv fn is_empty(e: std.sys.IoError) -> bool {
+    for code in [std.os.EAGAIN, std.os.EINTR, std.os.EMSGSIZE] { if e == std.sys.io_of(code, "") { return true } }
+    false
+}
+
+/// Takes a datagram out of the relay's wrapping, if it came from there. Others come directly.
+priv fn Port.take(mut p: Port, from: std.sys.SocketAddr, b: [u8], lane: u32, now: u64) {
+    if p.relay != .Some(from) {
+        p.sort(from, b, false, lane, now)
+        return
+    }
+    let .Some((sender, at)) = btorrent.carrier.unwrap_udp(b) else { return }
+    let peer = match sender { .Address(a) => a, .Name { port, .. } => std.sys.SocketAddr.unspecified(port) }
+    p.sort(peer, b[at..b.len], true, lane, now)
+}
+
+/// Gives a datagram to uTP, to the session or to the lane that it belongs to. uTP has to come in the way
+/// it leaves: an answer by another way would tie our own address to the proxy's.
+priv fn Port.sort(mut p: Port, from: std.sys.SocketAddr, b: [u8], relayed: bool, lane: u32, now: u64) {
+    let fits = if relayed { p.way is .Relayed(_) } else { p.way is .Direct }
+    // An answer from a STUN server starts like a uTP packet, so WebRTC looks first.
+    let to = if btorrent.rtc.is_rtc(b) { 0 } else { btorrent.utp.lane_of(b, p.away.len().to_u32()) ?? 0 }
+    if to != lane {
+        let d = Datagram { peer: from, bytes: b.to_vec() }
+        if relayed { p.away_relayed[to.to_u64()].push(move d) } else if fits || p.open { p.away[to.to_u64()].push(move d) }
+        return
+    }
+    if fits && p.u.packet(from, b, now, mut p.out) { return }
+    if lane != 0 || !(relayed || p.open) { return }
+    let d = Datagram { peer: from, bytes: b.to_vec() }
+    if relayed { p.relayed.push(move d) } else { p.strange.push(move d) }
+}
+
+/// Runs the ports for one turn of the lane: other lanes' mail, timers, news and what there is to send.
+pub fn Lane.run_ports(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if l.ports.is_empty() { return l.run_web(held, homes, mut poller) }
+    // The kernel can't see whose a wrapped datagram is, so any lane may have mail for this one.
+    for m in homes.harbor.collect(l.index) {
+        for p in 0..l.ports.len() {
+            if l.ports[p].address != m.address { continue }
+            for d in m.datagrams { if m.relayed || !l.web_packet(p, d.peer, d.bytes) { l.ports[p].sort(d.peer, d.bytes, m.relayed, l.index, l.b.now) } }
+        }
+    }
+    // After the mail, which may hold answers it waits for, and before the ports send.
+    l.run_web(held, homes, mut poller)
+    for p in 0..l.ports.len() {
+        if l.ports[p].fd < 0 { continue }
+        if l.ports[p].u.next_deadline() is .Some(at) && at <= l.b.now { l.ports[p].u.tick(l.b.now, mut l.ports[p].out) }
+        loop {
+            if l.ports[p].out.events.is_empty() { l.ports[p].u.flush(l.b.now, mut l.ports[p].out) }
+            if l.ports[p].out.events.is_empty() { break }
+            for e in std.mem.take(mut l.ports[p].out.events) { l.heed(p, e, held, homes, mut poller) }
+        }
+        let was = l.ports[p].blocked
+        l.ports[p].send_out(l.b.now)
+        if l.ports[p].blocked != was {
+            let idle = if l.ports[p].own { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+            let full = idle.with(.Writable)
+            let _ = try { rewatch(mut poller, l.ports[p].fd, std.sys.Token { raw: PORTS + p }, if was { full } else { idle }, if was { idle } else { full })? } catch { _ => () }
+        }
+        let address = l.ports[p].address
+        if l.ports[p].strange.len() > 0 { l.b.events.push(.Datagrams { address, relayed: false, datagrams: std.mem.take(mut l.ports[p].strange) }) }
+        if l.ports[p].relayed.len() > 0 { l.b.events.push(.Datagrams { address, relayed: true, datagrams: std.mem.take(mut l.ports[p].relayed) }) }
+        for i in 0..l.ports[p].away.len() {
+            if l.ports[p].away[i].len() > 0 { homes.harbor.post(i.to_u32(), Mail { address, relayed: false, datagrams: std.mem.take(mut l.ports[p].away[i]) }) }
+            if l.ports[p].away_relayed[i].len() > 0 { homes.harbor.post(i.to_u32(), Mail { address, relayed: true, datagrams: std.mem.take(mut l.ports[p].away_relayed[i]) }) }
+        }
+    }
+}
+
+/// Acts on the news of one uTP connection.
+pub fn Lane.heed(mut l: Lane, p: u64, e: btorrent.utp.Event, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    match e {
+        .Incoming { socket, from } => {
+            let slot = l.place(l.next_incoming(), from, l.ports[p].transport, false)
+            l.seat(slot, p, socket)
+            if !is_tls(l.ports[p].transport) { l.arrived(slot) } else if !l.await_veil(slot) { l.close(slot, btorrent.Fault.of(.NoEntropy), .SslHandshake, held, mut poller) }
+        },
+        .Connected { socket } => if l.seat_of(p, socket) is .Some(slot) {
+            l.drop_rival(slot, mut poller)
+            if l.greet(slot, held, mut poller) { l.push(slot, held, mut poller) }
+        },
+        .Readable { socket } => if l.seat_of(p, socket) is .Some(slot) {
+            l.drink(slot, held, homes, mut poller)
+            l.push(slot, held, mut poller)
+        },
+        .Writable { socket } => if l.seat_of(p, socket) is .Some(slot) { l.push(slot, held, mut poller) },
+        .Ended { socket } => if l.seat_of(p, socket) is .Some(slot) {
+            // No more comes, so a rate limit has nothing left to slow down.
+            if l.conns[slot].stall.is_empty() && !l.conns[slot].paused { l.empty(slot, held, homes, mut poller) }
+            l.close(slot, l.end_of_stream(slot), .SockRead, held, mut poller)
+        },
+        .Failed { socket, fault } => if l.seat_of(p, socket) is .Some(slot) {
+            if l.fall_back(slot, fault, held, mut poller) { return }
+            let operation: btorrent.Operation = if l.conns[slot].phase == .Connecting { .Connect } else { .SockRead }
+            l.close(slot, fault, operation, held, mut poller)
+        },
+    }
+}
+
+/// Uses the bytes that arrived on a connection over uTP or WebRTC, as many as a rate limit allows. WebRTC hands
+/// over all it has, and what is too much counts against later grants.
+pub fn Lane.drink(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if l.conns[slot].may_read() { l.sip(slot, (l.conns[slot].down_left ?? std.i64.MAX).to_u64(), held, homes, mut poller) }
+}
+
+/// Uses all bytes that arrived on a connection over uTP or WebRTC.
+pub fn Lane.empty(mut l: Lane, slot: u64, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } { l.sip(slot, std.u64.MAX, held, homes, mut poller) }
+
+priv fn Lane.sip(mut l: Lane, slot: u64, most: u64, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if !l.conns[slot].has_no_socket() { return }
+    let rx = std.mem.take(mut l.stream)
+    rx.clear()
+    let n: u64 = 0
+    if l.conns[slot].utp is .Some((p, id)) { n = l.ports[p].u.receive_upto(id, mut rx, most) } else if l.conns[slot].rtc is .Some(id) { n = l.web[0].rtc.peers.receive(id, mut rx) }
+    if n > 0 {
+        l.b.desk.counters.add(.OnReadCounter, 1)
+        l.digest(slot, held, homes, mut rx, mut poller)
+    }
+    l.stream = move rx
+}
+
+/// Sends the packets that wait, until the socket is full.
+priv fn Port.send_out(mut p: Port, now: u64) needs { btorrent.device.Device } {
+    let fd = std.os.from_raw(p.fd)
+    defer keep(move fd)
+    p.blocked = false
+    let mailed: u64 = 0
+    for d in p.own_mail {
+        if (try btorrent.device.Device.send_segments(fd, d.peer, d.bytes, d.bytes.len().to_u32())) is .Err(e) && e.kind is .WouldBlock {
+            p.blocked = true
+            break
+        }
+        mailed += 1
+    }
+    p.own_mail.drop_front(mailed)
+    if p.blocked { return }
+    let relay: Option<std.sys.SocketAddr> = match p.way {
+        .Direct => .None,
+        .Relayed(a) => .Some(a),
+        .Refused => {
+            p.out.packets.clear()
+            p.run = 0
+            p.at = 0
+            return
+        },
+    }
+    while p.run < p.out.packets.runs.len() {
+        let r = p.out.packets.runs[p.run]
+        while p.at < r.len {
+            if relay is .Some(a) {
+                if !p.send_wrapped(fd, a, r, now) { return }
+                continue
+            }
+            // The system takes 64 datagrams and 65,507 bytes at once.
+            let most = std.num.max(std.num.min(64u64, 65000 / r.segment), 1) * r.segment
+            let n = std.num.min(most, r.len - p.at)
+            let from = r.start + p.at
+            if r.probe { let _ = try btorrent.device.Device.dont_fragment(fd, true) }
+            let sent = try btorrent.device.Device.send_segments(fd, r.to, p.out.packets.bytes.view_range(from, from + n), r.segment.to_u32())
+            if r.probe { let _ = try btorrent.device.Device.dont_fragment(fd, false) }
+            match sent {
+                .Ok(k) => { p.at += k },
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        p.blocked = true
+                        return
+                    }
+                    // Skip the datagram the system refuses. `refused` may add a new one at the end.
+                    let end = std.num.min(from + r.segment, r.start + r.len)
+                    let bad = p.out.packets.bytes.view_range(from, end).to_vec()
+                    p.u.refused(r.to, bad, e, now, mut p.out)
+                    p.at += end - from
+                },
+            }
+        }
+        p.run += 1
+        p.at = 0
+    }
+    p.out.packets.clear()
+    p.run = 0
+}
+
+/// Sends the next datagrams of a run through the relay at `to`. False when the socket is full.
+priv fn Port.send_wrapped(mut p: Port, fd: std.os.Fd, to: std.sys.SocketAddr, r: btorrent.utp.Run, now: u64) -> bool needs { btorrent.device.Device } {
+    p.wrapped.clear()
+    let _ = btorrent.carrier.wrap_udp(.Address(r.to), mut p.wrapped)
+    let head = p.wrapped.view_of().to_vec()
+    let each = head.len() + r.segment
+    let most = std.num.max(std.num.min(64u64, 65000 / each), 1)
+    p.wrapped.clear()
+    let taken: u64 = 0
+    for _ in 0..most {
+        let left = r.len - p.at - taken
+        if left == 0 { break }
+        let n = std.num.min(r.segment, left)
+        let from = r.start + p.at + taken
+        p.wrapped.push_bytes(head)
+        p.wrapped.push_bytes(p.out.packets.bytes.view_range(from, from + n))
+        taken += n
+    }
+    if r.probe { let _ = try btorrent.device.Device.dont_fragment(fd, true) }
+    let sent = try btorrent.device.Device.send_segments(fd, to, p.wrapped, each.to_u32())
+    if r.probe { let _ = try btorrent.device.Device.dont_fragment(fd, false) }
+    match sent {
+        .Ok(k) => { p.at += if k >= p.wrapped.len() { taken } else { k / each * r.segment } },
+        .Err(e) => {
+            if e.kind is .WouldBlock {
+                p.blocked = true
+                return false
+            }
+            // What the proxy does not get is lost on the way, and uTP sends it again. Only a probe has to hear
+            // that it was too large.
+            if r.probe && e == std.sys.io_of(std.os.EMSGSIZE, "") {
+                let bad = p.out.packets.bytes.view_range(r.start + p.at, r.start + p.at + std.num.min(r.segment, r.len - p.at)).to_vec()
+                p.u.refused(r.to, bad, e, now, mut p.out)
+            }
+            p.at += std.num.min(r.segment, r.len - p.at)
+        },
+    }
+    true
+}
+
+/// Sends datagrams of the session's own from a port, the way their traffic has to go.
+pub fn Lane.send_datagrams(mut l: Lane, address: std.sys.SocketAddr, traffic: btorrent.carrier.Traffic, datagrams: Vec<Datagram>) {
+    for p in 0..l.ports.len() {
+        if l.ports[p].address != address { continue }
+        for d in datagrams {
+            if d.bytes.len() == 0 { continue }
+            match btorrent.carrier.UdpRoute.out(l.settings, traffic, l.ports[p].relay) {
+                .Direct => l.ports[p].own_mail.push(d.clone()),
+                .Relayed(a) => l.ports[p].mail_wrapped(a, .Address(d.peer), d.bytes),
+                .Refused => {},
+            }
+        }
+        return
+    }
+}
+
+/// Sends a datagram to a host whose name the proxy looks up.
+pub fn Lane.send_named(mut l: Lane, address: std.sys.SocketAddr, traffic: btorrent.carrier.Traffic, host: str, port: u16, bytes: [u8]) {
+    for p in 0..l.ports.len() {
+        if l.ports[p].address != address { continue }
+        if btorrent.carrier.UdpRoute.out(l.settings, traffic, l.ports[p].relay) is .Relayed(a) { l.ports[p].mail_wrapped(a, btorrent.carrier.Target.named(host, port), bytes) }
+        return
+    }
+}
+
+priv fn Port.mail_wrapped(mut p: Port, relay: std.sys.SocketAddr, to: btorrent.carrier.Target, bytes: [u8]) {
+    let all = std.bytes.Bytes.new()
+    if !btorrent.carrier.wrap_udp(to, mut all) { return }
+    all.push_bytes(bytes)
+    p.own_mail.push(Datagram { peer: relay, bytes: all.view_of().to_vec() })
+}
