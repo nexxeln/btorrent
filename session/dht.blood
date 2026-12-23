@@ -15,8 +15,14 @@ priv const STEADY: u64 = 40
 /// Three seconds of the upload limit have to fit in 32 bits.
 priv const MOST_UPLOAD: i64 = 715827882
 
-/// The name of a node to look up. `asked` once that has begun.
-struct NodeName { host: str, port: u16, router: bool, asked: bool }
+/// The name of a node to look up. `asked` once that has begun. When a proxy looks names up, the node is pinged by
+/// its name instead: `tries` times so far, next at `at`, and `mark` tells its answer.
+struct NodeName { host: str, port: u16, router: bool, asked: bool = false, mark: u64 = 0, tries: u32 = 0, at: u64 = 0 }
+
+/// How often a node is pinged by its name, how long each ping waits, and how long to leave it alone after the last.
+priv const NAME_TRIES: u32 = 4
+priv const NAME_WAIT: u64 = 3_000_000_000
+priv const NAME_REST: u64 = 300_000_000_000
 
 /// Whom the peers that a lookup finds are for.
 @derive(Copy)
@@ -136,7 +142,11 @@ priv fn Session.end_dht(mut s: Session) needs { std.sys.Clock } {
     s.dht.sockets.clear()
     s.dht.routers.clear()
     s.dht.names.retain(|n| !n.router)
-    for n in mut s.dht.names { n.asked = false }
+    for n in mut s.dht.names {
+        n.asked = false
+        n.tries = 0
+        n.at = 0
+    }
     s.dht.calls.clear()
     s.dht.finders.clear()
     s.dht.letters.clear()
@@ -197,18 +207,58 @@ fn Session.seek_node(mut s: Session, host: str, port: u16, router: bool) {
         return
     }
     if s.dht.names.len() >= MOST_WAITING { return }
-    s.dht.names.push(NodeName { host: host.clone(), port, router, asked: false })
+    s.dht.names.push(NodeName { host: host.clone(), port, router })
     s.ask_node_name(s.dht.names.len() - 1)
 }
 
+/// Whether only the proxy may look names up.
+priv fn Session.hides_dht_names(s: Session) -> bool { s.proxied(.Other) && s.config.settings.proxy_hostnames }
+
 priv fn Session.ask_node_name(mut s: Session, i: u64) {
-    // The proxy should look names up, so nobody here may.
-    let hidden = s.proxied(.Other) && s.config.settings.proxy_hostnames
-    if !s.dht.on || s.dht.names[i].asked || hidden { return }
+    if !s.dht.on || s.dht.names[i].asked || s.hides_dht_names() { return }
     let host = s.dht.names[i].host.clone()
     let under_way = s.dht.names.any({ n => n.asked && n.host == host })
     s.dht.names[i].asked = true
     if !under_way { s.fabric.with({ f => f.ask_name(host) }) }
+}
+
+/// Whether nobody is known to start from.
+priv fn Session.knows_no_node(s: Session) -> bool { s.dht.routers.is_empty() && s.dht.state.nodes.is_empty() && s.dht.state.known.is_empty() }
+
+/// Pings nodes by their names through the proxy, which looks them up. Bootstrap nodes only when nobody else is known.
+priv fn Session.ping_names(mut s: Session, now: u64) {
+    if s.dht.names.is_empty() || s.dht.sockets.is_empty() || !s.hides_dht_names() { return }
+    let alone = if s.dht.node.is_running() { s.dht.node.is_alone() } else { s.knows_no_node() }
+    let gone: Vec<u64> = []
+    for i in 0..s.dht.names.len() {
+        let n = s.dht.names[i].clone()
+        if n.asked || now < n.at || (n.router && !alone) { continue }
+        if n.tries == NAME_TRIES {
+            s.alerts.post(.DhtError { operation: .HostnameLookup, error: Fault.of(.TimedOut) })
+            s.dht.names[i].tries = 0
+            s.dht.names[i].at = now + NAME_REST
+            if !n.router { gone.push(i) }
+            continue
+        }
+        if n.mark == 0 { s.dht.names[i].mark = s.chance("node name ${n.host} ${n.port}") | 1 }
+        let (id, _) = s.dht.sockets[n.tries.to_u64() % s.dht.sockets.len()]
+        let .Some(k) = s.listeners.find_index({ l => l.id == id }) else { continue }
+        let .Some(bytes) = s.dht.node.ping_name(s.dht.names[i].mark) else { return }
+        s.links.outbox[0].push(.SendNamed { address: s.listeners[k].address, traffic: .Other, host: n.host.clone(), port: n.port, bytes })
+        s.dht.names[i].tries += 1
+        s.dht.names[i].at = now + NAME_WAIT
+    }
+    for k in 0..gone.len() { let _ = try s.dht.names.remove(gone[gone.len() - 1 - k]) }
+}
+
+/// A node that was pinged by its name answered.
+priv fn Session.name_answered(mut s: Session, mark: u64, address: std.sys.SocketAddr) {
+    // Some proxies do not say where an answer came from.
+    if address.port() == 0 { return }
+    let .Some(i) = s.dht.names.find_index({ n => n.mark == mark && mark != 0 }) else { return }
+    let router = s.dht.names[i].router
+    let _ = try s.dht.names.swap_remove(i)
+    s.found_node(address, router)
 }
 
 /// Takes the addresses of a host, if the DHT waits for them.
@@ -273,6 +323,7 @@ fn Session.run_dht(mut s: Session, now: u64) needs { std.sys.Clock } {
     s.dht.spare.log = log
     s.dht.spare.datagrams = log
     s.follow_sockets(now)
+    s.ping_names(now)
     s.start_dht(now)
     s.make_calls(now)
     if s.dht.node.is_running() { s.take_turns(now) }
@@ -319,8 +370,7 @@ priv fn Session.follow_sockets(mut s: Session, now: u64) {
 /// When nothing names any, it waits for others to find it.
 priv fn Session.start_dht(mut s: Session, now: u64) needs { std.sys.Clock } {
     if s.dht.node.is_running() || s.dht.sockets.is_empty() { return }
-    let nobody = s.dht.routers.is_empty() && s.dht.state.nodes.is_empty() && s.dht.state.known.is_empty()
-    if nobody && s.dht.names.any({ n => n.router && n.asked }) { return }
+    if s.knows_no_node() && s.dht.names.any({ n => n.router && (n.asked || (n.tries > 0 && n.mark != 0)) }) { return }
     for r in s.dht.routers { s.dht.node.add_router(r, now, mut s.dht.out) }
     s.dht.node.start(now, mut s.dht.out)
     for a in std.mem.take(mut s.dht.waiting) { s.dht.node.add_node(a, now, mut s.dht.out) }
@@ -470,6 +520,7 @@ priv fn Session.heed_dht(mut s: Session, move e: btorrent.dht.Event, now: u64) {
         },
         .Query { socket, address, message } => if s.dht.queries.len() < MOST_QUERIES { s.dht.queries.push(DhtQuery { socket, address, message }) },
         .Storing { socket, address, message } => if s.dht.shelved.len() < MOST_QUERIES { s.dht.shelved.push(Shelved { socket, address, message }) },
+        .Named { mark, address } => s.name_answered(mark, address),
         .ExternalAddress { socket, address, source } => {
             let .Some(k) = s.listeners.find_index({ l => l.id == socket }) else { return }
             s.seen_as(s.listeners[k].address.ip(), address, btorrent.nat.VOTE_DHT, source, now)
