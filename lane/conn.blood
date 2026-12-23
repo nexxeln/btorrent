@@ -39,6 +39,13 @@ priv struct Arriving {
     covers: u32
     /// It goes out with a `Load`, and what came of it is in `Conn.partial`.
     away: bool = false
+    /// Another peer is sending it too and was first. What came of it is in `Conn.partial`, and only counts if
+    /// it is whole before the other.
+    spare: bool = false
+    /// Another peer may finish it until more of it comes.
+    parked: bool = false
+    asked: btorrent.wire.Asked = .Never
+    length: u32 = 0
 }
 
 @derive(Copy, Eq)
@@ -290,6 +297,7 @@ pub fn Conn.take(mut c: Conn, input: [u8], home: Home, t: btorrent.wire.Swarm, m
             return
         }
     }
+    c.park(home)
     c.tell_haves(mut b.events)
 }
 
@@ -327,17 +335,10 @@ priv fn Conn.act(mut c: Conn, e: btorrent.wire.PeerEvent, input: [u8], home: Hom
     match e {
         .Payload { start, from, to, done, .. } => {
             c.moved.payload_down += (to - from).to_u64()
-            if c.arriving is .None { return false }
-            if c.arriving is .Some(a) && a.away {
-                c.gather(a, input, start, from, to, done, mut b)
-                return false
-            }
             let .Some(content) = home.files() else { return false }
-            if c.arrive(content, start, input[from..to], done, mut b) is .Err(x) {
-                if !x.is_busy() { fail c.spoil(home, x, mut b) }
-                c.stall.push(Stall { start, bytes: input[from..to].to_vec(), done, rest: [] })
-                return true
-            }
+            let .Some(a) = c.regain(content, mut b) else { return false }
+            if !a.away { return c.accept(a, content, home, start, input[from..to], done, mut b)? }
+            c.gather(a, input, start, from, to, done, mut b)
         },
         .Block { request, asked } => c.begin(request, asked, home, mut b),
         .Choked => b.events.push(.Choked { peer: c.name, on: true }),
@@ -365,6 +366,76 @@ priv fn Conn.act(mut c: Conn, e: btorrent.wire.PeerEvent, input: [u8], home: Hom
         .Asked { .. } => {},
     }
     false
+}
+
+/// Lets another peer finish the block that is arriving until more of it comes.
+fn Conn.park(mut c: Conn, home: Home) {
+    let (.Some(a), .Some(content)) = (c.arriving, home.files()) else { return }
+    if a.spare || a.parked { return }
+    content.pieces.with({ mut p => p.park(a.piece, a.turn, a.block) })
+    a.parked = true
+    c.arriving = .Some(a)
+}
+
+/// The block that is arriving, if its bytes are still of use. More of it came.
+fn Conn.regain(mut c: Conn, content: Content, mut b: Bench) -> Option<Arriving> {
+    let .Some(a) = c.arriving else { return .None }
+    if !a.parked { return .Some(a) }
+    if !content.pieces.with({ mut p => p.regain(a.piece, a.turn, a.block, c.name) }) {
+        c.give_up(a, mut b)
+        return .None
+    }
+    a.parked = false
+    c.arriving = .Some(a)
+    .Some(a)
+}
+
+/// The block came from another peer first.
+priv fn Conn.give_up(mut c: Conn, a: Arriving, mut b: Bench) {
+    c.arriving = .None
+    c.partial.clear()
+    c.report(mut b.events)
+    if a.asked == .Yes { b.events.push(.Returned { peer: c.name, lease: Lease { piece: a.piece, first: a.block, count: 1 } }) }
+    b.events.push(.Wasted { peer: c.name, request: btorrent.Request { piece: a.piece, start: a.block * btorrent.BLOCK, length: a.length }, asked: a.asked })
+}
+
+/// Uses some bytes of the arriving block, which `regain` gave. True when a job has the files: then they wait in `stall`.
+fn Conn.accept(mut c: Conn, a: Arriving, content: Content, home: Home, start: u32, bytes: [u8], done: bool, mut b: Bench) -> bool needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    if !a.spare {
+        if c.arrive(content, start, bytes, done, mut b) is .Err(x) {
+            if !x.is_busy() { fail c.spoil(home, x, mut b) }
+            c.stall.push(Stall { start, bytes: bytes.to_vec(), done, rest: [] })
+            return true
+        }
+        return false
+    }
+    c.partial.push_bytes(bytes)
+    if !done { return false }
+    let claim = content.pieces.with({ mut p =>
+        let shape = if p.knows(a.piece) { Shape {} } else { content.shape(a.piece) }
+        p.trusts = content.store.trusts()
+        p.overtake(a.piece, a.block, c.name, shape, !b.hands)
+    })
+    let .Ours { turn, sha } = claim else {
+        c.give_up(a, mut b)
+        return false
+    }
+    let whole = std.mem.replace(mut c.partial, std.bytes.Bytes.new())
+    let mine = c.claimed(content, a.piece, a.block, turn, sha, a.asked, a.length, mut b)
+    if mine.away {
+        c.gather(mine, whole, a.block * btorrent.BLOCK + 1, 0, whole.len().to_u32(), true, mut b)
+        return false
+    }
+    c.accept(mine, content, home, a.block * btorrent.BLOCK, whole, true, mut b)?
+}
+
+/// Notes that the arriving block is this connection's to write.
+priv fn Conn.claimed(mut c: Conn, content: Content, piece: u32, block: u32, turn: u32, sha: Option<Digest>, asked: btorrent.wire.Asked, length: u32, mut b: Bench) -> Arriving {
+    let hashes = content.v2 && !content.store.trusts()
+    let leaf: Option<std.crypto.Sha256> = if hashes && !b.hands { .Some(std.crypto.Sha256.new()) } else { .None }
+    let a = Arriving { piece, block, turn, sha, leaf, covers: if hashes { content.data_size(piece) } else { 0 }, away: b.hands, asked, length }
+    c.arriving = .Some(a)
+    a
 }
 
 /// Gives up the piece that is arriving, because the disk would not take or give its bytes. Answers why
@@ -424,30 +495,25 @@ pub fn Conn.tell_pieces(mut c: Conn, t: btorrent.wire.Swarm, mut events: Vec<Eve
     if t.ready { events.push(.Pieces { peer: c.name, pieces: c.p.pieces.bitfield(t.pieces) }) }
 }
 
-/// A block starts. Its bytes are only kept if we asked for it and no other peer is sending it.
+/// A block starts. Its bytes are only kept if we asked for it and it isn't here. While another peer is sending it, they stay in memory.
 pub fn Conn.begin(mut c: Conn, r: btorrent.Request, asked: btorrent.wire.Asked, home: Home, mut b: Bench) {
     c.arriving = .None
     c.partial.clear()
     let .Some(content) = home.files() else { return }
     let block = r.start / btorrent.BLOCK
-    let claim: Claim = if asked == .Never { .Taken } else {
+    let (coming, claim): (bool, Claim) = if asked == .Never { (false, .Taken) } else {
         content.pieces.with({ mut p =>
             let shape = if p.knows(r.piece) { Shape {} } else { content.shape(r.piece) }
             p.trusts = content.store.trusts()
-            p.take(r.piece, block, c.name, shape, !b.hands)
+            let coming = p.is_coming(r.piece, block)
+            (coming, p.take(r.piece, block, c.name, shape, !b.hands))
         })
     }
     match claim {
-        .Ours { turn, sha } => {
-            let hashes = content.v2 && !content.store.trusts()
-            let leaf: Option<std.crypto.Sha256> = if hashes && !b.hands { .Some(std.crypto.Sha256.new()) } else { .None }
-            let covers = if hashes { content.data_size(r.piece) } else { 0 }
-            c.arriving = .Some(Arriving { piece: r.piece, block, turn, sha, leaf, covers, away: b.hands })
-        },
+        .Ours { turn, sha } => { let _ = c.claimed(content, r.piece, block, turn, sha, asked, r.length, mut b) },
         .Taken => {
-            c.report(mut b.events)
-            if asked == .Yes { b.events.push(.Returned { peer: c.name, lease: Lease { piece: r.piece, first: block, count: 1 } }) }
-            b.events.push(.Wasted { peer: c.name, request: r, asked })
+            let a = Arriving { piece: r.piece, block, turn: 0, sha: .None, leaf: .None, covers: 0, spare: true, asked, length: r.length }
+            if coming { c.arriving = .Some(a) } else { c.give_up(a, mut b) }
         },
     }
 }
@@ -562,8 +628,8 @@ priv fn say_verdict(v: Verdict, torrent: btorrent.TorrentId, piece: u32, mut eve
 
 /// Lets go of the block that was arriving when the connection closed.
 pub fn Conn.abandon(mut c: Conn, home: Home) {
-    if home.files() is .Some(content) && c.arriving is .Some(a) {
-        content.pieces.with({ mut p => p.release(a.piece, a.turn, a.block, a.sha is .Some(_)) })
+    if home.files() is .Some(content) && c.arriving is .Some(a) && !a.spare {
+        content.pieces.with({ mut p => if !a.parked || p.regain(a.piece, a.turn, a.block, c.name) { p.release(a.piece, a.turn, a.block, a.sha is .Some(_)) } })
     }
     c.arriving = .None
     c.partial.clear()
