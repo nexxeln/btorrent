@@ -30,6 +30,8 @@ pub linear struct Session {
     priv deleting: Vec<(TorrentId, str, InfoHash)>
     priv next: u32
     priv alerts: btorrent.session.AlertQueue
+    /// The names of the metrics went out as an alert.
+    priv named: bool
     priv counters: Counters
     priv poller: std.sys.Poller
     priv waker: Waker
@@ -160,7 +162,7 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     let paused = config.paused
     let s = Session {
         block_hashes: BlockHashes.new(), dht: DhtDesk.new(secret, kept.dht.clone(), config.settings, config.own_dht_store), extensions: kept.extensions.clone(),
-        paused, config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, counters: Counters.new(), poller: move poller,
+        paused, config: move config, torrents: [], pickers: [], leaving: [], deleting: [], next: 1, alerts, named: false, counters: Counters.new(), poller: move poller,
         waker: Waker { asked: std.sync.Shared.new_atomic(false), waker: move waker }, ready: [],
         inbox: Inbox.new(),
         ports: btorrent.policy.PortFilter.new(),
@@ -169,6 +171,12 @@ pub fn start(move config: Config) -> (Session, Lanes) needs { std.sys.Net, std.s
     }
     s.links.all(.Configure { settings: std.Box.new(s.config.settings.clone()) })
     s.limit_session()
+    s.check_slots()
+    if s.logs() {
+        s.log("start session")
+        s.log("version: $LIBRARY_VERSION")
+        s.log("lanes: $lanes max-connections: ${s.config.settings.connections_limit}")
+    }
     s.trackers.filter = kept.filter.clone()
     s.switch_dht()
     s.watch_addresses()
@@ -235,7 +243,7 @@ pub fn Session.stop(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.
     let Session {
         ports: _,
         dht: _, block_hashes: _, extensions: _,
-        config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, gates, turns: _, listened: _, opening: _, closing: _, watch: _, trackers, proxy, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, offline: _, rerouting: _, here: _, counted: _,
+        config: _, paused: _, torrents: _, pickers: _, leaving: _, deleting: _, next: _, alerts: _, named: _, counters: _, poller, waker, ready: _, links: _, fabric, disk, secret: _, listeners: _, gates, turns: _, listened: _, opening: _, closing: _, watch: _, trackers, proxy, seed_names: _, ticked: _, dialer: _, classes: _, shared: _, charged: _, early: _, offline: _, rerouting: _, here: _, counted: _,
     } = move s
     gates.clear(mut poller)
     trackers.close(mut poller)
@@ -329,6 +337,7 @@ priv fn Session.admit(mut s: Session, move params: AddTorrent) -> Added needs { 
     s.secure_new(s.torrents.len() - 1)
     let i = s.torrents.len() - 1
     if s.torrents[i].metainfo is .Some(_) { s.counters.add(.NumTotalPiecesAdded, s.torrents[i].pieces.len().to_i64()) }
+    s.log_new(i)
     if s.torrents[i].metainfo is .None {
         s.alerts.post(.StateChanged { torrent, from: .CheckingResumeData, to: .DownloadingMetadata })
         // Fetching metadata counts as being ready.
@@ -436,6 +445,10 @@ pub fn Session.set_flags(mut s: Session, id: TorrentId, flags: TorrentFlags) nee
     // Only adding a torrent can put it in seed mode. Taking it out means that the files are checked.
     s.torrents[i].flags.seed_mode = was.seed_mode && flags.seed_mode
     let now = s.torrents[i].flags
+    if s.follows() {
+        if was.upload_mode != now.upload_mode { s.log_torrent(i, "*** set-upload-mode: ${if now.upload_mode { "1" } else { "0" }}") }
+        if was_sharing != now.share_mode { s.log_torrent(i, "*** set-share-mode: ${if now.share_mode { "1" } else { "0" }}") }
+    }
     if was.upload_mode != now.upload_mode || was.super_seeding != now.super_seeding || was.seed_mode != now.seed_mode { s.torrents[i].unsaved.state = true }
     was.upload_mode = now.upload_mode
     was.super_seeding = now.super_seeding
@@ -629,6 +642,7 @@ pub fn Session.settings(s: Session) -> Settings { s.config.settings.clone() }
 pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } fails { Error } {
     let why = settings.missing_route()
     let others = settings.dht_bootstrap_nodes != s.config.settings.dht_bootstrap_nodes
+    let slots = settings.unchoke_slots_limit != s.config.settings.unchoke_slots_limit
     fit_for_dht(mut settings)
     // Whatever left by another way ends first, or the same peer would see us both ways. `turn` goes on once it has.
     let unknown = btorrent.session.reroutes(s.config.settings, settings)
@@ -649,6 +663,7 @@ pub fn Session.apply(mut s: Session, move settings: Settings) needs { std.sys.Cl
     s.limit_session()
     let news: Vec<btorrent.session.ProxyNews> = []
     s.proxy.configure(if s.offline { Settings {} } else { s.config.settings.clone() }, mut s.poller, mut news)
+    if slots { s.check_slots() }
     s.trackers.silence(s.offline, s.torrents, s.ticked, mut s.poller)
     // The keys and ids we are known by come from this. The old ones would tie both addresses together.
     if unknown {
@@ -703,6 +718,42 @@ pub fn Session.counters(s: Session) -> Counters {
     s.disk.count(mut c)
     s.fabric.with({ f => f.jobs.count(mut c) })
     c
+}
+
+/// Gives the status of every torrent that changed since the last call as `Alert.StateUpdate`, those without
+/// `update_subscribe` left out. Time that passes is no change.
+pub fn Session.post_updates(mut s: Session) {
+    let near = Vec.filled(s.torrents.len(), btorrent.session.Near {})
+    for l in s.links.list {
+        let .Some(t) = l.torrent else { continue }
+        let .Some(i) = s.spot(t) else { continue }
+        near[i].connections += 1
+        if l.id is .None { continue }
+        near[i].peers += 1
+        if l.pieces.len() > 0 && l.pieces.is_full() { near[i].seeds += 1 }
+        if !l.remote_choked { near[i].uploads += 1 }
+    }
+    let status: Vec<TorrentStatus> = []
+    for i in 0..s.torrents.len() {
+        if !s.torrents[i].flags.update_subscribe { continue }
+        let now = s.torrents[i].pulse(near[i])
+        if s.torrents[i].told == .Some(now) { continue }
+        s.torrents[i].told = .Some(now)
+        status.push(s.full_status(i))
+    }
+    s.alerts.answer(.StateUpdate { status })
+}
+
+/// Gives the counters as `Alert.SessionStats`. The first call gives the metrics' names before that, as
+/// `Alert.SessionStatsHeader`.
+pub fn Session.post_counters(mut s: Session) {
+    if !s.named {
+        s.named = true
+        let names = Vec.filled(METRICS, "")
+        for m in Metric.all() { names[m.number.to_u64()] = m.name.clone() }
+        s.alerts.answer(.SessionStatsHeader { names })
+    }
+    s.alerts.answer(.SessionStats { values: s.counters().numbered() })
 }
 
 /// Runs the session until an alert waits, `Session.waker` is woken or `timeout` nanoseconds pass,
@@ -795,7 +846,7 @@ test "pausing twice says so once" {
             s.pause(t)?
             while !names.contains("torrent_paused") { for a in s.wait_alerts(5_000_000_000)? { names.push(a.alert.name()) } }
             for a in s.wait_alerts(50_000_000)? { names.push(a.alert.name()) }
-            names.retain(|n| n != "listen_succeeded" && n != "log")
+            names.retain(|n| n != "listen_succeeded" && n != "log" && n != "torrent_log")
             assert names == ["add_torrent", "torrent_resumed", "state_changed", "torrent_checked", "torrent_paused"]
         }
     }

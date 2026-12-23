@@ -162,7 +162,7 @@ def _status(core, s):
     st._v = {
         "handle": handle, "torrent_file": handle.torrent_file if s.has_metadata else lambda: torrent_info(info_hash_from(s.info_hash)), "state": _state(s.state),
         "is_seeding": s.state == 5, "is_finished": s.state >= 4, "has_metadata": s.has_metadata, "progress": ppm / 1000000,
-        "progress_ppm": ppm, "next_announce": datetime.timedelta(microseconds=_until(s.next_announce) // 1000),
+        "progress_ppm": ppm, "next_announce": datetime.timedelta(microseconds=s.next_announce // 1000),
         "current_tracker": s.current_tracker.decode(), "total_download": s.total_download, "total_upload": s.total_upload,
         "total_payload_download": s.total_payload_download, "total_payload_upload": s.total_payload_upload,
         "total_failed_bytes": s.total_failed_bytes, "total_redundant_bytes": s.total_redundant_bytes,
