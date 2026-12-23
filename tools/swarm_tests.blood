@@ -1,0 +1,146 @@
+namespace btorrent.tools
+
+priv const GIVEN: str = "tools/testdata/check_files"
+
+/// A program that runs a session, and the torrent it gets from a seed on this machine.
+/// The seed connects to `port`, if it is not 0, because simple_client is told of no peer.
+priv struct Swarm { tool: str, torrent: str, args: Vec<str>, port: u16 = 0 }
+
+/// What the program printed, and the files it left with the SHA-1 of each.
+priv struct Fetched { code: u8, out: str, err: str, files: Vec<str> }
+
+priv fn Swarm.run(w: Swarm) -> Fetched needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, btorrent.Fault } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-swarm")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let torrent = btorrent.AddTorrent.from_torrent(std.sys.Fs.read("$GIVEN/${w.torrent}.torrent")?, std.sys.Fs.resolve("$GIVEN/whole")?)?
+    torrent.flags.paused = false
+    torrent.flags.auto_managed = false
+    let link = torrent.to_magnet()
+    let door = std.sync.Atomic.new(0u32)
+    let over = std.sync.Atomic.new(false)
+    let got = Fetched { code: 255, out: "", err: "", files: [] }
+    scope {
+        let seed = fork { seeding(torrent, w.port, door, over) }
+        defer seed.join_ok()
+        defer over.store(true, .Release)
+        while door.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let args: Vec<str> = [w.tool.clone(), "$link&x.pe=127.0.0.1:${door.load(.Acquire)}"]
+        for a in w.args { args.push(if a.starts_with("tools/") { std.sys.Fs.resolve(a)? } else { a.clone() }) }
+        got = provide { std.sys.Stdio.Capture, InFolder(std.sync.Shared.new_mutex<str>(to.path().clone())) } {
+            if w.tool == "simple_client" { provide { Patient(to.path().clone()) } { w.start(args) } } else { w.start(args) }
+        }
+    }
+    for e in std.fs_ops.walk_dir(to.path())? {
+        if !e.is_dir { got.files.push("${sha1(std.sys.Fs.read(e.path)?)} ${e.path[to.path().len() + 1..]}") }
+    }
+    got.files.sort()
+    got
+}
+
+/// Serves the torrent until `over`. `door` gets the port, or 1 if there is no session.
+priv fn seeding(torrent: btorrent.AddTorrent, port: u16, door: std.sync.Atomic<u32>, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } {
+    let served = try {
+        // The program may not be ready for the seed's first tries.
+        let settings = btorrent.Settings { min_reconnect_time: 1, max_failcount: 100, ..settings(.Here { port: 0 }, 0) }
+        let (s, lanes) = btorrent.start(btorrent.Config { lanes: 1, settings })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let id = s.add(torrent.clone())?.torrent
+            while s.status(id)?.state != .Seeding || s.listen_port() == 0 { let _ = s.wait_alerts(20_000_000)? }
+            door.store(s.listen_port().to_u32(), .Release)
+            if port != 0 { s.connect_peer(id, std.sys.SocketAddr.localhost(port))? }
+            while !over.load(.Acquire) { let _ = s.wait_alerts(20_000_000)? }
+        }
+    }
+    if served is .Err(_) { door.store(1, .Release) }
+}
+
+priv fn Swarm.start(w: Swarm, args: Vec<str>) -> Fetched needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sys.Stdio.CaptureControl } {
+    let code = match w.tool {
+        "bt_get" => btorrent.tools.bt_get.run(args, .Here { port: 0 }),
+        "bt_get2" => btorrent.tools.bt_get2.run(args, .Here { port: 0 }),
+        "simple_client" => btorrent.tools.simple_client.run([args[0].clone(), args[2].clone()], .Here { port: w.port }),
+        _ => btorrent.tools.magnet2torrent.run(args, .Here { port: 0 }),
+    }
+    Fetched { code, out: std.sys.Stdio.Capture.stdout_text() ?? "not text", err: std.sys.Stdio.Capture.stderr_text() ?? "not text", files: [] }
+}
+
+/// The files libtorrent's programs left after getting these torrents from libtorrent.
+priv const FILM: [str; 3] = [
+    "0273bfe6e2abb2bd7071172b490a799cf85a76c7 film/a.bin", "103414719313559b9b90977dd9a4ae81001b5980 film/b.bin"
+    "61d8f1d3d8bf00a2e095099c76e5c65944df9519 film/sub.txt"
+]
+
+test "bt_get gets the files libtorrent's gets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for torrent in ["film", "film-v1", "film-v2"] {
+            let f = Swarm { tool: "bt_get", torrent: torrent.clone(), args: [] }.run()?
+            assert f.code == 0 && f.err == "" && f.out.ends_with("torrent finished downloading\ndone, shutting down\n")
+            assert f.files == FILM.to_vec()
+        }
+    }
+}
+
+test "bt_get2 gets the files libtorrent's gets and keeps its resume data" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for torrent in ["film", "film-v1", "film-v2"] {
+            let f = Swarm { tool: "bt_get2", torrent: torrent.clone(), args: [] }.run()?
+            assert f.code == 0 && f.err == "" && f.out.contains("\rseeding 0 kB/s 100 kB (100%) downloaded (") && f.out.ends_with(" peers)\u{1b}[K\ndone, shutting down\n")
+            assert f.files.len() == 4 && f.files.filter({ x => !x.ends_with(" .resume_file") }) == FILM.to_vec()
+        }
+    }
+}
+
+test "magnet2torrent writes the torrent file libtorrent's writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for (torrent, hash) in [("film", "8432a1a0a4acad7b7c373a719a57c5b4cbd7ee1d"), ("film-v1", "c692c56de36ad0b8f18a6be198b7274f3225412c"), ("film-v2", "caaa6b91471af6e6619775390b285d0935f2c64d")] {
+            let f = Swarm { tool: "magnet2torrent", torrent: torrent.clone(), args: ["out.torrent"] }.run()?
+            let note = if torrent == "film-v1" { "" } else { "found v2 torrent, generating a torrent missing piece hashes\n" }
+            assert f.code == 0 && f.err == "metadata received\n${note}done, shutting down\n"
+            assert f.files == ["$hash out.torrent"]
+        }
+    }
+}
+
+/// A person who presses return once the last file is whole.
+priv layer Patient(move folder: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        for _ in 0..1000 {
+            if (try whole(folder)) is .Ok(true) { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        into.push_bytes(std.bytes.of_str("\n"))
+        1
+    }
+    ..
+}
+
+priv fn whole(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in FILM {
+        let path = f[41..]
+        if !std.sys.Fs.exists("$folder/$path")? || sha1(std.sys.Fs.read("$folder/$path")?) != f[..40] { return false }
+    }
+    true
+}
+
+/// A port nothing listens on.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.local_port(l)?
+}
+
+test "simple_client gets the files libtorrent's gets until return is pressed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        for torrent in ["film", "film-v1", "film-v2"] {
+            let f = Swarm { tool: "simple_client", torrent: torrent.clone(), args: ["$GIVEN/$torrent.torrent"], port: free_port()? }.run()?
+            assert f.code == 0
+            assert f.out == ""
+            assert f.err == ""
+            assert f.files == FILM.to_vec()
+        }
+    }
+}
