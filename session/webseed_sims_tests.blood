@@ -5,6 +5,8 @@ namespace btorrent
 priv enum Reply {
     /// The bytes of a file of the torrent.
     File(u64)
+    /// The same with every byte wrong.
+    Wrong(u64)
     Moved(str)
     Status(str)
     /// These bytes as they are.
@@ -28,6 +30,12 @@ priv struct Sim {
     settings: Settings = Settings {}
     /// Adds the web seeds only once the torrent has been running this many milliseconds.
     late: Option<u64> = .None
+    /// What else to send with every request, when `late` is set.
+    headers: Vec<btorrent.http.Header> = []
+    /// Removes a web seed as soon as it is connected.
+    fickle: bool = false
+    /// Milliseconds to go on for after a web seed was given up.
+    linger: u64 = 1300
     /// Seconds after which a download that did not finish never will.
     patience: u64 = 10
 }
@@ -42,6 +50,9 @@ priv struct Outcome {
     /// Host names that were looked up here.
     names: Vec<str> = []
     said: Vec<Alert> = []
+    /// Web seeds the session would still use, and those it writes to resume data.
+    seeds: Vec<str> = []
+    kept: Vec<str> = []
 }
 
 priv fn Outcome.hit(o: Outcome, what: str) -> bool { o.hits.contains(what) }
@@ -116,12 +127,12 @@ priv fn attend(door: std.os.Fd, host: str, pages: Vec<Page>, files: Vec<Vec<u8>>
                 .Raw(s) => out.push_str(s),
                 .Status(s) => out.push_str("HTTP/1.1 $s\r\nContent-Length: 0\r\n\r\n"),
                 .Moved(to) => out.push_str("HTTP/1.1 301 Moved Permanently\r\nLocation: $to\r\nContent-Length: 0\r\n\r\n"),
-                .File(i) => {
+                .File(i) | .Wrong(i) => {
                     let ends = header_line(head, "Range").replace("bytes=", "").split("-")
                     let from = std.num.parse_u64(ends[0]) ?? 0
                     let to = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? 0 } else { files[i].len() - 1 }
                     out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Length: ${to + 1 - from}\r\nContent-Range: bytes $from-$to/${files[i].len()}\r\n\r\n")
-                    out.push_bytes(files[i].view_of()[from..to + 1])
+                    if reply is .Wrong(_) { for b in files[i].view_of()[from..to + 1] { out.push_bytes([b ^ 255]) } } else { out.push_bytes(files[i].view_of()[from..to + 1]) }
                 },
             }
             if (try std.sys.Net.send(fd, out)) is .Err(_) { break }
@@ -138,16 +149,19 @@ priv fn follow_sim(mut s: Session, p: AddTorrent, sim: Sim, mut out: Outcome) ne
         while std.sys.Clock.now() < from { let _ = s.wait_alerts(10_000_000)? }
         if s.status(t)?.state != .Downloading { fail Error.invalid("the torrent was not running yet") }
     }
-    for u in sim.seeds { if !u.1.is_empty() || sim.late is .Some(_) { s.add_web_seed(t, u.0, u.1)? } }
+    for u in sim.seeds { if !u.1.is_empty() || sim.late is .Some(_) { s.add_web_seed(t, u.0, u.1, sim.headers.clone())? } }
     let end = std.sys.Clock.now() + sim.patience * 1_000_000_000
     while !out.finished && std.sys.Clock.now() < end {
         for a in s.wait_alerts(10_000_000)? {
             if a.alert is .TorrentFinished { .. } { out.finished = true }
             // A web seed was given up. What follows from that comes within the next second.
-            if a.alert is .UrlSeed { .. } { end = std.num.min(end, std.sys.Clock.now() + 1_300_000_000) }
+            if a.alert is .UrlSeed { .. } { end = std.num.min(end, std.sys.Clock.now() + sim.linger * 1_000_000) }
+            if a.alert is .PeerConnect { .. } && sim.fickle { s.remove_web_seed(t, sim.seeds[0].0)? }
             out.said.push(a.alert.clone())
         }
     }
+    out.seeds = s.web_seeds(t)?
+    out.kept = s.torrents[s.index(t)?].params().web_seeds.clone()
 }
 
 priv fn Sim.run(sim: Sim) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
@@ -414,5 +428,123 @@ test "a web seed added to a running torrent is used at once" {
             let o = Sim { files: [("1", 0xc030)], pages: [page("3.3.3.3:8080", "/1", .File(0))], seeds: [(url.clone(), "")], late: .Some(1500), patience: 3 }.run()?
             assert o.finished && o.right
         }
+    }
+}
+
+/// How many bytes each request asked for.
+priv fn Outcome.sizes(o: Outcome) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in o.heads {
+        let ends = header_line(h, "Range").replace("bytes=", "").split("-")
+        if ends.len() == 2 { out.push((std.num.parse_u64(ends[1]) ?? 0) + 1 - (std.num.parse_u64(ends[0]) ?? 0)) }
+    }
+    out
+}
+
+/// One server with one file of 128 KiB.
+priv fn one_server(move reply: Reply, settings: Settings) -> Sim {
+    Sim { files: [("big", 0x20000)], pages: [page(HERE_ONE, "/big", reply)], seeds: [("http://2.2.2.2:8080/", "")], settings: settings.clone() }
+}
+
+test "one request to a web server asks for as much as the settings allow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let small = one_server(.File(0), Settings { urlseed_max_request_bytes: 0x8000 }).run()?.sizes()
+        let any = one_server(.File(0), Settings {}).run()?.sizes()
+        assert small.len() >= 4 && small.all({ n => n <= 0x8000 })
+        assert any.any({ n => n > 0x8000 })
+    }
+}
+
+test "a web server that timed out is asked again after the wait in the settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (wait, again) in [(1i64, true), (30, false)] {
+            let sim = one_server(.Silence, Settings { urlseed_timeout: 1, urlseed_wait_retry: wait })
+            sim.patience = 7
+            let o = sim.run()?
+            assert !o.finished && (o.hits.len() > 1) == again
+        }
+    }
+}
+
+test "the name of a web server is looked up again after the wait in the settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for (wait, again) in [(1i64, true), (1800, false)] {
+            let o = Sim {
+                files: [("big", 0x8000)], pages: [], seeds: [("http://nowhere.example/", "")], settings: Settings { web_seed_name_lookup_retry: wait }, linger: 5000,
+            }.run()?
+            assert !o.finished && (o.names.len() > 1) == again
+        }
+    }
+}
+
+test "a web server with nothing but wrong bytes is banned unless the settings say otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for ban in [true, false] {
+            let sim = one_server(.Wrong(0), Settings { ban_web_seeds: ban, urlseed_wait_retry: 1 })
+            sim.patience = 5
+            let o = sim.run()?
+            assert !o.finished && o.said.any({ a => a is .HashFailed { .. } })
+            assert o.said.any({ a => a is .UrlSeed { error, .. } && error == Fault.of(.PeerBanned) }) == ban
+            assert o.seeds.is_empty() == ban
+            // It may be used again the next time the torrent is added.
+            assert o.kept == ["http://2.2.2.2:8080/"]
+        }
+    }
+}
+
+test "a web server is told our name once, or in every request when the settings say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for always in [false, true] {
+            let o = one_server(.File(0), Settings { urlseed_max_request_bytes: 0x8000, user_agent: "sim/1.0", always_send_user_agent: always }).run()?
+            assert o.finished && o.heads.len() >= 4 && header_line(o.heads[0], "User-Agent") == "sim/1.0"
+            assert o.heads[1..].all({ h => (header_line(h, "User-Agent") == "sim/1.0") == always })
+        }
+    }
+}
+
+test "the headers of a web seed go along with every request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let sim = one_server(.File(0), Settings { urlseed_max_request_bytes: 0x8000 })
+        sim.late = .Some(100)
+        sim.headers = [btorrent.http.Header { name: "X-Key", value: "abc" }, btorrent.http.Header { name: "X-Other", value: "d e" }]
+        let o = sim.run()?
+        assert o.finished && o.right && o.heads.len() >= 4
+        assert o.heads.all({ h => header_line(h, "X-Key") == "abc" && header_line(h, "X-Other") == "d e" })
+    }
+}
+
+test "a web seed that is removed is let go at once and not used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let sim = one_server(.Silence, Settings { urlseed_wait_retry: 1 })
+        sim.fickle = true
+        sim.patience = 4
+        let o = sim.run()?
+        assert o.said.any({ a => a is .PeerDisconnected { .. } }) && o.hits.len() <= 1
+        assert o.seeds.is_empty() && o.kept.is_empty()
+    }
+}
+
+test "a redirect is used but not kept in resume data" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let o = moved(0xc000, .Hybrid, ("3.3.3.3:4444", "/bla/file1"), ("4.4.4.4:9999", "/bar/file2")).run()?
+        assert o.finished && o.seeds.len() == 3 && o.kept == ["http://2.2.2.2:8080/"]
+    }
+}
+
+test "web seeds are added once, listed and removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (s, lanes) = start(quiet())?
+        defer lanes.close()
+        defer s.stop()
+        let link = AddTorrent.from_magnet("magnet:?xt=urn:btih:abaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&ws=https://test.com/test", "/tmp")?
+        let t = s.add(link)?.torrent
+        assert s.web_seeds(t)? == ["https://test.com/test"]
+        for u in ["http://a.com/", "http://b.com/", "http://a.com/"] { s.add_web_seed(t, u)? }
+        assert s.web_seeds(t)? == ["https://test.com/test", "http://a.com/", "http://b.com/"]
+        s.remove_web_seed(t, "http://a.com/")?
+        s.remove_web_seed(t, "http://nobody.com/")?
+        assert s.web_seeds(t)? == ["https://test.com/test", "http://b.com/"]
+        s.remove(t, false)?
+        assert (try s.add_web_seed(t, "http://a.com/")).is_err() && (try s.remove_web_seed(t, "http://b.com/")).is_err() && (try s.web_seeds(t)).is_err()
     }
 }
