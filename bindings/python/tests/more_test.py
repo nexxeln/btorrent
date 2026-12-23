@@ -10,6 +10,7 @@ import errno
 import http.server
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.parse
 import warnings
 
@@ -245,6 +247,34 @@ class FixedTest(MoreTest):
     def test_file_entry_flags(self):
         self.assertEqual(lt.create_file_entry("a", 1, lt.file_flags_t.flag_hidden).flags, lt.file_flags_t.flag_hidden)
 
+    def test_full_pipe(self):
+        """A pipe that is full or gone costs no alert, no word on stderr and no later call."""
+        s = self.start()
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(w, b"x" * 4096)
+        with unittest.mock.patch("traceback.print_exc") as said:
+            s.set_alert_fd(w)
+            for _ in range(3):
+                s.post_torrent_updates()
+                self.wait_for(s, lt.state_update_alert)
+            while select.select([r], [], [], 0)[0]:
+                os.read(r, 4096)
+            for _ in lib.loop_until_timeout(10, msg="a byte in the pipe"):
+                s.post_torrent_updates()
+                s.wait_for_alert(100)
+                s.pop_alerts()
+                if select.select([r], [], [], 0.05)[0]:
+                    break
+            os.close(w)
+            s.post_torrent_updates()
+            self.wait_for(s, lt.state_update_alert)
+            time.sleep(0.3)
+        os.close(r)
+        said.assert_not_called()
+
     def test_scripts(self):
         """Web servers with a script that hands out pieces (BEP 17), which libtorrent's calls ignore."""
         asked = []
@@ -386,6 +416,7 @@ class FixedTest(MoreTest):
             self.assertEqual([h.file_priority(i) for i in (1, 3)], [0, 0])
 
 
+@unittest.skipIf(os.name == "nt", "Windows has no limit on the size of a process's files")
 class FullDiskTest(MoreTest):
     """No file of this process may grow past 64 KiB for a while, which a download takes for a full disk."""
 
@@ -432,6 +463,48 @@ class FullDiskTest(MoreTest):
 
     def test_goes_on_when_told(self):
         self.fill(False)
+
+
+class WindowsPathTest(unittest.TestCase):
+    r"""What the module makes of `\` and `/` on Windows, tried on any system. libtorrent's tests show it there too."""
+
+    def setUp(self):
+        patch = unittest.mock.patch.object(lt._values, "WINDOWS", True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_files(self):
+        fs = lt.file_storage()
+        fs.add_file("t\\sub\\a", 1)
+        fs.add_file("t/sub/b", 1, lt.file_flags_t.flag_symlink, 0, "sub\\a")
+        fs.add_file("D:/other\\c", 1)
+        self.assertEqual(fs.name(), "t")
+        self.assertEqual([fs.file_path(i) for i in range(3)], ["t\\sub\\a", "t\\sub\\b", "D:\\other\\c"])
+        self.assertEqual([fs.file_path(i, "C:\\x") for i in range(3)], ["C:\\x\\t\\sub\\a", "C:\\x\\t\\sub\\b", "D:\\other\\c"])
+        self.assertEqual([fs.file_path(0, x) for x in ("C:\\", "C:/x/", ".")], ["C:\\t\\sub\\a", "C:/x/t\\sub\\a", "t\\sub\\a"])
+        self.assertEqual([fs.file_name(0), fs.symlink(1)], ["a", "t\\sub\\a"])
+        self.assertEqual([fs.file_absolute_path(i) for i in range(3)], [False, False, True])
+        # Neither a path without a drive nor a drive without a separator is whole.
+        for path in ("\\a", "C:a"):
+            fs.rename_file(0, path)
+            self.assertFalse(fs.file_absolute_path(0))
+
+    def test_torrent(self):
+        """A torrent has the parts of a path, whichever separator the program used."""
+        maker = lt.create_torrent([lt.create_file_entry("t\\sub\\a", 5), lt.create_file_entry("t/b", 5)], 16384, lt.create_torrent.v1_only)
+        for i in range(maker.num_pieces()):
+            maker.set_hash(i, b"x" * 20)
+        info = maker.generate()[b"info"]
+        self.assertEqual((info[b"name"], [f[b"path"] for f in info[b"files"]]), (b"t", [[b"sub", b"a"], [b"b"]]))
+
+    def test_names(self):
+        p = lt.add_torrent_params()
+        p.renamed_files = {0: "t\\a", 1: "t/b"}
+        self.assertEqual(p.renamed_files, {0: "t\\a", 1: "t\\b"})
+        p.save_path = "C:\\\udcff"
+        self.assertEqual((p.save_path, lt.write_resume_data(p)[b"save_path"]), ("C:\\\udcff", b"C:\\\xed\xb3\xbf"))
+        p.save_path = b"C:\\\xff"
+        self.assertEqual(p.save_path, "C:\\\udcff")
 
 
 class PathTest(MoreTest):

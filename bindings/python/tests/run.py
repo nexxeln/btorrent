@@ -25,10 +25,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PASSING = os.path.join(HERE, "passing.txt")
 LIMIT = 120
 
-# What passing.txt has and macOS can't run, and why. It is left out there, and run.py says so.
+# What passing.txt has and macOS or Windows can't run, and why. It is left out there, and run.py says so.
 _NAME = "macOS' disk takes no file name that isn't UTF-8"
 _LINUX = "it builds a network of its own with Linux's unshare"
-_THEIRS = "libtorrent's own test skips itself on macOS"
+_THEIRS = "libtorrent's own test skips itself there"
 NOT_ON_MACOS = {
     "tests.alert_test.Socks5AlertTest.test_socks5_alert": _THEIRS,
     "tests.client_test.TestClient.test_download_from_web_seed": _THEIRS,
@@ -44,6 +44,33 @@ NOT_ON_MACOS = {
     "tests.torrent_info_test.ConstructorTest.test_filename_non_unicode_str": _NAME,
     "tests.more_test.RouterTest.test_lsd_error": _LINUX,
     "tests.more_test.RouterTest.test_mappings": _LINUX,
+}
+
+_BYTES = "Windows' names are UTF-16 and have no such bytes"
+_HALF = "Blood's files take no name with half of a UTF-16 pair"
+NOT_ON_WINDOWS = {
+    "tests.alert_test.FileErrorAlertTest.test_file_error_alert": _THEIRS,
+    "tests.alert_test.FileErrorAlertTest.test_deprecated": "it is the same as test_file_error_alert, which skips itself there",
+    "tests.alert_test.TorrentErrorAlertTest.test_torrent_error_alert": _THEIRS,
+    "tests.client_test.TestClient.test_download_from_web_seed": _THEIRS,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_non_unicode_bytes": _BYTES,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_non_unicode_str": _BYTES,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_surrogate_bytes": _HALF,
+    "tests.create_torrent_test.SetPieceHashesTest.test_path_surrogate_str": _HALF,
+    "tests.more_test.AlertsTest.test_udp_error": "it finds the session's socket through /dev/fd",
+    "tests.more_test.FixedTest.test_full_pipe": "Windows can't wait for a pipe as for a socket",
+    "tests.more_test.PathTest.test_download": _BYTES,
+    "tests.more_test.PathTest.test_torrent": _BYTES,
+    "tests.more_test.RouterTest.test_lsd_error": _LINUX,
+    "tests.more_test.RouterTest.test_mappings": _LINUX,
+    "tests.session_test.AddTorrentParamsTest.test_save_path_non_unicode_bytes": _BYTES,
+    "tests.session_test.AddTorrentParamsTest.test_save_path_non_unicode_str": _BYTES,
+    "tests.session_test.AlertHandlingTest.test_set_alert_fd_pipe": _THEIRS,
+    "tests.torrent_handle_test.MoveStorageTest.test_non_unicode_bytes": _BYTES,
+    "tests.torrent_handle_test.MoveStorageTest.test_non_unicode_str": _BYTES,
+    "tests.torrent_handle_test.MoveStorageTest.test_surrogate_bytes": _HALF,
+    "tests.torrent_handle_test.MoveStorageTest.test_surrogate_str": _HALF,
+    "tests.torrent_info_test.ConstructorTest.test_filename_non_unicode_str": _BYTES,
 }
 
 
@@ -200,10 +227,10 @@ def main(args):
         os.environ["BTORRENT_WATCH"] = "1"
     with open(PASSING) as f:
         wanted = {line.strip() for line in f if line.strip() and not line.startswith("#")}
-    if sys.platform == "darwin":
-        for t in sorted(wanted.intersection(NOT_ON_MACOS)):
-            print("skipped here: %s: %s" % (t, NOT_ON_MACOS[t]))
-        wanted.difference_update(NOT_ON_MACOS)
+    absent = {"darwin": NOT_ON_MACOS, "win32": NOT_ON_WINDOWS}.get(sys.platform, {})
+    for t in sorted(wanted.intersection(absent)):
+        print("skipped here: %s: %s" % (t, absent[t]))
+    wanted.difference_update(absent)
     names = tuple("tests." + a for a in args if not a.startswith("--"))
     if names:
         wanted = {t for t in wanted if t.startswith(names)}

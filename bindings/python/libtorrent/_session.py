@@ -3,6 +3,7 @@
 import atexit
 import datetime
 import os
+import socket
 import threading
 import time
 import weakref
@@ -31,6 +32,8 @@ from ._values import ip_filter
 from ._values import listed
 from ._values import named
 from ._values import number
+from ._values import file_of
+from ._values import file_text
 from ._values import path_of
 from ._values import path_text
 from ._values import raw
@@ -720,7 +723,7 @@ class torrent_handle:
         if isinstance(name, (bytes, bytearray)):
             deprecated("rename_file with a bytes path is deprecated")
             name = bytes(name)
-        file, name = index(file), path_of(name)
+        file, name = index(file), file_of(name)
         if file >= 0:
             self._ask("rename_file", file, name)
 
@@ -1064,6 +1067,26 @@ class _Core:
 _open = weakref.WeakSet()
 
 
+def _poke(fd):
+    """Writes a byte to a file or a socket. One that is full or closed is left alone."""
+    try:
+        if _values.WINDOWS:
+            # A socket is no file there, and its number says nothing about which of the two it is.
+            try:
+                s = socket.socket(fileno=fd)
+            except OSError:
+                pass
+            else:
+                try:
+                    s.send(b"\0")
+                finally:
+                    s.detach()
+                return
+        os.write(fd, b"\0")
+    except OSError:
+        pass
+
+
 def _listen(core, handle, stop):
     told = False
     while not stop.is_set():
@@ -1271,7 +1294,7 @@ class session:
 
     def set_alert_fd(self, fd, /):
         fd = i64(fd)
-        self._core.listen(lambda: os.write(fd, b"\0"))
+        self._core.listen(lambda: _poke(fd))
 
     def post_torrent_updates(self, flags=0xFFFFFFFF):
         _flags(flags)
@@ -1489,6 +1512,10 @@ def _place(name):
     return lambda a: path_text(getattr(a._f, name))
 
 
+def _file(name):
+    return lambda a: file_text(getattr(a._f, name))
+
+
 def _said(name):
     return lambda a: getattr(a._f, name).decode()
 
@@ -1609,7 +1636,7 @@ _READ = {
     "file_completed_alert": {"index": _plain("file")}, "file_error_alert": {"error": _fault(), "filename": _place("path")},
     "file_prio_alert": {}, "file_progress_alert": {"files": _plain("bytes")},
     "file_rename_failed_alert": {"error": _fault(), "index": _plain("file")},
-    "file_renamed_alert": {"index": _plain("file"), "new_name": _place("new"), "old_name": _place("old")},
+    "file_renamed_alert": {"index": _plain("file"), "new_name": _file("new"), "old_name": _file("old")},
     "hash_failed_alert": {"piece_index": _plain("piece")}, "i2p_alert": {"error": _fault()},
     "incoming_connection_alert": {"endpoint": _plain("address"), "socket_type": _socket},
     "invalid_request_alert": {"request": lambda a: _values.request_from(a._f.request)},

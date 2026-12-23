@@ -1,7 +1,10 @@
 """The parts of libtorrent's module that need no session."""
 
 import inspect
+import ntpath
 import os
+import posixpath
+import sys
 import time
 import warnings
 
@@ -54,15 +57,49 @@ def string(x):
     refuse(x, "str")
 
 
-# Paths. As Python's own file functions do it, a byte that is not UTF-8 is one of U+DC80 to U+DCFF in text.
+# Paths. As Python's own file functions do it, a byte that is not UTF-8 is one of U+DC80 to U+DCFF in text. On
+# Windows, where names are UTF-16, half of a pair is written as if it were a character.
+
+WINDOWS = sys.platform == "win32"
 
 
 def path_of(x):
-    return x.encode("utf-8", "surrogateescape") if isinstance(x, str) else string(x)
+    return x.encode("utf-8", "surrogatepass" if WINDOWS else "surrogateescape") if isinstance(x, str) else string(x)
 
 
 def path_text(b):
+    if WINDOWS:
+        try:
+            return b.decode("utf-8", "surrogatepass")
+        except UnicodeDecodeError:
+            pass
     return b.decode("utf-8", "surrogateescape")
+
+
+# The path of a torrent's file. Windows takes "/" and "\" between its parts and shows "\". In here it is always "/".
+
+
+def file_of(x):
+    b = path_of(x)
+    return b.replace(b"\\", b"/") if WINDOWS else b
+
+
+def native(b):
+    return b.replace(b"/", b"\\") if WINDOWS else b
+
+
+def file_text(b):
+    return path_text(native(b))
+
+
+def _drive(path):
+    """The drive or share that a whole path begins with, which is nothing outside Windows, and what follows it."""
+    return (ntpath if WINDOWS else posixpath).splitdrive(path)
+
+
+def _is_whole(path):
+    drive, rest = _drive(path)
+    return rest.startswith(b"/") and (bool(drive) or not WINDOWS)
 
 
 def view(x):
@@ -645,6 +682,13 @@ def _join(a, b):
     return a + b if a.endswith(b"/") else a + b"/" + b
 
 
+def _below(folder, path):
+    """A file's path as the system writes it, below a folder that is left as it was given."""
+    if not WINDOWS or not folder or folder == b".":
+        return _join(folder, native(path))
+    return folder + (b"" if folder.endswith((b"/", b"\\")) else b"\\") + native(path)
+
+
 class _File:
     __slots__ = ("folder", "leaf", "rooted", "absolute", "size", "offset", "flags", "mtime", "link", "root")
 
@@ -687,7 +731,7 @@ class file_storage:
 
     def _place(self, f, path):
         """Puts a file where `path` says, below the torrent's folder if it begins with it."""
-        f.absolute = path.startswith(b"/")
+        f.absolute = _is_whole(path)
         if f.absolute:
             f.folder, f.leaf, f.rooted = b"", path, False
             return
@@ -715,12 +759,12 @@ class file_storage:
             if not isinstance(entry, file_entry):
                 refuse(entry, "file_entry")
             deprecated("this overload of add_file() is deprecated")
-            self._add(path_of(entry.path), entry._size, 0, entry.mtime, path_of(entry.symlink_path))
+            self._add(file_of(entry.path), entry._size, 0, entry.mtime, file_of(entry.symlink_path))
             return
         if isinstance(path, (bytes, bytearray)) or isinstance(linkpath, (bytes, bytearray)):
             deprecated("add_file with bytes is deprecated")
-        path = bytes(path) if isinstance(path, bytearray) else path_of(path)
-        link = bytes(linkpath) if isinstance(linkpath, bytearray) else path_of(linkpath)
+        path = file_of(bytes(path) if isinstance(path, bytearray) else path)
+        link = file_of(bytes(linkpath) if isinstance(linkpath, bytearray) else linkpath)
         self._add(path, i64(size), _flags(flags), i64(mtime), link)
 
     def is_valid(self):
@@ -729,20 +773,23 @@ class file_storage:
     def num_files(self):
         return len(self._files)
 
-    def _path(self, f, save=b""):
+    def _path(self, f):
         if f.absolute:
             return f.leaf
         inner = _join(f.folder, f.leaf)
-        return _join(save, _join(self._name, inner) if f.rooted else inner)
+        return _join(self._name, inner) if f.rooted else inner
+
+    def _shown(self, f, save=b""):
+        return path_text(native(f.leaf) if f.absolute else _below(save, self._path(f)))
 
     def file_path(self, idx, save_path=""):
         # A name that is not UTF-8 fails here, as a test of libtorrent's wants it. A save path need not be.
         f = self._at(idx)
         self._path(f).decode()
-        return path_text(self._path(f, path_of(save_path)))
+        return self._shown(f, path_of(save_path))
 
     def file_name(self, i, /):
-        return self._at(i).leaf.decode()
+        return native(self._at(i).leaf).decode()
 
     def file_size(self, i, /):
         return self._at(i).size
@@ -758,7 +805,7 @@ class file_storage:
 
     def symlink(self, i, /):
         f = self._at(i)
-        return _join(self._name, f.link).decode() if f.link else ""
+        return native(_join(self._name, f.link)).decode() if f.link else ""
 
     def hash(self, i, /):
         self._at(i)
@@ -830,7 +877,7 @@ class file_storage:
         deprecated("rename_file() is deprecated")
         if isinstance(path, (bytes, bytearray)):
             deprecated("rename_file with bytes is deprecated")
-        self._rename(i, bytes(path) if isinstance(path, bytearray) else path_of(path))
+        self._rename(i, file_of(bytes(path) if isinstance(path, bytearray) else path))
 
     def _rename(self, i, path):
         self._place(self._at(i), path)
@@ -953,7 +1000,7 @@ def file_entry_at(fs, i):
     f = fs._at(i)
     e = object.__new__(file_entry)
     e._fill()
-    e.path = path_text(fs._path(f))
+    e.path = fs._shown(f)
     e.symlink_path = fs.symlink(i)
     e.mtime = f.mtime
     e._size, e._offset, e._flag = f.size, f.offset, f.flags
@@ -980,7 +1027,7 @@ class renamed_files:
         return f
 
     def file_path(self, fs, index, save_path=""):
-        return path_text(fs._path(self._file(fs, index), path_of(save_path)))
+        return fs._shown(self._file(fs, index), path_of(save_path))
 
     def file_name(self, fs, index):
         return path_text(_split(self._file(fs, index).leaf)[1])
@@ -990,15 +1037,15 @@ class renamed_files:
 
     def rename_file(self, fs, index, new_filename):
         instance(file_storage)(fs)
-        self._names[index_(index)] = path_of(new_filename)
+        self._names[index_(index)] = file_of(new_filename)
 
     def import_filenames(self, fs, filenames):
         instance(file_storage)(fs)
-        self._names.update((k, v) for k, v in mapped(index, path_of)(filenames).items() if 0 <= k < len(fs._files))
+        self._names.update((k, v) for k, v in mapped(index, file_of)(filenames).items() if 0 <= k < len(fs._files))
 
     def export_filenames(self, fs, /):
         instance(file_storage)(fs)
-        return {k: path_text(v) for k, v in sorted(self._names.items())}
+        return {k: file_text(v) for k, v in sorted(self._names.items())}
 
 
 class filenames:
@@ -1304,7 +1351,7 @@ class torrent_info:
 
     @depr
     def rename_file(self, i, name, /):
-        self._own_files()._rename(i, path_of(name))
+        self._own_files()._rename(i, file_of(name))
 
     @depr
     def remap_files(self, fs, /):
@@ -1427,7 +1474,7 @@ _PARAMS = {
     "unfinished_pieces": (mapped(index, _bits), lambda x: {k: list(v) for k, v in x.items()}, dict),
     "have_pieces": (_bits, list, list), "verified_pieces": (_bits, list, list), "piece_priorities": _numbers,
     "merkle_tree": (listed(instance(sha1_hash)), list, list),
-    "renamed_files": (mapped(index, path_of), lambda x: {k: path_text(v) for k, v in x.items()}, dict),
+    "renamed_files": (mapped(index, file_of), lambda x: {k: file_text(v) for k, v in x.items()}, dict),
     "comment": _text, "created_by": _text, "creation_date": _long, "root_certificate": _text,
 }
 _FIRST = {
@@ -1703,8 +1750,12 @@ class create_file_entry:
     mtime = property(lambda self: self._v[3])
     symlink = property(lambda self: path_text(self._v[4]))
 
-    def _wire(self):
+    def _parts(self):
         path, size, flag, mtime, link = self._v
+        return file_of(path), size, flag, mtime, file_of(link)
+
+    def _wire(self):
+        path, size, flag, mtime, link = self._parts()
         linked = bool(flag & SYMLINK)
         if linked and b"/" in path:
             link = path.partition(b"/")[0] + b"/" + link
@@ -1728,8 +1779,8 @@ class create_torrent:
             files = [create_file_entry(files._path(f), f.size, f.flags, f.mtime, f.link) for f in files._files]
         else:
             files = listed(instance(create_file_entry))(files)
-        given = [f._v[0] for f in files]
-        files = [create_file_entry(b"/".join(x for x in f._v[0].split(b"/") if x), *f._v[1:]) for f in files]
+        given = [file_of(f._v[0]) for f in files]
+        files = [create_file_entry(b"/".join(x for x in _drive(p)[1].split(b"/") if x), *f._v[1:]) for p, f in zip(given, files)]
         x = _flags(flags)
         kind = 2 if x & _V2_ONLY else 1 if x & _V1_ONLY else 0
         padding = 2 if x & _NO_TAIL else 1 if x & _CANONICAL else 0
@@ -1739,7 +1790,9 @@ class create_torrent:
         self._maker = number
         self._start(layout_from(_native.reader("FileLayout")(layout)))
         # An absolute path names the file to read, and its first folder names the torrent.
-        self._absolute = bool(given) and all(p.startswith(b"/") for p in given)
+        drives = {_drive(p)[0] for p in given}
+        self._absolute = len(drives) == 1 and all(map(_is_whole, given))
+        self._root = native(drives.pop() + b"/") if self._absolute else b""
         if self._absolute and len(given) == len(self._fs._files):
             for f, path in zip(self._fs._files, given):
                 f.absolute, f.folder, f.leaf, f.rooted = True, b"", path, False
@@ -1897,7 +1950,7 @@ def _twenty(b):
 
 def set_piece_hashes(t, path, callback=None, /):
     instance(create_torrent)(t)
-    call("make_files", t._maker, b"/" if t._absolute else path_of(path))
+    call("make_files", t._maker, t._root if t._absolute else path_of(path))
     if callback is not None:
         for i in range(t.num_pieces()):
             callback(i)
@@ -1905,6 +1958,7 @@ def set_piece_hashes(t, path, callback=None, /):
 
 def _listed(path, predicate, x):
     top = os.path.abspath(path_of(path))
+    between = os.fsencode(os.sep)
     entries = []
 
     def one(full, name):
@@ -1918,17 +1972,19 @@ def _listed(path, predicate, x):
 
         if stat.S_ISDIR(s.st_mode):
             for n in sorted(os.listdir(full)):
-                one(full + b"/" + n, name + b"/" + n)
+                one(full + between + n, name + between + n)
             return
         flag, link = 0, b""
-        if s.st_mode & 0o100 and not x & _NO_ATTRIBUTES:
+        if s.st_mode & 0o100 and not WINDOWS and not x & _NO_ATTRIBUTES:
             flag |= EXECUTABLE
+        if getattr(s, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN and not x & _NO_ATTRIBUTES:
+            flag |= HIDDEN
         if stat.S_ISLNK(s.st_mode):
             flag |= SYMLINK
             link = os.readlink(full)
         entries.append(create_file_entry(name, 0 if flag & SYMLINK else s.st_size, flag, int(s.st_mtime), link))
 
-    one(top, top.rpartition(b"/")[2])
+    one(top, top.rpartition(between)[2])
     return entries
 
 
@@ -1942,7 +1998,7 @@ def add_files(fs, path, predicate=None, flags=0):
     if predicate is not None and not callable(predicate):
         refuse(predicate, "callable")
     for f in _listed(path, predicate, _flags(flags)):
-        fs._add(*f._v)
+        fs._add(*f._parts())
 
 
 # Peers' names
