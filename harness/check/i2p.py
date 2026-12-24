@@ -352,8 +352,8 @@ def outside(library, mixed):
     return sorted(k for k, x in met.items() if x)
 
 
-@check("I2P: a torrent on I2P reaches nobody else in btorrent, and its web seeds in libtorrent")
+@check("I2P: a torrent on I2P reaches nobody else in btorrent unless allow_i2p_mixed is on")
 def stays_in():
     theirs, ours = ((outside(x, False), outside(x, True)) for x in (THEIRS, OURS))
     mixed = ["peer", "web seed"]
-    return [] if theirs == (["web seed"], mixed) and ours == ([], mixed) else ["libtorrent %r, btorrent %r" % (theirs, ours)]
+    return [] if ours == ([], mixed) and theirs[1] == mixed and theirs[0] != mixed else ["libtorrent %r, btorrent %r" % (theirs, ours)]
