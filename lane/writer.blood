@@ -1,0 +1,143 @@
+/// The task that writes for lanes whose peers can't wait. A write takes as long as the disk needs, which is seconds when a
+/// drive has to wake up first. TCP keeps its connections meanwhile. But uTP and WebRTC live in the lane, and a peer over
+/// uTP gives up after about four seconds without an answer.
+///
+/// The task is there only while there is something to write.
+namespace btorrent.lane
+
+/// How long it waits for more before it ends.
+priv const MORE_SOON: u64 = 1_000_000_000
+/// How long lanes wait for it to begin. A program may have no thread to spare, and then each writes for itself.
+priv const LATE_START: u64 = 100_000_000
+
+pub struct Writer {
+    priv tasks: std.sync.Mutex<Vec<Task>>
+    /// Something was added, or all is over.
+    priv bell: std.sync.Channel<()>
+    /// Where to ask for the task. Without it lanes write for themselves.
+    priv calls: std.sync.Mutex<Vec<std.sync.Sink<Hand>>>
+    /// The task runs. Changed only by who holds `tasks`.
+    priv runs: Atomic<bool>
+    /// When it was asked for, 0 while it isn't.
+    priv asked: Atomic<u64>
+    priv over: Atomic<bool>
+    /// Lanes that have peers over uTP or WebRTC.
+    priv frail: Atomic<u32>
+}
+
+fn Writer.new() -> Writer {
+    Writer {
+        tasks: std.sync.Mutex.new(Vec.new_linear<Task>()), bell: std.sync.Channel.unbounded(), calls: std.sync.Mutex.new(Vec.new_linear<std.sync.Sink<Hand>>())
+        runs: Atomic.new(false), asked: Atomic.new(0), over: Atomic.new(false), frail: Atomic.new(0)
+    }
+}
+
+fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+    let Writer { tasks, bell, calls, runs: _, asked: _, over: _, frail: _ } = move w
+    std.sync.Channel.release(move bell)
+    let all = std.sync.Mutex.into_inner(move calls)
+    all.drain_with({ move c => c.release() })
+    let left = std.sync.Mutex.into_inner(move tasks)
+    left.drain_with({ move t => drop_task(move t) })
+}
+
+/// Lets lanes ask for the task here.
+pub fn Homes.may_call(h: Homes, move calls: std.sync.Sink<Hand>) { h.crew.writer.calls.with({ mut v => v.push_linear(move calls) }) }
+
+/// No lane has anything left to write.
+pub fn Homes.end_writer(h: Homes) {
+    h.crew.writer.over.store(true, .Release)
+    let _ = h.crew.writer.bell.send(())
+}
+
+/// Counts a lane that has such peers, or no longer has any.
+fn Writer.count(w: Writer, frail: bool) { let _ = if frail { w.frail.fetch_add(1, .AcqRel) } else { w.frail.fetch_sub(1, .AcqRel) } }
+
+/// Gives the writer a job. The answer comes as from another lane.
+fn Homes.hand_over(h: Homes, me: u32, now: u64, move job: Job) {
+    let task = Task { from: me, bytes: 0, job: move job }
+    let call = h.crew.writer.tasks.with({ mut v =>
+        v.push_linear(move task)
+        if h.crew.writer.runs.load(.Relaxed) || h.crew.writer.asked.load(.Relaxed) != 0 { false } else {
+            h.crew.writer.asked.store(std.num.max(now, 1), .Relaxed)
+            true
+        }
+    })
+    if call { h.crew.writer.calls.with({ v => for c in v.view_linear() { let _ = c.send(.Write) } }) } else { let _ = h.crew.writer.bell.send(()) }
+}
+
+priv fn Writer.next(w: Writer) -> Option<Task> { w.tasks.with({ mut v => (try v.remove(0)).ok() }) }
+
+priv fn Homes.write_one(h: Homes, move t: Task, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.sys.Fs, btorrent.device.Device } {
+    let Task { from, bytes: _, job } = move t
+    h.crew.deliver(from, perform(move job, mut scratch, h.crew, from))
+    h.harbor.ring(from)
+}
+
+/// Writes until nothing comes for a second.
+pub fn Homes.write_on(h: Homes) needs { std.sys.Net, std.sys.Fs, btorrent.device.Device } {
+    // Only one at a time, or two writes for a file would wait for each other.
+    let first = h.crew.writer.tasks.with({ _v =>
+        let runs = h.crew.writer.runs.load(.Relaxed)
+        h.crew.writer.runs.store(true, .Relaxed)
+        h.crew.writer.asked.store(0, .Relaxed)
+        !runs
+    })
+    if !first { return }
+    let scratch = std.bytes.Bytes.new()
+    loop {
+        while move h.crew.writer.next() is .Some(t) { h.write_one(move t, mut scratch) }
+        let more = !h.crew.writer.over.load(.Acquire) && h.crew.writer.bell.recv_timeout(MORE_SOON) is .Ok(_)
+        if more { continue }
+        let ended = h.crew.writer.tasks.with({ v =>
+            if v.is_empty_linear() { h.crew.writer.runs.store(false, .Relaxed) }
+            v.is_empty_linear()
+        })
+        if ended { return }
+    }
+}
+
+/// Does what waits for a writer that hasn't begun. Says whether to look again soon.
+fn Homes.write_instead(h: Homes, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, btorrent.device.Device } {
+    let asked = h.crew.writer.asked.load(.Relaxed)
+    if asked == 0 { return false }
+    if now.saturating_sub(asked) >= LATE_START { while move h.crew.writer.next() is .Some(t) { h.write_one(move t, mut scratch) } }
+    true
+}
+
+/// Whether this lane has others write: when it has peers that can't wait, or shares its task with a lane that does.
+fn Lane.can_not_wait(l: Lane, homes: Homes) -> bool {
+    (l.frail || (!l.alone && homes.crew.writer.frail.load(.Relaxed) > 0)) && !l.errands.over && l.near is .None && homes.crew.writer.calls.with({ v => !v.is_empty_linear() })
+}
+
+/// Notes whether the lane has peers over uTP or WebRTC.
+fn Lane.count_frail(mut l: Lane, homes: Homes) {
+    let frail = l.conns.any({ c => c.live && c.has_no_socket() && c.phase == .Open })
+    if frail == l.frail { return }
+    l.frail = frail
+    homes.crew.writer.count(frail)
+}
+
+/// Lets a connection rest while too much waits for the disk.
+fn Lane.brim(mut l: Lane, slot: u64) {
+    if l.conns[slot].full { return }
+    l.conns[slot].full = true
+    l.brimming.push((slot, l.conns[slot].name))
+}
+
+/// Whether so much waits for the disk that no more should be read.
+fn Lane.is_full(l: Lane, homes: Homes) -> bool {
+    let waits = homes.crew.queued.load(.Relaxed)
+    waits > 0 && waits >= l.b.most_queued && l.can_not_wait(homes)
+}
+
+/// Has connections read on once half of that is written.
+fn Lane.unbrim(mut l: Lane, held: Vec<Held>, homes: Homes, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, btorrent.device.Device } {
+    if l.brimming.is_empty() || homes.crew.queued.load(.Relaxed) > l.b.most_queued / 2 { return }
+    for (slot, name) in std.mem.take(mut l.brimming) {
+        if !l.conns[slot].live || l.conns[slot].name != name { continue }
+        l.conns[slot].full = false
+        l.drink(slot, held, homes, mut poller)
+        l.push(slot, held, mut poller)
+    }
+}
