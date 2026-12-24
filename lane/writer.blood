@@ -8,7 +8,10 @@ namespace btorrent.lane
 /// How long it waits for more before it ends.
 priv const MORE_SOON: u64 = 1_000_000_000
 /// It looks for work this often while there is any, and lanes for what came of it, so that neither wakes up for each block.
-priv const ROUND: u64 = 25_000_000
+/// When somebody waits for a write, as for the last block of a piece, both go on at once.
+priv const ROUND: u64 = 100_000_000
+/// And when this much waits.
+priv const PLENTY: u64 = 1_048_576
 /// How long lanes wait for it to begin. A program may have no thread to spare, and then each writes for itself.
 priv const LATE_START: u64 = 100_000_000
 
@@ -22,6 +25,10 @@ pub struct Writer {
     priv runs: Atomic<bool>
     /// It sleeps until the bell rings. Changed like `runs`.
     priv sleeps: Atomic<bool>
+    /// Somebody waits for what it does.
+    priv hurried: Atomic<bool>
+    /// Bytes it was given since somebody last did.
+    priv given: Atomic<u64>
     /// When it was asked for, 0 while it isn't.
     priv asked: Atomic<u64>
     priv over: Atomic<bool>
@@ -32,12 +39,12 @@ pub struct Writer {
 fn Writer.new() -> Writer {
     Writer {
         tasks: std.sync.Mutex.new(Vec.new_linear<Task>()), bell: std.sync.Channel.unbounded(), calls: std.sync.Mutex.new(Vec.new_linear<std.sync.Sink<Hand>>())
-        runs: Atomic.new(false), sleeps: Atomic.new(false), asked: Atomic.new(0), over: Atomic.new(false), frail: Atomic.new(0)
+        runs: Atomic.new(false), sleeps: Atomic.new(false), hurried: Atomic.new(false), given: Atomic.new(0), asked: Atomic.new(0), over: Atomic.new(false), frail: Atomic.new(0)
     }
 }
 
 fn Writer.close(move w: Writer) needs { std.sys.Fs } {
-    let Writer { tasks, bell, calls, runs: _, sleeps: _, asked: _, over: _, frail: _ } = move w
+    let Writer { tasks, bell, calls, runs: _, sleeps: _, hurried: _, given: _, asked: _, over: _, frail: _ } = move w
     std.sync.Channel.release(move bell)
     let all = std.sync.Mutex.into_inner(move calls)
     all.drain_with({ move c => c.release() })
@@ -57,22 +64,34 @@ pub fn Homes.end_writer(h: Homes) {
 /// Counts a lane that has such peers, or no longer has any.
 fn Writer.count(w: Writer, frail: bool) { let _ = if frail { w.frail.fetch_add(1, .AcqRel) } else { w.frail.fetch_sub(1, .AcqRel) } }
 
-/// Gives the writer a job. The answer comes as from another lane.
-fn Homes.hand_over(h: Homes, me: u32, now: u64, move job: Job) {
-    let task = Task { from: me, bytes: 0, job: move job }
+/// Has the writer go on at once, and wake the lanes afterwards.
+fn Homes.hurry(h: Homes) {
+    h.crew.writer.hurried.store(true, .Release)
+    let _ = h.crew.writer.bell.send(())
+}
+
+/// Gives the writer a job of so many bytes. The answer comes as from another lane.
+fn Homes.hand_over(h: Homes, me: u32, now: u64, move job: Job, bytes: u64, urgent: bool) {
+    let task = Task { from: me, bytes, job: move job }
     let (call, ring) = h.crew.writer.tasks.with({ mut v =>
         v.push_linear(move task)
         let idle = !h.crew.writer.runs.load(.Relaxed) && h.crew.writer.asked.load(.Relaxed) == 0
         if idle { h.crew.writer.asked.store(std.num.max(now, 1), .Relaxed) }
         (idle, h.crew.writer.sleeps.swap(false, .Relaxed))
     })
+    if urgent || h.crew.writer.given.fetch_add(bytes, .Relaxed) + bytes >= PLENTY {
+        h.crew.writer.given.store(0, .Relaxed)
+        h.crew.writer.hurried.store(true, .Release)
+        ring = true
+    }
     if call { h.crew.writer.calls.with({ v => for c in v.view_linear() { let _ = c.send(.Write) } }) }
     if ring { let _ = h.crew.writer.bell.send(()) }
 }
 
 priv fn Writer.next(w: Writer) -> Option<Task> { w.tasks.with({ mut v => (try v.remove(0)).ok() }) }
 
-/// Does all that waits. When that took long, it wakes the lanes that it was for. Otherwise they look themselves.
+/// Does all that waits. When that took long or somebody waits for it, it wakes the lanes that it was for. Otherwise they look
+/// themselves.
 priv fn Homes.write_all(h: Homes, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, btorrent.device.Device } {
     let began = std.sys.Clock.now()
     let lanes: Vec<u32> = []
@@ -81,7 +100,7 @@ priv fn Homes.write_all(h: Homes, mut scratch: std.bytes.Bytes) needs { std.sys.
         h.write_one(move t, mut scratch)
         if !lanes.contains(from) { lanes.push(from) }
     }
-    if std.sys.Clock.now() - began >= ROUND { for l in lanes { h.harbor.ring(l) } }
+    if h.crew.writer.hurried.swap(false, .AcqRel) || std.sys.Clock.now() - began >= ROUND { for l in lanes { h.harbor.ring(l) } }
 }
 
 priv fn Homes.write_one(h: Homes, move t: Task, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.sys.Fs, btorrent.device.Device } {
@@ -104,7 +123,8 @@ pub fn Homes.write_on(h: Homes) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, 
         let began = std.sys.Clock.now()
         h.write_all(mut scratch)
         let took = std.sys.Clock.now() - began
-        if took < ROUND && !h.crew.writer.over.load(.Acquire) { std.sys.Clock.sleep(std.time.nanos(ROUND - took)) }
+        if took < ROUND && !h.crew.writer.over.load(.Acquire) { let _ = h.crew.writer.bell.recv_timeout(ROUND - took) }
+        while h.crew.writer.bell.try_recv() is .Ok(_) {}
         let sleeps = h.crew.writer.tasks.with({ v =>
             h.crew.writer.sleeps.store(v.is_empty_linear(), .Relaxed)
             v.is_empty_linear()
