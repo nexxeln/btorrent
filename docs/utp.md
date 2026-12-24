@@ -38,6 +38,8 @@ The tests turn `Options.quick_recovery` off, which is the largest of the differe
 | A closed receive window that opens again | says nothing, and the sender can wait for ever | says so. A sender also asks, and does not give up on a peer that has stopped reading |
 | A packet the system refuses because its buffer is full | is made again later and counts as sent again: 239 of 1,025 in a stream of 1 MB through 5,000 bytes of buffer | waits in `out`. Sockets make no more once 1 MiB waits |
 | After a path swallowed a large packet | limits later connections to the size it was about to try | to one byte less than what got lost |
+| A packet for a connection that isn't here, such as one of a program that ran before | says nothing | answers with a reset, to 50 packets a second at most, and calls the peer again if that peer had turned us away |
+| A peer from an earlier session that takes the connection and hangs up before the handshake | is called again after `min_reconnect_time`, a minute | after 5 and 15 s, and then as any other. It may hold the connection to the program that ran before, and lets go of it when nothing answers there |
 
 A download limit holds uTP to the byte, because a connection reads no more than it was granted. The rest waits in the receive window.
 

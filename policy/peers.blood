@@ -85,8 +85,10 @@ pub enum Arrival {
 /// uTP failed, to try TCP, and to punch a hole. never says that nothing reached the peer, because the proxy
 /// failed: it is due at once, however often that happens. lost says that it stopped answering, which can be our fault: the
 /// disk or the computer may have stood still for so long that the peer gave us up. If it had sent data, it is due at once.
+/// refused says that it took a uTP connection and hung up before the handshake. A peer from an earlier session may hold a
+/// connection to the program that ran then, and lets go of it after some seconds. So it is called sooner, twice.
 @derive(Copy, Eq)
-pub struct Ended { pub failed: bool = false, pub again: bool = false, pub never: bool = false, pub lost: bool = false, pub down: u64 = 0, pub up: u64 = 0 }
+pub struct Ended { pub failed: bool = false, pub again: bool = false, pub never: bool = false, pub lost: bool = false, pub refused: bool = false, pub down: u64 = 0, pub up: u64 = 0 }
 
 /// All the list has on one peer.
 @derive(Eq)
@@ -176,6 +178,9 @@ priv struct History {
     /// Trust plus 7.
     trust: u8 = 7
     again: u8 = 0
+    /// How often it was called sooner because it had held an old connection to us, and whether it has to be after this call.
+    recalls: u8 = 0
+    recall: bool = false
     parole: bool = false
 }
 
@@ -203,7 +208,14 @@ pub struct PeerList {
     priv epoch: u64
     priv random: std.rand.Rng
     priv looked: u64 = 0
+    /// Peers that are due sooner than the rules say, and when.
+    priv sooner: Vec<(Known, u64)> = []
 }
+
+/// How long a peer that may hold an old connection has to let go of it, before the first and the second call.
+priv const LETS_GO: [u64; 2] = [5_000_000_000, 15_000_000_000]
+/// Most peers that wait for that at a time.
+priv const SOONER: u64 = 100
 
 /// seed should be random. It decides who goes when the list is full.
 pub fn PeerList.new(seed: u64, now: u64) -> PeerList {
@@ -598,17 +610,34 @@ priv fn PeerList.shrink(mut l: PeerList, most: u64, force: bool, mut erased: Vec
 /// once the connection exists.
 pub fn PeerList.next(mut l: PeerList, rules: Rules, now: u64, mut erased: Vec<Known>) -> Option<Known> {
     l.follow(rules)
+    l.hurry(now)
     if l.take_found() is .Some(p) { return .Some(p) }
     if l.candidates == 0 || now < l.idle { return .None }
     l.search(rules, now, mut erased)
     l.take_found()
 }
 
-/// When PeerList.next may have a peer. None when it will not without a change to the list.
+/// Makes the peers due whose time in `sooner` has come.
+priv fn PeerList.hurry(mut l: PeerList, now: u64) {
+    if l.sooner.is_empty() { return }
+    for (p, at) in l.sooner {
+        if at > now { continue }
+        if l.slot(p) is .Some(slot) { if l.records[slot].flags & CONNECTED == 0 { l.records[slot].last = 0 } }
+        l.idle = 0
+    }
+    l.sooner.retain({ w => w.1 > now })
+}
+
 /// How many peers `next` has looked at since this was last asked.
 pub fn PeerList.take_looked(mut l: PeerList) -> u64 { std.mem.replace(mut l.looked, 0) }
 
-pub fn PeerList.next_deadline(l: PeerList) -> Option<u64> { if l.candidates == 0 { .None } else { .Some(l.idle) } }
+/// When PeerList.next may have a peer. None when it will not without a change to the list.
+pub fn PeerList.next_deadline(l: PeerList) -> Option<u64> {
+    if l.candidates == 0 { return .None }
+    let at = l.idle
+    for w in l.sooner { at = std.num.min(at, w.1) }
+    .Some(at)
+}
 
 /// Takes the best peer found earlier. Those that stopped being candidates are dropped, so they do not
 /// come back when a rule changes again.
@@ -854,12 +883,19 @@ pub fn PeerList.closed(mut l: PeerList, p: Known, peer: btorrent.lane.Peer, how:
     h.up_kib = more_kib(h.up_kib, how.up)
     l.records[slot].last = s
     let useful = how.lost && how.down > 0
-    if how.never || useful || (how.again && h.again < 2) {
-        if !how.never && !useful { h.again += 1 }
+    let recalled = h.recall && !how.failed && l.records[slot].flags & UTP_CONFIRMED == 0
+    h.recall = false
+    if how.refused && !recalled && !how.again && h.recalls < 2 && l.records[slot].flags & RESUME != 0 && l.records[slot].flags & UTP_CONFIRMED == 0 && l.sooner.len() < SOONER {
+        l.sooner.push((p, now + LETS_GO[h.recalls.to_u64()]))
+        h.recalls += 1
+    }
+    if recalled { h.recalls += 1 }
+    if how.never || useful || recalled || (how.again && h.again < 2) {
+        if !how.never && !useful && !recalled { h.again += 1 }
         let rewind = std.num.min(rules.retry_after * rules.max_failures.to_u64(), 65535)
         l.records[slot].last = earlier(s, rewind.to_u16())
     }
-    if h.down_kib > 0 || h.up_kib > 0 || h.again > 0 || l.history.contains(slot) { l.history.insert(slot, h) }
+    if h.down_kib > 0 || h.up_kib > 0 || h.again > 0 || h.recalls > 0 || l.history.contains(slot) { l.history.insert(slot, h) }
     let f = l.records[slot].flags & ~CONNECTED
     if how.failed && f & FAILURES < FAILURES { f += 1 }
     l.put(slot, f)
@@ -923,6 +959,23 @@ pub fn PeerList.set_utp(mut l: PeerList, p: Known, works: bool) {
 pub fn PeerList.retry_all(mut l: PeerList) {
     for r in mut l.records { r.last = 0 }
     l.idle = 0
+}
+
+/// The peer still had a uTP connection to a program that ran here before, and knows better now. If it turned us away
+/// because of that, it is due at once, or as soon as it does. That works twice for each peer.
+pub fn PeerList.freed(mut l: PeerList, p: Known, rules: Rules, now: u64) {
+    let .Some(slot) = l.slot(p) else { return }
+    let h = l.past(slot)
+    let f = l.records[slot].flags
+    if h.recalls >= 2 || f & UTP_CONFIRMED != 0 { return }
+    if f & CONNECTED != 0 { h.recall = true } else {
+        if l.records[slot].last == 0 { return }
+        h.recalls += 1
+        let rewind = std.num.min(rules.retry_after * rules.max_failures.to_u64(), 65535)
+        l.records[slot].last = earlier(l.clock(now), rewind.to_u16())
+        l.idle = 0
+    }
+    l.history.insert(slot, h)
 }
 
 /// A piece the peer sent all or some of was good.

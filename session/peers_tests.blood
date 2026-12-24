@@ -496,6 +496,71 @@ priv fn mute_peer(settings: Settings, time: u64) -> (u32, u32) needs { std.sys.T
     }
 }
 
+/// Calls a peer that takes uTP connections and hangs up on each, as one does that still holds an old connection to us. With
+/// `stray` it also goes on sending on that old one, until it hears that it is gone. Answers when it was called, in seconds.
+priv fn turned_away(stray: bool, time: u64) -> (Vec<u64>, u64) needs { std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, btorrent.device.Device } fails { std.sys.IoError, Fault, Error } {
+    let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(udp)?)
+    let set = direct()
+    set.enable_outgoing_tcp = false
+    set.out_enc_policy = .Disabled
+    set.min_reconnect_time = 60
+    let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        defer s.stop()
+        while s.listen_port() == 0 { let _ = s.wait_alerts(1_000_000)? }
+        let us = std.sys.SocketAddr.localhost(s.listen_port())
+        let peer = btorrent.utp.Sockets.new(btorrent.utp.Options {}, [5; 16])
+        let out = btorrent.utp.Output.new()
+        let begin = std.sys.Clock.now()
+        let _ = s.add(AddTorrent { info_hash: .Some(.V1(Sha1Hash { bytes: [8; 20] })), save_path: "/tmp", peers: [at] })?
+        let (calls, resets): (Vec<u64>, u64) = ([], 0)
+        while std.sys.Clock.now() < begin + time {
+            let _ = s.wait_alerts(5_000_000)?
+            let now = std.sys.Clock.now()
+            let rx = std.bytes.Bytes.new()
+            while (try std.sys.Net.recv_from(udp, mut rx, 2000)) is .Ok(_) {
+                if rx.len() >= 20 && rx.view_of()[0] == 0x31 { resets += 1 }
+                let _ = peer.packet(us, rx, now, mut out)
+                rx.clear()
+            }
+            peer.flush(now, mut out)
+            for e in std.mem.take(mut out.events) {
+                match e {
+                    .Incoming { socket, .. } => {
+                        calls.push((now - begin) / 1_000_000_000)
+                        // Data of connection 900 that waits for an answer, after it turned us away.
+                        if stray && calls.len() == 1 { let _ = try std.sys.Net.send_to(udp, us, [0x01, 0, 3, 0x84, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 9, 0, 5, 7, 7]) }
+                    },
+                    .Readable { socket } => peer.close(socket, 0, now, mut out),
+                    _ => (),
+                }
+            }
+            if peer.next_deadline() is .Some(d) && d <= now { peer.tick(now, mut out) }
+            peer.flush(now, mut out)
+            for r in out.packets.runs { for i in 0..r.count() { let _ = try std.sys.Net.send_to(udp, us, out.packets.datagram(r, i)) } }
+            out.packets.clear()
+        }
+        (move calls, resets)
+    }
+}
+
+test "a peer that turns us away over uTP is called again after five seconds, and at once when it lets go of an old connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let (calls, resets) = turned_away(false, 7_500_000_000)?
+        assert calls.len() == 2 && calls[0] == 0 && calls[1] >= 4 && calls[1] <= 6
+        assert resets == 0
+        let (calls, resets) = turned_away(true, 3_000_000_000)?
+        assert calls.len() == 2 && calls[1] <= 1
+        assert resets == 2
+    }
+}
+
 test "a peer that never answers over uTP is tried over TCP after utp_fallback_delay" {
     provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
         let set = direct()
