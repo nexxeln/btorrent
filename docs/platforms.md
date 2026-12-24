@@ -11,7 +11,7 @@ btorrent is made for Linux on x86-64. This is what has been shown on the others:
 
 **The runs by hand** used the same program, `session/check/platform.blood`. Every step worked on both systems over TCP and uTP, with both sides on one machine, and the files matched.
 
-**The tests on a Mac:** `session/check/macos.sh` runs them. On 24 December 2026 they ran twice on macOS 26.6.2: 2,575 and 2,576 of 2,580 passed. These failed in one of the runs or in both:
+**The tests on a Mac:** `session/check/macos.sh` runs them. On 24 December 2026 they ran twice on macOS 26.6.2 with 0.1.0: 2,575 and 2,576 of 2,580 passed. These failed in one of the runs or in both:
 
 - Three tests that look at how uTP behaves in real time, such as "over a wide way uTP sends every packet once". They pass by themselves.
 - "a reader who jumps twice waits no longer for a web server than with libtorrent" waited too long. An earlier version failed it in 4 of 15 runs.
@@ -21,7 +21,7 @@ btorrent is made for Linux on x86-64. This is what has been shown on the others:
 
 What can't work there says so in the script's last lines, with the reason: names that are not UTF-8, which the disk refuses, tests that build their own network on Linux, system calls that macOS lacks, and two tests of libtorrent that leave macOS out themselves. Nothing runs on real macOS or Windows by itself, so only a new run by hand would notice when that breaks.
 
-**The tests on Windows** ran twice on Windows Server 2025 on 24 December 2026, as an administrator: 2,578 and 2,576 of 2,580 passed. Two failed both times, and two more in the second run:
+**The tests on Windows** ran twice on Windows Server 2025 on 24 December 2026 with 0.1.0, as an administrator: 2,578 and 2,576 of 2,580 passed. Two failed both times, and two more in the second run:
 
 - "lanes have one task at rest, one each under load, and one again after" gives its download 20 seconds, and there it took longer. With more time the lanes did what they should.
 - "num_blocks_hashed counts every block that was hashed ..." finds 65 blocks of a hybrid torrent where 42 are expected. 23 of them were read back from the disk and hashed again.

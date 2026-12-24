@@ -79,7 +79,7 @@ A drive that has to wake up can keep a write waiting for many seconds. TCP conne
 
 Downloads of 168 MB at 6 MB/s from five peers with libtorrent 2.1.2, over uTP, whose disk was frozen with `fsfreeze`. One run each on one machine, December 24, 2026:
 
-| Frozen for | came meanwhile | nothing came afterwards for | peak memory | before (`d6e078f`): came meanwhile |
+| Frozen for | came meanwhile | nothing came afterwards for | peak memory | 0.1.0: came meanwhile |
 |---|---|---|---|---|
 | 5 s | 31.4 MB | 0.3 s | 47 MB | 0.8 MB |
 | 10 s | 58.6 MB | 0.4 s | 82 MB | 0.7 MB |
@@ -89,7 +89,7 @@ Before, nothing came after any of the three until the run ended at 80 s. The pri
 
 **Without a hanging disk,** medians of runs in turn, all in memory on 4 processors:
 
-| | `d6e078f` | with the writer |
+| | 0.1.0 | with the writer |
 |---|---|---|
 | 5 uTP peers at full speed, 5 runs | 1,164 MB/s, 29 MB peak | 1,273 MB/s, 45 MB peak |
 | 60 uTP peers, 7.4 MB/s together, 3 runs | 8.1% of a processor | 7.5% |
