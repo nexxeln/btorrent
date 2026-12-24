@@ -83,8 +83,9 @@ With 64 files and 16 seeds this gave 13.5 GB/s instead of 11.9, medians of 7 run
 
 A thread that only waits still costs memory, and a client is idle most of the time. So one task has all lanes at first: their sockets are in its poller, and it does the work of each in turn.
 
-- **They part** when that task was awake for half of 5 ms, or when a lane has been too busy for 20 ms and wants help. Every lane but the first then moves to a task and a poller of its own, with all its sockets and torrents. Nothing about peers, listeners or the split of UDP datagrams changes.
-- **They come back** once none of them was awake for a tenth of its time in 5 s. If they have to part again within 10 s, they stay apart twice as long the next time, up to 80 s.
+- **They part** when that task has been awake 4 ms longer than asleep. Every lane but the first then moves to a task and a poller of its own, with all its sockets and torrents. Nothing about peers, listeners or the split of UDP datagrams changes.
+- **They come back** once none of them was awake for a tenth of its time in a second. If that was too early, it takes more to part them the next time, up to 64 ms, and after that they stay apart for longer, up to 64 s.
+- **The shared task rests** for up to 30 ms before it looks for news, while small pieces of it keep coming. What came meanwhile is done in one go, which spares most of the wake-ups of a slow download with many peers. A rest is so short that no socket gets more than 32 KiB in it, where all peers over uTP and WebRTC count as one, and at most 10 ms while uTP or WebRTC is in use. There is none for two seconds after an upload, and none while a download gets faster. It ends before the next timer, but commands of the session wait for its end.
 - **Without a thread to spare** a lane that waited 50 ms for its task goes on in the first one.
 
 10 torrents without peers, in the harness's `library` on 16 processors:
