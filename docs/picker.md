@@ -46,7 +46,7 @@ Some of what libtorrent does is easy to take for a mistake here:
 | The first four pieces | always random | not random when deadlines are set |
 | A peer that suggests a piece twice | is remembered twice | once, moved to the front |
 | Block hashes of a failed v2 piece | asked for, and then not used: all blocks are fetched again | the same |
-| A deadline that is set while others are there | waits for everything the peers were asked for before | takes back the blocks without a deadline that it would wait for, once for each piece. A piece with time left takes nothing back |
+| A deadline that is set while others are there | waits for everything the peers were asked for before | takes back the blocks without a deadline that it would wait for, once for each piece. While a film plays, each peer keeps what it has probably sent already: a round trip and 250 ms at its speed. A peer that is alone also keeps what it sends after the piece, and what holds up any but the first piece for less than 200 ms. When a slow peer has a late piece to itself, the others give up later pieces and help. A piece with time left takes nothing back |
 | Pieces announced before they are complete | `predictive_piece_announce`, off by default | the same setting, off by default too. [wire](wire.md) says how the two differ |
 
 `deadline_race` = false turns the rules for deadlines back into libtorrent's.

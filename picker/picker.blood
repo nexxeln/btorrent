@@ -863,10 +863,7 @@ pub fn Picker.rush(mut p: Picker, now: u64, mut out: Vec<(btorrent.lane.Peer, bt
         p.keep_span(m.to_u32(), now)
     }
     p.line_up(now)
-    if p.needs_way(now) {
-        p.make_way()
-        p.line_up(now)
-    }
+    if p.clear_way(now) { p.line_up(now) }
     let keep = (p.runners.len() * 9 + 9) / 10
     p.runners.truncate(keep)
     let start = out.len()
@@ -935,53 +932,134 @@ priv fn Picker.ask_again(mut p: Picker, i: u64, now: u64, start: u64, mut out: V
     }
 }
 
-/// Whether a piece would miss its deadline behind blocks that have none. Each piece asks for this once, so that
-/// what is taken back and asked for again can't go around in circles.
-priv fn Picker.needs_way(mut p: Picker, now: u64) -> bool {
-    let needs = false
+/// How much sooner taking blocks back has to bring a piece that is not the first one due.
+priv const WORTH: u64 = 200 * MS
+/// How much a peer has probably sent already or put in its socket: what it sends in a round trip and this long.
+priv const SENT: u64 = 250 * MS
+
+/// Takes back blocks without a deadline that pieces with one would come too late behind. Each piece asks for this once,
+/// so that what is taken back and asked for again can't go around in circles. Answers whether any were.
+///
+/// When the first piece due has yet to be asked for, as after a jump, all of them go. When a reader reads on, its next
+/// pieces have mostly been asked for: then peers give up what they have not sent yet, so that the quick ones can help
+/// with a piece that would be late, also one that a slow peer has to itself. A peer that is alone only gives up what
+/// comes before the piece.
+priv fn Picker.clear_way(mut p: Picker, now: u64) -> bool {
+    let (all, some) = (false, false)
     for i in 0..p.due.len() {
         let d = p.due[i]
         if i > 0 && d.at > now + p.horizon() { break }
         if d.cleared { continue }
+        let worth = if i > 0 { WORTH } else { 0 }
         p.pieces.open_blocks(d.piece, mut p.free)
-        if p.rules.race && p.free.len() > 0 {
-            let r = p.soonest(d.piece, .None, now)
-            if r != NONE && now + p.runners[r].busy + p.runners[r].each * p.free.len() <= d.at { continue }
+        if p.free.len() > 0 || !p.rules.race {
+            if p.rules.race {
+                let r = p.soonest(d.piece, .None, now)
+                if r != NONE && now + p.runners[r].busy + p.runners[r].each * p.free.len() <= d.at { continue }
+            }
+            if !p.members.any({ m => p.holds_up(m, d, worth) }) { continue }
+            if i == 0 || !p.rules.race { all = true } else { some = true }
+        } else {
+            let helpers: u32 = 0
+            for m in p.members { if !m.view.choked && has_bit(m.have, d.piece) { helpers += 1 } }
+            if helpers > 1 {
+                if !p.members.any({ m => p.is_late(m, d, now) }) || !p.members.any({ m => m.view.contiguous == 0 && p.holds_up(m, d, 0) }) { continue }
+                some = true
+            } else {
+                let held = false
+                for m in 0..p.members.len() {
+                    let n = p.held_behind(p.members[m], d, worth, now)
+                    if n > 0 {
+                        p.take_back(m, n, 0)
+                        held = true
+                    }
+                }
+                if !held { continue }
+                p.line_up(now)
+            }
         }
-        if !p.members.any({ m => p.holds_up(m, d, p.free.len() > 0, now) }) { continue }
         p.due[i].cleared = true
-        needs = true
     }
-    needs
+    if all || some { p.make_way(all, now) }
+    all || some
 }
 
-/// Whether a peer has blocks without a deadline to send that hold a piece up. When every block of the piece is
-/// asked for, that is only a peer that owes some of them and would send them too late.
-priv fn Picker.holds_up(p: Picker, m: Member, d: Due, open: bool, now: u64) -> bool {
-    if m.view.choked || !has_bit(m.have, d.piece) || m.asked.all({ l => p.is_due(l.piece) }) { return false }
-    if open || !p.rules.race { return true }
-    let each = btorrent.BLOCK.to_u64() * SECOND / std.num.max(m.view.rate, 50)
-    m.asked.any({ l => l.piece == d.piece }) && now + m.view.round_trip + each * m.asked_count.to_u64() > d.at
+/// Whether a peer has blocks without a deadline to send that a piece not yet asked for would wait behind, for at least
+/// `worth`.
+priv fn Picker.holds_up(p: Picker, m: Member, d: Due, worth: u64) -> bool {
+    if m.view.choked || !has_bit(m.have, d.piece) { return false }
+    let others: u64 = 0
+    for l in m.asked { if !p.is_due(l.piece) { others += l.count.to_u64() } }
+    others > 0 && others * p.each_of(m) >= worth
 }
 
-/// Takes back what peers were asked for besides the pieces with a deadline, if they have one of those. A web
-/// server sends whatever it was asked for, so asking anybody else would only bring the same bytes twice.
-priv fn Picker.make_way(mut p: Picker) {
+/// How many of a peer's leases come before its last one of a piece that would be late, if at least `worth` of them has
+/// no deadline. What it sends after the piece holds nothing up: to someone who reads on, that is what comes next.
+priv fn Picker.held_behind(p: Picker, m: Member, d: Due, worth: u64, now: u64) -> u64 {
+    if m.view.choked || m.view.contiguous > 0 { return 0 }
+    let each = p.each_of(m)
+    let (ahead, others, behind): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..m.asked.len() {
+        let l = m.asked[i]
+        ahead += l.count.to_u64()
+        if l.piece == d.piece {
+            if others > 0 && others * each >= worth && now + m.view.round_trip + each * ahead > d.at { behind = i }
+        } else if !p.is_due(l.piece) { others += l.count.to_u64() }
+    }
+    behind
+}
+
+/// Whether a peer owes blocks of a piece and would be too late with them.
+priv fn Picker.is_late(p: Picker, m: Member, d: Due, now: u64) -> bool {
+    if m.view.choked || m.view.contiguous > 0 { return false }
+    let (ahead, until): (u64, u64) = (0, 0)
+    for l in m.asked {
+        ahead += l.count.to_u64()
+        if l.piece == d.piece { until = ahead }
+    }
+    until > 0 && now + m.view.round_trip + p.each_of(m) * until > d.at
+}
+
+priv fn Picker.each_of(p: Picker, m: Member) -> u64 { btorrent.BLOCK.to_u64() * SECOND / std.num.max(m.view.rate, 50) }
+
+/// Takes back what peers were asked for besides the pieces with a deadline, if they have one of those. Unless it is
+/// `all`, each keeps what is probably on its way already, which would come all the same. A web server sends whatever it
+/// was asked for, so asking anybody else would only bring the same bytes twice.
+priv fn Picker.make_way(mut p: Picker, all: bool, now: u64) {
     for m in 0..p.members.len() {
         let useful = false
         for d in p.due { if has_bit(p.members[m].have, d.piece) { useful = true } }
-        if !useful || p.members[m].asked.len() == 0 || p.members[m].view.contiguous > 0 { continue }
-        let asked = std.mem.take(mut p.members[m].asked)
-        let peer = p.members[m].peer
-        for r in asked {
-            if p.is_due(r.piece) {
-                p.members[m].asked.push(r)
-                continue
-            }
-            for b in r.first..r.first + r.count { p.pieces.abort(Block { piece: r.piece, block: b }, peer.number) }
-            p.members[m].asked_count -= r.count
-            p.cancels.push((peer, r))
+        if useful && p.members[m].view.contiguous == 0 {
+            let keep = if all { 0 } else { p.speed(m.to_u32(), now) / 1000 * ((p.members[m].view.round_trip + SENT) / MS) / btorrent.BLOCK.to_u64() }
+            p.take_back(m, p.members[m].asked.len(), keep)
         }
+    }
+}
+
+/// Takes back the blocks without a deadline among the first `leases` that a peer was asked for, but for the first
+/// `keep` blocks of its queue.
+priv fn Picker.take_back(mut p: Picker, m: u64, leases: u64, keep: u64) {
+    let ahead: u64 = 0
+    let asked = std.mem.take(mut p.members[m].asked)
+    let peer = p.members[m].peer
+    for i in 0..asked.len() {
+        let r = asked[i]
+        if i >= leases || p.is_due(r.piece) {
+            p.members[m].asked.push(r)
+            ahead += r.count.to_u64()
+            continue
+        }
+        if ahead < keep {
+            let stays = std.num.min(keep - ahead, r.count.to_u64()).to_u32()
+            p.members[m].asked.push(btorrent.lane.Lease { piece: r.piece, first: r.first, count: stays })
+            ahead += stays.to_u64()
+            r.first += stays
+            r.count -= stays
+            if r.count == 0 { continue }
+        }
+        for b in r.first..r.first + r.count { p.pieces.abort(Block { piece: r.piece, block: b }, peer.number) }
+        p.members[m].asked_count -= r.count
+        p.cancels.push((peer, r))
     }
 }
 

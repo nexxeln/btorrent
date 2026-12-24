@@ -866,3 +866,114 @@ test "a quick peer that collects late blocks of one that keeps sending has a few
     for ms in 0u64..100 { again += blocks_of(ask(mut p, 2, at_rate(100 * MB), 8, 5 * SECOND + ms * MS)) }
     assert again >= last.count && p.shared(peer(2)) == many - last.count + again
 }
+
+/// One player and one peer that sends 3 MB/s and is asked for 3 s ahead. With `deaf` it sends also what it was told to
+/// leave. The player reads 1 MiB at each piece of `places` and then 6 s on from the last, at 1 MB/s, with 8 MiB ahead
+/// of it after a while. Answers how many blocks were asked for again, and after how many milliseconds each place was there.
+priv fn watch(deaf: bool, places: Vec<u32>) -> (u32, Vec<u64>) fails { btorrent.Fault } {
+    let p = Picker.new(600 * 262144, 262144, 7)?
+    p.rules.sequential = true
+    assert p.peer_joined(peer(1), btorrent.Bitfield.full(600))
+    let queue: Vec<Block> = []
+    let asked: Map<Block, bool> = Map.new()
+    let (again, waits): (u32, Vec<u64>) = (0, [])
+    let (now, place, since): (u64, u64, u64) = (SECOND, 0, SECOND)
+    // What the player has read since the jump, in bytes, and until when it reads at the last place.
+    let (read, until): (u64, u64) = (0, std.u64.MAX)
+    let due: Vec<u32> = []
+    while now < until && now < 60 * SECOND {
+        let next = places[place] + (read / 262144).to_u32()
+        if now % (100 * MS) == 0 {
+            let ahead = std.num.clamp(read * 4, 1048576, 8 * 1048576) / 262144
+            for d in due { if d < next || d.to_u64() >= next.to_u64() + 4 + ahead { p.clear_deadline(d) } }
+            due.clear()
+            p.pieces.set_range(next, 599)
+            for i in next..next + 4 + ahead.to_u32() { if p.set_deadline(i, now + due.len() * 100 * MS) { due.push(i) } }
+        }
+        let got: Vec<btorrent.lane.Lease> = [x.1 for x in hurry(mut p, now)]
+        for c in cancels(mut p) { if !deaf { queue = queue.filter({ b => b.piece != c.1.piece || b.block < c.1.first || b.block >= c.1.first + c.1.count }) } }
+        let owed = p.asked(peer(1))
+        if owed < 500 { for l in ask(mut p, 1, at_rate(3 * MB), std.num.min(500 - owed, 40), now) { got.push(l) } }
+        for l in got {
+            for i in l.first..l.first + l.count {
+                let b = Block { piece: l.piece, block: i }
+                if asked.get_cloned(b) is .Some(_) { again += 1 }
+                asked.insert(b, true)
+                queue.push(b)
+            }
+        }
+        // One block takes 5 ms.
+        now += 5 * MS
+        if queue.len() > 0 {
+            let b = queue[0]
+            let _ = queue.try_remove(0)
+            // One that was taken back is dropped when it comes all the same.
+            if has_block(p.members[0].asked, b.piece, b.block) {
+                p.arrived(peer(1), run_of(b.piece, b.block, 1), now)
+                if p.pieces.is_complete(b.piece) && !p.pieces.has(b.piece) { p.passed(b.piece, now) }
+            }
+        }
+        let here = p.pieces.has(places[place] + (read / 262144).to_u32())
+        if place + 1 == places.len() && waits.len() == places.len() {
+            if here { read += 5000 }
+            continue
+        }
+        // A jump reads its first MiB as fast as it comes.
+        while read < 1048576 && p.pieces.has(places[place] + (read / 262144).to_u32()) { read += 262144 }
+        if read < 1048576 { continue }
+        waits.push((now - since) / MS)
+        if place + 1 < places.len() {
+            place += 1
+            read = 0
+            since = now
+        } else { until = now + 6 * SECOND }
+    }
+    (again, waits)
+}
+
+test "a player that only reads on has hardly a block asked for again, whether the peer listens to a cancel or not" {
+    for deaf in [true, false] {
+        let (again, waits) = watch(deaf, [0])?
+        assert waits.len() == 1 && again <= 20
+    }
+}
+
+test "a player that jumps twice is served at once, and what a deaf peer still sends for nothing is asked for once" {
+    let (_, quick) = watch(false, [0, 400, 200])?
+    assert quick.len() == 3 && quick[1] <= 600 && quick[2] <= 600
+    // What the peer owed at the jump comes first, and that is 2.5 s at most.
+    let (again, slow) = watch(true, [0, 400, 200])?
+    assert slow.len() == 3 && slow[1] <= 3000 && slow[2] <= 3000
+    assert again <= 60
+}
+
+test "while a film plays, several peers give up for a late piece only what is not on its way yet" {
+    let p = swarm(100, 2)?
+    p.rules.whole_pieces_threshold = 0
+    p.rules.sequential = true
+    let slow = ask(mut p, 1, at_rate(200000), 40, 0)
+    assert slow == [run_of(i, 0, 4) for i in 0u32..10]
+    assert ask(mut p, 2, at_rate(MB), 40, 0) == [run_of(i, 0, 4) for i in 10u32..20]
+    // The slow one would send piece 9 after 3.3 s.
+    assert p.set_deadline(9, 100 * MS)
+    let _ = hurry(mut p, MS)
+    let back = cancels(mut p)
+    // In 270 ms they send 3 and 16 blocks.
+    assert blocks_of([c.1 for c in back if c.0 == peer(1)]) == 33
+    assert blocks_of([c.1 for c in back if c.0 == peer(2)]) == 24
+    assert !back.any({ c => c.1.piece == 9 || (c.0 == peer(2) && c.1.piece < 14) })
+}
+
+test "a peer that has a late piece to itself gets help from others, whatever they were asked for" {
+    let p = swarm(100, 3)?
+    p.rules.whole_pieces_threshold = 0
+    p.rules.sequential = true
+    for n in 1u32..4 { assert ask(mut p, n, at_rate(20000), 4, 0) == [run_of(n - 1, 0, 4)] }
+    // The first peer needs 3.3 s for its piece, and has nothing else to send.
+    assert p.set_deadline(0, 100 * MS)
+    let _ = hurry(mut p, MS)
+    let back = cancels(mut p)
+    assert back.len() == 2 && !back.any({ c => c.0 == peer(1) })
+    let helped = hurry(mut p, 3 * SECOND)
+    assert helped.len() > 0 && helped.all({ x => x.0 != peer(1) && x.1.piece == 0 })
+}
