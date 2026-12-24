@@ -12,6 +12,7 @@ There is one lane for each processor. While little happens they share one task, 
 | `join.blood`, `race.blood` | connecting, listening and shaking hands; uTP with TCP behind it |
 | `pieces.blood`, `home.blood` | which blocks are written and hashed; what lanes share |
 | `crew.blood` | lanes that write and hash for each other |
+| `writer.blood` | the task that writes for lanes with uTP peers |
 | `digest.blood` | the hash of a piece so far, alone or with others |
 | `udp.blood` | uTP, and the datagrams of the DHT and trackers |
 | `veil.blood`, `badges.blood` | TLS for SSL torrents |
@@ -64,6 +65,26 @@ Medians of 7 runs in turn, in GB/s, with 4 GiB in memory:
 | one file, 1 seed, 4 processors | 2.0 | 2.2 |
 
 The price is memory at full speed. The download with 64 files and 4 seeds took 60 MiB at its peak instead of 20, and one file from one seed 22 instead of 13. With 1,000 torrents and 10 downloading it stayed at 48.5 MiB. For one to three busy lanes at most 6 buffers each exist. With 24 each, one seed was 5 to 10% faster and took 50 MiB.
+
+### A disk that stands still
+
+A drive that has to wake up can keep a write waiting for many seconds. TCP connections outlive that, because the system answers for them. uTP and WebRTC live in the lane, and libtorrent gives up on a uTP peer that hasn't answered for about four seconds. So a lane with such peers never writes itself, nor does one that shares its task with such a lane.
+
+- **A task of its own writes and hashes for them** (`Homes.write_on`). It starts with the first block and ends after a second without one. It looks for work every 10 ms, so that it doesn't wake up for each block, and neither does the lane.
+- **Blocks are gathered whole.** Those of small reads are copied, 16 KiB at a time, and a large read gives its buffer away.
+- **At `max_queued_disk_bytes` the connections rest.** Their peers find the window closed, which uTP can keep up, and go on once half of it is written.
+- **Without a thread for that task,** each lane writes for itself after 100 ms.
+- **Reads for uploads still run in the lane.** A disk that hangs while the lane reads holds up its peers.
+
+A download at 6 MB/s from libtorrent 2.1.2 over uTP, whose disk was frozen with `fsfreeze`, one run each:
+
+| Frozen for | came meanwhile | nothing came afterwards for | before: came meanwhile |
+|---|---|---|---|
+| 5 s | 30.4 MB | 0.5 s | 0.2 MB, and then nothing for more than 60 s |
+| 10 s | 59.5 MB | 0.5 s | 1.0 MB, the same |
+| 20 s | 105.9 MB | 0.5 s | 0.3 MB, the same |
+
+The price is memory while the disk hangs, up to `max_queued_disk_bytes`. The processor time without a hanging disk stayed within what two runs differ by.
 
 ## Pieces that come in turn
 
