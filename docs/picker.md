@@ -10,7 +10,7 @@ Decides which blocks to ask which peer for, which hashes to ask for in a v2 torr
 2. Started pieces, when `prioritize_partial_pieces` is set or too many pieces are started.
 3. Pieces the peer suggested.
 4. The sequential range, or the rarest pieces first. The first few pieces are random ones.
-5. With `quick_requests`, blocks that all who were asked for them stopped sending, or would send much later.
+5. With `quick_requests`, blocks that all who were asked for them stopped sending, or would send much later. All peers with nothing to do share one list of these, made again after 100 ms, or later when peers owe more than 10,000 blocks. Otherwise the end of a download with many peers would keep a processor busy.
 6. Near the end, a block that another peer was already asked for.
 
 `Picker.bring_back` counts blocks as here that no peer sent in this run: those of unfinished pieces, from resume data or from before a pause. They are asked for no more, and nobody is blamed when their piece fails.

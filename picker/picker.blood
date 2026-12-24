@@ -93,6 +93,9 @@ priv struct Member {
     span: u64 = 0
     recent: u32 = 0
     before: u32 = 0
+    /// Which list of late blocks had nothing for it, and where to go on in the next one.
+    unrelieved: u64 = std.u64.MAX
+    looked: u64 = 0
     /// When it last sent a block, or was asked for one while it owed none.
     heard: u64 = 0
     /// It is a second connection to a web server, and only for pieces with a deadline.
@@ -188,6 +191,14 @@ pub struct Picker {
     priv picked: Vec<btorrent.lane.Lease>
     priv runners: Vec<Runner>
     priv free: Vec<u32>
+    /// Blocks that idle peers may take over, the latest first, from `relief_head` on.
+    priv relief: Vec<Relief> = []
+    priv relief_head: u64 = 0
+    /// When the list was made, and until when it is used.
+    priv relief_made: u64 = 0
+    priv relief_until: u64 = 0
+    /// Blocks looked at for it and in it, for tests.
+    relief_steps: u64 = 0
     /// Some peer suggested a piece, allows one while it chokes, or owes blocks.
     priv noted: bool = false
 }
@@ -1025,51 +1036,88 @@ priv fn Picker.has_stalled(p: Picker, m: u32, now: u64) -> bool {
     p.silence(m, now) > std.num.clamp(two, STALLED, SURELY_STALLED)
 }
 
-/// Gives a peer with nothing to do blocks that all who were asked for them have stopped sending, or need much
-/// longer for than it would, the latest first. Whichever copy comes first counts, and the others are cancelled.
-priv fn Picker.relieve(mut p: Picker, me: u32, want: u32, now: u64, mut out: Vec<btorrent.lane.Lease>) -> u32 {
-    let speed = p.speed(me, now)
-    let each = if speed == 0 { SECOND / 2 } else { btorrent.BLOCK.to_u64() * SECOND / std.num.max(speed, 50) }
-    let mine = std.num.max(p.members[me].delay, each * p.members[me].asked_count.to_u64()) + each
-    let late: Vec<Late> = []
+/// How long the list of late blocks is used at least, and how much longer for each block that peers owe: with many
+/// peers, making it takes longer than everything else here.
+priv const RELIEF: u64 = 100 * MS
+priv const RELIEF_EACH: u64 = 10000
+/// Late blocks that one peer looks at in one go. It goes on from there the next time.
+priv const LOOKS: u64 = 4096
+
+/// A block that all who were asked for it have stopped sending, or need long for.
+/// `holders` is 0 once somebody got it from the list.
+priv struct Relief { takes: u64, block: Block, holders: u32 }
+
+/// Lists the blocks that others may take over, the latest first. All idle peers ask at once near the end of a
+/// download, so they share one list.
+priv fn Picker.list_late(mut p: Picker, now: u64) {
+    let late: Vec<Relief> = []
+    let owed: u64 = 0
     for m in 0..p.members.len() {
-        if m == me.to_u64() || p.members[m].asked_count == 0 { continue }
+        if p.members[m].asked_count == 0 { continue }
+        owed += p.members[m].asked_count.to_u64()
         let stalled = p.has_stalled(m.to_u32(), now)
         let since = now - std.num.min(now, p.members[m].busy_since)
         if !stalled && since < 200 * MS { continue }
         let pace = (since - std.num.min(since, p.members[m].delay)) / std.num.max(p.members[m].came, 1).to_u64()
         let ahead: u64 = 0
         for l in p.members[m].asked {
-            let serves = has_bit(p.members[me].have, l.piece) && !p.members[me].owed.any({ o => o.piece == l.piece })
             for i in 0..l.count {
                 ahead += 1
                 let takes = if stalled { FOREVER } else { pace * ahead }
-                if serves && takes > mine * 2 + SLOWER { late.push(Late { due: 0, takes, block: Block { piece: l.piece, block: l.first + i } }) }
+                if takes > SLOWER { late.push(Relief { takes, block: Block { piece: l.piece, block: l.first + i }, holders: 1 }) }
             }
         }
     }
+    p.relief_steps += owed
     // One quick holder is enough to leave a block alone, so all of them have to be in the list.
     late.sort_unstable_by({ a, b => if a.block.piece != b.block.piece { a.block.piece.cmp(b.block.piece) } else if a.block.block != b.block.block { a.block.block.cmp(b.block.block) } else { a.takes.cmp(b.takes) } })
-    let slow: Vec<Late> = []
+    p.relief.clear()
     let i: u64 = 0
     while i < late.len() {
         let l = late[i]
-        let n: u32 = 0
+        l.holders = 0
         while i < late.len() && late[i].block == l.block {
-            n += 1
+            l.holders += 1
             i += 1
         }
-        if n < COPIES && p.pieces.requests(l.block) == n { slow.push(l) }
+        if l.holders < COPIES && p.pieces.requests(l.block) == l.holders { p.relief.push(l) }
     }
-    slow.sort_by({ a, b => b.takes.cmp(a.takes) })
+    p.relief.sort_by({ a, b => b.takes.cmp(a.takes) })
+    p.relief_head = 0
+    p.relief_made = now
+    p.relief_until = now + std.num.max(RELIEF, owed * RELIEF_EACH)
+}
+
+/// Gives a peer with nothing to do blocks that all who were asked for them have stopped sending, or need much
+/// longer for than it would, the latest first. Whichever copy comes first counts, and the others are cancelled.
+priv fn Picker.relieve(mut p: Picker, me: u32, want: u32, now: u64, mut out: Vec<btorrent.lane.Lease>) -> u32 {
+    if now < p.relief_made || now >= p.relief_until { p.list_late(now) } else if p.members[me].unrelieved == p.relief_made { return 0 }
+    let speed = p.speed(me, now)
+    let each = if speed == 0 { SECOND / 2 } else { btorrent.BLOCK.to_u64() * SECOND / std.num.max(speed, 50) }
+    let mine = std.num.max(p.members[me].delay, each * p.members[me].asked_count.to_u64()) + each
     let got: u32 = 0
-    for l in slow {
+    let i = p.relief_head
+    if p.members[me].looked > i && p.members[me].looked < p.relief.len() { i = p.members[me].looked }
+    let stop = std.num.min(i + LOOKS, p.relief.len())
+    while i < stop {
+        let l = p.relief[i]
         if got >= want || l.takes <= mine * 2 + SLOWER || (l.takes < FOREVER && got >= RACES) { break }
-        if p.twin_owes(me, l.block) || !p.hand(me, l.block, How {}) { continue }
+        i += 1
+        p.relief_steps += 1
+        // It came since, or somebody got it.
+        if l.holders == 0 || p.pieces.requests(l.block) != l.holders {
+            if i == p.relief_head + 1 { p.relief_head = i }
+            continue
+        }
+        if !has_bit(p.members[me].have, l.block.piece) || p.members[me].owed.any({ o => o.piece == l.block.piece }) { continue }
+        if has_block(p.members[me].asked, l.block.piece, l.block.block) || p.twin_owes(me, l.block) || !p.hand(me, l.block, How {}) { continue }
+        p.relief[i - 1].holders = 0
         add_block(mut out, l.block)
         mine += each
         got += 1
     }
+    p.members[me].looked = if got == 0 && i == stop && stop < p.relief.len() { i } else { 0 }
+    if got == 0 { p.members[me].unrelieved = p.relief_made }
     got
 }
 
