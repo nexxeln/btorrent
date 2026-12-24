@@ -30,6 +30,8 @@ priv struct Habit {
     again: u64 = 0
     unchoke: u64 = 0
     offer: bool = false
+    /// How many bytes at the end of the first piece it sends as zeros, as padding should be.
+    zeros: u64 = 0
 }
 
 /// A listening socket and the one connection it takes, both as raw numbers, -1 for none.
@@ -188,7 +190,10 @@ priv fn Scripted.speak(mut p: Scripted, now: u64) needs { std.sys.Net } {
 priv fn Scripted.send_block(mut p: Scripted, r: Request, spoiled: bool) {
     let from = r.piece.to_u64() * HABIT_SIZE.to_u64() + r.start.to_u64()
     btorrent.wire.write_piece(mut p.out, r)
-    for i in 0..r.length.to_u64() { p.out.push_byte(habit_byte(from + i) ^ if spoiled && i == 7 { 1 } else { 0 }) }
+    for i in 0..r.length.to_u64() {
+        let padding = r.piece == 0 && from + i >= HABIT_SIZE.to_u64() - p.habit.zeros
+        p.out.push_byte(if padding { 0 } else { habit_byte(from + i) ^ if spoiled && i == 7 { 1 } else { 0 } })
+    }
 }
 
 priv fn Scripted.hang_up(mut p: Scripted) needs { std.sys.Net } {
@@ -1111,5 +1116,89 @@ test "a look for a peer that finds none is counted, and not repeated while none 
         // which is a reason to look again.
         let most = if std.os.windows() { 3 } else { 2 }
         assert c.get(.ConnectionAttempts) == 2 && c.get(.NoPeerConnectionAttempts) >= 1 && c.get(.NoPeerConnectionAttempts) <= most
+    }
+}
+
+/// Like `habit_torrent`, but the first piece ends with this much padding.
+priv fn padded_habit_torrent(save_path: str, padding: u64) -> AddTorrent fails { Fault } {
+    let size = HABIT_SIZE.to_u64()
+    let files: Vec<FileEntry> = [FileEntry { path: "t/a", size: size - padding, offset: 0 }, FileEntry { path: "t/b", size: (HABIT_PIECES.to_u64() - 1) * size, offset: 0 }]
+    let made = NewTorrent.new(files, CreateOptions { format: .V1, piece_length: HABIT_SIZE, padding: .Full })?
+    for piece in 0..made.layout.pieces() {
+        let data: Vec<u8> = []
+        for i in 0..size { data.push(if piece == 0 && i >= size - padding { 0 } else { habit_byte(piece.to_u64() * size + i) }) }
+        made.set_piece(piece, made.hash_piece(piece, data))?
+    }
+    AddTorrent.from_torrent(made.write()?, save_path)?
+}
+
+/// An honest peer sends all of the first piece but its last block, and another sends that one with wrong padding. Then the
+/// honest one is asked for it. Answers whether the first piece got whole, how many pieces failed and how many peers were banned.
+/// With `utp` there is a peer over uTP too, so that another task writes.
+priv fn beside_wrong_padding(utp: bool) -> (bool, i64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error } {
+    let to = std.r#test.TempDir.with_prefix("btorrent-padding")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = padded_habit_torrent("${to.path()}/0", 5000)?
+    p.flags.sequential_download = true
+    let peers = meet_peers([Habit { wait: 100, refuse: 3, zeros: 5000 }, Habit { has: 1 }])?
+    defer close_peers(peers)
+    let set = direct()
+    set.allow_multiple_connections_per_ip = true
+    let only_utp = set.clone()
+    only_utp.enable_incoming_tcp = false
+    let out = (false, 0i64, 0i64)
+    let (other, others) = start(Config { settings: only_utp, lanes: 1 })?
+    defer others.close()
+    scope {
+        let more = fork { others.run() }
+        defer more.join_ok()
+        defer other.stop()
+        let q = p.clone()
+        q.save_path = "${to.path()}/1"
+        let _ = other.add(q)?
+        while other.listen_port() == 0 { let _ = other.wait_alerts(MS)? }
+        let (s, lanes) = start(Config { settings: set, lanes: 1 })?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer s.stop()
+            let t = s.add(p)?.torrent
+            if utp { s.connect_peer(t, std.sys.SocketAddr.localhost(other.listen_port()))? }
+            let (honest, liar) = (false, false)
+            let met: u64 = 0
+            let end = std.sys.Clock.now() + 12_000 * MS
+            while !out.0 && out.2 == 0 && std.sys.Clock.now() < end {
+                for a in s.wait_alerts(MS)? {
+                    if a.alert is .PieceFinished { piece, .. } && piece == 0 { out.0 = true }
+                    if a.alert is .HashFailed { .. } { out.1 += 1 }
+                    if a.alert is .PeerBan { .. } { out.2 += 1 }
+                }
+                let _ = other.wait_alerts(0)?
+                turn_peers(mut peers, std.sys.Clock.now())
+                if utp && met == 0 && s.peers(t)?.len() > 0 { met = std.sys.Clock.now() }
+                // A lane looks once a second whether it has such peers.
+                if !honest && (!utp || met > 0 && std.sys.Clock.now() - met > 2000 * MS) {
+                    honest = true
+                    s.connect_peer(t, std.sys.SocketAddr.localhost(peers[0].port))?
+                }
+                if !liar && !peers[0].asked.is_empty() {
+                    liar = true
+                    s.connect_peer(t, std.sys.SocketAddr.localhost(peers[1].port))?
+                }
+            }
+            if peers[1].answered == 0 { out.1 = -1 }
+        }
+    }
+    out
+}
+
+test "wrong padding from one peer gets no other banned, whoever writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        for utp in [false, true] {
+            let (whole, failed, banned) = beside_wrong_padding(utp)?
+            if !whole || failed != 0 || banned != 0 { std.sys.Stdio.eprintln("GOT utp $utp whole $whole failed $failed banned $banned") }
+            assert whole && failed == 0 && banned == 0
+        }
     }
 }
