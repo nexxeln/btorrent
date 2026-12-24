@@ -102,7 +102,7 @@ The start of a block survives a closed connection, and the next one asks for the
 
 ## Differences from libtorrent
 
-[better.md](better.md) lists what is wrong in libtorrent and right here.
+[better.md](better.md) lists what btorrent does differently from libtorrent.
 
 ## Speed
 

@@ -73,7 +73,7 @@ The recorder is not included.
 
 ## Different from libtorrent
 
-[better.md](better.md) lists libtorrent's bugs that are fixed here, and what is faster. These are left:
+[better.md](better.md) lists what btorrent does differently from libtorrent. These are left:
 
 | What | libtorrent | btorrent |
 |---|---|---|

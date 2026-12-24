@@ -1,6 +1,6 @@
 # btorrent
 
-A BitTorrent library written in [Blood](https://github.com/anomalyco/blood). It follows libtorrent 2.1.2 closely and aims to do everything that version can. The library has no C or C++ in it.
+A BitTorrent library written in [Blood](https://github.com/anomalyco/blood). It builds on the design and the tests of [libtorrent](https://www.libtorrent.org), follows its version 2.1.2 closely and aims to do everything that version can. The library has no C or C++ in it.
 
 It speaks TCP, uTP and WebRTC, v1, v2 and hybrid torrents, magnet links, the DHT, trackers, web seeds, encryption, SSL torrents, proxies and I2P. A C interface and a Python module answer like libtorrent's own.
 
@@ -8,7 +8,14 @@ It speaks TCP, uTP and WebRTC, v1, v2 and hybrid torrents, magnet links, the DHT
 
 ## Use it
 
-You need Linux on x86-64, [Blood 0.0.19](https://github.com/anomalyco/blood), and `clang` and `lld` 16 or newer (`sudo apt install clang lld`). Start a program with `blood new fetch`, and replace two of its files.
+You need Linux on x86-64, `clang` and `lld` 16 or newer (`sudo apt install clang lld`), and exactly version 0.0.19 of [Blood](https://github.com/anomalyco/blood). btorrent doesn't build with newer versions yet (0.0.21 and 0.0.22 were tried), and Blood's installer takes the newest by itself:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+Start a program with `blood new fetch`, and replace two of its files.
 
 `package.blood`:
 
@@ -87,7 +94,7 @@ blood build fetch.main -o fetch --release
 - Name your program when you check. A bare `blood check` also goes through btorrent's own test programs, which ask for more than the lines above allow.
 - The first build takes about a minute on 4 processors.
 
-[Coming from libtorrent](docs/from-libtorrent.md) says what each of its calls is here, and [what works better](docs/better.md) lists the differences and the settings that take them back.
+[Coming from libtorrent](docs/from-libtorrent.md) says what each of its calls is here, and [what is different](docs/better.md) lists the differences and the settings that take them back.
 
 ### Try it without a torrent
 
@@ -114,19 +121,24 @@ PYTHONPATH=bindings/python python3 your_program.py
 
 ## How fast it is
 
-Measured on 23 December 2026 beside libtorrent 2.1.2. The two took turns, and each number is the middle one of 11 runs, or of 22 for the memory. The machine was virtual, with 16 processors (AMD EPYC 9xx4) and Linux 6.18.
+In our tests on one machine, btorrent handled data faster than libtorrent 2.1.2 and used about half the memory. That speed is the program's and not your download's, because the connection is usually the limit. [The harness](docs/harness.md) has the numbers of both, the conditions and the commands. You can't repeat the comparison yet, because our test program for libtorrent isn't included.
 
-| | btorrent | libtorrent 2.1.2 |
-|---|---|---|
-| One file of 4 GiB from 4 seeds on the same machine | 3.20 GB/s | 1.45 GB/s |
-| The same from 1 seed | 2.76 GB/s | 1.33 GB/s |
-| From a magnet link to the first 5 MiB, at 100 Mbit/s with 100 ms delay and 0.5% loss each way | 1.42 s | 1.95 s |
-| Private memory at its highest, with 1,000 torrents of which 10 download | 50 MiB (45 to 53) | 110 MiB (70 to 159) |
+The numbers here were measured on 24 December 2026, on a virtual machine with 16 processors (AMD EPYC 9xx4) and Linux 6.18. They are from commit 49c044d, a few fixes before 0.1.0.
 
-- **These numbers measure the program, not your download.** The seeds were local and the files stayed in memory, so neither a line nor a disk held anything up.
-- **The machine matters.** On an older one with Linux 6.1, earlier versions were about as fast as libtorrent: 0.95 to 1.13 times its speed.
-- **On a quick network both start alike:** 0.71 s against 0.73 s with 30 ms delay and no loss.
-- Both ran over TCP. libtorrent had the fastest of 40 sets of settings that we tried. Its test program isn't in this repository, so you can't repeat the comparison yet. [The harness](docs/harness.md) says what was run.
+**Memory:** with 1,000 torrents of which 10 download, btorrent took 50 MiB of private memory at its highest (44 to 53), and libtorrent 2.1.2 took 93 MiB (49 to 202). Each torrent had 256 MiB in 1,024 pieces. The numbers are the middle ones of 22 runs of each, in turns. libtorrent's memory varies a lot from run to run, so take this as about half and not as an exact ratio.
+
+**Speed,** btorrent's own numbers, each the middle one of 11 runs:
+
+| | |
+|---|---|
+| One file of 4 GiB from 4 seeds on the same machine | 2.89 GB/s (2.79 to 3.26) |
+| The same from 1 seed | 2.67 GB/s (2.52 to 2.95) |
+| From a magnet link to the first 5 MiB, at 100 Mbit/s with 100 ms delay and 0.5% loss each way | 1.53 s (1.45 to 1.68) |
+| The same with 30 ms delay and no loss | 0.71 s (0.70 to 0.74) |
+
+- **Nothing else held it up in the first two rows.** The seeds were on the same machine and the files stayed in memory, so neither a line nor a disk was the limit.
+- **The machine matters.** On an older one, with Linux 6.1, earlier versions were about as fast as libtorrent: 1.4 to 1.5 GB/s for such a file from 4 seeds.
+- **All downloads ran over TCP.**
 
 ## What was tested
 
@@ -142,7 +154,8 @@ Measured on 23 December 2026 beside libtorrent 2.1.2. The two took turns, and ea
 - **WebRTC between two networks.** It was only tested on one machine.
 - **TLS.** HTTPS trackers, web seeds, SSL torrents and WebRTC use cryptography written in Blood, which Blood calls early and unaudited. Nobody has audited ours either.
 - **Keeping to a VPN.** Don't rely on btorrent alone for your privacy. On Linux, btorrent opens its own connections only through the interface you name in `outgoing_interfaces`, and only from an address of that interface. But the system looks up host names over any interface unless you set `dns_servers`. When a late packet arrives for a connection that is already gone, the system itself may refuse it over another interface, which only a firewall can prevent. A VPN may set its route a moment after its address. Until btorrent has seen the route, the DHT, UDP trackers and uTP stay silent and only TCP works. It looks again by itself: about a second after the change on Linux and macOS, and every five seconds on Windows. With real traffic that late route was tried only on Linux. On Windows the check that nothing leaves by another interface passed too, but with two test adapters and not with a real VPN.
-- **Windows is new.** The tests that `blood test` runs were run by hand on Windows Server 2025 on 23 December 2026, twice and as an administrator: 2,568 and 2,569 of 2,571 passed. [Linux, macOS and Windows](docs/platforms.md) names the ones that failed. 18 of the others count as passed though they, or a part of them, can't run on Windows, and each says why. The Python module passed 537 of 537 tests there with Python 3.12, with 24 left out. A C program that uses the library printed what it prints on libtorrent. The larger checks beside libtorrent ran only on Linux. Finding peers on the local network and opening a port were not tried there with a real router. No test runs on Windows by itself, and nobody has used btorrent there for long.
+- **A disk that hangs.** This is a known fault: when the disk doesn't answer for about 4.5 seconds or more, a uTP download can stop for half a minute to two minutes. It then goes on by itself and loses nothing.
+- **Windows is new.** The tests that `blood test` runs were run by hand on Windows Server 2025 on 24 December 2026, twice and as an administrator: 2,578 and 2,576 of 2,580 passed. [Linux, macOS and Windows](docs/platforms.md) names the ones that failed. 18 of the others count as passed though they, or a part of them, can't run on Windows, and each says why. The Python module passed 537 of 537 tests there with Python 3.12, with 24 left out. A C program that uses the library printed what it prints on libtorrent. The larger checks beside libtorrent ran only on Linux. Finding peers on the local network and opening a port were not tried there with a real router. No test runs on Windows by itself, and nobody has used btorrent there for long.
 - **macOS.** Linux is what we test. On a Mac the tests were run by hand, and nearly all passed. [Linux, macOS and Windows](docs/platforms.md) has the details of both.
 
 ## How it is built

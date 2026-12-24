@@ -85,10 +85,12 @@ One 4 GiB file from 4 seeds that copy nothing, written to ordinary memory (`tmpf
 
 One file in ordinary memory is a limit of its own. On Linux 6.1, `harness pull`, which only receives, hashes and writes, reached 1.7 GB/s there and 5.9 GB/s with 64 files. The limit is the file system. Linux lets one writer at a time into a file, and here it also has to find and clear a page for every 4 KiB. With no network and no hashing, `harness processor` wrote one new file at 2.3 GB/s with 1 task and 1.8 GB/s with 8, and most of the 8 were waiting inside `generic_file_write_iter`, where that lock is taken. More tasks cannot help. Bigger pages do: `pull` reached 4.6 GB/s with one file on `tmpfs` mounted with `huge=always`.
 
-The machine matters as much as the client. The goal is measured on Linux 6.18 with 16 processors (AMD EPYC 9xx4, one thread for each core). Middle speeds with 4 seeds, 23 December 2026:
+The machine matters as much as the client. The goal is measured on Linux 6.18 with 16 processors (AMD EPYC 9xx4, one thread for each core). Middle speeds with 4 seeds, 23 December 2026, and 24 December for 49c044d:
 
 | | btorrent | libtorrent | |
 |---|---|---|---|
+| Linux 6.18, one file (the goal), 49c044d | 2.89 GB/s (2.79 to 3.26) | 1.46 GB/s (0.61 to 1.79) | 1.98x |
+| Linux 6.18, one file from 1 seed, 49c044d | 2.67 GB/s (2.52 to 2.95) | 1.42 GB/s (1.29 to 1.64) | 1.88x |
 | Linux 6.18, one file (the goal), c22d2e0 | 3.20 GB/s | 1.45 GB/s | 2.20x |
 | Linux 6.18, one file from 1 seed, c22d2e0 | 2.76 GB/s | 1.33 GB/s | 2.08x |
 | Linux 6.18, one file (the goal), 6f6d3f4 | 2.89 GB/s | 1.44 GB/s | 2.00x |
@@ -99,6 +101,8 @@ The machine matters as much as the client. The goal is measured on Linux 6.18 wi
 | Linux 6.18, one file from 1 seed, e39ec15 | 1.96 GB/s | 1.46 GB/s | 1.35x |
 | Linux 6.1, one file, 0f780da | 1.52 GB/s | 1.35 GB/s | 1.13x |
 | Linux 6.1, one file, just before 2b47f4b, `tick_interval=100` | 1.44 GB/s | 1.51 GB/s | 0.95x |
+
+On 24 December the machine was slower than the day before. c22d2e0 and 49c044d took turns there with 4 seeds, 21 runs each, and both were as fast: 2.92 and 2.91 GB/s.
 
 The same machine was slower for the runs of 6f6d3f4 than for those of e39ec15 five hours before, and libtorrent lost the most. Only runs in turns can be compared, so never put a speed from one row beside a speed from another. Older seeds, the older reference client and memory made contiguous again changed nothing. Nine other sets of settings gave libtorrent 1.06 to 1.44 GB/s then, so none was better than the ones above.
 
@@ -117,6 +121,7 @@ A session with 1,000 torrents of 256 MiB and 1,024 pieces each. Ten download, ea
 
 | Runs in turns on Linux 6.18 | btorrent | libtorrent | | with mapped files |
 |---|---|---|---|---|
+| 49c044d, 22 runs | 50.3 MiB (44.5 to 53.5) | 93.3 MiB (49.0 to 202.2) | 0.54x | 0.55x |
 | c22d2e0, 22 runs | 50.1 MiB (44.6 to 53.2) | 110.0 MiB (70.3 to 159.1) | 0.46x | 0.47x |
 | 6f6d3f4, 11 runs | 47.1 MiB (47.0 to 47.3) | 123.6 MiB (78.6 to 184.1) | 0.38x | 0.40x |
 | 8fca742, 11 runs | 68.5 MiB | 144.1 MiB | 0.48x | 0.49x |
@@ -157,6 +162,17 @@ Middle times of 11 runs each at c22d2e0, on Linux 6.18:
 | `home`: 2 ms, 200 Mbit/s | 0.27 s | 0.32 s | 0.84x |
 | `near`: 30 ms, 100 Mbit/s | 0.71 s | 0.73 s | 0.98x |
 | `far`: 100 ms, 100 Mbit/s, no loss | 1.26 s | 1.41 s | 0.89x |
+
+The same at 49c044d on 24 December, with the fastest and slowest run:
+
+| Network | btorrent | libtorrent | |
+|---|---|---|---|
+| `goal` | 1.53 s (1.45 to 1.68) | 1.88 s (1.57 to 2.24) | 0.81x |
+| `home` | 0.27 s (0.26 to 0.29) | 0.34 s (0.31 to 0.45) | 0.81x |
+| `near` | 0.71 s (0.70 to 0.74) | 0.73 s (0.72 to 0.87) | 0.98x |
+| `far` | 1.25 s (1.24 to 1.26) | 1.41 s (1.41 to 1.41) | 0.89x |
+
+On `goal`, c22d2e0 and 49c044d also took turns, twice: 1.44 s and 1.50 s in 22 runs each, then 1.46 s and 1.49 s in 33 runs each. On the other networks both were the same.
 
 Nobody can start in less than about 1 s on `goal`. The first data comes after six round trips: two to the tracker, then one each to connect, shake hands, ask for the metadata and ask for data. 5 MiB then takes 0.4 s on the line.
 

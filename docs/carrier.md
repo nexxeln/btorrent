@@ -70,7 +70,7 @@ Each byte of RC4 depends on the one before, so one direction of one connection c
 
 ## Where it differs from libtorrent
 
-[better.md](better.md) lists what is wrong in libtorrent and right here. Besides:
+[better.md](better.md) lists what btorrent does differently from libtorrent. Besides:
 
 - A SOCKS relay may answer with a name or with no address, which means the proxy's own.
 - Spaces and control characters in an I2P destination fail, so it cannot add a command.

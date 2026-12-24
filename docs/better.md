@@ -1,4 +1,4 @@
-# Where btorrent is better than libtorrent
+# What btorrent does differently from libtorrent
 
 btorrent can do everything libtorrent 2.1.2 can. Where libtorrent has a bug, an oddity or a weak spot, btorrent fixes it instead of copying it. This page lists each one, with the proof and with the setting that brings the old behaviour back where a program could depend on it.
 
@@ -141,7 +141,7 @@ Weak spots we know of that aren't fixed yet, in libtorrent or in btorrent. Whoev
 | Weak spot | What is known |
 |---|---|
 | Blood: its pool keeps idle threads up to the number of processors, so those that a busy time needed may stay | on 16 processors 3 lanes that came back left their threads, on 2 they didn't. Waits for a change in Blood |
-| btorrent: memory with many torrents is above our goal of a quarter of libtorrent's | about a third with 1,000 torrents, in quick runs |
+| btorrent: memory with many torrents is above our goal of a quarter of libtorrent's | about half with 1,000 torrents ([the harness](harness.md)) |
 | btorrent: a hybrid piece that was here before its v2 hash came is not compared with it | from reading the code |
 | btorrent: a program can't have more than 126 sessions at once. The next one starts and its torrents never leave the check | Blood's pool has 254 threads on up to 16 processors, and each session keeps two for good. It was 42 while four threads waited for names. With 4 lanes on 4 processors. Waits for a change in Blood |
 | Blood: on Windows a wake-up whose byte can't be sent is lost, and all later ones with it. So a lane there looks for work itself each second: it may act a second late, and wakes though nothing goes on | in Wine 9.0, where two wake-ups at once are enough. Windows Server 2025 lost none of 11 million that way. Waits for a change in Blood |
