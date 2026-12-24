@@ -15,6 +15,8 @@ slow=()
 for t in "" " when half of it is on the disk" " when the files on the disk are all wrong"; do
   slow+=(--timeout="btorrent.harness.every kind of torrent downloads$t=90")
 done
+# Its disk stands still for 20 of the 30 seconds.
+slow+=(--timeout="btorrent.a uTP download outlasts a disk that stands still for 20 seconds=90")
 ./offline.sh blood test "${slow[@]}" ${skip[@]+"${skip[@]}"}
 blood build btorrent.parity.main -o .blood/parity >/dev/null
 .blood/parity
