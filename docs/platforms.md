@@ -21,8 +21,8 @@ What can't work there says so in the script's last lines, with the reason: names
 
 **The tests on Windows:** on 24 December 2026, 2,593 of 2,595 passed on Windows Server 2025 in one run. The two that failed do so every time there:
 
-- "lanes have one task at rest, one each under load, and one again after" ends with four tasks. Why they stay isn't known.
-- "lanes with uTP peers share a task again once a download is slow" ends with four tasks as well.
+- "lanes have one task at rest, one each under load, and one again after" runs out of time, because its download takes longer there. With 100 s it passed 2 of 2 times.
+- "lanes with uTP peers share a task again once a download is slow" ends with four tasks. They didn't come back within 100 s either, at about 4.4 MB/s. 0.1.0 does the same. Why isn't known.
 
 **A disk that really stood still** for 5, 10 or 20 seconds didn't stop a download over uTP on Windows either: 16 of 16 went on, with at most 1.0 s without data afterwards ([lane](lane.md)).
 
