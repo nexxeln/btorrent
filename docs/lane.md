@@ -70,9 +70,10 @@ The price is memory at full speed. The download with 64 files and 4 seeds took 6
 
 A drive that has to wake up can keep a write waiting for many seconds. TCP connections outlive that, because the system answers for them. uTP and WebRTC live in the lane, and libtorrent gives up on a uTP peer that hasn't answered for about four seconds. So a lane with such peers never writes itself, nor does one that shares its task with such a lane.
 
-- **A task of its own writes and hashes for them** (`Homes.write_on`). It starts with the first block and ends after a second without one. It looks for work ten times a second, and the lane as often for what came of it, so that neither wakes up for each block. Both go on at once when somebody waits: for the last block of a piece, for a torrent or a session that stops, or once 1 MiB has come.
+- **A task of its own writes for them** (`Homes.write_on`). The lane hashes the blocks first, while its processor has them near. It starts with the first block and ends after a second without one. It looks for work ten times a second, and the lane as often for what came of it, so that neither wakes up for each block. Both go on at once when somebody waits: for the last block of a piece, for a torrent or a session that stops, or once 1 MiB has come.
 - **Blocks are gathered whole.** Those of small reads are copied, 16 KiB at a time, and a large read gives its buffer away.
-- **At `max_queued_disk_bytes` the connections rest.** Their peers find the window closed, which uTP can keep up, and go on once half of it is written.
+- **Once too much waits, the connections rest.** Their peers find the window closed, which uTP can keep up, and go on once half of it is written. While the disk keeps going that is 4 MiB, because more would only take memory. Once a write has taken half a second it is `max_queued_disk_bytes`.
+- **While a job has the files, the connections rest too.** What had to wait for it is written by the lane itself.
 - **Without a thread for that task,** each lane writes for itself after 100 ms.
 - **Reads for uploads still run in the lane.** A disk that hangs while the lane reads holds up its peers.
 

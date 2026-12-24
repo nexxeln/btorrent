@@ -119,12 +119,13 @@ priv struct Tray {
 }
 
 /// What waits for a job that has the files, summed over all lanes: peers that are read from no further, peers
-/// whose block could not be read, loads, and pieces to hash. And the bytes such peers sent.
-priv struct Waiting { stalls: Atomic<u64>, reads: Atomic<u64>, loads: Atomic<u64>, hashes: Atomic<u64>, bytes: Atomic<u64> }
+/// whose block could not be read, loads, and pieces to hash. And the bytes such peers sent, and peers that rest while too
+/// much waits for the writer.
+priv struct Waiting { stalls: Atomic<u64>, reads: Atomic<u64>, loads: Atomic<u64>, hashes: Atomic<u64>, bytes: Atomic<u64>, rests: Atomic<u64> }
 
 /// What one lane has in `Waiting`.
 @derive(Copy, Eq)
-pub struct Waits { stalls: u64 = 0, reads: u64 = 0, loads: u64 = 0, hashes: u64 = 0, bytes: u64 = 0 }
+pub struct Waits { stalls: u64 = 0, reads: u64 = 0, loads: u64 = 0, hashes: u64 = 0, bytes: u64 = 0, rests: u64 = 0 }
 
 priv const LOAD: u64 = 1 << 32
 
@@ -148,7 +149,7 @@ pub struct Crew {
     writer: Writer
 }
 
-pub fn Crew.new() -> Crew { Crew { trays: std.sync.Mutex.new(Vec.new_linear<Tray>()), out: Atomic.new(0), most: Atomic.new(BUFFERS_TO_READ), spare: std.sync.Mutex.new([]), queued: Atomic.new(0), loads: Atomic.new(0), writing: Atomic.new(0), waiting: Waiting { stalls: Atomic.new(0), reads: Atomic.new(0), loads: Atomic.new(0), hashes: Atomic.new(0), bytes: Atomic.new(0) }, eager: Atomic.new(false), writer: Writer.new() } }
+pub fn Crew.new() -> Crew { Crew { trays: std.sync.Mutex.new(Vec.new_linear<Tray>()), out: Atomic.new(0), most: Atomic.new(BUFFERS_TO_READ), spare: std.sync.Mutex.new([]), queued: Atomic.new(0), loads: Atomic.new(0), writing: Atomic.new(0), waiting: Waiting { stalls: Atomic.new(0), reads: Atomic.new(0), loads: Atomic.new(0), hashes: Atomic.new(0), bytes: Atomic.new(0), rests: Atomic.new(0) }, eager: Atomic.new(false), writer: Writer.new() } }
 
 /// Tells what waits now in a lane that had said `was`.
 priv fn Crew.tell(c: Crew, was: Waits, now: Waits) {
@@ -157,6 +158,7 @@ priv fn Crew.tell(c: Crew, was: Waits, now: Waits) {
     shift(c.waiting.loads, was.loads, now.loads)
     shift(c.waiting.hashes, was.hashes, now.hashes)
     shift(c.waiting.bytes, was.bytes, now.bytes)
+    shift(c.waiting.rests, was.rests, now.rests)
 }
 
 priv fn shift(a: Atomic<u64>, from: u64, to: u64) { if to > from { let _ = a.fetch_add(to - from, .Relaxed) } else if from > to { let _ = a.fetch_sub(from - to, .Relaxed) } }
@@ -169,7 +171,7 @@ pub fn Crew.count(c: Crew, mut to: btorrent.Counters) {
     let blocks = loads % LOAD + stalls
     let set: Vec<(btorrent.Metric, u64)> = [
         (.QueuedWriteBytes, c.queued.load(.Relaxed) + c.waiting.bytes.load(.Relaxed)), (.NumWriteJobs, loads / LOAD + stalls), (.NumWritingThreads, c.writing.load(.Relaxed)),
-        (.DiskBlocksInUse, blocks), (.CachedBlocks, blocks), (.NumUnhashed, blocks), (.NumPeersDownDisk, stalls), (.NumPeersUpDisk, reads),
+        (.DiskBlocksInUse, blocks), (.CachedBlocks, blocks), (.NumUnhashed, blocks), (.NumPeersDownDisk, stalls + c.waiting.rests.load(.Relaxed)), (.NumPeersUpDisk, reads),
         (.NumFencedRead, reads), (.NumFencedWrite, writes), (.NumFencedHash, hashes), (.BlockedDiskJobs, reads + writes + hashes),
     ]
     for (m, n) in set { to.set(m, n.to_i64()) }
@@ -424,13 +426,15 @@ priv fn Load.write(mut x: Load) needs { std.sys.Fs, btorrent.device.Device } {
         match went {
             .Ok(_) => {
                 for k in i..end {
-                    x.segs[k].leaf = x.leaf_of(x.segs[k])
+                    if x.segs[k].leaf is .None { x.segs[k].leaf = x.leaf_of(x.segs[k]) }
                     x.segs[k].fate = .Written
                 }
                 let to = x.segs[end - 1].block + 1
                 let known = shared.rows.any({ r => r.piece == s.piece && r.turn == s.turn })
                 if x.hash && !known && s.block > 0 { later.push((whole, to)) }
-                if s.covers > 0 || (x.hash && !known && s.block == 0 && x.add_hash(whole, to)) { fresh += (end - i).to_u32() }
+                // A hybrid torrent's block has two hashes, and both have to go on.
+                let added = x.hash && !known && s.block == 0 && x.add_hash(whole, to)
+                if s.covers > 0 || added { fresh += (end - i).to_u32() }
             },
             .Err(e) => if !e.is_busy() {
                 if is_padding(e) && end > i + 1 {
@@ -446,8 +450,26 @@ priv fn Load.write(mut x: Load) needs { std.sys.Fs, btorrent.device.Device } {
         i = end
     }
     for (run, to) in later { if x.add_hash(run, to) && run.covers == 0 { fresh += to - run.block } }
-    if !shared.rows.is_empty() { fresh += x.home.with({ h => x.keep_together(h, shared) }) }
+    if !shared.rows.is_empty() { fresh += x.home.with({ h => x.keep_together(h, shared, false) }) }
     if fresh > 0 { x.home.with({ h => count_hashed(h, x.segs[0].piece, fresh) }) }
+}
+
+/// Hashes the blocks before they are written, while this processor still has them near. A block whose write fails starts
+/// its piece over, hash and all.
+fn Load.hash_ahead(mut x: Load) {
+    let fresh: u32 = 0
+    let shared = if x.is_mixed() { x.home.with({ h => x.hash_together(h) }) } else { Rows { rows: [], after: [] } }
+    if !shared.rows.is_empty() { fresh += x.home.with({ h => x.keep_together(h, shared, true) }) }
+    let i: u64 = 0
+    while i < x.segs.len() {
+        let end = x.joined(i)
+        let s = x.segs[i]
+        for k in i..end { x.segs[k].leaf = x.leaf_of(x.segs[k]) }
+        if !shared.rows.any({ r => r.piece == s.piece && r.turn == s.turn }) && x.add_hash(Seg { to: x.segs[end - 1].to, ..s }, x.segs[end - 1].block + 1) && s.covers == 0 { fresh += (end - i).to_u32() }
+        i = end
+    }
+    if fresh > 0 { x.home.with({ h => count_hashed(h, x.segs[0].piece, fresh) }) }
+    x.hash = false
 }
 
 /// Fewer pieces than this are hashed one after the other.
@@ -503,11 +525,11 @@ priv fn Load.hash_together(x: Load, h: Home) -> Rows {
     Rows { rows, after }
 }
 
-/// Gives the hashes back. Those of pieces with a block that was not written are as they were. Answers how
-/// many blocks it added that have no hash of their own.
-priv fn Load.keep_together(x: Load, h: Home, r: Rows) -> u32 {
+/// Gives the hashes back. Those of pieces with a block that was not written are as they were, unless they are hashed
+/// `ahead` of the write. Answers how many blocks it added that have no hash of their own.
+priv fn Load.keep_together(x: Load, h: Home, r: Rows, ahead: bool) -> u32 {
     let .Some(c) = h.files() else { return 0 }
-    let whole: Vec<bool> = [x.is_written(row) for row in r.rows]
+    let whole: Vec<bool> = [ahead || x.is_written(row) for row in r.rows]
     let added: u32 = 0
     for k in 0..r.rows.len() { if whole[k] && x.segs[r.rows[k].blocks[0].to_u64()].covers == 0 { added += r.rows[k].blocks.len().to_u32() } }
     c.pieces.with({ mut p =>
@@ -696,6 +718,7 @@ fn Lane.send_off(mut l: Lane, peer: Peer, torrent: Option<btorrent.TorrentId>, h
     }
     let queued = load.queued
     let whole = pens && load.home.with({ h => h.completes(load.segs) })
+    if pens { load.hash_ahead() }
     let job: Job = .Write { load: move load }
     if pens {
         l.errands.penned = true
@@ -948,7 +971,7 @@ fn Lane.detached(mut l: Lane, torrent: btorrent.TorrentId, homes: Homes) needs {
 
 /// Tells what waits for a job that has the files, when that changed.
 fn Lane.tell_waits(mut l: Lane, homes: Homes) {
-    let now = Waits {}
+    let now = Waits { rests: l.brimming.len() }
     if !l.stalled.is_empty() || !l.b.owed.is_empty() || !l.errands.late.is_empty_linear() {
         now.loads = l.errands.late.len_linear()
         now.hashes = l.b.owed.len()
