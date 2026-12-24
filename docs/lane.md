@@ -70,7 +70,7 @@ The price is memory at full speed. The download with 64 files and 4 seeds took 6
 
 A drive that has to wake up can keep a write waiting for many seconds. TCP connections outlive that, because the system answers for them. uTP and WebRTC live in the lane, and libtorrent gives up on a uTP peer that hasn't answered for about four seconds. So a lane with such peers never writes itself, nor does one that shares its task with such a lane.
 
-- **A task of its own writes and hashes for them** (`Homes.write_on`). It starts with the first block and ends after a second without one. It looks for work every 10 ms, so that it doesn't wake up for each block, and neither does the lane.
+- **A task of its own writes and hashes for them** (`Homes.write_on`). It starts with the first block and ends after a second without one. It looks for work every 25 ms, and the lane as often for what came of it, so that neither wakes up for each block.
 - **Blocks are gathered whole.** Those of small reads are copied, 16 KiB at a time, and a large read gives its buffer away.
 - **At `max_queued_disk_bytes` the connections rest.** Their peers find the window closed, which uTP can keep up, and go on once half of it is written.
 - **Without a thread for that task,** each lane writes for itself after 100 ms.
