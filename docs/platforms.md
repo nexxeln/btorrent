@@ -11,7 +11,7 @@ btorrent is made for Linux on x86-64. This is what has been shown on the others:
 
 **The runs by hand** used the same program, `session/check/platform.blood`. Every step worked on both systems over TCP and uTP, with both sides on one machine, and the files matched.
 
-**The tests on a Mac:** `session/check/macos.sh` runs them. On 24 December 2026, 2,592 of 2,595 passed in one run. The three that failed:
+**The tests on a Mac:** `session/check/macos.sh` runs them. On 24 December 2026, 2,592 of 2,595 passed in one run with commit 91de5c7. The three that failed:
 
 - "a lane that stops closes its peers because the session is closing" passed 3 of 3 times by itself. The test closes a connection right after it opens it. If the system hasn't finished the handshake by then, the other side never sees the connection. Dropping the first packet on Linux makes the test fail the same way, and the lane still closes its peers rightly. Whether that was the cause on the Mac isn't proven.
 - "a session listens on the addresses of an interface ..." failed because of addresses that were added to the loopback interface for another test. Without them it passed 3 of 3 times.
@@ -19,14 +19,14 @@ btorrent is made for Linux on x86-64. This is what has been shown on the others:
 
 What can't work there says so in the script's last lines, with the reason: names that are not UTF-8, which the disk refuses, tests that build their own network on Linux, system calls that macOS lacks, and two tests of libtorrent that leave macOS out themselves. Nothing runs on real macOS or Windows by itself, so only a new run by hand would notice when that breaks.
 
-**The tests on Windows:** on 24 December 2026, 2,593 of 2,595 passed on Windows Server 2025 in one run. The two that failed do so every time there:
+**The tests on Windows:** on 24 December 2026, 2,593 of 2,595 passed on Windows Server 2025 in one run with commit 91de5c7. The two that failed do so every time there:
 
 - "lanes have one task at rest, one each under load, and one again after" runs out of time, because its download takes longer there. With 100 s it passed 2 of 2 times.
 - "lanes with uTP peers share a task again once a download is slow" ends with four tasks. They didn't come back within 100 s either, at about 4.4 MB/s. 0.1.0 does the same. Why isn't known.
 
 **A disk that really stood still** for 5, 10 or 20 seconds didn't stop a download over uTP on Windows either: 16 of 16 went on, with at most 1.0 s without data afterwards ([lane](lane.md)).
 
-18 of those that passed say that they, or a part of them, can't run on Windows, each with its reason. Six need a Unix shell for the C library and the Python module. The Python module's own tests were run by hand instead, and 537 of 537 passed, with 24 left out. The C program that `session/check/platform.sh` runs in Wine was run on Windows Server 2025 too, and printed the same as on libtorrent. Others test what Windows doesn't have, such as a filter that picks a socket for a uTP packet, a port shared between lanes, a limit on unsent bytes, and a mark for files that can be run.
+In the runs with 0.1.0, 18 of those that passed said that they, or a part of them, can't run on Windows, each with its reason. Six need a Unix shell for the C library and the Python module. The Python module's own tests were run by hand instead, and 537 of 537 passed, with 24 left out. The C program that `session/check/platform.sh` runs in Wine was run on Windows Server 2025 too, and printed the same as on libtorrent. Others test what Windows doesn't have, such as a filter that picks a socket for a uTP packet, a port shared between lanes, a limit on unsent bytes, and a mark for files that can be run.
 
 Compiling alone is not enough for Windows. Blood accepts a call to a C function that Windows does not have, and only linking finds it.
 
