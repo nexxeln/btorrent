@@ -1,0 +1,342 @@
+namespace btorrent.disk
+
+/// How the move of a skipped file's bytes out of the part file ends early.
+@derive(Copy, Eq, Show)
+priv enum End { Error, Kill, PowerCut }
+
+/// Lets `left` more calls through that touch a file. Then one fails, or with `dead` all from there on.
+priv layer Ending(left: Shared<Atomic<u64>>, dead: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.open(path, how)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.stat_fd(fd)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.truncate(fd, len)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.write_at(fd, at, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.sync(fd, how)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.rename(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { count_down(left, dead)?; std.sys.Fs.remove(path)? }
+    ..
+}
+
+priv const NEVER: u64 = 1_000_000
+
+priv fn count_down(left: Shared<Atomic<u64>>, dead: bool) fails { std.sys.IoError } {
+    let n = left.with { a => a.load(.Acquire) }
+    if n >= NEVER { return }
+    left.with { a => a.store(if n > 0 { n - 1 } else if dead { 0 } else { NEVER + 1 }, .Release) }
+    if n == 0 { fail std.sys.io_of(std.os.EIO, "") }
+}
+
+priv fn moves_layout() -> btorrent.FileLayout { layout_of(64, [("t/a", 100), ("t/b", 150), ("t/c", 70), ("t/d", 200)]) }
+
+/// The pieces that can be read and are wrong.
+priv fn wrong_pieces(s: Store, data: [u8]) -> Vec<u32> needs { std.sys.Fs, btorrent.device.Device } {
+    let out: Vec<u32> = []
+    for p in 0..s.layout.pieces() {
+        let got = std.bytes.Bytes.new()
+        let (at, n) = (p.to_u64() * 64, s.layout.piece_size(p))
+        if s.has(p) && !((try s.read(p, 0, n, mut got)).is_ok() && got.view_of() == data[at..at + n.to_u64()]) { out.push(p) }
+    }
+    out
+}
+
+/// What is on the disk below `dir`, sorted.
+priv fn names_below(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// Wants two skipped files again and ends that after `steps` calls. Then the program starts again, with the priorities
+/// from before or the new ones, and everything is wanted. Answers what is wrong, and whether the end came.
+priv fn ended_early(end: End, mode: btorrent.StorageMode, steps: u64, new: bool, other: bool, seed: u64) -> (str, bool) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, std.sim.Disk } fails { Failure, std.sys.IoError } {
+    let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+    let data = sample(520, 3)
+    let m = torrent_of(moves_layout(), data)
+    let left = std.sync.Shared.new_atomic(NEVER)
+    defer std.sync.Shared.release_atomic(move left)
+    let part = "/save/.0000000000000000000000000000000000000000.parts"
+    let (wrong, n): (Vec<str>, u64) = ([], 0)
+    provide { Ending(left, end != .Error) } {
+        let disk = Disk.new(btorrent.Settings {})
+        defer Disk.close(move disk)
+        let s = Store.open(disk, moves_layout(), "/save", Options { priorities: [yes, no, no, yes], mode })?
+        defer quit(move s)
+        let _ = s.prepare(Resume {})?
+        write_all(s, data)?
+        for p in 0..s.layout.pieces() { s.passed(p) }
+        s.flush()?
+        for name in ["/save/t/a", "/save/t/d", part] {
+            let fd = std.sys.Fs.open(name, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        for dir in ["/", "/save", "/save/t"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+        if other { std.sys.Fs.write("/save/t/b", Vec.filled(150, 9u8))? }
+        left.with { a => a.store(steps, .Release) }
+        let _ = try s.set_priorities([yes, yes, yes, yes])
+        n = left.with { a => if end == .Error { a.swap(NEVER, .AcqRel) } else { a.load(.Acquire) } }
+        if end == .Error && !wrong_pieces(s, data).is_empty() { wrong.push("after the error: ${wrong_pieces(s, data)}") }
+    }
+    let came = if end == .Error { n > NEVER } else { n == 0 }
+    if end == .PowerCut {
+        let rng = std.rand.seeded(seed * 1000 + steps)
+        let t = std.Tape.replaying_strict([rng.below(5) for _ in 0..60u64])
+        std.sim.Disk.crash_from(mut t)
+    }
+    let disk = Disk.new(btorrent.Settings {})
+    defer Disk.close(move disk)
+    let all = btorrent.Bitfield.full(9)
+    let s = Store.open(disk, moves_layout(), "/save", Options { priorities: if new { [yes, yes, yes, yes] } else { [yes, no, no, yes] }, mode, passed: .Some(all.clone()) })?
+    defer quit(move s)
+    let done = s.perform(.Load { resume: Resume { have: .Some(all.clone()) }, metainfo: m.clone(), tasks: 1 })
+    if done is .Failed { failure } { wrong.push("the start failed: ${failure.fault.message}") }
+    if !wrong_pieces(s, data).is_empty() { wrong.push("after the start: ${wrong_pieces(s, data)}") }
+    // Only another file in the way costs pieces.
+    if !other && !s.pieces().is_full() { wrong.push("only ${s.pieces().count()} pieces after the start") }
+    if s.choose([yes, yes, yes, yes])? && !other { wrong.push("a check is needed") }
+    if !wrong_pieces(s, data).is_empty() { wrong.push("all wanted: ${wrong_pieces(s, data)}") }
+    if !other && (names_below("/save") != ["t"] || names_below("/save/t") != ["a", "b", "c", "d"]) { wrong.push("on the disk: ${names_below("/save")} ${names_below("/save/t")}") }
+    s.delete(true)?
+    if !names_below("/save").is_empty() { wrong.push("after deleting: ${names_below("/save")}") }
+    (std.text.join(wrong, "; "), came)
+}
+
+/// Ends the move at every call in turn, and answers how often and the first few things that were wrong.
+priv fn all_ends(end: End, mode: btorrent.StorageMode, other: bool) -> (u64, Vec<str>) needs { std.sys.Host, std.tasks.Tasks } {
+    let (tries, wrong): (u64, Vec<str>) = (0, [])
+    for new in [false, true] { for seed in 0u64..(if end == .PowerCut { 20 } else { 1 }) { for steps in 0u64..400 {
+        let got: Option<(str, bool)> = provide { std.sim.SimDisk, std.sys.SimFs, btorrent.device.Device.None } { try ended_early(end, mode, steps, new, other, seed) }
+        let (said, came) = got ?? ("it did not run", true)
+        if !came { break }
+        tries += 1
+        if !said.is_empty() && wrong.len() < 5 { wrong.push("step $steps, new $new, seed $seed: $said") }
+    } } }
+    (tries, wrong)
+}
+
+test "a skipped file that is wanted again is whole or missing, wherever the move of its bytes ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for end in [End.Error, .Kill, .PowerCut] { for mode in [btorrent.StorageMode.Sparse, .Allocate] {
+            let (tries, wrong) = all_ends(end, mode, false)
+            assert wrong == [] && tries > 60
+        } }
+    }
+}
+
+test "a file that somebody put in a skipped one's place never counts as checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for end in [End.Error, .Kill, .PowerCut] {
+            let (tries, wrong) = all_ends(end, .Sparse, true)
+            assert wrong == [] && tries > 10
+        }
+    }
+}
+
+/// Files whose way to the disk takes until `go` lets it end. `begun` counts them, and `go` is how many may end.
+priv layer SlowSync(begun: Shared<Atomic<u64>>, go: Shared<Atomic<u64>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let n = begun.with { b => b.fetch_add(1, .AcqRel) }
+        while go.with({ g => g.load(.Acquire) }) <= n { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "other pieces are read and written while the disk takes its time over a file that is wanted again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+        let (begun, go) = (std.sync.Shared.new_atomic(0u64), std.sync.Shared.new_atomic(0u64))
+        defer std.sync.Shared.release_atomic(move begun)
+        defer std.sync.Shared.release_atomic(move go)
+        provide { SlowSync(begun, go) } {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-slow-sync")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let disk = Disk.new(btorrent.Settings {})
+            defer Disk.close(move disk)
+            let s = Store.open(disk, moves_layout(), dir.path(), Options { priorities: [yes, no, no, yes] })?
+            defer quit(move s)
+            let data = sample(520, 3)
+            write_all(s, data)?
+            // Piece 2 lies in the file that is wanted again, and nobody has checked it yet.
+            for p in [0u32, 1, 3, 4, 5, 6, 7] { s.passed(p) }
+            let (read, written) = (false, false)
+            scope {
+                let work = fork { (try s.set_priorities([yes, yes, yes, yes])).is_ok() }
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while begun.with({ b => b.load(.Acquire) }) == 0 && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+                let got = std.bytes.Bytes.new()
+                read = (try s.read(1, 0, 64, mut got)).is_ok() && got.view_of() == data[64..128]
+                written = (try s.write(2, 0, Vec.filled(64, 9u8))).is_ok()
+                go.with { g => g.store(NEVER, .Release) }
+                let _ = work.join_ok()
+            }
+            assert read && written
+            // What came meanwhile is in the file too.
+            let file = std.sys.Fs.read(dir.join("t/b"))?
+            assert file[0..28] == data[100..128] && file[28..92] == Vec.filled(64, 9u8) && file[92..150] == data[192..250]
+            assert std.sys.Fs.read(dir.join("t/c"))? == data[250..320] && !std.sys.Fs.exists(dir.join(".0000000000000000000000000000000000000000.parts"))?
+        }
+    }
+}
+
+/// Starts with a skipped file in place beside one in the part file, and fails one call after `steps`. Answers the pieces
+/// that are wrong after it, and whether a call failed.
+priv fn start_with_error(steps: u64) -> (Vec<u32>, bool) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { Failure, std.sys.IoError } {
+    let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+    let data = sample(520, 3)
+    let left = std.sync.Shared.new_atomic(NEVER)
+    defer std.sync.Shared.release_atomic(move left)
+    let out: Vec<u32> = []
+    provide { Ending(left, false) } {
+        let disk = Disk.new(btorrent.Settings {})
+        defer Disk.close(move disk)
+        for start in [false, true] {
+            let all = btorrent.Bitfield.full(9)
+            let s = Store.open(disk, moves_layout(), "/save", Options { priorities: if start { [yes, no, no, yes] } else { [yes, yes, no, yes] }, passed: if start { .Some(all.clone()) } else { .None } })?
+            defer quit(move s)
+            if !start { let _ = s.prepare(Resume {})?; write_all(s, data)?; continue }
+            left.with { a => a.store(steps, .Release) }
+            let done = s.perform(.Load { resume: Resume { have: .Some(all.clone()) }, metainfo: torrent_of(moves_layout(), data), tasks: 1 })
+            if left.with({ a => a.swap(NEVER, .AcqRel) }) <= NEVER { return ([], false) }
+            // A piece that can't be read is no wrong piece.
+            for p in wrong_pieces(s, data) { let got = std.bytes.Bytes.new(); if !(done is .Failed { .. }) && (try s.read(p, 0, s.layout.piece_size(p), mut got)).is_ok() { out.push(p) } }
+        }
+    }
+    (out, true)
+}
+
+test "a call that fails once while a torrent starts makes no wrong bytes count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tries: u64 = 0
+        for steps in 0u64..400 {
+            let (wrong, came) = provide { std.sim.SimDisk, std.sys.SimFs, btorrent.device.Device.None } { start_with_error(steps)? }
+            if !came { break }
+            tries += 1
+            assert (steps, wrong) == (steps, [])
+        }
+        assert tries > 20
+    }
+}
+
+/// Lets through what others do, and counts the bytes that are read.
+priv layer CountedReads(bytes: Shared<Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        let _ = bytes.with { b => b.fetch_add(n, .Relaxed) }
+        n
+    }
+    ..
+}
+
+test "many files that share a piece are finished with one look at it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bytes = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move bytes)
+        provide { std.sim.SimDisk, std.sys.SimFs, btorrent.device.Device.None } { provide { CountedReads(bytes) } {
+            let l = btorrent.FileLayout.new("t", 20_000)
+            for i in 0u64..200 { l.push(btorrent.FileEntry { path: "t/$i", size: 100, offset: 0 }) }
+            let data = sample(20_000, 3)
+            let disk = Disk.new(btorrent.Settings {})
+            defer Disk.close(move disk)
+            {
+                let s = Store.open(disk, l.clone(), "/save", Options { priorities: Vec.filled(200, btorrent.Priority.SKIP) })?
+                defer quit(move s)
+                write_all(s, data)?
+            }
+            let all = btorrent.Bitfield.full(1)
+            let s = Store.open(disk, l.clone(), "/save", Options { passed: .Some(all.clone()) })?
+            defer quit(move s)
+            bytes.with { b => b.store(0, .Release) }
+            let done = s.perform(.Load { resume: Resume { have: .Some(all.clone()) }, metainfo: torrent_of(l.clone(), data), tasks: 1 })
+            assert done is .Loaded { checked, .. } && !checked && s.has(0)
+            // Once to hash it, once to move it, and the part file's header.
+            assert bytes.with({ b => b.load(.Acquire) }) < 60_000
+            assert std.sys.Fs.read("/save/t/199")? == data[19_900..20_000]
+        } }
+    }
+}
+
+/// Somebody puts a file in the wanted one's place while the new one is on its way to the disk.
+priv layer Meddling(at: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if how is .Ordered && !std.sys.Fs.exists(at)? { std.sys.Fs.write(at, Vec.filled(150, 9u8))? }
+    }
+    ..
+}
+
+test "a file that somebody puts there while the move goes on stays, and does not count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (at_start, next) in [(false, false), (true, false), (false, true), (true, true)] {
+            provide { std.sim.SimDisk, std.sys.SimFs, btorrent.device.Device.None } {
+                let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+                // Whether the file after it, which shares a piece with it, is wanted too.
+                let c = if next { yes } else { no }
+                let (data, all) = (sample(520, 3), btorrent.Bitfield.full(9))
+                let disk = Disk.new(btorrent.Settings {})
+                defer Disk.close(move disk)
+                {
+                    let s = Store.open(disk, moves_layout(), "/save", Options { priorities: [yes, no, no, yes] })?
+                    defer quit(move s)
+                    write_all(s, data)?
+                    for p in 0u32..9 { s.passed(p) }
+                    s.flush()?
+                    if !at_start { let check = provide { Meddling("/save/t/b") } { s.choose([yes, yes, c, yes])? }; assert check }
+                }
+                // The second start is after a kill, so the first told nobody what is missing.
+                for _ in 0u64..2 {
+                    let s = Store.open(disk, moves_layout(), "/save", Options { priorities: [yes, yes, c, yes], passed: .Some(all.clone()) })?
+                    defer quit(move s)
+                    let done = provide { Meddling("/save/t/b") } { s.perform(.Load { resume: Resume { have: .Some(all.clone()) }, metainfo: torrent_of(moves_layout(), data), tasks: 1 }) }
+                    assert done is .Loaded { .. } && wrong_pieces(s, data).is_empty()
+                }
+                assert std.sys.Fs.read("/save/t/b")? == Vec.filled(150, 9u8)
+            }
+        }
+    }
+}
+
+test "a file whose first piece comes while the disk takes its time over another keeps nobody waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.Device.None } {
+        let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+        let (begun, go) = (std.sync.Shared.new_atomic(0u64), std.sync.Shared.new_atomic(0u64))
+        defer std.sync.Shared.release_atomic(move begun)
+        defer std.sync.Shared.release_atomic(move go)
+        let ended = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move ended)
+        provide { SlowSync(begun, go) } {
+            let dir = std.r#test.TempDir.with_prefix("btorrent-slow-sync")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let disk = Disk.new(btorrent.Settings {})
+            defer Disk.close(move disk)
+            let s = Store.open(disk, moves_layout(), dir.path(), Options { priorities: [yes, no, no, yes] })?
+            defer quit(move s)
+            let data = sample(520, 3)
+            for p in 0u32..3 { let at = p.to_u64() * 64; s.write(p, 0, data[at..at + 64])?; s.passed(p) }
+            let (held, refused): (u64, u64) = (0, 0)
+            scope {
+                let work = fork {
+                    let done = (try s.set_priorities([yes, yes, yes, yes])).is_ok()
+                    ended.with { e => e.store(true, .Release) }
+                    done
+                }
+                let end = std.sys.Clock.now() + 10_000_000_000
+                while !ended.with({ e => e.load(.Acquire) }) && std.sys.Clock.now() < end {
+                    if begun.with({ b => b.load(.Acquire) }) <= held { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                    if held == 0 { if (try s.write(4, 0, data[256..320])).is_err() { refused += 1 }; s.passed(4) }
+                    let got = std.bytes.Bytes.new()
+                    if (try s.read(0, 0, 64, mut got)).is_err() { refused += 1 }
+                    held += 1
+                    go.with { g => g.store(held, .Release) }
+                }
+                go.with { g => g.store(NEVER, .Release) }
+                let _ = work.join_ok()
+            }
+            assert held > 0 && refused == 0
+            assert std.sys.Fs.read(dir.join("t/c"))?.view_of()[6..70] == data[256..320]
+        }
+    }
+}

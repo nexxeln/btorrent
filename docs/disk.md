@@ -23,6 +23,10 @@ A torrent's files: opening, writing, reading, checking, moving, renaming and del
 - Up to 32 folders stay open for a second or two, so that the next file in one needs no walk from the save folder.
 - A file gets its full size when it is first written. With `StorageMode.Allocate` it also gets its space before that, from the system or, where the system can't, by writing zeros. On Windows the system reserves it, but fills everything before a block with zeros when that block is written, so the first write near the end of a large file takes long. `enable_set_file_valid_data` skips those zeros. The program needs the right to manage volumes for it, and until a piece is written, whoever reads the file sees what lay on the disk before.
 - Pieces that reach into a skipped file go to `.<info hash>.parts`, in libtorrent's format. A test reads a part file that libtorrent wrote.
+- Once a skipped file is wanted, its bytes go from there to a new file beside it, `.<info hash>.parts.<number>`. That one is written out and gets the file's name when every byte is in it, so a disk error, a kill or a power cut leaves no file that lacks some. The lanes go on while the disk writes it. They wait only while it gets its name. A torrent can be `Seeding` before that, so a program that opens the file itself waits for `FilePrio`. `disk/moves_tests.blood` ends the move at every call.
+- What a move left undone is done when the files are looked at again: at the next start, or when the torrent is resumed. Bytes of pieces that count as checked are hashed before they move. If some are missing, the torrent is checked.
+- Pieces that are still in the part file though their files are in place are hashed at each start until they match. A move that broke off in 0.1.0 left such pieces.
+- If another file is in a skipped one's place when that is wanted, it stays, and the torrent is checked.
 
 ## Checking
 
@@ -54,6 +58,8 @@ A session answers and other torrents go on while files are checked. `disk/testda
 ## When the disk fails
 
 A torrent stops at a disk error: `Alert.FileError` with the file's path, then `Alert.TorrentError`, then `Alert.TorrentPaused`. That also goes for files that cannot be looked at when the torrent is added, and for a file that cannot be made once it is wanted. After a failed check the torrent leaves the queue, and `resume` has it look at its files again.
+
+If the disk cannot follow new file priorities, those still count. The torrent stops with the error, and `resume` has the disk try again.
 
 What is wrong with a skipped file does not matter until the file is wanted.
 

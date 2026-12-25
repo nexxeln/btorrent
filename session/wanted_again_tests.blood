@@ -1,0 +1,118 @@
+/// A skipped file that is wanted again while the disk is full, in whole sessions.
+namespace btorrent
+
+/// Files that take no more bytes while `full` is on, though they can still be made and get their size.
+priv layer Filled(full: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if full.with({ f => f.load(.Acquire) }) { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// What happens between the download of the first file and that of the second, which was skipped until then.
+@derive(Copy, Eq, Show)
+priv enum Then {
+    /// The disk is full when the second is wanted. Later the paused torrent is resumed.
+    Resumed
+    /// The same while it runs, and the error is cleared before the lanes have let go of the torrent.
+    Cleared
+    /// As in the first, but the torrent is removed and added again instead.
+    AddedAgain
+    /// The torrent is removed, and added again with both files wanted.
+    AddedWanted
+}
+
+/// Both sessions work until `done` says so, or for at most ten seconds.
+priv fn run_both(mut seed: Session, mut leech: Session, name: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, btorrent.device.Device } fails { Error } {
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = seed.wait_alerts(1_000_000)?
+        for a in leech.wait_alerts(5_000_000)? { if a.alert.name() == name { return true } }
+    }
+    false
+}
+
+/// Downloads two files that share a piece, one after the other. Answers how it ended, how many pieces there were before
+/// and after the second was wanted, and whether that file is right.
+priv fn second_file(then: Then, full: std.sync.Shared<std.sync.Atomic<bool>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks, btorrent.device.Device, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError, Fault, Error, std.NotFound } {
+    let from = std.r#test.TempDir.with_prefix("btorrent-wanted-seed")?
+    defer std.r#test.TempDir.close_quiet(move from)
+    let to = std.r#test.TempDir.with_prefix("btorrent-wanted")?
+    defer std.r#test.TempDir.close_quiet(move to)
+    let p = torrent_of(from.path(), [("t/one", 200_000), ("t/two", 200_000)], CreateOptions { format: .V1, piece_length: 65536 })?
+    let both = [Priority.NORMAL, Priority.NORMAL]
+    let config = quiet()
+    config.settings.min_reconnect_time = 0
+    let (seed, seed_lanes) = start(config.clone())?
+    defer seed_lanes.close()
+    let out = ""
+    scope {
+        let seed_work = fork { seed_lanes.run() }
+        defer seed_work.join_ok()
+        defer seed.stop()
+        let _ = seed.add(p.clone())?
+        while seed.listen_port() == 0 { let _ = seed.wait_alerts(1_000_000)? }
+        let door = std.sys.SocketAddr.localhost(seed.listen_port())
+        let (leech, lanes) = start(move config)?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            defer leech.stop()
+            let q = p.clone()
+            q.have_pieces = .None
+            q.save_path = to.path()
+            q.file_priorities = [Priority.NORMAL, Priority.SKIP]
+            let t = leech.add(q.clone())?.torrent
+            leech.connect_peer(t, door)?
+            if !run_both(mut seed, mut leech, "torrent_finished")? { return "the first file did not come" }
+            let had = leech.status(t)?.pieces
+            if then != .Cleared {
+                leech.pause(t)?
+                let _ = run_both(mut seed, mut leech, "torrent_paused")?
+                // Where the part file has which piece is written only now, so the disk may not be full before.
+                leech.flush_cache(t)?
+                let _ = run_both(mut seed, mut leech, "cache_flushed")?
+            }
+            if then != .AddedWanted {
+                full.with { f => f.store(true, .Release) }
+                leech.set_file_priorities(t, both.to_vec())?
+                if !run_both(mut seed, mut leech, "torrent_error")? { return "nobody noticed the full disk" }
+                full.with { f => f.store(false, .Release) }
+                if std.sys.Fs.exists(to.join("t/two"))? { return "a file that lacks bytes has its name" }
+            }
+            if then == .Resumed || then == .Cleared {
+                leech.clear_error(t)?
+                leech.resume(t)?
+            } else {
+                leech.remove(t, false)?
+                if !run_both(mut seed, mut leech, "torrent_removed")? { return "it was not removed" }
+                q.file_priorities = both.to_vec()
+                q.have_pieces = .Some(had.clone())
+                t = leech.add(q.clone())?.torrent
+            }
+            // Nobody has the first pieces of the second file but the part file.
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while !(leech.status(t)?.state == .Downloading && std.sys.Fs.exists(to.join("t/two"))?) && std.sys.Clock.now() < end { let _ = run_both(mut seed, mut leech, "state_changed")? }
+            let has = leech.status(t)?.pieces
+            leech.connect_peer(t, door)?
+            end = std.sys.Clock.now() + 10_000_000_000
+            while leech.status(t)?.state != .Seeding && std.sys.Clock.now() < end { let _ = run_both(mut seed, mut leech, "torrent_finished")? }
+            let right = std.sys.Fs.read(to.join("t/two"))? == std.sys.Fs.read(from.join("t/two"))?
+            out = "${leech.status(t)?.state}, pieces ${had.count()} and ${has.count()}, ${if right { "right" } else { "WRONG" }}, ${(std.sys.Fs.list(to.path()) ?? []).len()} left in the folder"
+        }
+    }
+    out
+}
+
+test "a skipped file that is wanted again on a full disk is right in the end, and nothing comes twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let full = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move full)
+        for then in [Then.Resumed, .Cleared, .AddedAgain, .AddedWanted] {
+            let got = provide { Filled(full) } { second_file(then, full)? }
+            assert got == "State.Seeding, pieces 4 and 4, right, 1 left in the folder"
+        }
+    }
+}
