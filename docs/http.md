@@ -95,7 +95,7 @@ The start of a block survives a closed connection, and the next one asks for the
 
 ## Safety
 
-- With `ssrf_mitigation`, a server on the local network never gets a query, and a server on the internet cannot redirect to the local network. For trackers, `Request.guard_loopback` lets only paths that start with `/announce` reach this machine.
+- With `ssrf_mitigation`, a server on the local network never gets a query, and a server on the internet cannot redirect to the local network. For trackers, `Request.guard_loopback` lets only paths that start with `/announce` reach this machine. `0.0.0.0` and `::` count as this machine too, however they are written, because the address is looked at after the name was resolved.
 - With `allow_idna` off, names in Punycode are refused, also after a redirect.
 - Passwords do not follow a redirect to another scheme, host or port, and neither do `Authorization` and `Cookie`. Other headers you add to a web seed do.
 - Nothing in an address or a header can add a line to a request.
