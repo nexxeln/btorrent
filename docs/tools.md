@@ -53,6 +53,8 @@ ip link set lo up
 
 simple_client gets no address of a peer, so the seed dials it: `./seed film.torrent <folder> 7001 6881`.
 
+Text that a tracker, a peer or a torrent chose has `_` for every control character in what the programs that run a session print, except the example `download`, so that it can't give the terminal orders.
+
 client_test draws a screen. `tools/testdata/client_screen.txt` has the lines libtorrent's draws that do not depend on time, from one run with the same keys, and ours must draw each of them. Both take keys from a pipe, one for each refresh, and draw 190 by 100 characters when there is no terminal.
 
 The DHT programs run in `tools/dht_tests.blood` beside two nodes of our own. To compare them with libtorrent's, run both in a network with a dozen libtorrent sessions that each have an address of their own, and give them a `.dht` file that knows one.
