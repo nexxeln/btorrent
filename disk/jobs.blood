@@ -419,8 +419,9 @@ priv fn remove_spare(s: Store, file: u32) needs { std.sys.Fs } fails { Failure }
 }
 
 /// The new file for a skipped one that is wanted, and the pieces whose bytes it has got from the part file. It is not
-/// made ahead for a file that has none there.
-priv struct Spare { file: u32, pieces: Vec<u32>, made: bool = true }
+/// made ahead for a file that has none there. `seen` is how we left it: another program may remove or change it, and then
+/// it is worth nothing.
+priv struct Spare { file: u32, pieces: Vec<u32>, made: bool = true, seen: Option<std.sys.Stat> = .None }
 
 /// Makes the new files for those of `files` that can be made from the part file, with the pieces that passed, and
 /// writes them out. Those pieces do not change any more, so the lanes can go on meanwhile, however long the disk takes.
@@ -435,7 +436,14 @@ priv fn make_spares(s: Store, files: Vec<u32>) -> Map<u32, Spare> needs { std.sy
     let whole: Map<u32, Spare> = Map.new()
     let failed = false
     for x in made {
-        if !failed && (try write_out_spare(s, x)).is_ok() { whole.insert(x.file, x.clone()) } else { failed = true; let _ = try remove_spare(s, x.file) }
+        if !failed {
+            let done = try write_out_spare(s, x, true)
+            if done is .Ok(y) { whole.insert(y.file, y.clone()); continue }
+            // Another program removed or changed it. It is made again when the file is taken out.
+            if done is .Err(e) && is_missing(e) { let _ = try remove_spare(s, x.file); continue }
+            failed = true
+        }
+        let _ = try remove_spare(s, x.file)
     }
     whole
 }
@@ -446,7 +454,7 @@ priv fn make_spare(s: Store, file: u32) -> Spare needs { std.sys.Fs, btorrent.de
     let made = try {
         let trusts = s.mode == .Allocate && s.files.with { x => x.trusts.load(.Relaxed) }
         if trusts { let _ = try btorrent.device.Device.allow_trust() }
-        let to = open_spare(s, file)?
+        let to = open_spare(s, file, true)?
         defer shut(move to)
         if s.in_place.load(.Relaxed) && (try btorrent.device.Device.no_copy_on_write(to)).is_err() { s.in_place.store(false, .Relaxed) }
         if s.mode == .Allocate && f.size > 0 { take_space(s, file, to, 0, trusts)? } else { io(try std.sys.Fs.truncate(to, f.size), .FileTruncate, .Some(file))? }
@@ -454,25 +462,53 @@ priv fn make_spare(s: Store, file: u32) -> Spare needs { std.sys.Fs, btorrent.de
         let pieces: Vec<u32> = []
         for piece in first..end { if s.has(piece) && copy_piece(s, file, piece, to)? { pieces.push(piece) } }
         if std.os.linux() && !pieces.is_empty() { let _ = try btorrent.device.Device.write_out(to, 0, f.size) }
-        Spare { file, pieces }
+        Spare { file, pieces, seen: .Some(io(try std.sys.Fs.stat_fd(to), .FileStat, .Some(file))?) }
     }
     if made.is_err() { let _ = try remove_spare(s, file) }
-    (move made)?
+    let x = (move made)?
+    // Its time is the right one only once it is closed.
+    let now = (try look_at_spare(s, file)).ok() ?? .None
+    x.seen = if fits(s, x, now, true, false) { now } else { .None }
+    x
 }
 
-priv fn open_spare(s: Store, file: u32) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
+priv fn look_at_spare(s: Store, file: u32) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (base, name) = place_of(s, file)
+    let d = parent_of(base, name, false, s.links)?
+    defer Folder.close(move d)
+    d.peek(spare_leaf(s, file))?
+}
+
+/// Whether `now` can be the new file `x`: a file of the right size, with `same` the very one that we left, and with
+/// `untouched` nobody wrote to it since.
+priv fn fits(s: Store, x: Spare, now: Option<std.sys.Stat>, same: bool, untouched: bool) -> bool {
+    let .Some(st) = now else { return false }
+    if !(st.kind is .File) || st.len != s.layout.files[x.file].size { return false }
+    if !same { return true }
+    x.seen is .Some(was) && st.file_id() == was.file_id() && (!untouched || st.modified == was.modified)
+}
+
+/// Only `make` gives a new file that is not there. Anywhere else it would lack what was in it.
+priv fn open_spare(s: Store, file: u32, make: bool) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
     let (base, name) = place_of(s, file)
     let d = io(try parent_of(base, name, true, s.links), .FileOpen, .Some(file))?
     defer Folder.close(move d)
-    io(try d.open_file(spare_leaf(s, file), true, s.layout.files[file].executable), .FileOpen, .Some(file))?
+    let leaf = spare_leaf(s, file)
+    let got = if make { try d.open_file(leaf, true, s.layout.files[file].executable) } else { try d.open_there(leaf) }
+    io(move got, .FileOpen, .Some(file))?
 }
 
 /// The part file may go right after a move, so a power cut must not lose what was in it.
-priv fn write_out_spare(s: Store, x: Spare) needs { std.sys.Fs } fails { Failure } {
-    if x.pieces.is_empty() { return }
-    let fd = open_spare(s, x.file)?
-    defer shut(move fd)
-    if (try std.sys.Fs.sync(fd, .Ordered)) is .Err(e) && !can_do_without(e) { fail failed(e, .PartfileWrite, .Some(x.file)) }
+priv fn write_out_spare(s: Store, x: Spare, same: bool) -> Spare needs { std.sys.Fs } fails { Failure } {
+    if x.pieces.is_empty() { return x.clone() }
+    let fd = open_spare(s, x.file, false)?
+    let done = try std.sys.Fs.sync(fd, .Ordered)
+    shut(move fd)
+    if done is .Err(e) && !can_do_without(e) { fail failed(e, .PartfileWrite, .Some(x.file)) }
+    // Over a network the file may get its last time only now.
+    let now = io(try look_at_spare(s, x.file), .FileStat, .Some(x.file))?
+    if !fits(s, x, now, same, false) { fail refused(.FileTooShort, .FileStat, .Some(x.file)) }
+    Spare { file: x.file, pieces: x.pieces.clone(), seen: now }
 }
 
 /// Copies a piece's bytes of the file from the part file to `to`. False when they are not there.
@@ -499,36 +535,59 @@ priv fn copy_piece(s: Store, file: u32, piece: u32, to: std.os.Fd) -> bool needs
 /// Whoever finds a file under that name takes it for good, so it gets the name last.
 priv fn take_out(s: Store, file: u32, spares: Map<u32, Spare>) -> Spare needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
     let ahead = spares.get_cloned(file)
-    let x = if ahead is .Some(x) && x.made { x.clone() } else {
-        let x = make_spare(s, file)?
-        // What came since the others were made waits for no disk.
-        if ahead is .None { write_out_spare(s, x)? }
-        x
-    }
     let done = try {
-        // What came since, and blocks of pieces that nobody checked yet. Like every block, those wait for no disk.
-        let (first, end) = s.layout.piece_range(file, 0, s.layout.files[file].size)
-        let rest: Vec<u32> = []
-        let k: u64 = 0
-        for piece in first..end {
-            if k < x.pieces.len() && x.pieces[k] == piece { k += 1 } else if has_slot(s, piece, file)? { rest.push(piece) }
-        }
-        if !rest.is_empty() {
-            let to = open_spare(s, file)?
-            defer shut(move to)
-            for piece in rest { let _ = copy_piece(s, file, piece, to)?; x.pieces.push(piece) }
-        }
-        s.files.with { f => files_drop_where(f) { o => o.store == s.id && o.file == file } }
-        let (base, name) = place_of(s, file)
-        let d = io(try parent_of(base, name, true, s.links), .FileOpen, .Some(file))?
-        defer Folder.close(move d)
-        io(try d.rename(spare_leaf(s, file), d, leaf_of(name)), .FileRename, .Some(file))?
+        // What came since the others were made waits for no disk. One that could not be made then is on its second try.
+        let x = if ahead is .Some(x) && x.made { x.clone() } else { new_spare(s, file, ahead is .None, ahead is .Some(_))? }
+        give_name(s, x, ahead is .Some(_))?
+    }
+    if done is .Err(e) && is_missing(e) && ((try can_take_out(s, file)).ok() ?? false) {
+        // Another program removed or changed it, so it is made again and nothing of it is trusted. Now only its size
+        // matters, because not every file system keeps to the number and the time of a file.
+        done = try { give_name(s, new_spare(s, file, true, false)?, false)? }
     }
     if done.is_err() { let _ = try remove_spare(s, file) }
-    (move done)?
+    let pieces = (move done)?
     set_bit(s.sized, file)
     clear_bit(s.parted, file)
-    x
+    Spare { file, pieces }
+}
+
+priv fn new_spare(s: Store, file: u32, written: bool, same: bool) -> Spare needs { std.sys.Fs, btorrent.device.Device } fails { Failure } {
+    let x = make_spare(s, file)?
+    if !written { return x }
+    let done = try write_out_spare(s, x, same)
+    if done.is_err() { let _ = try remove_spare(s, file) }
+    (move done)?
+}
+
+/// Gives the new file its name once every byte is in it, and answers which pieces they are of. Fails with a file that is
+/// missing or too short when it is no longer the one that we left. Unless `same`, only its size counts.
+priv fn give_name(s: Store, x: Spare, same: bool) -> Vec<u32> needs { std.sys.Fs } fails { Failure } {
+    let file = x.file
+    let (base, name) = place_of(s, file)
+    let d = io(try parent_of(base, name, true, s.links), .FileOpen, .Some(file))?
+    defer Folder.close(move d)
+    let leaf = spare_leaf(s, file)
+    if !fits(s, x, io(try d.peek(leaf), .FileStat, .Some(file))?, same, true) { fail refused(.FileTooShort, .FileStat, .Some(file)) }
+    // What came since, and blocks of pieces that nobody checked yet. Like every block, those wait for no disk.
+    let (first, end) = s.layout.piece_range(file, 0, s.layout.files[file].size)
+    let pieces = x.pieces.clone()
+    let rest: Vec<u32> = []
+    let k: u64 = 0
+    for piece in first..end {
+        if k < x.pieces.len() && x.pieces[k] == piece { k += 1 } else if has_slot(s, piece, file)? { rest.push(piece) }
+    }
+    if !rest.is_empty() {
+        let to = io(try d.open_there(leaf), .FileOpen, .Some(file))?
+        defer shut(move to)
+        for piece in rest { let _ = copy_piece(s, file, piece, to)?; pieces.push(piece) }
+    }
+    s.files.with { f => files_drop_where(f) { o => o.store == s.id && o.file == file } }
+    if !fits(s, x, io(try d.peek(leaf), .FileStat, .Some(file))?, same, rest.is_empty()) { fail refused(.FileTooShort, .FileStat, .Some(file)) }
+    io(try d.rename(leaf, d, leaf_of(name)), .FileRename, .Some(file))?
+    // Whatever has the name now stays, since it may be somebody else's. The bytes are still in the part file.
+    if (try d.peek(leaf_of(name))) is .Ok(now) && !fits(s, x, now, false, false) { fail refused(.MismatchingFileSize, .FileStat, .Some(file)) }
+    pieces
 }
 
 /// Gives up the slots of files that have their names now, after those names are written out. Slots that stay because

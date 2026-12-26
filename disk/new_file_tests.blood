@@ -1,0 +1,167 @@
+/// The new file of a skipped one that is wanted, when another program removes or changes it before it has its name.
+namespace btorrent.disk
+
+@derive(Copy, Eq, Show)
+priv enum Meddle { Removes, Cuts, Replaces }
+
+/// Right before the call after `left` more of them, another program does that to every new file.
+priv layer Meddler(left: Shared<Atomic<u64>>, how: Meddle): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how_: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { meddle(left, how); std.sys.Fs.open_mode_os(path, how_, mode)? }
+    fn open(path: str, how_: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { meddle(left, how); std.sys.Fs.open(path, how_)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { meddle(left, how); std.sys.Fs.stat(path)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { meddle(left, how); std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn sync(fd: std.os.Fd, how_: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how_)?; meddle(left, how) }
+    // What replaces it at this very moment gets the name, as if it had come right after.
+    fn rename(from: str, to: str) fails { std.sys.IoError } { if how == .Removes { meddle(left, how) }; std.sys.Fs.rename(from, to)? }
+    ..
+}
+
+priv fn meddle(left: Shared<Atomic<u64>>, how: Meddle) needs { std.sys.Fs } {
+    let n = left.with { a => a.load(.Acquire) }
+    if n >= NEVER { return }
+    left.with { a => a.store(if n > 0 { n - 1 } else { NEVER + 1 }, .Release) }
+    if n > 0 { return }
+    for e in std.sys.Fs.list("/save/t") ?? [] {
+        if !e.name.contains(".parts.") { continue }
+        let path = "/save/t/${e.name}"
+        let size = (std.sys.Fs.read(path) ?? []).len()
+        if how != .Cuts { let _ = try std.sys.Fs.remove(path) }
+        if how != .Removes { let _ = try std.sys.Fs.write(path, if how == .Cuts { [1, 2, 3] } else { Vec.filled(size, 9u8) }) }
+    }
+}
+
+/// Wants one or both skipped files, whose new files the other program meddles with before each call in turn. `late` is a
+/// piece that is there but passes only later, so that it is not in the new files at first. Answers how many calls there
+/// were and what was wrong.
+priv fn meddled(how: Meddle, late: u32, both: bool, start: bool) -> (u64, Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+    let data = sample(520, 3)
+    let wanted = [yes, yes, if both { yes } else { no }, yes]
+    let wrong: Vec<str> = []
+    for steps in 0u64..300 {
+        let left = std.sync.Shared.new_atomic(NEVER)
+        defer std.sync.Shared.release_atomic(move left)
+        let came = provide { std.sim.SimDisk, std.sys.SimFs, btorrent.device.Device.None } { provide { Meddler(left, how) } {
+            let disk = Disk.new(btorrent.Settings {})
+            defer Disk.close(move disk)
+            let all = btorrent.Bitfield.full(9)
+            {
+                let s = Store.open(disk, moves_layout(), "/save", Options { priorities: [yes, no, no, yes] })?
+                defer quit(move s)
+                let _ = s.prepare(Resume {})?
+                write_all(s, data)?
+                for p in 0..s.layout.pieces() { if p != late { s.passed(p) } }
+                s.flush()?
+                if !start {
+                    left.with { a => a.store(steps, .Release) }
+                    if (try s.choose(wanted)) is .Err(e) { wrong.push("$how, call $steps: ${e.fault.message}") }
+                    if left.with({ a => a.swap(NEVER, .AcqRel) }) <= NEVER { return (steps, wrong) }
+                    if late < 9 { s.passed(late) }
+                }
+            }
+            if late < 9 && start { all.remove(late.to_u64()) }
+            let s = Store.open(disk, moves_layout(), "/save", Options { priorities: wanted.to_vec(), passed: .Some(all.clone()) })?
+            defer quit(move s)
+            if start { left.with { a => a.store(steps, .Release) } }
+            let done = s.perform(.Load { resume: Resume { have: .Some(all.clone()) }, metainfo: torrent_of(moves_layout(), data), tasks: 1 })
+            let came = !start || left.with({ a => a.swap(NEVER, .AcqRel) }) > NEVER
+            if !(done is .Loaded { checked, failure, .. } && !checked && failure.is_none()) { wrong.push("$how, call $steps: the start checks or fails") }
+            let (b, c) = (std.sys.Fs.read("/save/t/b") ?? [], std.sys.Fs.read("/save/t/c") ?? [])
+            if b != data[100..250].to_vec() || both && c != data[250..320].to_vec() || !wrong_pieces(s, data).is_empty() { wrong.push("$how, call $steps: ${b.len()} and ${c.len()} bytes, wrong ${wrong_pieces(s, data)}") }
+            if names_below("/save/t").len() != (if both { 4 } else { 3 }) { wrong.push("$how, call $steps: ${names_below("/save/t")}") }
+            came
+        } }
+        if !came { return (steps, wrong) }
+    }
+    (0, wrong)
+}
+
+test "a new file that another program removes, cuts short or replaces is made again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // No piece is late, then one in the middle of the file, then its last one, which the next file has too.
+        for start in [false, true] { for both in [false, true] { for late in [99u32, 2, 3] { for how in [Meddle.Removes, .Cuts, .Replaces] {
+            let (calls, wrong) = meddled(how, late, both, start)?
+            assert (start, both, late, wrong) == (start, both, late, []) && calls > 10
+        } } } }
+    }
+}
+
+/// What happens right around the moment when the new file gets its name.
+@derive(Copy, Eq, Show)
+priv enum Moment {
+    /// It is cut short right before.
+    Cut
+    /// Another program puts a file of its own there right after, of this size.
+    Own(u64)
+    /// The new file is gone, and another program has put a file of its own under the name.
+    GoneAndOwn
+    /// Each look at a file gives another number and time for it.
+    Unsteady
+}
+
+priv layer Around(what: Moment, on: Shared<Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let n = if what == .Unsteady || path.contains(".parts.") { on.with { x => x.fetch_add(1, .AcqRel) } } else { 0 }
+        // It is looked at when it is made and written out, and twice when it is to get its name.
+        if what == .GoneAndOwn && n == 3 {
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.write("/save/t/b", Vec.filled(77, 9u8))?
+        }
+        let st = std.sys.Fs.stat(path)?
+        if what == .Unsteady { st.inode += n * 1000; st.modified = std.time.Timestamp { ns: n.to_i64() } }
+        st
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if !from.contains(".parts.") { return std.sys.Fs.rename(from, to)? }
+        if what == .Cut { let fd = std.sys.Fs.open(from, .ReadWrite)?; defer std.sys.Fs.close_quiet(move fd); std.sys.Fs.truncate(fd, 77)? }
+        std.sys.Fs.rename(from, to)?
+        if what is .Own(size) { std.sys.Fs.remove(to)?; std.sys.Fs.write(to, Vec.filled(size, 9u8))? }
+    }
+    ..
+}
+
+test "a file that somebody puts in the place of a new one stays, and no piece of it counts unchecked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (no, yes) = (btorrent.Priority.SKIP, btorrent.Priority.NORMAL)
+        let data = sample(520, 3)
+        for what in [Moment.Cut, .Own(77), .Own(0), .GoneAndOwn, .Unsteady] { for start in [false, true] {
+            let on = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move on)
+            provide { std.sim.SimDisk, std.sys.SimFs, btorrent.device.Device.None } {
+                let disk = Disk.new(btorrent.Settings {})
+                defer Disk.close(move disk)
+                let all = btorrent.Bitfield.full(9)
+                let load = Job.Load { resume: Resume { have: .Some(all.clone()) }, metainfo: torrent_of(moves_layout(), data), tasks: 1 }
+                let wanted = Options { priorities: [yes, yes, no, yes], passed: .Some(all.clone()) }
+                {
+                    let s = Store.open(disk, moves_layout(), "/save", Options { priorities: [yes, no, no, yes] })?
+                    defer quit(move s)
+                    let _ = s.prepare(Resume {})?
+                    write_all(s, data)?
+                    for p in 0..s.layout.pieces() { s.passed(p) }
+                    s.flush()?
+                    if !start {
+                        let failed = provide { Around(what, on) } { (try s.choose([yes, yes, no, yes])).is_err() }
+                        assert (what, failed, wrong_pieces(s, data)) == (what, what != .Unsteady, [])
+                    }
+                }
+                if start {
+                    let s = Store.open(disk, moves_layout(), "/save", wanted.clone())?
+                    defer quit(move s)
+                    let failed = provide { Around(what, on) } { s.perform(load) is .Failed { .. } }
+                    assert (what, failed) == (what, what != .Unsteady)
+                }
+                let there = std.sys.Fs.read("/save/t/b")?
+                let own: u64 = match what { .Own(size) => size, .GoneAndOwn => 77, _ => 1000 }
+                assert (what, there == if own < 1000 { Vec.filled(own, 9u8) } else if what == .Cut { data[100..177].to_vec() } else { data[100..250].to_vec() }) == (what, true)
+                // Whoever goes on, resumes or starts again: what is wrong comes again.
+                let s = Store.open(disk, moves_layout(), "/save", wanted.clone())?
+                defer quit(move s)
+                let done = s.perform(load)
+                assert (what, done is .Loaded { failure, .. } && failure.is_none(), wrong_pieces(s, data)) == (what, true, [])
+                for p in 0..s.layout.pieces() { if !s.has(p) { let at = p.to_u64() * 64; s.write(p, 0, data[at..at + s.layout.piece_size(p).to_u64()])?; s.passed(p) } }
+                assert (what, std.sys.Fs.read("/save/t/b")? == data[100..250].to_vec(), wrong_pieces(s, data)) == (what, true, [])
+            }
+        } }
+    }
+}
