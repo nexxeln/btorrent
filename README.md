@@ -4,7 +4,7 @@ A BitTorrent library written in [Blood](https://github.com/anomalyco/blood). It 
 
 It speaks TCP, uTP and WebRTC, v1, v2 and hybrid torrents, magnet links, the DHT, trackers, web seeds, encryption, SSL torrents, proxies and I2P. A C interface and a Python module answer like libtorrent's own.
 
-**This is version 0.1.1, an early release. Blood itself is pre-alpha, so don't use this in production.** [What isn't proven](#what-isnt-proven) says what we haven't tried.
+**This is version 0.1.2, an early release. Blood itself is pre-alpha, so don't use this in production.** [What isn't proven](#what-isnt-proven) says what we haven't tried.
 
 ## Use it
 
